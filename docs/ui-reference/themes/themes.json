@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "reference": "Windows Rex Desktop UI (2026-11)",
+  "ui_defaults": {
+    "appearance": "auto",
+    "use_system_accent_color": true,
+    "adaptive_color_palette": true,
+    "use_transparent_background": true,
+    "tint_with_theme": true,
+    "titlebar_mode": "default",
+    "ui_scale_factor": 1.0,
+    "ui_font_family": "Segoe UI",
+    "ui_cjk_fallback_font": "Microsoft YaHei UI (msyh.ttc)",
+    "ui_font_weight": 400,
+    "sidebar_text_size": 10,
+    "show_tray_icon": true,
+    "restore_window_position": true,
+    "minimize_to_tray_on_quit": true,
+    "boomer_mode": false,
+    "tab_placement": "left",
+    "default_sidebar_width": 240,
+    "show_tab_close_on_hover": false,
+    "warn_before_closing_tabs": true,
+    "show_tab_icons": 3
+  },
+  "presets": {
+    "default_light": {
+      "id": "default-light",
+      "name": "Default Light",
+      "appearance": "light",
+      "ansi_precision": "sampled-from-screenshot-jpg",
+      "interface": {
+        "surface": "#e6e6e9",
+        "surface_hover": "#d7d7dc",
+        "divider": "#00000033",
+        "text": "#111318",
+        "muted_text": "#464a52",
+        "overlay": "#000000",
+        "accent": "#0969da"
+      },
+      "terminal": {
+        "background": "#fafafa",
+        "text": "#1f2328",
+        "cursor": "#1f2328",
+        "cursor_text": "#fafafa",
+        "selection": "#b6d5fb",
+        "selected_text": "#1f2328"
+      },
+      "ansi": {
+        "normal": [
+          "#252831",
+          "#d1202c",
+          "#0e6428",
+          "#a05c00",
+          "#0969da",
+          "#834fe0",
+          "#1c7b85",
+          "#6d7781"
+        ],
+        "bright": [
+          "#56606c",
+          "#a40d25",
+          "#198137",
+          "#a86802",
+          "#1c71e8",
+          "#9a5bef",
+          "#2a8a9f",
+          "#8b94a1"
+        ]
+      }
+    },
+    "default_dark": {
+      "id": "default-dark",
+      "name": "Default Dark",
+      "appearance": "dark",
+      "ansi_precision": "sampled-from-screenshot-jpg",
+      "interface": {
+        "surface": "#262626",
+        "surface_hover": "#333333",
+        "divider": "#404040",
+        "text": "#ffffff",
+        "muted_text": "#d1d1db",
+        "overlay": "#ffffff",
+        "accent": "#5b9cff"
+      },
+      "terminal": {
+        "background": "#14171e",
+        "text": "#d8dee9",
+        "cursor": "#d8dee9",
+        "cursor_text": "#14171e",
+        "selection": "#3a588c",
+        "selected_text": "#d8dee9"
+      },
+      "ansi": {
+        "normal": [
+          "#1e1f23",
+          "#ca6764",
+          "#b6bd66",
+          "#f3c673",
+          "#82a1c0",
+          "#b392bd",
+          "#8abfb7",
+          "#c8cac8"
+        ],
+        "bright": [
+          "#666664",
+          "#d24d54",
+          "#b8c94b",
+          "#e5c648",
+          "#7ba7d9",
+          "#c497da",
+          "#6fc1b1",
+          "#eaeae9"
+        ]
+      }
+    }
+  },
+  "imgui_color_mapping": {
+    "ImGuiCol_WindowBg": "terminal.background",
+    "ImGuiCol_ChildBg": "interface.surface",
+    "ImGuiCol_PopupBg": "interface.surface",
+    "ImGuiCol_Border": "interface.divider",
+    "ImGuiCol_FrameBg": "interface.surface",
+    "ImGuiCol_FrameBgHovered": "interface.surface_hover",
+    "ImGuiCol_FrameBgActive": "interface.surface_hover",
+    "ImGuiCol_TitleBg": "interface.surface",
+    "ImGuiCol_TitleBgActive": "interface.surface",
+    "ImGuiCol_CheckMark": "interface.accent",
+    "ImGuiCol_SliderGrab": "interface.accent",
+    "ImGuiCol_Button": "interface.surface_hover",
+    "ImGuiCol_ButtonHovered": "interface.accent",
+    "ImGuiCol_Header": "interface.surface_hover",
+    "ImGuiCol_HeaderHovered": "interface.surface_hover",
+    "ImGuiCol_HeaderActive": "interface.accent",
+    "ImGuiCol_Separator": "interface.divider",
+    "ImGuiCol_Text": "interface.text",
+    "ImGuiCol_TextDisabled": "interface.muted_text",
+    "ImGuiCol_TextSelectedBg": "terminal.selection",
+    "Semantic_StatusOnline": "ansi.normal[2]",
+    "Semantic_StatusWarning": "ansi.normal[3]",
+    "Semantic_StatusError": "ansi.normal[1]"
+  }
+}

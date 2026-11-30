@@ -1,0 +1,40 @@
+# Python virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+
+# Rust
+/target/
+**/target/
+
+# Odin / C / C++ / MSVC build artifacts
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.dylib
+*.so
+build/
+out/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local secrets & runtime state
+.env
+.env.*
+*.pem
+*.key

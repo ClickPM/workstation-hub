@@ -1,0 +1,64 @@
+# Workstation Hub 内置默认浅色主题（对标 Windows Rex: Default Light）
+# Interface 与 Terminal 字段取自 Rex 主题编辑器精确 Hex；ANSI 16 色取自编辑器色块采样。
+
+[meta]
+id = "default-light"
+name = "Default Light"
+appearance = "light"
+source = "windows-rex-builtin"
+ansi_precision = "sampled-from-screenshot-jpg"
+
+[interface]
+surface = "#e6e6e9"        # 侧边栏、标题栏、弹窗卡片底色
+surface_hover = "#d7d7dc"  # 列表项悬停/选中高亮底色
+divider = "#00000033"      # 8位 RGBA：20% 透明黑色分割线与边框
+text = "#111318"           # 主正文与标题文字
+muted_text = "#464a52"     # 次要说明、主机分组标题、快捷键提示
+overlay = "#000000"        # 模态遮罩/对比基准色
+accent = "#0969da"         # 品牌主色、开关激活态、聚焦框
+
+[terminal]
+background = "#fafafa"     # 主内容区 / 终端 / 画布底色
+text = "#1f2328"           # 内容区默认正文色
+cursor = "#1f2328"         # 光标/输入焦点色
+cursor_text = "#fafafa"    # 光标反白文字色
+selection = "#b6d5fb"      # 文本/列表选区高亮底色
+selected_text = "#1f2328"  # 选区内文字色
+
+[ansi]
+normal = [
+  "#252831", # 0: Black
+  "#d1202c", # 1: Red
+  "#0e6428", # 2: Green
+  "#a05c00", # 3: Yellow
+  "#0969da", # 4: Blue
+  "#834fe0", # 5: Magenta
+  "#1c7b85", # 6: Cyan
+  "#6d7781", # 7: White
+]
+bright = [
+  "#56606c", # 8: Bright Black
+  "#a40d25", # 9: Bright Red
+  "#198137", # 10: Bright Green
+  "#a86802", # 11: Bright Yellow
+  "#1c71e8", # 12: Bright Blue
+  "#9a5bef", # 13: Bright Magenta
+  "#2a8a9f", # 14: Bright Cyan
+  "#8b94a1", # 15: Bright White
+]
+
+[imgui_mapping]
+# 供 client-odin Dear ImGui 1.92+ 样式系统直读语义映射
+window_bg = "terminal.background"
+child_bg = "interface.surface"
+popup_bg = "terminal.background"
+frame_bg = "interface.surface"
+frame_bg_hovered = "interface.surface_hover"
+border = "interface.divider"
+text = "interface.text"
+text_disabled = "interface.muted_text"
+accent = "interface.accent"
+text_selected_bg = "terminal.selection"
+status_ok = "ansi.normal[2]"
+status_warn = "ansi.normal[3]"
+status_error = "ansi.normal[1]"

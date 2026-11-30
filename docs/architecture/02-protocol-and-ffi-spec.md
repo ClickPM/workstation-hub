@@ -1,0 +1,309 @@
+# 02 — 线协议（`ws-proto`）、本地协议（`ws-local`）、配置 Schema 与 V1 C-ABI 规范
+
+> **修订版 v2（2026-11-30，红队审计后）**。本文定义四份接口契约：**① C/S QUIC 线协议**、**② 信道管理规则**、**③ 本地 TOML 配置**、**④ 本地 IPC 协议 `ws-local` 与 V1 `libwsstream` C-ABI**。
+>
+> **相对 v1 的变更**：编码定为 CBOR（审计 C4）；大流量改走独立数据连接（C3）；新增会话序号、重放缓冲与 RPC 幂等（C1）；身份只从握手推导（P0-5）；以“双连接热备”替代 Make-Before-Break，信道类型按本机出口网卡判定（P0-1、C2）；Sunshine 配对改用 `pairing_id`，去掉切流路径中的 `reset_stream`（P0-3）；删除 Odin↔Rust C-ABI，改为 `ws-local` 进程间协议（P0-6）。
+>
+> **v2.1**：剪贴板相关的 RPC 只在 Windows ↔ macOS 之间使用，Linux 版 `ws-daemon` 不声明 `clipboard` 能力（D4）；`capture_target` 固定为常驻虚拟屏（D1）；Sunshine 只接受正式发布版（D2）。
+
+---
+
+## 一、`ws-proto` 线协议（QUIC + mTLS）
+
+### 1.1 连接拓扑与帧格式
+
+| 连接 | ALPN | 何时建立 | 承载 |
+|---|---|---|---|
+| **控制连接（Active）** | `wsh/1` | 常驻，走当前最优端点 | Stream 0（双向）：`Hello` + RPC 请求/响应；Stream 1（服务端→客户端单向）：带序号的事件；Stream 2（客户端→服务端单向）：`PresenceLease` 续租与主控事件 |
+| **热备连接（Standby）** | `wsh/1` | 常驻，走次优端点 | 只做握手和保活（5s），不承载 RPC；切换时直接升为 Active |
+| **数据连接** | `wsh-data/1` | 按需建立，走当前 Active 端点，空闲 30s 关闭 | 每个传输一条双向流：`[TicketHeader][Chunk…]`，支持 `offset` 断点续传 |
+
+- **把数据连接单独拆出来**，是为了让大文件使用自己的拥塞窗口，不挤压控制连接的心跳与 RPC 排队时延（审计 C3）。Wi‑Fi 档位可以配置限速。
+- **帧格式**：`[u32 长度，大端][CBOR map]`。控制连接单帧上限 1MB。使用 `minicbor`；未知 key 忽略，未知枚举值映射为 `Unknown`。**不使用 Postcard**，因为它不支持跳过未知字段。
+- **QUIC 参数**：保留 quinn 默认的 PMTUD；控制连接 `keep_alive_interval = 1000ms`；Windows 的 USO/URO 行为由 Phase 0 E1/E12 实测后决定是否关闭。
+
+### 1.2 握手与身份
+1. TLS 1.3 双向认证，证书使用 Ed25519 自签。
+2. **对端身份 = `SHA-256(对端证书 SPKI)`，只从握手中已认证的证书推导**：
+   - 客户端比对 `hosts.toml` 中的 `pinned_spki_sha256`；
+   - 服务端比对自己的信任库。
+   - 不一致时立即断开，并上报 `pinned_key_mismatch`。
+3. 握手完成后交换 `Hello`：
+   - **`ClientHello`**：`api_revision`、`api_min_revision`、`capabilities`、`resume: { session_id, last_event_seq }?`
+   - **`ServerHello`**：`api_revision`、`api_min_revision`、`capabilities`（如 `ddc`、`power_display`、`clipboard`、`sunshine`、`virtual_display`）、`instance_id`、`session_id`、`resume_result: replayed | snapshot_required`
+4. **任何自声明的 `host_id` 字段都不参与身份判定。** 版本区间不兼容时返回清晰的升级提示。
+
+### 1.3 RPC 与事件目录
+
+| 类别 | 方法 / 事件 | 方向 | 语义与约束 |
+|---|---|---|---|
+| 自检 | `host.info` / `host.privacy_status` | C→S | OS 版本、Sunshine 状态。macOS 额外返回：Sunshine 的屏幕录制、辅助功能、系统录音 TCC 状态，以及 ws-daemon 的剪贴板访问策略（`NSPasteboard.accessBehavior`）；Arch 额外返回：`i2c` 权限、`gsd-power` 挂起设置、GDM 自动登录、Sunshine `setcap` 状态 |
+| 自检 | `host.network_interfaces` | C→S | 列出远端接口，**含网桥成员关系**（如 `bridge0: [en0 wired, en7 usb-ethernet, en2..en4 thunderbolt]`）与监听状态；只作为提示，客户端最终仍按本机出口网卡判定 |
+| 显示 | `display.list` | C→S | `edid_hash`、`uuid`、`connector`、`hpd`、`ddc_capable`、是否为虚拟屏 |
+| 显示 | `display.read_vcp` | C→S | `{ edid_hash, code }` → `{ value, max }`；用于推导 owner，可靠性由 `vcp_readback_reliable` 标注 |
+| 显示 | `display.set_vcp` | C→S | `{ request_id, edid_hash, code, value, expected_owner }`；服务端先校验本机确为当前视频源（比较后再设置），并执行冷却时间（`switch_cooldown_s`）；**幂等** |
+| 显示 | `display.ensure_capture_target` | C→S | mac：确保常驻虚拟屏存在、Sunshine `output_name` 指向它；**不设为主显示器**（除非 E3 证明必须这样做） |
+| 电源 | `policy.report_master_state` | C→S | `{ state: awake\|idle\|sleeping\|lid_closed }`；只能尽力投递，以租约过期为准 |
+| 电源 | `policy.exec_action` | C→S | `{ request_id, action: display_wake\|display_sleep\|custom_hook, delivery }`；`custom_hook` 必须为 `at_most_once` |
+| Sunshine | `sunshine.status` | C→S | 版本、运行状态、会话数、编码器、采集后端（AVFoundation / SCK / KMS） |
+| Sunshine | `sunshine.pair_begin` | C→S | `{ request_id, pin, client_name, timeout_s ≤ 30 }`：服务端轮询 `GET /api/pin`，按名称匹配到唯一一个待配对会话后 `POST /api/pin {pairing_id, pin, name}`；匹配不到或出现多个时失败，不做猜测 |
+| Sunshine | `sunshine.pair_cancel` | C→S | `DELETE /api/pin {pairing_id}` |
+| Sunshine | `sunshine.end_session` | C→S | **仅用户显式“结束串流会话”时调用**（`POST /api/apps/close`）；切流路径禁止使用 |
+| 剪贴板 | `clipboard.offer` | 双向（仅 Win ↔ Mac） | 只含元数据：`{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name, size, mtime}], image?{w, h} }`；**不预先计算内容哈希** |
+| 剪贴板 | `clipboard.pull` | C↔S | 申请一次性 `ticket`（TTL 60s，绑定 `offer_id` 与对端身份）→ 在数据连接上传输，按分片用 BLAKE3 校验 |
+| 事件 | `event.display_changed` / `event.owner_changed` / `event.health_changed` / `event.clip_offer` | S→C | 带会话序号 `seq`，可重放 |
+| 本地 | `event.hosts_changed` | agent 内部 | 注册表变更后通知 Host Actor 做差量协调 |
+
+### 1.4 会话、顺序与幂等（审计 C1）
+- **会话**：首次连接时服务端分配一个 128 位 `session_id`；断线后保留 10 分钟，期间换任何端点重连都能恢复同一会话。
+- **事件序号**：服务端事件带会话内单调递增的 `seq`；服务端保留重放环（最近 1024 条或 120 秒）。客户端重连时携带 `last_event_seq`：在环内就补发缺失事件；超出范围就返回 `snapshot_required`，并推送全量 `state.snapshot`。
+- **RPC 幂等**：每个请求带 128 位随机 `request_id`。服务端去重缓存保存“请求 → 结果”（最多 4096 条，保留 10 分钟），重复请求直接返回缓存结果。
+- **两类投递语义**：
+  - 默认 `at_least_once`：方法本身必须幂等，如 `set_vcp`（带 CAS）、`display_wake`、`display_sleep`；
+  - `at_most_once`：用于 `custom_hook` 这类不可重复执行的操作。服务端执行前先落账；若响应丢失，客户端得到 `unknown_outcome`，由 UI 提示用户，**不会自动重试**。
+- **切换连接时**：旧连接上未完成的 RPC 用原 `request_id` 在新连接上重发；依赖上面的去重缓存，重发是安全的。
+
+---
+
+## 二、信道管理（替代 Make-Before-Break）
+
+### 2.1 端点分类与依赖
+- **类型以运行时为准**：agent 对每个端点地址调用 `GetBestInterfaceEx`，读取出口网卡的 `MIB_IF_ROW2`（`Type`、`MediaType`、`PhysicalMediumType`、`Description`），得出 `usb4_tb | wired | wifi | other`。配置里的 `kind_hint` 只用于展示；与运行时结果不一致时给出告警。
+- **`not_reachable_from_here`**：本机没有能直达该端点子网的接口（例如雷电线未插时，`10.0.0.0/24` 不在任何活动接口上）。这种情况直接跳过，不算故障。
+- **`via_host` 依赖**：Arch 的雷电端点要经 Mac 的 `bridge0` 转发，因此声明 `via_host = "mac-mini-m4"`。Mac 的 Host Actor 报告下线时，该端点立刻判为 `blocked_by_dependency` 并降档，不必等超时。
+
+### 2.2 状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> Connecting
+    Connecting --> Active: 按优先级错峰 250ms 并发握手，首个成功者
+    Active --> Active: 更高优先级端点连续 K=3 次探测通过且距上次切换 ≥8s（升档，原 Active 降为 Standby 或排空关闭）
+    Active --> Active: 本机出口网卡下线 / 3s 未收到任何包 / via_host 下线 → 切换到 Standby（降档）
+    Active --> Connecting: 全部端点失效且无 Standby
+    Connecting --> Disconnected: 所有端点 not_reachable_from_here 或均失败
+    Disconnected --> Connecting: 网卡变更通知 / 定时重试（指数退避，上限 30s）
+```
+
+- **Active**：优先级最高的健康端点，承载全部 RPC 与事件。
+- **Standby**：次优健康端点上的一条预先建好的连接，每 5s 保活，不承载流量。降档就是把它直接升为 Active（只是切换一个指针，无需握手），随后在后台为下一个端点补建 Standby。
+- **存活判定**：看是否收到**任何包**（包括 ACK），而不是只看心跳帧，避免大流量排队时误判掉线（审计 C3）。
+
+### 2.3 默认参数
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `probe_interval_ms` | 1000 | 升档探测：QUIC 握手 + `Ping` RPC |
+| `promote_k` | 3 | 连续通过次数（约 3s） |
+| `promote_cooldown_s` | 8 | 距上次切换的最短间隔 |
+| `keep_alive_ms`（Active） | 1000 | quinn keep-alive |
+| `liveness_timeout_ms` | 3000 | Active 连接多久没收到任何包就降档 |
+| `standby_keep_alive_ms` | 5000 | — |
+| `lease_ttl_s` / `lease_renew_s` | 15 / 3 | `PresenceLease` |
+
+**预期检测时延**：本机拔线（网卡下线事件）≤ 300ms；对端或中间 Mac 故障 ≤ 3s。QUIC 无法在两端地址同时改变时迁移连接，所以每个端点一条独立连接是必要的。
+
+---
+
+## 三、本地配置 Schema
+
+### 3.1 `hosts.toml`（主控端，`%APPDATA%\workstation-hub\`，唯一写者为 `ws-agent`）
+手工修改由 agent 的文件监视发现，先做 Schema 校验：通过则热生效，失败则回滚并发出通知。
+
+```toml
+[[hosts]]
+id = "mac-mini-m4"
+label = "Mac mini M4"
+os = "macos"
+enabled = true
+pinned_spki_sha256 = "…"            # 即 host_id，由 SSH 引导写入
+ssh_bootstrap_target = "mac"        # ~/.ssh/config 别名
+
+  [[hosts.endpoints]]
+  id = "tb"
+  priority = 1
+  addr = "10.0.0.2:7443"
+  kind_hint = "usb4_tb"             # 仅提示；运行时按本机出口网卡判定
+  bind_local_ip = "10.0.0.1"
+
+  [[hosts.endpoints]]
+  id = "lan"
+  priority = 2
+  addr = "192.168.100.169:7443"     # 与 10.0.0.2 同在 Mac bridge0 上
+  kind_hint = "wired"
+
+[[hosts]]
+id = "arch-130"
+label = "Arch Linux 130"
+os = "linux"
+enabled = true
+pinned_spki_sha256 = "…"
+ssh_bootstrap_target = "130"
+
+  [[hosts.endpoints]]
+  id = "tb"
+  priority = 1
+  addr = "10.0.0.3:7443"
+  kind_hint = "usb4_tb"
+  via_host = "mac-mini-m4"          # 雷电路径经 Mac bridge0 转发
+  bind_local_ip = "10.0.0.1"
+
+  [[hosts.endpoints]]
+  id = "lan"
+  priority = 2
+  addr = "192.168.100.130:7443"
+  kind_hint = "wifi"
+```
+
+### 3.2 `displays.toml`
+```toml
+[[monitors]]
+id = "main-4k"
+label = "工位主屏 4K"
+mode = "shared_multi_input"         # master_attached | server_attached | shared_multi_input
+edid_hash = "xmi27a1-…"
+usb_hub_vid_pid = "VID_1A86&PID_8091"
+vcp_readback_reliable = false       # Phase 0 E13 实测后填写
+auto_input_scan = true              # 信号丢失时显示器是否会自动切换输入（脑裂来源）
+switch_cooldown_s = 4
+
+  [[monitors.inputs]]
+  host_id = "master-windows"
+  port_label = "USB-C"
+  vcp_code = 0x60
+  vcp_value = 16
+
+  [[monitors.inputs]]
+  host_id = "mac-mini-m4"
+  port_label = "HDMI-1"
+  vcp_code = 0x60
+  vcp_value = 17
+```
+
+### 3.3 `policies.toml`
+```toml
+[[rules]]
+id = "usb-hub-switch-to-master"
+trigger = "master_usb_arrived"
+match_vid_pid = "VID_1A86&PID_8091"
+actions = [{ type = "ddc_switch", monitor_id = "main-4k", target_host = "master-windows" }]
+
+[[rules]]
+id = "master-sleep-save-display"
+trigger = "master_display_off"      # GUID_CONSOLE_DISPLAY_STATE = 0（忽略注册时的首次回调）
+coalesce_ms = 1200
+actions = [
+  { host = "mac-mini-m4", type = "display_sleep" },   # 需服务端 power.allow_remote_display_sleep = true
+]
+
+[[rules]]
+id = "master-unlock-wake"
+trigger = "master_session_unlocked"
+actions = [{ host = "mac-mini-m4", type = "display_wake" }]
+
+[[rules]]
+id = "custom-example"
+trigger = "master_session_locked"
+actions = [{ host = "arch-130", type = "custom_hook", name = "pause-jobs", delivery = "at_most_once" }]
+```
+
+### 3.4 `daemon.toml`（服务端）
+```toml
+[network]
+listen = ["10.0.0.2:7443", "192.168.100.169:7443"]   # 显式地址，禁止 0.0.0.0；不含 Wi‑Fi en1 所在共享网段
+mdns_interfaces = ["bridge0"]                         # M3 启用
+
+[sunshine]
+manage = true
+release_channel = "stable"                            # 只接受正式发布版（D2）
+admin_url = "https://127.0.0.1:47990"
+expected_team_id = "F8XQ7XCN2R"                       # mac：校验官方包签名，禁止重签
+enforce = { origin_web_ui_allowed = "pc", lan_encryption_mode = 2, wan_encryption_mode = 2 }
+restrict_media_ports_to = ["bridge0"]                 # 生成 pf（mac）/ nftables（linux）规则
+
+[display]
+capture_target = "virtual"                            # 已定为常驻虚拟屏（D1）；physical 仅用于排障
+virtual = { width = 2880, height = 1800, hz = 120 }   # 示例，按主控屏实际分辨率填写
+
+[power]
+allow_remote_display_sleep = false                    # 开启前须接受“熄屏不锁屏”的物理安全取舍
+
+[clipboard]                                           # 仅 macOS；Linux 版不提供剪贴板同步（D4）
+enabled = true
+auto_fetch_files = false                              # 文件默认按需拉取（D6）
+auto_fetch_max_bytes = 8388608                        # 开启后单项上限 8MB，从不自动拉取文件夹
+max_image_pixels = 100000000
+```
+
+---
+
+## 四、本地协议与 C-ABI
+
+### 4.1 `ws-local`：agent/daemon ↔ UI/CLI 进程间协议
+- **传输**：
+  - Windows：命名管道 `\\.\pipe\workstation-hub.<用户SID>`。服务端设置仅当前用户 SID 的 DACL、`PIPE_REJECT_REMOTE_CLIENTS`，并以 `FILE_FLAG_FIRST_PIPE_INSTANCE` 创建首个实例，防止抢占。客户端用 `GetNamedPipeServerProcessId` 校验服务端进程映像路径是否为已安装的 agent。
+  - mac/linux：`0600` UDS（`$XDG_RUNTIME_DIR/workstation-hub/ws.sock`、`~/Library/Application Support/WorkstationHub/ws.sock`）。
+- **帧与版本**：与 `ws-proto` 相同（`[u32][CBOR]`）。连接后先发 `LocalHello { api_revision, client_kind: ui|cli, pid }`。
+- **方法**：
+  - 主机：`hosts.list|put|remove|check|bootstrap|cancel_bootstrap`、`channel.force`
+  - 显示：`display.*`
+  - 串流：`stream.pair|start|stop`
+  - 剪贴板与策略：`clipboard.pull|cancel|settings`、`policy.list|reload`
+  - 信任：`trust.list|remove|pair_open`（**仅本地可用**）
+  - 订阅：`state.subscribe { topics }`
+- **订阅语义（保证不静默丢状态）**：
+  - 先推送 `state.snapshot { seq, hosts, channels, displays, transfers, health }`，之后推送 `state.delta { seq, ops }`；
+  - 每个订阅者有一个有界队列（256）。溢出时丢弃积压的增量，发送 `resync_required`，然后重发快照；
+  - 传输进度按传输合并，最多每秒推送 10 次。
+- **UI 事件循环**：`ws-ui` 对管道发起重叠读，配合 `MsgWaitForMultipleObjectsEx` 等待，不按帧轮询。托盘状态下仍能被及时唤醒。
+- **agent 不在时**：UI 显示“后台服务未运行”，并提供启动按钮；CLI 返回非零退出码并给出提示。
+
+### 4.2 串流相关的 agent → UI 事件（V1）
+`stream.endpoint_changed { host_id, ip, bitrate_kbps, reason }`：agent 决定目标端点与码率档位，UI 收到后调用 `ws_stream_switch_endpoint`。
+
+### 4.3 `libwsstream` C-ABI（仅 V1，链接进 `ws-ui.exe`）
+约定：
+- 字符串一律传 `(ptr, len)`；
+- 所有结构体首字段为 `struct_size`，用于版本化；
+- 不跨边界分配内存（由调用方提供缓冲区）；
+- C++ 异常在边界处全部捕获，不得穿出；
+- 帧的获取与释放只允许在 UI 渲染线程调用。
+
+```c
+typedef struct WsStreamInit {
+    uint32_t struct_size;
+    LUID     adapter_luid;          // 与 ws-ui 交换链同一适配器（混合显卡时由 UI 选择）
+    void   (*log)(void* user, int32_t level, const char* msg, size_t len);
+    void*    user;
+} WsStreamInit;
+
+int32_t ws_stream_global_init(const WsStreamInit* init);   // libwsstream 自持 D3D11 设备
+void    ws_stream_global_shutdown(void);
+
+int32_t ws_stream_pair_begin(const char* ip, size_t ip_len, const char* pin4, size_t pin_len,
+                             char* err_buf, size_t err_cap);
+WsStreamSession* ws_stream_connect(const WsStreamConfig* cfg);  // host_ip, width, height, fps, bitrate_kbps, codec
+void    ws_stream_disconnect(WsStreamSession* s);
+
+// 帧交付：NT 共享句柄 + IDXGIKeyedMutex。UI 以 OpenSharedResource1 打开后缓存；无新帧时返回上一帧的 frame_id（定格）
+int32_t ws_stream_acquire_frame(WsStreamSession* s, WsFrameInfo* out); // shared_handle, keyed_mutex_key, w, h, format, colorspace, frame_id
+void    ws_stream_release_frame(WsStreamSession* s, uint64_t frame_id);
+
+// 设备丢失（DXGI_ERROR_DEVICE_REMOVED、驱动更新、混合显卡切换）：UI 重建自身设备后调用
+int32_t ws_stream_reset_device(const LUID* new_adapter_luid);
+
+int32_t ws_stream_switch_endpoint(WsStreamSession* s, const char* new_ip, size_t ip_len, uint32_t new_bitrate_kbps);
+void    ws_stream_get_stats(WsStreamSession* s, WsStreamStats* out);
+
+// 输入透传（UI 已完成 Win→Cmd 等映射）
+void ws_stream_send_mouse_move(WsStreamSession* s, int16_t dx, int16_t dy);
+void ws_stream_send_mouse_abs(WsStreamSession* s, int16_t x, int16_t y, int16_t w, int16_t h);
+void ws_stream_send_mouse_btn(WsStreamSession* s, uint8_t action, uint8_t button);
+void ws_stream_send_scroll(WsStreamSession* s, int16_t high_res_delta);
+void ws_stream_send_key(WsStreamSession* s, uint16_t vk_or_scan, uint8_t action, uint8_t modifiers);
+```
+
+**为什么不共享 UI 的设备**：
+- 只调用 `SetMultithreadProtected(TRUE)`，只能保证单个调用串行；FFmpeg D3D11VA 解码与 ImGui 渲染仍会在 immediate context 上交错执行（审计 U1）；
+- 设备自持后，两边的设备丢失可以各自独立恢复；
+- 将来还能把 `libwsstream` 挪到独立进程，接口无需改动。
