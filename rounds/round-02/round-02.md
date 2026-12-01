@@ -187,6 +187,7 @@
 
 - **Arch 的 `host.network_interfaces` 会列出 docker 网桥（`docker0`、`br-*`）及其 veth**：服务端如实列出全部接口（只去掉回环与只有链路本地地址的接口），由主控端按 `kind` 筛选（`bridge` / `virtual` 不作为候选端点）。总监督 2026-12-01 接受。
 - **`display.set_vcp` 的冷却按显示器计、对所有 VCP 码生效**，不只针对 `0x60`。服务端不知道哪个码用于切输入，按显示器统一冷却偏保守：亮度等非切换写入也会触发 4 s 冷却。总监督 2026-12-01 接受。
+- **`policy.exec_action` 的 `display_wake` 不受 `allow_remote_display_sleep` 约束**，只有 `display_sleep` 在该项为 `false` 时返回 `not_supported`。理由：配置项名只说 sleep，验收 9 只要求 `display_sleep` 被拒，唤醒没有安全成本，主控端解锁时必须能唤醒。交付物 A 原文写两者都受约束，按推荐执行，待所有者确认。总监督 2026-12-01 采纳。
 
 ## 需要 R1 改动（单写者）
 
@@ -242,7 +243,7 @@
     - § 1.1「`edid_hash` 具体格式由 R2 定义并回填本文」改为指向 § 3.2「`edid_hash` 定义」。
     - 顺带发现（不属 R2）：`clipboard.pull` 的结果字段，02 写 `expires_in_s`，代码是 `ttl_s`。
 
-第三批（接 `ws-core` `01b4559`）新增：
+第三批（接 `ws-core` `01b4559`）新增。总监督 2026-12-01 判定：第 15–22 条不再交给 R1；R1 合并 `main`、单写者限制解除后，按「R1 已合并后改动在本分支进行，并按规则 4 先改 02」由 R2 在本分支实现（另行派发）；第 22 条属 E5「按地址唯一匹配」的范围，届时补进 02，不算新设计。
 
 15. **控制连接 `state_snapshot.state` 的内容**（02 § 1.5 写「内容由 R2 定义并回填本文」；本批 02 只由 R1 改，所以由 R2 定义、R1 回填）：
     - **现用形状**（CBOR map，文本 key；`ws-daemon` 用 minicbor 手写编码，见 `src/service.rs` `encode_snapshot`）：`{ displays: [DisplayInfo …], health: { status: healthy|degraded, message? }, lease: "none"|"active"|"expired", master_state?: awake|idle|sleeping|lid_closed, capture_target?: { target: physical|virtual, display_id } }`。
@@ -676,6 +677,70 @@ f133374 round-02: B/C platform - review fixes
 - 验收 5 的冷却只能由集成测试覆盖；验收 14 的 Mac 口径待裁定。
 
 本批没有新增现场项。
+
+### 2026-12-01 · 第四批：验收 14 Mac RSS 第 1 次针对性整改（归因；机制内没有可做的修复）
+
+总监督对第三批的判定：验收 14 Mac 按卡上口径（`ps -o rss`）判为**未通过**，本批做第 1 次针对性整改；反证是 R0 E2 spike「同样跑 AppKit `NSApplication` 运行循环，空闲 RSS 13 MB」（`rounds/round-00/E2-virtual-display.md` 第 63 行）。`display_wake` 的取舍已记入「实现取舍」；缺口清单第 15–22 条改由 R2 在 R1 合并 `main` 后实现（见该段）。
+
+**本批没有改产品代码**：归因结果是剩余部分都在 `NSApplication` 及其运行循环内部，机制内找不到能动的杠杆（见下），不做无效改动。因此验收 6 不需要复测（代码与第三批验收 6 通过时相同）；对照实验里插桩版 HEAD 的运行循环在创建 / 移除虚拟屏时三次都收到 4 次非 begin 重配置回调。两台 `validate.sh` 全量没有重跑（只改了任务卡，跑了 `--quick`）。
+
+**测法**
+- release `ws-daemon`（HEAD `79b9e9d`），真实状态目录里沿用第三批的 `daemon.toml`（Mac 两个显式地址、`[display] virtual`、`manage = true`）。
+- 归因用临时插桩（不入库，补丁留在 `/tmp/ws-r2b4/scratch-rss-instrumentation.diff`，已 `git checkout` 还原）：在启动序列每一步之后让进程自己跑一次 `/bin/ps -o rss= -p <pid>`；用环境变量让 worker 线程推迟 10 s 再启动 tokio，主线程的 AppKit 初始化与 Rust 启动不重叠。所有数字都是 `ps -o rss`，单位 KB。
+- `vmmap` 的局限：dyld shared cache 区域的 RESIDENT 是这些页在全系统的驻留量（同一进程的 `__TEXT` RESIDENT 747 MB，而 `ps rss` 只有 63 MB），不是本进程页表里的页，所以**拿不到「每个映像在本进程里驻留多少」**。下面改为按启动阶段计增量，并用 `sample`（1 ms 间隔）的调用树确认每个阶段在初始化哪些系统组件。
+
+**归因（Mac，按启动阶段，`ps -o rss`）**
+
+| 阶段 | 增量 | 累计 | 内容（来自 `sample` 调用树） |
+|---|---|---|---|
+| 进入 `main` | — | 6,880 | dyld 装载链接的框架闭包：AppKit、Foundation、CoreGraphics、CoreFoundation、IOKit、ColorSync、libobjc、libiconv |
+| 日志初始化、进入 `run_app` | +380 | 7,260 | |
+| `NSApplication::sharedApplication` | +23,320 | 30,580 | AppKit 初始化，连接 WindowServer（SkyLight）、LaunchServices 登记 |
+| `setActivationPolicy` + 注册 CG 回调 + `finishLaunching` | +500 | 31,100 | |
+| 运行循环第一轮：`-[NSApplication updateWindows]` → `+[NSTextInputContext initialize]` | +24,700 | 55,800 | `+[NSWritingToolsCoordinator addObserverForEnhancedSiriAvailabilityDidChangeUsingBlock:]` → `WritingToolsUILibraryCore` dlopen；ViewBridge（`NSRemoteView`） |
+| 第一次 `nextEventMatchingMask` | +3,400 | 59,200 | HIToolbox：TSM 键盘输入源缓存、LaunchServices 数据库、AppleEvents、CFPasteboard |
+| 进入 `run` | +600 | 59,800 | |
+| `ws-daemon` 自己的启动 | +2,600 | 62,400 | tokio 2 worker +130；`daemon.toml` +300；身份 +420；信任库 +50；Sunshine 校验 / enforce（`plutil` / `spctl` 是子进程）+50；Sunshine 管理凭据（rustls + hyper HTTPS）+1,060；`serve`（两个 quinn 端点）+350；UDS 0；DDC 初次枚举 +140 |
+| 空闲 15 s | ~0 | 62,500 | |
+
+`NSTextInputContext` 与 `nextEventMatchingMask` 两行是把运行循环第一轮拆开测的：在 `run` 之前依次手动调 `NSTextInputContext` 的 `class`（触发 `+initialize`）、`updateWindows`、一次 `nextEventMatchingMask:untilDate:distantPast`。
+
+**E2 spike 对照（同口径，今天在同一台 Mac 实测）**
+- 入库的 spike（`main.swift`，`NSApplication.shared` + `.prohibited` + `run`）：在 `.app` 里从终端启动 61,872 → 61,728 KB；用 `open -g -n` 经 LaunchServices 启动 61,504 → 59,232 KB；physical footprint 9,329 KB。与 daemon（62.5 MB / 8.4 MB）同一量级，daemon 多出来的约 2.6 MB 就是上表最后一行。
+- 把同一份 `main.swift` 最后 5 行换成 `CFRunLoopRun()`（即第一版，不建 `NSApplication`）：12,624 → 13,152 KB，footprint 5,184 KB；创建 / 移除虚拟屏收到 0 次重配置回调。
+- R0 的 13 MB 出自 `rounds/round-00/data/e2-phase1-2026-12-01.txt` 的「check f: spike RSS after idle」（pid 89410，13024 KB）。这一段在「follow-up (v2 AppKit spike …)」（pid 93138）之前，量的是第一版（只有 CFRunLoop）；第二版 AppKit spike 在 R0 没有测过 RSS。E2 记录第 63 行紧接在 AppKit 那句后面，读起来像是 AppKit 版的数字。**这条反证不成立**：同口径下 AppKit spike 也是约 60 MB。
+
+**排查清单**
+- **激活策略**：实际生效的是 `Prohibited`（`activationPolicy()` 读回为 Prohibited；裸可执行文件缺省就是它，所以 `setActivationPolicy` 返回 NO，属无操作）。改为 `Accessory`：62,464 KB，无差别。
+- **bundle 与 Info.plist**：把同一二进制放进 `extras/macos-bundle/Info.plist` 的 `.app`（`LSUIElement`）：63,328 KB；改为 `LSBackgroundOnly`：63,232 KB。都无差别。
+- **菜单 / nib / 字体 / CoreUI**：裸二进制没有 `NSMainNibFile`，`sample` 里没有 NSMenu / nib / 字体加载帧；`vmmap` 的 mapped file 只有 CoreUI 外观资产（`SystemAppearance.car`、`Aqua.car`、`VibrantLight.car`、`FauxVibrantLight.car`）、键盘布局、ICU 数据、LaunchServices 数据库，合计驻留 3.5 MB，都是 AppKit / HIToolbox 初始化自己映射的。
+- **Writing Tools**：系统字符串里与之相关的开关只找到 `NSAllowsWritingTools`；进程内 `registerDefaults` 设为 NO 后为 62,448 KB，无差别。没有再往私有开关里找（不属于最小修复）。
+- **启动时预先 touch 的内存**：Rust 侧合计 2.6 MB（见上表）。启动时不读 Sunshine 日志（只在重启 Sunshine 后读当前一次启动的日志）；栈常驻 320 KB；malloc 常驻约 4.8 MB，都在 physical footprint 8.6 MB 之内。
+- **链接的框架**（`otool -L`）：CoreFoundation、IOKit、ColorSync（`CGDisplayCreateUUIDFromDisplayID`）、AppKit、Foundation、CoreGraphics、libobjc、libiconv、libSystem，都有用到；CoreDisplay 只在 DDC 路径 dlopen。`objc2-app-kit` 的 `NSRunningApplication` feature 代码里没用到，但它只影响编译期绑定，对 RSS 没有影响。
+
+**机制外的对照（不采用，只供裁定）**
+- `sharedApplication` + `finishLaunching` 之后改跑 `CFRunLoopRun()`（不跑 `NSApplication.run`）：33,584 KB，但创建 / 移除虚拟屏时收到 0 次重配置回调；同一测法下插桩版 HEAD（跑 `NSApplication.run`）三次都收到 4 次。所以 E2「只有 CFRunLoop 时收不到回调」的结论成立，而且这个变体也超过 30 MB。
+- 完全不建 `NSApplication`（E2 第一版）：13 MB，`CGVirtualDisplay` 能创建，但收不到回调。
+
+**验收 14 复测（第 1 次针对性整改；HEAD 代码；与第三批同法）**
+- 两台 release daemon 同时运行，Arch 客户端连 Mac、Mac 客户端连 Arch，只空闲；实测窗口 625 s，两条连接全程未断。
+- **Mac：未通过。** `ps rss` t0 62,992 KB → t+10 min 63,008 KB（> 30,720）；physical footprint 8,817 → 8,577 KB（峰值 8,881）；6 个线程。`sample` 5 s：全部线程停在 `__psynch_cvwait` / `mach_msg2_trap` / `__workq_kernreturn` / `kevent`。
+- `vmmap --summary`（t+10 min）摘录：
+  ```text
+  Physical footprint:         8577K
+  Physical footprint (peak):  8881K
+  ReadOnly portion of Libraries: Total=2.9G resident=961.9M(32%)
+  Writable regions: Total=118.0M written=6241K(5%) resident=6305K(5%)
+  Malloc Small 20.7M / resident 4240K · Malloc Tiny 4096K / 272K · Stack 15.2M / 320K · mapped file 65.0M / 3504K
+  ```
+  （第一版 spike 的「ReadOnly portion of Libraries」Total 是 1.9G，AppKit 版与 daemon 是 2.9G，多出来的就是 AppKit 的框架闭包。）
+- **Arch：通过。** VmRSS 8,368 → 10,416 KB（VmHWM 10,416），3 个线程。
+- 清理：两边测试信任条目已 `trust remove`（`trust list` 为空），daemon 与客户端都已退出，端口锁已释放。证据：Mac `/tmp/ws-r2b4/`（`acc14*.txt`、`exp-*.log`、`e2/`），Arch `~/ws-r2b4/`。
+
+**结论与剩余来源**
+- 验收 14 第 1 次针对性整改：**Mac 未通过，Arch 通过。**
+- Mac 启动完成时 62.4 MB（t+10 min 为 63.0 MB），按阶段：dyld 框架闭包 6.9、日志初始化 0.4、`sharedApplication` 23.3、`finishLaunching` 等 0.5、`NSTextInputContext` 初始化（Writing Tools / ViewBridge）24.7、HIToolbox 首次取事件 3.4、进入运行循环 0.6、`ws-daemon` 自身 2.6（单位 MB）。除 `ws-daemon` 自身外基本是系统框架的只读页；进程自己写过的内存（Writable regions resident）只有 6.3 MB。
+- **现有机制内没有找到改法**：只要跑 `NSApplication.run`，RSS 下限约 59.8 MB；把 Rust 侧全部去掉也不到 30 MB 的一半。要降到 30 MB 以下，只能让 `ws-daemon` 进程不建 `NSApplication`，那是机制改动，需要裁定（例如：把重配置回调连同虚拟屏放进独立的 AppKit 辅助进程；或去掉回调，像 Linux 一样在 RPC 时刷新；或由所有者裁定 macOS 的 RSS 口径）。按「失败处理」，第 2 次整改仍不过就写 `BLOCKED.md`。
 
 ## 现场批次（待所有者就绪）
 
