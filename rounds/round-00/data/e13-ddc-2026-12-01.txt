@@ -1,0 +1,167 @@
+# E13 DDC input-switch experiment 2026-12-01
+# monitor: XMI27A1 (Mi Monitor) = DISPLAY6 on ROG; 16=USB-C(Windows) 17=HDMI(Mac)
+
+## step 2: ddc list
+$ ddc list
+{"ddc_capable":true,"description":"Generic PnP Monitor","device_name":"\\\\.\\DISPLAY1","index":0}
+{"ddc_capable":true,"description":"Generic PnP Monitor","device_name":"\\\\.\\DISPLAY6","index":1}
+
+$ ddc --monitor DISPLAY6 caps
+{"caps":"(vcp(02 04 05 08 10 12 14(04 05 08 0B) 16 18 1A 60( 11 12 0F 10) 62 CC(02 0D) B0 D6(01 05) DF )prot(monitor)type(LCD)cmds(01 02 03 07 0C F3)mccs_ver(2.2a)asset_eep(64)mpu_ver(FW:        V1.0.19)model(Model:     Mi Monitor)mswhql(1))","caps_len":234,"elapsed_ms":0.0282,"monitor":"Generic PnP Monitor","t":"1796097562946"}
+
+## step 3: baseline
+$ ddc --monitor DISPLAY6 get 60 --repeat 10 --interval-ms 200
+{"attempt":0,"code":"60","current":16,"elapsed_ms":55.2653,"last_error":0,"max":22,"ok":true,"t":"1796097563041","vcp_type":1}
+{"attempt":1,"code":"60","current":16,"elapsed_ms":63.8215,"last_error":0,"max":22,"ok":true,"t":"1796097563305","vcp_type":1}
+{"attempt":2,"code":"60","current":16,"elapsed_ms":60.3089,"last_error":0,"max":22,"ok":true,"t":"1796097563566","vcp_type":1}
+{"attempt":3,"code":"60","current":16,"elapsed_ms":62.457699999999996,"last_error":0,"max":22,"ok":true,"t":"1796097563829","vcp_type":1}
+{"attempt":4,"code":"60","current":16,"elapsed_ms":63.58,"last_error":0,"max":22,"ok":true,"t":"1796097564093","vcp_type":1}
+{"attempt":5,"code":"60","current":16,"elapsed_ms":59.0597,"last_error":0,"max":22,"ok":true,"t":"1796097564352","vcp_type":1}
+{"attempt":6,"code":"60","current":16,"elapsed_ms":64.03960000000001,"last_error":0,"max":22,"ok":true,"t":"1796097564617","vcp_type":1}
+{"attempt":7,"code":"60","current":16,"elapsed_ms":64.6598,"last_error":0,"max":22,"ok":true,"t":"1796097564882","vcp_type":1}
+{"attempt":8,"code":"60","current":16,"elapsed_ms":63.9728,"last_error":0,"max":22,"ok":true,"t":"1796097565146","vcp_type":1}
+{"attempt":9,"code":"60","current":16,"elapsed_ms":63.37230000000001,"last_error":0,"max":22,"ok":true,"t":"1796097565411","vcp_type":1}
+
+$ WIN_MON
+ATNA40CU05-0
+Mi Monitor
+
+FriendlyName                 Status InstanceId                         
+------------                 ------ ----------                         
+DisplayHDR                   OK     DISPLAY\SDC419C\5&369121B3&0&UID256
+Generic Monitor (Mi Monitor) OK     DISPLAY\XMI27A1\5&E66C370&0&UID4352
+
+
+
+
+$ MAC_GET x5
+m1ddc read 1: 105
+m1ddc read 2: -107
+m1ddc read 3: -125
+m1ddc read 4: 101
+m1ddc read 5: -26
+
+$ MAC_DISP
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          Main Display: Yes
+          Online: Yes
+
+## step 4: switch to Mac (set 60 17)
+$ ddc --monitor DISPLAY6 set 60 17
+{"code":"60","elapsed_ms":58.719899999999996,"last_error":0,"ok":true,"t":"1796097575223","value":17}
+(sleep 3)
+$ ddc --monitor DISPLAY6 get 60 --repeat 5 --interval-ms 200
+{"attempt":0,"code":"60","current":null,"elapsed_ms":59.1316,"last_error":3223725449,"max":null,"ok":false,"t":"1796097578366","vcp_type":0}
+{"attempt":1,"code":"60","current":null,"elapsed_ms":63.63969999999999,"last_error":3223725449,"max":null,"ok":false,"t":"1796097578631","vcp_type":0}
+{"attempt":2,"code":"60","current":null,"elapsed_ms":64.4198,"last_error":3223725449,"max":null,"ok":false,"t":"1796097578895","vcp_type":0}
+{"attempt":3,"code":"60","current":null,"elapsed_ms":63.255199999999995,"last_error":3223725449,"max":null,"ok":false,"t":"1796097579159","vcp_type":0}
+{"attempt":4,"code":"60","current":null,"elapsed_ms":61.0332,"last_error":3223725449,"max":null,"ok":false,"t":"1796097579420","vcp_type":0}
+
+$ WIN_MON
+ATNA40CU05-0
+Mi Monitor
+
+FriendlyName                 Status InstanceId                         
+------------                 ------ ----------                         
+DisplayHDR                   OK     DISPLAY\SDC419C\5&369121B3&0&UID256
+Generic Monitor (Mi Monitor) OK     DISPLAY\XMI27A1\5&E66C370&0&UID4352
+
+
+
+
+$ MAC_GET x5
+m1ddc read 1: -48
+m1ddc read 2: -26
+m1ddc read 3: -128
+m1ddc read 4: 93
+m1ddc read 5: -71
+
+$ MAC_DISP
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          Main Display: Yes
+          Online: Yes
+
+## step 5: switch back to Windows (set 60 16)
+$ ddc --monitor DISPLAY6 set 60 16
+{"code":"60","elapsed_ms":54.6007,"last_error":0,"ok":true,"t":"1796097589430","value":16}
+(sleep 3)
+$ ddc --monitor DISPLAY6 get 60 --repeat 5 --interval-ms 200
+{"attempt":0,"code":"60","current":null,"elapsed_ms":52.706500000000005,"last_error":3223725449,"max":null,"ok":false,"t":"1796097592567","vcp_type":0}
+{"attempt":1,"code":"60","current":null,"elapsed_ms":63.370999999999995,"last_error":3223725449,"max":null,"ok":false,"t":"1796097592831","vcp_type":0}
+{"attempt":2,"code":"60","current":null,"elapsed_ms":62.4656,"last_error":3223725449,"max":null,"ok":false,"t":"1796097593094","vcp_type":0}
+{"attempt":3,"code":"60","current":null,"elapsed_ms":62.990199999999994,"last_error":3223725449,"max":null,"ok":false,"t":"1796097593358","vcp_type":0}
+{"attempt":4,"code":"60","current":null,"elapsed_ms":65.304,"last_error":3223725449,"max":null,"ok":false,"t":"1796097593623","vcp_type":0}
+
+$ WIN_MON
+ATNA40CU05-0
+Mi Monitor
+
+FriendlyName                 Status InstanceId                         
+------------                 ------ ----------                         
+DisplayHDR                   OK     DISPLAY\SDC419C\5&369121B3&0&UID256
+Generic Monitor (Mi Monitor) OK     DISPLAY\XMI27A1\5&E66C370&0&UID4352
+
+
+
+
+$ MAC_GET x5
+m1ddc read 1: -60
+m1ddc read 2: 105
+m1ddc read 3: -116
+m1ddc read 4: 123
+m1ddc read 5: 26
+
+$ MAC_DISP
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          Main Display: Yes
+          Online: Yes
+
+## step 6: FALLBACK — m1ddc set input 16
+$ ssh mac '/opt/homebrew/bin/m1ddc display 1 set input 16'
+16
+(sleep 3)
+$ ddc --monitor DISPLAY6 get 60 --repeat 5 --interval-ms 200
+{"attempt":0,"code":"60","current":16,"elapsed_ms":61.3033,"last_error":0,"max":22,"ok":true,"t":"1796097607650","vcp_type":1}
+{"attempt":1,"code":"60","current":16,"elapsed_ms":64.14110000000001,"last_error":0,"max":22,"ok":true,"t":"1796097607914","vcp_type":1}
+{"attempt":2,"code":"60","current":16,"elapsed_ms":62.4293,"last_error":0,"max":22,"ok":true,"t":"1796097608177","vcp_type":1}
+{"attempt":3,"code":"60","current":16,"elapsed_ms":65.1135,"last_error":0,"max":22,"ok":true,"t":"1796097608443","vcp_type":1}
+{"attempt":4,"code":"60","current":16,"elapsed_ms":65.2303,"last_error":0,"max":22,"ok":true,"t":"1796097608709","vcp_type":1}
+
+$ WIN_MON
+ATNA40CU05-0
+Mi Monitor
+
+FriendlyName                 Status InstanceId                         
+------------                 ------ ----------                         
+DisplayHDR                   OK     DISPLAY\SDC419C\5&369121B3&0&UID256
+Generic Monitor (Mi Monitor) OK     DISPLAY\XMI27A1\5&E66C370&0&UID4352
+
+
+
+
+$ MAC_GET x5
+m1ddc read 1: -127
+m1ddc read 2: -84
+m1ddc read 3: 65
+m1ddc read 4: 105
+m1ddc read 5: -107
+
+$ MAC_DISP
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          Main Display: Yes
+          Online: Yes
+
+## addendum (post-experiment drift, ~20 min after fallback)
+At 12:20 the same `ddc --monitor DISPLAY6 get 60` failed with last_error=3223725449
+(identical to the error seen whenever input was NOT 16 during the recipe), although
+nothing had run m1ddc/ddc in between. Suspected cause: display sleep / USB-C signal
+drop -> monitor auto input switching to HDMI. A 1px SetCursorPos jiggle did NOT
+restore reads. Recovery and final state verification:
+$ ssh mac '/opt/homebrew/bin/m1ddc display 1 set input 16'
+16
+$ ddc --monitor DISPLAY6 get 60 --repeat 5 --interval-ms 300
+all 5 attempts ok:true current=16 (~55ms each) -- monitor confirmed back on input 16.

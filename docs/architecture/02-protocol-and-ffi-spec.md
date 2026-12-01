@@ -40,8 +40,8 @@
 | 自检 | `host.info` / `host.privacy_status` | C→S | OS 版本、Sunshine 状态。macOS 额外返回：Sunshine 的屏幕录制、辅助功能、系统录音 TCC 状态，以及 ws-daemon 的剪贴板访问策略（`NSPasteboard.accessBehavior`）；Arch 额外返回：`i2c` 权限、`gsd-power` 挂起设置、GDM 自动登录、Sunshine `setcap` 状态 |
 | 自检 | `host.network_interfaces` | C→S | 列出远端接口，**含网桥成员关系**（如 `bridge0: [en0 wired, en7 usb-ethernet, en2..en4 thunderbolt]`）与监听状态；只作为提示，客户端最终仍按本机出口网卡判定 |
 | 显示 | `display.list` | C→S | `edid_hash`、`uuid`、`connector`、`hpd`、`ddc_capable`、是否为虚拟屏 |
-| 显示 | `display.read_vcp` | C→S | `{ edid_hash, code }` → `{ value, max }`；用于推导 owner，可靠性由 `vcp_readback_reliable` 标注 |
-| 显示 | `display.set_vcp` | C→S | `{ request_id, edid_hash, code, value, expected_owner }`；服务端先校验本机确为当前视频源（比较后再设置），并执行冷却时间（`switch_cooldown_s`）；**幂等** |
+| 显示 | `display.read_vcp` | C→S | `{ edid_hash, code }` → `{ value, max }`；用于推导 owner，可靠性由该输入的 `vcp_readback` 标注（`active_only`：本机是当前源时可靠，读失败即判定本机不是当前源；`unreliable`：不参与推导）。E13 实测：XMI27A1 上 Windows 为 `active_only`（非当前源时报 `ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND`），Mac `m1ddc` 为 `unreliable` |
+| 显示 | `display.set_vcp` | C→S | `{ request_id, edid_hash, code, value, expected_owner }`；服务端先校验本机确为当前视频源（比较后再设置），并执行冷却时间（`switch_cooldown_s`）；**幂等**。**写入返回成功不代表生效**（E13：非当前源的 `SetVCPFeature` 返回成功、被显示器静默丢弃），切换结果以 `active_only` 输入的读回确认 |
 | 显示 | `display.ensure_capture_target` | C→S | mac：确保常驻虚拟屏存在、Sunshine `output_name` 指向它；**不设为主显示器**（除非 E3 证明必须这样做） |
 | 电源 | `policy.report_master_state` | C→S | `{ state: awake\|idle\|sleeping\|lid_closed }`；只能尽力投递，以租约过期为准 |
 | 电源 | `policy.exec_action` | C→S | `{ request_id, action: display_wake\|display_sleep\|custom_hook, delivery }`；`custom_hook` 必须为 `at_most_once` |
@@ -163,8 +163,7 @@ label = "工位主屏 4K"
 mode = "shared_multi_input"         # master_attached | server_attached | shared_multi_input
 edid_hash = "xmi27a1-…"
 usb_hub_vid_pid = "VID_1A86&PID_8091"
-vcp_readback_reliable = false       # Phase 0 E13 实测后填写
-auto_input_scan = true              # 信号丢失时显示器是否会自动切换输入（脑裂来源）
+auto_input_scan = true              # 信号丢失时显示器是否会自动切换输入（脑裂来源）；E13 有间接证据，E2 ④ 直接确认
 switch_cooldown_s = 4
 
   [[monitors.inputs]]
@@ -172,12 +171,14 @@ switch_cooldown_s = 4
   port_label = "USB-C"
   vcp_code = 0x60
   vcp_value = 16
+  vcp_readback = "active_only"      # active_only | unreliable（E13：按输入标注，不是整台显示器一个布尔值）
 
   [[monitors.inputs]]
   host_id = "mac-mini-m4"
   port_label = "HDMI-1"
   vcp_code = 0x60
   vcp_value = 17
+  vcp_readback = "unreliable"       # E13：m1ddc get input 无论是否为当前源都返回随机值
 ```
 
 ### 3.3 `policies.toml`

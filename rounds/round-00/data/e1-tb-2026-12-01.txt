@@ -1,0 +1,1582 @@
+# E1 thunderbolt throughput experiment 2026-12-01
+# P1 Win<->Mac tb 10.0.0.2 (:5201/:4433) | P2 Win<->Arch-via-Mac-bridge 10.0.0.3 (:5201/:4433) | P3 Win<->Mac wifi 192.168.100.169 (:5202/:4434, src 10.10.10.202)
+# servers: mac iperf5201 pid=37011 iperf5202 pid=37012 qserver4433 pid=37013 qserver4434 pid=37014 ; arch iperf5201 pid=117675 qserver4433 pid=117676
+
+===== PRE-CHECKS =====
+
+$ powershell -NoProfile -Command "Get-NetAdapterAdvancedProperty -Name '‰ª•Â§™ÁΩë 4' | Format-Table DisplayName,DisplayValue -AutoSize | Out-String -Width 200"
+
+DisplayName                  DisplayValue   
+-----------                  ------------   
+IPv4 Checksum Offload        Rx & Tx Enabled
+Large Send Offload V2 (IPv4) Enabled        
+Large Send Offload V2 (IPv6) Enabled        
+TCP Checksum Offload (IPv4)  Rx & Tx Enabled
+TCP Checksum Offload (IPv6)  Rx & Tx Enabled
+UDP Checksum Offload (IPv4)  Rx & Tx Enabled
+UDP Checksum Offload (IPv6)  Rx & Tx Enabled
+Network Address                             
+
+
+
+
+
+$ netsh int udp show global
+Êü•ËØ¢Ê¥ªÂä®Áä∂ÊÄÅ...
+
+UDP ÂÖ®Â±ÄÂèÇÊï∞
+----------------------------------------------
+Êé•Êî∂Âç∏ËΩΩÁä∂ÊÄÅ               : enabled 
+ÂèëÈÄÅÂç∏ËΩΩÁä∂ÊÄÅ                  : enabled 
+
+
+
+$ route print -4
+===========================================================================
+Ω”ø⁄¡–±Ì
+  7...........................Tailscale Tunnel
+ 15...14 35 69 94 a8 8a ......USB4(TM) P2P Network Adapter
+ 17...ea 65 38 27 7f b9 ......Microsoft Wi-Fi Direct Virtual Adapter
+ 14...ea 65 38 27 6f a9 ......Microsoft Wi-Fi Direct Virtual Adapter #2
+ 22...00 ff cf 7c 10 b1 ......TAP-Windows Adapter V9
+ 13...e8 65 38 27 5f 99 ......MediaTek Wi-Fi 6E MT7922 (RZ616) 160MHz Wireless LAN Card
+  5...e8 65 38 27 5f 9a ......Bluetooth Device (Personal Area Network)
+  1...........................Software Loopback Interface 1
+===========================================================================
+
+IPv4 ¬∑”…±Ì
+===========================================================================
+ªÓ∂Ø¬∑”…:
+Õ¯¬Áƒø±Í        Õ¯¬Á—⁄¬Î          Õ¯πÿ       Ω”ø⁄   ‘æµ„ ˝
+          0.0.0.0          0.0.0.0       10.10.10.1     10.10.10.202     35
+         10.0.0.0    255.255.255.0            ‘⁄¡¥¬∑…œ          10.0.0.1    271
+         10.0.0.1  255.255.255.255            ‘⁄¡¥¬∑…œ          10.0.0.1    271
+       10.0.0.255  255.255.255.255            ‘⁄¡¥¬∑…œ          10.0.0.1    271
+        10.10.8.0    255.255.248.0            ‘⁄¡¥¬∑…œ      10.10.10.202    291
+     10.10.10.202  255.255.255.255            ‘⁄¡¥¬∑…œ      10.10.10.202    291
+     10.10.15.255  255.255.255.255            ‘⁄¡¥¬∑…œ      10.10.10.202    291
+        127.0.0.0        255.0.0.0            ‘⁄¡¥¬∑…œ         127.0.0.1    331
+        127.0.0.1  255.255.255.255            ‘⁄¡¥¬∑…œ         127.0.0.1    331
+  127.255.255.255  255.255.255.255            ‘⁄¡¥¬∑…œ         127.0.0.1    331
+      169.254.0.0      255.255.0.0            ‘⁄¡¥¬∑…œ    169.254.83.107    261
+   169.254.83.107  255.255.255.255            ‘⁄¡¥¬∑…œ    169.254.83.107    261
+  169.254.255.255  255.255.255.255            ‘⁄¡¥¬∑…œ    169.254.83.107    261
+  192.168.100.130  255.255.255.255         10.0.0.3         10.0.0.1     20
+  192.168.100.169  255.255.255.255         10.0.0.2         10.0.0.1     20
+        224.0.0.0        240.0.0.0            ‘⁄¡¥¬∑…œ         127.0.0.1    331
+        224.0.0.0        240.0.0.0            ‘⁄¡¥¬∑…œ      10.10.10.202    291
+        224.0.0.0        240.0.0.0            ‘⁄¡¥¬∑…œ          10.0.0.1    271
+  255.255.255.255  255.255.255.255            ‘⁄¡¥¬∑…œ         127.0.0.1    331
+  255.255.255.255  255.255.255.255            ‘⁄¡¥¬∑…œ      10.10.10.202    291
+  255.255.255.255  255.255.255.255            ‘⁄¡¥¬∑…œ          10.0.0.1    271
+===========================================================================
+”¿æ√¬∑”…:
+  Œﬁ
+
+
+$ ssh -o BatchMode=yes mac 'ifconfig bridge0; netstat -rn -f inet | head -30'
+bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	options=3<RXCSUM,TXCSUM>
+	ether 00:e0:4c:6a:4e:c5
+	inet 192.168.100.169 netmask 0xffffff00 broadcast 192.168.100.255
+	inet6 fe80::cb5:be5e:29cf:f712%bridge0 prefixlen 64 secured scopeid 0x11 
+	inet 10.0.0.2 netmask 0xffffff00 broadcast 10.0.0.255
+	Configuration:
+		id 0:0:0:0:0:0 priority 0 hellotime 0 fwddelay 0
+		maxage 0 holdcnt 0 proto stp maxaddr 256 timeout 1200
+		root id 0:0:0:0:0:0 priority 0 ifcost 0 port 0
+		ipfilter disabled flags 0x0
+	member: en7 flags=3<LEARNING,DISCOVER>
+	        ifmaxaddr 0 port 14 priority 0 path cost 0
+	member: en0 flags=3<LEARNING,DISCOVER>
+	        ifmaxaddr 0 port 7 priority 0 path cost 0
+	member: en4 flags=3<LEARNING,DISCOVER>
+	        ifmaxaddr 0 port 13 priority 0 path cost 0
+	member: en3 flags=3<LEARNING,DISCOVER>
+	        ifmaxaddr 0 port 12 priority 0 path cost 0
+	member: en2 flags=3<LEARNING,DISCOVER>
+	        ifmaxaddr 0 port 11 priority 0 path cost 0
+	Address cache:
+		78:7b:8a:d9:9c:44 Vlan1 en0 652 flags=0<>
+		b0:82:e2:44:9f:a8 Vlan1 en0 418 flags=0<>
+		d0:11:e5:d1:0:8d Vlan1 en0 1165 flags=0<>
+		68:fe:f7:9:99:c7 Vlan1 en0 1164 flags=0<>
+		14:35:69:94:a8:8a Vlan1 en2 1200 flags=0<>
+		d0:11:e5:98:74:e4 Vlan1 en0 1195 flags=0<>
+		c8:80:6d:63:ee:5f Vlan1 en0 1102 flags=0<>
+		0:e0:4c:68:8:8a Vlan1 en0 1181 flags=0<>
+		8c:32:23:58:a2:93 Vlan1 en0 1169 flags=0<>
+		2c:16:db:a9:be:b8 Vlan1 en0 1146 flags=0<>
+		30:43:d7:e8:2d:8f Vlan1 en0 1048 flags=0<>
+		20:7b:d2:b2:f2:f6 Vlan1 en0 1085 flags=0<>
+		cc:28:aa:50:27:4f Vlan1 en0 1199 flags=0<>
+		30:43:d7:e8:2b:e9 Vlan1 en0 353 flags=0<>
+		c0:ea:c3:61:77:31 Vlan1 en0 1156 flags=0<>
+		cc:28:aa:e:bd:7b Vlan1 en0 1165 flags=0<>
+		e8:9c:25:a6:79:8d Vlan1 en0 1192 flags=0<>
+		b0:82:e2:2f:ae:53 Vlan1 en0 1169 flags=0<>
+		e8:9c:25:a6:77:73 Vlan1 en0 1151 flags=0<>
+		60:cf:84:cd:d8:4c Vlan1 en0 678 flags=0<>
+		cc:28:aa:7a:f9:67 Vlan1 en0 1200 flags=0<>
+		20:7b:d5:1a:14:d0 Vlan1 en0 1169 flags=0<>
+		0:e:c6:85:54:9f Vlan1 en0 1146 flags=0<>
+		58:11:22:94:31:af Vlan1 en0 1187 flags=0<>
+		20:7b:d2:5b:bb:83 Vlan1 en0 492 flags=0<>
+		5c:1b:f4:df:b9:a1 Vlan1 en0 1148 flags=0<>
+		1c:83:41:9d:52:e0 Vlan1 en0 1186 flags=0<>
+		20:7b:d2:60:8:ac Vlan1 en0 992 flags=0<>
+		bc:fc:e7:4e:57:7c Vlan1 en0 1032 flags=0<>
+		0:e0:4c:7f:65:75 Vlan1 en0 1195 flags=0<>
+		cc:28:aa:dc:8a:9b Vlan1 en0 1173 flags=0<>
+		cc:28:aa:d0:d9:1d Vlan1 en0 1184 flags=0<>
+		60:cf:84:7d:8d:59 Vlan1 en0 1153 flags=0<>
+		30:13:8b:54:33:cd Vlan1 en0 993 flags=0<>
+		cc:28:aa:7a:f8:a0 Vlan1 en0 1156 flags=0<>
+		10:7c:61:d6:f1:bf Vlan1 en0 1199 flags=0<>
+		a0:ad:9f:3:bd:1 Vlan1 en0 1183 flags=0<>
+		bc:fc:e7:4e:54:98 Vlan1 en0 1152 flags=0<>
+		34:97:f6:9f:f2:ce Vlan1 en0 1157 flags=0<>
+		cc:28:aa:e:97:b Vlan1 en0 1164 flags=0<>
+		fc:aa:14:e2:ce:91 Vlan1 en0 1141 flags=0<>
+		90:9:d0:89:fa:f9 Vlan1 en0 1191 flags=0<>
+		d0:11:e5:70:e9:1e Vlan1 en0 998 flags=0<>
+		0:e0:4c:73:d6:3d Vlan1 en0 1114 flags=0<>
+		40:8d:5c:9f:5f:e5 Vlan1 en0 1128 flags=0<>
+		60:cf:84:e6:c5:ac Vlan1 en0 1169 flags=0<>
+		1c:83:41:91:80:77 Vlan1 en0 1169 flags=0<>
+		cc:28:aa:7c:af:2b Vlan1 en0 1169 flags=0<>
+		cc:28:aa:50:27:44 Vlan1 en0 1193 flags=0<>
+		cc:28:aa:50:27:4d Vlan1 en0 1188 flags=0<>
+		cc:28:aa:11:d9:71 Vlan1 en0 1156 flags=0<>
+		cc:28:aa:7c:af:14 Vlan1 en0 1181 flags=0<>
+		8:bf:b8:be:2:29 Vlan1 en0 1173 flags=0<>
+		cc:28:aa:d0:d8:dd Vlan1 en0 1166 flags=0<>
+		14:dd:a9:50:74:bb Vlan1 en0 1181 flags=0<>
+		40:8d:5c:ad:d5:b5 Vlan1 en0 1200 flags=0<>
+		18:c0:4d:d5:99:38 Vlan1 en0 1151 flags=0<>
+		a0:8c:fd:65:4d:fa Vlan1 en0 1192 flags=0<>
+		0:80:91:ef:32:7f Vlan1 en0 1199 flags=0<>
+		3c:2a:f4:c4:81:88 Vlan1 en0 1054 flags=0<>
+		8:bf:b8:29:57:3d Vlan1 en0 1176 flags=0<>
+		5c:1b:f4:de:fe:80 Vlan1 en0 1199 flags=0<>
+		c8:80:6d:3d:38:cb Vlan1 en0 1113 flags=0<>
+		d0:11:e5:1f:4b:ff Vlan1 en0 1195 flags=0<>
+		d0:11:e5:6c:b8:1 Vlan1 en0 1196 flags=0<>
+		d0:11:e5:c5:29:f Vlan1 en0 1198 flags=0<>
+		3c:c7:86:1b:1d:d6 Vlan1 en0 1197 flags=0<>
+		3c:c7:86:1b:1d:d8 Vlan1 en0 1195 flags=0<>
+		cc:28:aa:d0:d8:ed Vlan1 en0 1199 flags=0<>
+		3c:c7:86:29:f:3e Vlan1 en0 1199 flags=0<>
+		3c:c7:86:1b:1d:a0 Vlan1 en0 1198 flags=0<>
+		3c:c7:86:a6:a7:e9 Vlan1 en0 1199 flags=0<>
+		cc:28:aa:dc:92:32 Vlan1 en0 1194 flags=0<>
+		3c:c7:86:1b:1d:c4 Vlan1 en0 1197 flags=0<>
+		e0:ba:ad:93:57:5c Vlan1 en0 1192 flags=0<>
+		cc:28:aa:7c:af:29 Vlan1 en0 1188 flags=0<>
+		3c:c7:86:1b:1d:dd Vlan1 en0 1199 flags=0<>
+		2c:ab:0:7c:c7:cb Vlan1 en0 1200 flags=0<>
+		98:10:e8:f3:45:5b Vlan1 en0 1198 flags=0<>
+		0:e0:4c:48:52:80 Vlan1 en7 1200 flags=0<>
+	nd6 options=201<PERFORMNUD,DAD>
+	media: autoselect
+	status: active
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.100.1      UGScg             bridge0       
+default            10.10.10.1         UGScIg                en1       
+10/24              link#17            UC                bridge0      !
+10.0.0.1           14.35.69.94.a8.8a  UHLWIi            bridge0   1124
+10.0.0.3           0.e0.4c.48.52.80   UHLWIi            bridge0    641
+10.0.0.255         ff.ff.ff.ff.ff.ff  UHLWbI            bridge0      !
+10.10.8/21         link#16            UCS                   en1      !
+10.10.8.34         64:bd:6d:9a:57:52  UHLWI                 en1      !
+10.10.8.40         link#16            UHLWI                 en1      !
+10.10.8.42         30:d7:a1:c9:c7:6c  UHLWI                 en1    460
+10.10.8.55         c0:c7:db:12:46:cb  UHLWI                 en1      !
+10.10.8.74         d0:11:e5:b3:bd:d5  UHLWI                 en1    361
+10.10.8.91         8:c7:29:30:1:7a    UHLWI                 en1   1128
+10.10.8.94         76:b2:7b:80:14:c1  UHLWI                 en1   1118
+10.10.8.101        link#16            UHLWI                 en1      !
+10.10.8.119        64:41:e6:af:4:b    UHLWI                 en1      !
+10.10.8.123        74:8f:3c:bc:77:dc  UHLWI                 en1      !
+10.10.8.142        a0:4e:a7:32:eb:1f  UHLWI                 en1    215
+10.10.8.147        dc:52:85:88:f0:b3  UHLWI                 en1    532
+10.10.8.153        60:3e:5f:78:ca:b9  UHLWI                 en1      !
+10.10.8.156        b6:ea:d1:dd:35:ed  UHLWI                 en1     54
+10.10.8.162        f4:be:ec:17:77:d1  UHLWI                 en1      !
+10.10.8.165        d2:fd:f6:69:11:bb  UHLWI                 en1    967
+10.10.8.170        da:8c:60:c5:f1:ab  UHLWI                 en1    956
+10.10.8.178        84:8c:8d:a8:e5:2e  UHLWI                 en1      !
+10.10.8.195        link#16            UHLWI                 en1      !
+
+
+$ ssh -o BatchMode=yes 130 'ip -br addr; ip route; sudo -n nft list ruleset 2>&1 | head -40; sudo -n iptables -S 2>&1 | head -20'
+lo               UNKNOWN        127.0.0.1/8 ::1/128 
+enp0s20f0u1      UP             192.168.100.130/24 10.0.0.3/24 fe80::c94b:51c4:f08f:aa62/64 
+wlp3s0           UP             10.10.12.117/21 fe80::443f:d74:2f94:46c7/64 
+br-52f9fda94f21  UP             172.21.0.1/16 fe80::88f1:faff:fe80:5acd/64 
+br-9f52c2b18246  DOWN           172.18.0.1/16 
+br-a4cd188d8f4b  UP             172.20.0.1/16 fe80::489f:ddff:fe6c:3937/64 
+br-ab6c7313e818  UP             172.19.0.1/16 fe80::f408:3dff:fe1c:e40b/64 
+docker0          DOWN           172.17.0.1/16 
+veth63826f0@if2  UP             fe80::d00f:9aff:fe95:eb16/64 
+veth4a8315c@if2  UP             fe80::74bb:2aff:fe11:966b/64 
+veth2b3cec1@if2  UP             fe80::c480:7bff:fe8e:3104/64 
+vethabfd23c@if2  UP             fe80::5851:e5ff:feb4:a9d0/64 
+veth669ce82@if2  UP             fe80::48b:c1ff:fe7e:9e9e/64 
+veth1b0bbfd@if2  UP             fe80::8a2:1dff:fe38:d571/64 
+vethdf42ae9@if2  UP             fe80::246f:ddff:fe41:8a3d/64 
+veth9073509@if2  UP             fe80::ecec:5dff:fe03:8632/64 
+vethca29193@if3  UP             fe80::f438:32ff:fe20:3d3a/64 
+veth76d1d94@if2  UP             fe80::434:86ff:fe46:cb3e/64 
+veth9007704@if2  UP             fe80::c401:3cff:fec3:962/64 
+default via 10.10.10.1 dev wlp3s0 proto dhcp src 10.10.12.117 metric 600 
+default via 192.168.100.1 dev enp0s20f0u1 proto static metric 20100 
+10.0.0.0/24 dev enp0s20f0u1 proto kernel scope link src 10.0.0.3 metric 100 
+10.10.8.0/21 dev wlp3s0 proto kernel scope link src 10.10.12.117 metric 600 
+172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1 linkdown 
+172.18.0.0/16 dev br-9f52c2b18246 proto kernel scope link src 172.18.0.1 linkdown 
+172.19.0.0/16 dev br-ab6c7313e818 proto kernel scope link src 172.19.0.1 
+172.20.0.0/16 dev br-a4cd188d8f4b proto kernel scope link src 172.20.0.1 
+172.21.0.0/16 dev br-52f9fda94f21 proto kernel scope link src 172.21.0.1 
+192.168.100.0/24 dev enp0s20f0u1 proto kernel scope link src 192.168.100.130 metric 100 
+# Warning: table ip nat is managed by iptables-nft, do not touch!
+table ip nat {
+	chain DOCKER {
+		iifname != "br-a4cd188d8f4b" tcp dport 80 counter packets 0 bytes 0 xt target "DNAT"
+		iifname != "br-a4cd188d8f4b" tcp dport 443 counter packets 0 bytes 0 xt target "DNAT"
+		iifname != "br-a4cd188d8f4b" udp dport 443 counter packets 0 bytes 0 xt target "DNAT"
+		iifname != "br-52f9fda94f21" tcp dport 8088 counter packets 0 bytes 0 xt target "DNAT"
+		ip daddr 127.0.0.1 iifname != "br-52f9fda94f21" tcp dport 18080 counter packets 0 bytes 0 xt target "DNAT"
+	}
+
+	chain PREROUTING {
+		type nat hook prerouting priority dstnat; policy accept;
+		xt match "addrtype" counter packets 1341 bytes 78442 jump DOCKER
+	}
+
+	chain OUTPUT {
+		type nat hook output priority dstnat; policy accept;
+		ip daddr != 127.0.0.0/8 xt match "addrtype" counter packets 246 bytes 14760 jump DOCKER
+	}
+
+	chain POSTROUTING {
+		type nat hook postrouting priority srcnat; policy accept;
+		ip saddr 172.17.0.0/16 oifname != "docker0" counter packets 0 bytes 0 xt target "MASQUERADE"
+		ip saddr 172.20.0.0/16 oifname != "br-a4cd188d8f4b" counter packets 0 bytes 0 xt target "MASQUERADE"
+		ip saddr 172.18.0.0/16 oifname != "br-9f52c2b18246" counter packets 0 bytes 0 xt target "MASQUERADE"
+		ip saddr 172.21.0.0/16 oifname != "br-52f9fda94f21" counter packets 387 bytes 23220 xt target "MASQUERADE"
+	}
+}
+# Warning: table ip filter is managed by iptables-nft, do not touch!
+table ip filter {
+	chain DOCKER {
+		ip daddr 172.21.0.5 iifname != "br-52f9fda94f21" oifname "br-52f9fda94f21" tcp dport 8080 counter packets 0 bytes 0 accept
+		ip daddr 172.21.0.4 iifname != "br-52f9fda94f21" oifname "br-52f9fda94f21" tcp dport 80 counter packets 0 bytes 0 accept
+		ip daddr 172.20.0.2 iifname != "br-a4cd188d8f4b" oifname "br-a4cd188d8f4b" udp dport 443 counter packets 0 bytes 0 accept
+		ip daddr 172.20.0.2 iifname != "br-a4cd188d8f4b" oifname "br-a4cd188d8f4b" tcp dport 443 counter packets 0 bytes 0 accept
+		ip daddr 172.20.0.2 iifname != "br-a4cd188d8f4b" oifname "br-a4cd188d8f4b" tcp dport 80 counter packets 0 bytes 0 accept
+		iifname != "br-52f9fda94f21" oifname "br-52f9fda94f21" counter packets 0 bytes 0 drop
+		iifname != "br-9f52c2b18246" oifname "br-9f52c2b18246" counter packets 0 bytes 0 drop
+		iifname != "br-a4cd188d8f4b" oifname "br-a4cd188d8f4b" counter packets 0 bytes 0 drop
+		iifname != "docker0" oifname "docker0" counter packets 0 bytes 0 drop
+-P INPUT ACCEPT
+-P FORWARD DROP
+-P OUTPUT ACCEPT
+-N DOCKER
+-N DOCKER-BRIDGE
+-N DOCKER-CT
+-N DOCKER-FORWARD
+-N DOCKER-INTERNAL
+-N DOCKER-USER
+-A FORWARD -j DOCKER-USER
+-A FORWARD -j DOCKER-FORWARD
+-A DOCKER -d 172.21.0.5/32 ! -i br-52f9fda94f21 -o br-52f9fda94f21 -p tcp -m tcp --dport 8080 -j ACCEPT
+-A DOCKER -d 172.21.0.4/32 ! -i br-52f9fda94f21 -o br-52f9fda94f21 -p tcp -m tcp --dport 80 -j ACCEPT
+-A DOCKER -d 172.20.0.2/32 ! -i br-a4cd188d8f4b -o br-a4cd188d8f4b -p udp -m udp --dport 443 -j ACCEPT
+-A DOCKER -d 172.20.0.2/32 ! -i br-a4cd188d8f4b -o br-a4cd188d8f4b -p tcp -m tcp --dport 443 -j ACCEPT
+-A DOCKER -d 172.20.0.2/32 ! -i br-a4cd188d8f4b -o br-a4cd188d8f4b -p tcp -m tcp --dport 80 -j ACCEPT
+-A DOCKER ! -i br-52f9fda94f21 -o br-52f9fda94f21 -j DROP
+-A DOCKER ! -i br-9f52c2b18246 -o br-9f52c2b18246 -j DROP
+-A DOCKER ! -i br-a4cd188d8f4b -o br-a4cd188d8f4b -j DROP
+-A DOCKER ! -i docker0 -o docker0 -j DROP
+
+
+===== P1: Win<->Mac thunderbolt 10.0.0.2 =====
+
+########################################
+===== PATH P1 dst=10.0.0.2 =====
+########################################
+# params: dst=10.0.0.2 iperf_port=5201 quic_port=4433 bind_iperf='' bind_quic=''
+
+$ ping -n 20  10.0.0.2
+
+’˝‘⁄ Ping 10.0.0.2 æﬂ”– 32 ◊÷Ω⁄µƒ ˝æ›:
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.2 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+
+10.0.0.2 µƒ Ping Õ≥º∆–≈œ¢:
+     ˝æ›∞¸: “—∑¢ÀÕ = 20£¨“—Ω” ’ = 20£¨∂™ ß = 0 (0% ∂™ ß)£¨
+Õ˘∑µ––≥Ãµƒπ¿º∆ ±º‰(“‘∫¡√ÎŒ™µ•Œª):
+    ◊Ó∂Ã = 0ms£¨◊Ó≥§ = 0ms£¨∆Ωæ˘ = 0ms
+
+
+### throughput: P1 iperf3 TCP uplink run1
+$ stats-before
+ETH4,335811384,64657535
+WLAN,2387128655,1097764863
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.2 -p 5201 -t 10 
+Connecting to host 10.0.0.2, port 5201
+[  4] local 10.0.0.1 port 52736 connected to 10.0.0.2 port 5201
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-1.01   sec   734 MBytes  6.10 Gbits/sec                  
+[  4]   1.01-2.00   sec   688 MBytes  5.80 Gbits/sec                  
+[  4]   2.00-3.01   sec   756 MBytes  6.28 Gbits/sec                  
+[  4]   3.01-4.01   sec   701 MBytes  5.91 Gbits/sec                  
+[  4]   4.01-5.00   sec   839 MBytes  7.07 Gbits/sec                  
+[  4]   5.00-6.02   sec   840 MBytes  6.96 Gbits/sec                  
+[  4]   6.02-7.01   sec   841 MBytes  7.12 Gbits/sec                  
+[  4]   7.01-8.01   sec   879 MBytes  7.32 Gbits/sec                  
+[  4]   8.01-9.01   sec   829 MBytes  6.99 Gbits/sec                  
+[  4]   9.01-10.00  sec   794 MBytes  6.70 Gbits/sec                  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-10.00  sec  7.72 GBytes  6.63 Gbits/sec                  sender
+[  4]   0.00-10.01  sec  7.72 GBytes  6.62 Gbits/sec                  receiver
+
+iperf Done.
+$ stats-after
+ETH4,362359579,8656760862
+WLAN,2388582371,1097810777
+$ stats-delta
+ETH4 rx_delta=26548195 tx_delta=8592103327
+WLAN rx_delta=1453716 tx_delta=45914
+
+### throughput: P1 iperf3 TCP uplink run2
+$ stats-before
+ETH4,362749653,8656869822
+WLAN,2388778626,1097816600
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.2 -p 5201 -t 10 
+Connecting to host 10.0.0.2, port 5201
+[  4] local 10.0.0.1 port 52798 connected to 10.0.0.2 port 5201
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-1.00   sec   820 MBytes  6.85 Gbits/sec                  
+[  4]   1.00-2.01   sec   806 MBytes  6.72 Gbits/sec                  
+[  4]   2.01-3.01   sec   759 MBytes  6.39 Gbits/sec                  
+[  4]   3.01-4.01   sec   764 MBytes  6.40 Gbits/sec                  
+[  4]   4.01-5.01   sec   776 MBytes  6.47 Gbits/sec                  
+[  4]   5.01-6.01   sec   734 MBytes  6.20 Gbits/sec                  
+[  4]   6.01-7.01   sec   789 MBytes  6.57 Gbits/sec                  
+[  4]   7.01-8.00   sec   788 MBytes  6.69 Gbits/sec                  
+[  4]   8.00-9.01   sec   801 MBytes  6.66 Gbits/sec                  
+[  4]   9.01-10.00  sec   808 MBytes  6.82 Gbits/sec                  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-10.00  sec  7.66 GBytes  6.58 Gbits/sec                  sender
+[  4]   0.00-10.01  sec  7.66 GBytes  6.58 Gbits/sec                  receiver
+
+iperf Done.
+$ stats-after
+ETH4,391484674,17188214399
+WLAN,2389842123,1097875044
+$ stats-delta
+ETH4 rx_delta=28735021 tx_delta=8531344577
+WLAN rx_delta=1063497 tx_delta=58444
+
+### throughput: P1 iperf3 TCP downlink(-R) run1
+$ stats-before
+ETH4,391693306,17188271028
+WLAN,2390024243,1097894094
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.2 -p 5201 -t 10 -R 
+Connecting to host 10.0.0.2, port 5201
+Reverse mode, remote host 10.0.0.2 is sending
+[  4] local 10.0.0.1 port 54104 connected to 10.0.0.2 port 5201
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-1.01   sec   863 MBytes  7.18 Gbits/sec                  
+[  4]   1.01-2.00   sec   831 MBytes  7.02 Gbits/sec                  
+[  4]   2.00-3.01   sec   927 MBytes  7.69 Gbits/sec                  
+[  4]   3.01-4.00   sec  1.01 GBytes  8.81 Gbits/sec                  
+[  4]   4.00-5.01   sec  1.07 GBytes  9.14 Gbits/sec                  
+[  4]   5.01-6.01   sec  1021 MBytes  8.61 Gbits/sec                  
+[  4]   6.01-7.02   sec   927 MBytes  7.71 Gbits/sec                  
+[  4]   7.02-8.01   sec   782 MBytes  6.61 Gbits/sec                  
+[  4]   8.01-9.02   sec   878 MBytes  7.31 Gbits/sec                  
+[  4]   9.02-10.01  sec   868 MBytes  7.33 Gbits/sec                  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Retr
+[  4]   0.00-10.01  sec  9.02 GBytes  7.74 Gbits/sec    0            sender
+[  4]   0.00-10.01  sec  9.02 GBytes  7.74 Gbits/sec                  receiver
+
+iperf Done.
+$ stats-after
+ETH4,10439093671,17190134770
+WLAN,2391405091,1097993314
+$ stats-delta
+ETH4 rx_delta=10047400365 tx_delta=1863742
+WLAN rx_delta=1380848 tx_delta=99220
+
+### throughput: P1 iperf3 TCP downlink(-R) run2
+$ stats-before
+ETH4,10439329501,17190204347
+WLAN,2391608489,1098000990
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.2 -p 5201 -t 10 -R 
+Connecting to host 10.0.0.2, port 5201
+Reverse mode, remote host 10.0.0.2 is sending
+[  4] local 10.0.0.1 port 54150 connected to 10.0.0.2 port 5201
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-1.01   sec   901 MBytes  7.47 Gbits/sec                  
+[  4]   1.01-2.02   sec   876 MBytes  7.32 Gbits/sec                  
+[  4]   2.02-3.00   sec   927 MBytes  7.88 Gbits/sec                  
+[  4]   3.00-4.00   sec   848 MBytes  7.11 Gbits/sec                  
+[  4]   4.00-5.01   sec   814 MBytes  6.76 Gbits/sec                  
+[  4]   5.01-6.01   sec   720 MBytes  6.08 Gbits/sec                  
+[  4]   6.01-7.00   sec   770 MBytes  6.50 Gbits/sec                  
+[  4]   7.00-8.01   sec   844 MBytes  7.01 Gbits/sec                  
+[  4]   8.01-9.00   sec   931 MBytes  7.87 Gbits/sec                  
+[  4]   9.00-10.01  sec  1.03 GBytes  8.75 Gbits/sec                  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Retr
+[  4]   0.00-10.01  sec  8.48 GBytes  7.28 Gbits/sec    1            sender
+[  4]   0.00-10.01  sec  8.48 GBytes  7.28 Gbits/sec                  receiver
+
+iperf Done.
+$ stats-after
+ETH4,19883960263,17191629399
+WLAN,2395292008,1098120813
+$ stats-delta
+ETH4 rx_delta=9444630762 tx_delta=1425052
+WLAN rx_delta=3683519 tx_delta=119823
+
+### throughput: P1 iperf3 UDP downlink(-R) rate=500M
+$ stats-before
+ETH4,19884167574,17191687394
+WLAN,2400231671,1098311693
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.2 -p 5201 -u -R -l 1400 -t 10 -b 500M 
+Connecting to host 10.0.0.2, port 5201
+Reverse mode, remote host 10.0.0.2 is sending
+[  4] local 10.0.0.1 port 50061 connected to 10.0.0.2 port 5201
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-1.00   sec  59.8 MBytes   500 Mbits/sec  0.021 ms  16/44805 (0.036%)  
+[  4]   1.00-2.01   sec  60.3 MBytes   500 Mbits/sec  0.015 ms  0/45136 (0%)  
+[  4]   2.01-3.01   sec  59.2 MBytes   500 Mbits/sec  0.017 ms  0/44373 (0%)  
+[  4]   3.01-4.00   sec  59.3 MBytes   500 Mbits/sec  0.021 ms  8/44402 (0.018%)  
+[  4]   4.00-5.01   sec  60.0 MBytes   500 Mbits/sec  0.017 ms  0/44971 (0%)  
+[  4]   5.01-6.01   sec  59.4 MBytes   500 Mbits/sec  0.019 ms  0/44500 (0%)  
+[  4]   6.01-7.00   sec  59.3 MBytes   500 Mbits/sec  0.025 ms  0/44389 (0%)  
+[  4]   7.00-8.01   sec  60.3 MBytes   500 Mbits/sec  0.017 ms  7/45171 (0.015%)  
+[  4]   8.01-9.01   sec  59.5 MBytes   500 Mbits/sec  0.012 ms  0/44570 (0%)  
+[  4]   9.01-10.01  sec  59.6 MBytes   500 Mbits/sec  0.015 ms  0/44617 (0%)  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-10.01  sec   597 MBytes   500 Mbits/sec  0.000 ms  0/446942 (0%)  sender
+[  4]   0.00-10.01  sec   597 MBytes   500 Mbits/sec  0.015 ms  31/446934 (0.0069%)  receiver
+
+iperf Done.
+$ stats-after
+ETH4,20529829573,17191986621
+WLAN,2402311482,1098564800
+$ stats-delta
+ETH4 rx_delta=645661999 tx_delta=299227
+WLAN rx_delta=2079811 tx_delta=253107
+
+### throughput: P1 iperf3 UDP downlink(-R) rate=1000M
+$ stats-before
+ETH4,20530023938,17192046012
+WLAN,2402380639,1098569297
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.2 -p 5201 -u -R -l 1400 -t 10 -b 1000M 
+Connecting to host 10.0.0.2, port 5201
+Reverse mode, remote host 10.0.0.2 is sending
+[  4] local 10.0.0.1 port 63798 connected to 10.0.0.2 port 5201
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-1.01   sec   120 MBytes  1.00 Gbits/sec  0.010 ms  104/90132 (0.12%)  
+[  4]   1.01-2.01   sec   119 MBytes  1000 Mbits/sec  0.006 ms  10/89303 (0.011%)  
+[  4]   2.01-3.00   sec   119 MBytes  1000 Mbits/sec  0.016 ms  28/88967 (0.031%)  
+[  4]   3.00-4.00   sec   119 MBytes   998 Mbits/sec  0.010 ms  11/89031 (0.012%)  
+[  4]   4.00-5.01   sec   120 MBytes  1.00 Gbits/sec  0.013 ms  17/90076 (0.019%)  
+[  4]   5.01-6.00   sec   118 MBytes  1000 Mbits/sec  0.013 ms  0/88523 (0%)  
+[  4]   6.00-7.01   sec   120 MBytes  1000 Mbits/sec  0.012 ms  15/89960 (0.017%)  
+[  4]   7.01-8.00   sec   118 MBytes   999 Mbits/sec  0.010 ms  39/88792 (0.044%)  
+[  4]   8.00-9.00   sec   119 MBytes  1000 Mbits/sec  0.017 ms  16/88985 (0.018%)  
+[  4]   9.00-10.01  sec   121 MBytes  1000 Mbits/sec  0.010 ms  7/90295 (0.0078%)  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-10.01  sec  1.17 GBytes  1000 Mbits/sec  0.000 ms  0/894104 (0%)  sender
+[  4]   0.00-10.01  sec  1.17 GBytes  1000 Mbits/sec  0.010 ms  247/894064 (0.028%)  receiver
+
+iperf Done.
+$ stats-after
+ETH4,21820317960,17192357367
+WLAN,2403143351,1098772426
+$ stats-delta
+ETH4 rx_delta=1290294022 tx_delta=311355
+WLAN rx_delta=762712 tx_delta=203129
+
+### throughput: P1 iperf3 UDP downlink(-R) rate=2000M
+$ stats-before
+ETH4,21820510447,17192415359
+WLAN,2403190272,1098777260
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.2 -p 5201 -u -R -l 1400 -t 10 -b 2000M 
+Connecting to host 10.0.0.2, port 5201
+Reverse mode, remote host 10.0.0.2 is sending
+[  4] local 10.0.0.1 port 59939 connected to 10.0.0.2 port 5201
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-1.00   sec   237 MBytes  1.98 Gbits/sec  0.004 ms  1945/179603 (1.1%)  
+[  4]   1.00-2.01   sec   237 MBytes  1.97 Gbits/sec  0.003 ms  2428/179748 (1.4%)  
+[  4]   2.01-3.00   sec   234 MBytes  1.97 Gbits/sec  0.003 ms  2311/177500 (1.3%)  
+[  4]   3.00-4.00   sec   235 MBytes  1.97 Gbits/sec  0.004 ms  2301/178123 (1.3%)  
+[  4]   4.00-5.01   sec   235 MBytes  1.95 Gbits/sec  0.004 ms  1930/178104 (1.1%)  
+[  4]   5.01-6.01   sec   238 MBytes  2.01 Gbits/sec  0.006 ms  1692/180200 (0.94%)  
+[  4]   6.01-7.00   sec   236 MBytes  1.99 Gbits/sec  0.003 ms  930/177896 (0.52%)  
+[  4]   7.00-8.01   sec   239 MBytes  1.98 Gbits/sec  0.003 ms  1592/180360 (0.88%)  
+[  4]   8.01-9.01   sec   235 MBytes  1.99 Gbits/sec  0.004 ms  1018/176968 (0.58%)  
+[  4]   9.01-10.00  sec   236 MBytes  1.98 Gbits/sec  0.010 ms  1530/178066 (0.86%)  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-10.01  sec  2.33 GBytes  2.00 Gbits/sec  0.000 ms  0/1786648 (0%)  sender
+[  4]   0.00-10.00  sec  2.31 GBytes  1.98 Gbits/sec  0.010 ms  17677/1786568 (0.99%)  receiver
+
+iperf Done.
+$ stats-after
+ETH4,24397837007,17192715118
+WLAN,2403574844,1099086874
+$ stats-delta
+ETH4 rx_delta=2577326560 tx_delta=299759
+WLAN rx_delta=384572 tx_delta=309614
+
+$ "/d/target/release/qclient.exe" --server 10.0.0.2:4433 --pin 779868425f4934b3092a8d151a71b81d97b82da94b057ebe4437eba93f2b626f  handshake --count 20
+{"count":20,"errors":0,"max_ms":4.3567,"min_ms":1.8303,"op":"handshake","p50_ms":2.2672,"p95_ms":3.0276}
+
+
+$ "/d/target/release/qclient.exe" --server 10.0.0.2:4433 --pin 779868425f4934b3092a8d151a71b81d97b82da94b057ebe4437eba93f2b626f  rtt --count 200
+{"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":0.149,"path_rtt_ms":0.232821,"sent_packets":254,"udp_rx_datagrams":248,"udp_tx_datagrams":253},"count":200,"max_ms":1.2344000000000002,"min_ms":0.1891,"op":"rtt","p50_ms":0.3094,"p95_ms":0.5175}
+
+
+### throughput: P1 quinn bulk down run1
+$ stats-before
+ETH4,24398279483,17192950253
+WLAN,2403682642,1099094201
+$ "/d/target/release/qclient.exe" --server 10.0.0.2:4433 --pin 779868425f4934b3092a8d151a71b81d97b82da94b057ebe4437eba93f2b626f  bulk --dir down --secs 10
+{"bytes":2384986112,"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":0.0,"path_rtt_ms":0.461631,"sent_packets":146748,"udp_rx_datagrams":1682746,"udp_tx_datagrams":146747},"dir":"down","elapsed_s":11.8046079,"mbit_per_s":1616.3085684531716,"op":"bulk","secs":10}
+$ stats-after
+ETH4,26928663405,17205486108
+WLAN,2403920872,1099798118
+$ stats-delta
+ETH4 rx_delta=2530383922 tx_delta=12535855
+WLAN rx_delta=238230 tx_delta=703917
+
+### throughput: P1 quinn bulk down run2
+$ stats-before
+ETH4,26928863123,17205548733
+WLAN,2404006090,1099867157
+$ "/d/target/release/qclient.exe" --server 10.0.0.2:4433 --pin 779868425f4934b3092a8d151a71b81d97b82da94b057ebe4437eba93f2b626f  bulk --dir down --secs 10
+{"bytes":2414018560,"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":0.0,"path_rtt_ms":0.482954,"sent_packets":131339,"udp_rx_datagrams":1703464,"udp_tx_datagrams":131338},"dir":"down","elapsed_s":11.9004434,"mbit_per_s":1622.8091534807854,"op":"bulk","secs":10}
+$ stats-after
+ETH4,29490394207,17216804186
+WLAN,2406879277,1100264891
+$ stats-delta
+ETH4 rx_delta=2561531084 tx_delta=11255453
+WLAN rx_delta=2873187 tx_delta=397734
+
+### throughput: P1 quinn bulk down run3
+$ stats-before
+ETH4,29490600315,17216871170
+WLAN,2407271840,1100386001
+$ "/d/target/release/qclient.exe" --server 10.0.0.2:4433 --pin 779868425f4934b3092a8d151a71b81d97b82da94b057ebe4437eba93f2b626f  bulk --dir down --secs 10
+{"bytes":2459238400,"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":0.0,"path_rtt_ms":0.438798,"sent_packets":132255,"udp_rx_datagrams":1735303,"udp_tx_datagrams":132254},"dir":"down","elapsed_s":11.522963,"mbit_per_s":1707.3653017891315,"op":"bulk","secs":10}
+$ stats-after
+ETH4,32099543996,17228201848
+WLAN,2409272154,1101005274
+$ stats-delta
+ETH4 rx_delta=2608943681 tx_delta=11330678
+WLAN rx_delta=2000314 tx_delta=619273
+
+### throughput: P1 quinn bulk up run1
+$ stats-before
+ETH4,32099746677,17228260760
+WLAN,2409344542,1101006906
+$ "/d/target/release/qclient.exe" --server 10.0.0.2:4433 --pin 779868425f4934b3092a8d151a71b81d97b82da94b057ebe4437eba93f2b626f  bulk --dir up --secs 10
+{"bytes":1903558656,"conn":{"congestion_events":705,"cwnd":109255,"lost_packets":1891,"path_min_rtt_ms":0.0,"path_rtt_ms":0.34829499999999997,"sent_packets":1344341,"udp_rx_datagrams":277852,"udp_tx_datagrams":1344340},"dir":"up","elapsed_s":10.5963561,"mbit_per_s":1437.1420801911331,"op":"bulk","secs":10}
+$ stats-after
+ETH4,32123946099,19237025420
+WLAN,2409641649,1101549362
+$ stats-delta
+ETH4 rx_delta=24199422 tx_delta=2008764660
+WLAN rx_delta=297107 tx_delta=542456
+
+### throughput: P1 quinn bulk up run2
+$ stats-before
+ETH4,32124144460,19237090728
+WLAN,2409745108,1101556629
+$ "/d/target/release/qclient.exe" --server 10.0.0.2:4433 --pin 779868425f4934b3092a8d151a71b81d97b82da94b057ebe4437eba93f2b626f  bulk --dir up --secs 10
+{"bytes":1882324992,"conn":{"congestion_events":701,"cwnd":141768,"lost_packets":1876,"path_min_rtt_ms":0.0265,"path_rtt_ms":0.6246360000000001,"sent_packets":1329341,"udp_rx_datagrams":284685,"udp_tx_datagrams":1329338},"dir":"up","elapsed_s":10.7490958,"mbit_per_s":1400.9178275255488,"op":"bulk","secs":10}
+$ stats-after
+ETH4,32148932970,21223446326
+WLAN,2410191427,1102767023
+$ stats-delta
+ETH4 rx_delta=24788510 tx_delta=1986355598
+WLAN rx_delta=446319 tx_delta=1210394
+
+### throughput: P1 quinn bulk up run3
+$ stats-before
+ETH4,32149133822,21223503423
+WLAN,2410263105,1102769994
+$ "/d/target/release/qclient.exe" --server 10.0.0.2:4433 --pin 779868425f4934b3092a8d151a71b81d97b82da94b057ebe4437eba93f2b626f  bulk --dir up --secs 10
+{"bytes":1900150784,"conn":{"congestion_events":749,"cwnd":110394,"lost_packets":2068,"path_min_rtt_ms":0.0901,"path_rtt_ms":0.369336,"sent_packets":1342122,"udp_rx_datagrams":283666,"udp_tx_datagrams":1342119},"dir":"up","elapsed_s":10.6880802,"mbit_per_s":1422.2578786412923,"op":"bulk","secs":10}
+$ stats-after
+ETH4,32173840877,23228957867
+WLAN,2410559337,1102801951
+$ stats-delta
+ETH4 rx_delta=24707055 tx_delta=2005454444
+WLAN rx_delta=296232 tx_delta=31957
+
+===== P2: Win<->Arch via Mac bridge0 10.0.0.3 =====
+
+########################################
+===== PATH P2 dst=10.0.0.3 =====
+########################################
+# params: dst=10.0.0.3 iperf_port=5201 quic_port=4433 bind_iperf='' bind_quic=''
+
+$ ping -n 20  10.0.0.3
+
+’˝‘⁄ Ping 10.0.0.3 æﬂ”– 32 ◊÷Ω⁄µƒ ˝æ›:
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=4ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰<1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=1ms TTL=64
+¿¥◊‘ 10.0.0.3 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=1ms TTL=64
+
+10.0.0.3 µƒ Ping Õ≥º∆–≈œ¢:
+     ˝æ›∞¸: “—∑¢ÀÕ = 20£¨“—Ω” ’ = 20£¨∂™ ß = 0 (0% ∂™ ß)£¨
+Õ˘∑µ––≥Ãµƒπ¿º∆ ±º‰(“‘∫¡√ÎŒ™µ•Œª):
+    ◊Ó∂Ã = 0ms£¨◊Ó≥§ = 4ms£¨∆Ωæ˘ = 0ms
+
+
+### throughput: P2 iperf3 TCP uplink run1
+$ stats-before
+ETH4,32175760860,23229539536
+WLAN,2412002066,1103447418
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.3 -p 5201 -t 10 
+Connecting to host 10.0.0.3, port 5201
+[  4] local 10.0.0.1 port 62419 connected to 10.0.0.3 port 5201
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-1.01   sec   115 MBytes   958 Mbits/sec                  
+[  4]   1.01-2.01   sec   114 MBytes   950 Mbits/sec                  
+[  4]   2.01-3.01   sec   112 MBytes   949 Mbits/sec                  
+[  4]   3.01-4.00   sec   112 MBytes   944 Mbits/sec                  
+[  4]   4.00-5.01   sec   114 MBytes   950 Mbits/sec                  
+[  4]   5.01-6.01   sec   114 MBytes   949 Mbits/sec                  
+[  4]   6.01-7.00   sec   112 MBytes   949 Mbits/sec                  
+[  4]   7.00-8.01   sec   114 MBytes   949 Mbits/sec                  
+[  4]   8.01-9.00   sec   112 MBytes   950 Mbits/sec                  
+[  4]   9.00-10.02  sec   115 MBytes   949 Mbits/sec                  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-10.02  sec  1.11 GBytes   950 Mbits/sec                  sender
+[  4]   0.00-10.03  sec  1.11 GBytes   948 Mbits/sec                  receiver
+
+iperf Done.
+$ stats-after
+ETH4,32179506643,24462658867
+WLAN,2412403497,1104093723
+$ stats-delta
+ETH4 rx_delta=3745783 tx_delta=1233119331
+WLAN rx_delta=401431 tx_delta=646305
+
+### throughput: P2 iperf3 TCP uplink run2
+$ stats-before
+ETH4,32179710191,24462717478
+WLAN,2412462109,1104095395
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.3 -p 5201 -t 10 
+Connecting to host 10.0.0.3, port 5201
+[  4] local 10.0.0.1 port 56866 connected to 10.0.0.3 port 5201
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-1.01   sec   116 MBytes   958 Mbits/sec                  
+[  4]   1.01-2.00   sec   111 MBytes   936 Mbits/sec                  
+[  4]   2.00-3.00   sec   113 MBytes   949 Mbits/sec                  
+[  4]   3.00-4.01   sec   114 MBytes   950 Mbits/sec                  
+[  4]   4.01-5.01   sec   114 MBytes   948 Mbits/sec                  
+[  4]   5.01-6.01   sec   113 MBytes   949 Mbits/sec                  
+[  4]   6.01-7.01   sec   114 MBytes   950 Mbits/sec                  
+[  4]   7.01-8.01   sec   113 MBytes   949 Mbits/sec                  
+[  4]   8.01-9.01   sec   112 MBytes   950 Mbits/sec                  
+[  4]   9.01-10.01  sec   113 MBytes   949 Mbits/sec                  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-10.01  sec  1.11 GBytes   949 Mbits/sec                  sender
+[  4]   0.00-10.02  sec  1.10 GBytes   947 Mbits/sec                  receiver
+
+iperf Done.
+$ stats-after
+ETH4,32183464178,25693793502
+WLAN,2412943221,1104297054
+$ stats-delta
+ETH4 rx_delta=3753987 tx_delta=1231076024
+WLAN rx_delta=481112 tx_delta=201659
+
+### throughput: P2 iperf3 TCP downlink(-R) run1
+$ stats-before
+ETH4,32183657663,25693851247
+WLAN,2413016912,1104298838
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.3 -p 5201 -t 10 -R 
+Connecting to host 10.0.0.3, port 5201
+Reverse mode, remote host 10.0.0.3 is sending
+[  4] local 10.0.0.1 port 61826 connected to 10.0.0.3 port 5201
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-1.01   sec   114 MBytes   946 Mbits/sec                  
+[  4]   1.01-2.01   sec   113 MBytes   949 Mbits/sec                  
+[  4]   2.01-3.00   sec   113 MBytes   949 Mbits/sec                  
+[  4]   3.00-4.01   sec   114 MBytes   950 Mbits/sec                  
+[  4]   4.01-5.01   sec   113 MBytes   949 Mbits/sec                  
+[  4]   5.01-6.01   sec   113 MBytes   949 Mbits/sec                  
+[  4]   6.01-7.00   sec   112 MBytes   949 Mbits/sec                  
+[  4]   7.00-8.01   sec   114 MBytes   950 Mbits/sec                  
+[  4]   8.01-9.02   sec   114 MBytes   949 Mbits/sec                  
+[  4]   9.02-10.01  sec   112 MBytes   949 Mbits/sec                  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Retr
+[  4]   0.00-10.01  sec  1.11 GBytes   951 Mbits/sec    0            sender
+[  4]   0.00-10.01  sec  1.11 GBytes   949 Mbits/sec                  receiver
+
+iperf Done.
+$ stats-after
+ETH4,33416179156,25697450853
+WLAN,2413408501,1104326321
+$ stats-delta
+ETH4 rx_delta=1232521493 tx_delta=3599606
+WLAN rx_delta=391589 tx_delta=27483
+
+### throughput: P2 iperf3 TCP downlink(-R) run2
+$ stats-before
+ETH4,33416375820,25697507517
+WLAN,2413479875,1104328040
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.3 -p 5201 -t 10 -R 
+Connecting to host 10.0.0.3, port 5201
+Reverse mode, remote host 10.0.0.3 is sending
+[  4] local 10.0.0.1 port 58702 connected to 10.0.0.3 port 5201
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-1.00   sec   113 MBytes   946 Mbits/sec                  
+[  4]   1.00-2.01   sec   114 MBytes   949 Mbits/sec                  
+[  4]   2.01-3.01   sec   113 MBytes   950 Mbits/sec                  
+[  4]   3.01-4.01   sec   113 MBytes   949 Mbits/sec                  
+[  4]   4.01-5.01   sec   113 MBytes   949 Mbits/sec                  
+[  4]   5.01-6.00   sec   113 MBytes   950 Mbits/sec                  
+[  4]   6.00-7.01   sec   114 MBytes   949 Mbits/sec                  
+[  4]   7.01-8.01   sec   113 MBytes   948 Mbits/sec                  
+[  4]   8.01-9.01   sec   107 MBytes   898 Mbits/sec                  
+[  4]   9.01-10.01  sec   114 MBytes   950 Mbits/sec                  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Retr
+[  4]   0.00-10.01  sec  1.10 GBytes   947 Mbits/sec    0            sender
+[  4]   0.00-10.01  sec  1.10 GBytes   944 Mbits/sec                  receiver
+
+iperf Done.
+$ stats-after
+ETH4,34643760012,25701094945
+WLAN,2413908383,1104352642
+$ stats-delta
+ETH4 rx_delta=1227384192 tx_delta=3587428
+WLAN rx_delta=428508 tx_delta=24602
+
+### throughput: P2 iperf3 UDP downlink(-R) rate=500M
+$ stats-before
+ETH4,34643959551,25701159513
+WLAN,2414406401,1104355796
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.3 -p 5201 -u -R -l 1400 -t 10 -b 500M 
+Connecting to host 10.0.0.3, port 5201
+Reverse mode, remote host 10.0.0.3 is sending
+[  4] local 10.0.0.1 port 53194 connected to 10.0.0.3 port 5201
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-1.01   sec  60.0 MBytes   500 Mbits/sec  0.023 ms  74/45020 (0.16%)  
+[  4]   1.01-2.00   sec  59.3 MBytes   500 Mbits/sec  0.019 ms  0/44405 (0%)  
+[  4]   2.00-3.01   sec  60.1 MBytes   500 Mbits/sec  0.032 ms  0/45045 (0%)  
+[  4]   3.01-4.01   sec  59.4 MBytes   500 Mbits/sec  0.023 ms  0/44477 (0%)  
+[  4]   4.01-5.00   sec  59.5 MBytes   500 Mbits/sec  0.018 ms  0/44578 (0%)  
+[  4]   5.00-6.01   sec  60.0 MBytes   500 Mbits/sec  0.024 ms  0/44952 (0%)  
+[  4]   6.01-7.01   sec  59.3 MBytes   500 Mbits/sec  0.028 ms  0/44387 (0%)  
+[  4]   7.01-8.01   sec  60.0 MBytes   500 Mbits/sec  0.021 ms  0/44953 (0%)  
+[  4]   8.01-9.01   sec  59.3 MBytes   500 Mbits/sec  0.033 ms  0/44382 (0%)  
+[  4]   9.01-10.00  sec  59.3 MBytes   500 Mbits/sec  0.022 ms  6/44426 (0.014%)  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-10.01  sec   596 MBytes   500 Mbits/sec  0.000 ms  0/446653 (0%)  sender
+[  4]   0.00-10.00  sec   596 MBytes   500 Mbits/sec  0.022 ms  80/446625 (0.018%)  receiver
+
+iperf Done.
+$ stats-after
+ETH4,35289041626,25701464760
+WLAN,2414967159,1104396275
+$ stats-delta
+ETH4 rx_delta=645082075 tx_delta=305247
+WLAN rx_delta=560758 tx_delta=40479
+
+### throughput: P2 iperf3 UDP downlink(-R) rate=1000M
+$ stats-before
+ETH4,35289235832,25701528479
+WLAN,2415028695,1104402539
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.3 -p 5201 -u -R -l 1400 -t 10 -b 1000M 
+Connecting to host 10.0.0.3, port 5201
+Reverse mode, remote host 10.0.0.3 is sending
+[  4] local 10.0.0.1 port 65012 connected to 10.0.0.3 port 5201
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-1.00   sec   114 MBytes   955 Mbits/sec  0.014 ms  105/85379 (0.12%)  
+[  4]   1.00-2.01   sec   115 MBytes   955 Mbits/sec  0.007 ms  19/86222 (0.022%)  
+[  4]   2.01-3.00   sec   113 MBytes   955 Mbits/sec  0.009 ms  24/84351 (0.028%)  
+[  4]   3.00-4.01   sec   114 MBytes   955 Mbits/sec  0.005 ms  1/85725 (0.0012%)  
+[  4]   4.01-5.01   sec   115 MBytes   954 Mbits/sec  0.013 ms  66/85886 (0.077%)  
+[  4]   5.01-6.00   sec   113 MBytes   955 Mbits/sec  0.027 ms  7/84555 (0.0083%)  
+[  4]   6.00-7.01   sec   114 MBytes   953 Mbits/sec  0.037 ms  200/85358 (0.23%)  
+[  4]   7.01-8.01   sec   114 MBytes   954 Mbits/sec  0.014 ms  40/85778 (0.047%)  
+[  4]   8.01-9.00   sec   113 MBytes   954 Mbits/sec  0.006 ms  77/84618 (0.091%)  
+[  4]   9.00-10.01  sec   114 MBytes   955 Mbits/sec  0.022 ms  30/85757 (0.035%)  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-10.01  sec  1.11 GBytes   955 Mbits/sec  0.000 ms  0/853895 (0%)  sender
+[  4]   0.00-10.01  sec  1.11 GBytes   954 Mbits/sec  0.022 ms  569/853629 (0.067%)  receiver
+
+iperf Done.
+$ stats-after
+ETH4,36521564788,25701836805
+WLAN,2415642069,1104427810
+$ stats-delta
+ETH4 rx_delta=1232328956 tx_delta=308326
+WLAN rx_delta=613374 tx_delta=25271
+
+### throughput: P2 iperf3 UDP downlink(-R) rate=2000M
+$ stats-before
+ETH4,36521746133,25701888719
+WLAN,2415688351,1104428767
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 10.0.0.3 -p 5201 -u -R -l 1400 -t 10 -b 2000M 
+Connecting to host 10.0.0.3, port 5201
+Reverse mode, remote host 10.0.0.3 is sending
+[  4] local 10.0.0.1 port 59330 connected to 10.0.0.3 port 5201
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-1.01   sec   115 MBytes   955 Mbits/sec  0.010 ms  101/86315 (0.12%)  
+[  4]   1.01-2.01   sec   114 MBytes   955 Mbits/sec  0.008 ms  19/85252 (0.022%)  
+[  4]   2.01-3.00   sec   113 MBytes   954 Mbits/sec  0.024 ms  72/84581 (0.085%)  
+[  4]   3.00-4.01   sec   115 MBytes   955 Mbits/sec  0.017 ms  9/86092 (0.01%)  
+[  4]   4.01-5.01   sec   113 MBytes   954 Mbits/sec  0.009 ms  49/84818 (0.058%)  
+[  4]   5.01-6.01   sec   115 MBytes   955 Mbits/sec  0.020 ms  20/85899 (0.023%)  
+[  4]   6.01-7.01   sec   113 MBytes   954 Mbits/sec  0.019 ms  56/84704 (0.066%)  
+[  4]   7.01-8.00   sec   113 MBytes   954 Mbits/sec  0.007 ms  70/84777 (0.083%)  
+[  4]   8.00-9.02   sec   115 MBytes   954 Mbits/sec  0.017 ms  62/86328 (0.072%)  
+[  4]   9.02-10.01  sec   113 MBytes   954 Mbits/sec  0.012 ms  70/84826 (0.083%)  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-10.01  sec  1.11 GBytes   955 Mbits/sec  0.000 ms  0/853756 (0%)  sender
+[  4]   0.00-10.01  sec  1.11 GBytes   954 Mbits/sec  0.012 ms  528/853592 (0.062%)  receiver
+
+iperf Done.
+$ stats-after
+ETH4,37753876291,25702201328
+WLAN,2416070844,1104580189
+$ stats-delta
+ETH4 rx_delta=1232130158 tx_delta=312609
+WLAN rx_delta=382493 tx_delta=151422
+
+$ "/d/target/release/qclient.exe" --server 10.0.0.3:4433 --pin 4685d379cf872c57613447a0d9c6b573a4431db27ce5927ec05508d0dcf7ce7f  handshake --count 20
+{"count":20,"errors":0,"max_ms":5.4142,"min_ms":3.2038,"op":"handshake","p50_ms":3.7739000000000003,"p95_ms":5.019}
+
+
+$ "/d/target/release/qclient.exe" --server 10.0.0.3:4433 --pin 4685d379cf872c57613447a0d9c6b573a4431db27ce5927ec05508d0dcf7ce7f  rtt --count 200
+{"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":0.3658,"path_rtt_ms":0.46476599999999996,"sent_packets":247,"udp_rx_datagrams":242,"udp_tx_datagrams":246},"count":200,"max_ms":2.0016000000000003,"min_ms":0.41,"op":"rtt","p50_ms":0.6287,"p95_ms":0.9217}
+
+
+### throughput: P2 quinn bulk down run1
+$ stats-before
+ETH4,37754356786,25702444912
+WLAN,2416210733,1104589082
+$ "/d/target/release/qclient.exe" --server 10.0.0.3:4433 --pin 4685d379cf872c57613447a0d9c6b573a4431db27ce5927ec05508d0dcf7ce7f  bulk --dir down --secs 10
+{"bytes":1163526144,"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":0.4179,"path_rtt_ms":1.16624,"sent_packets":76896,"udp_rx_datagrams":820061,"udp_tx_datagrams":76895},"dir":"down","elapsed_s":10.5734042,"mbit_per_s":880.3417495379587,"op":"bulk","secs":10}
+$ stats-after
+ETH4,38982347976,25709106364
+WLAN,2416620969,1104615046
+$ stats-delta
+ETH4 rx_delta=1227991190 tx_delta=6661452
+WLAN rx_delta=410236 tx_delta=25964
+
+### throughput: P2 quinn bulk down run2
+$ stats-before
+ETH4,38982534066,25709160804
+WLAN,2416720340,1104618581
+$ "/d/target/release/qclient.exe" --server 10.0.0.3:4433 --pin 4685d379cf872c57613447a0d9c6b573a4431db27ce5927ec05508d0dcf7ce7f  bulk --dir down --secs 10
+{"bytes":1158414336,"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":0.43379999999999996,"path_rtt_ms":1.5882859999999999,"sent_packets":77928,"udp_rx_datagrams":816415,"udp_tx_datagrams":77927},"dir":"down","elapsed_s":10.5868637,"mbit_per_s":875.3597808196964,"op":"bulk","secs":10}
+$ stats-after
+ETH4,40204601504,25715903547
+WLAN,2417502680,1104646567
+$ stats-delta
+ETH4 rx_delta=1222067438 tx_delta=6742743
+WLAN rx_delta=782340 tx_delta=27986
+
+### throughput: P2 quinn bulk down run3
+$ stats-before
+ETH4,40204775295,25715957622
+WLAN,2417544744,1104646796
+$ "/d/target/release/qclient.exe" --server 10.0.0.3:4433 --pin 4685d379cf872c57613447a0d9c6b573a4431db27ce5927ec05508d0dcf7ce7f  bulk --dir down --secs 10
+{"bytes":1166278656,"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":0.3273,"path_rtt_ms":1.7212690000000002,"sent_packets":77668,"udp_rx_datagrams":822043,"udp_tx_datagrams":77667},"dir":"down","elapsed_s":10.5683095,"mbit_per_s":882.8497356176028,"op":"bulk","secs":10}
+$ stats-after
+ETH4,41434904357,25722685640
+WLAN,2417851875,1104666434
+$ stats-delta
+ETH4 rx_delta=1230129062 tx_delta=6728018
+WLAN rx_delta=307131 tx_delta=19638
+
+### throughput: P2 quinn bulk up run1
+$ stats-before
+ETH4,41435073246,25722736168
+WLAN,2417908806,1104667725
+$ "/d/target/release/qclient.exe" --server 10.0.0.3:4433 --pin 4685d379cf872c57613447a0d9c6b573a4431db27ce5927ec05508d0dcf7ce7f  bulk --dir up --secs 10
+{"bytes":1161625600,"conn":{"congestion_events":0,"cwnd":281585084,"lost_packets":0,"path_min_rtt_ms":0.8,"path_rtt_ms":8.830167999999999,"sent_packets":822999,"udp_rx_datagrams":45488,"udp_tx_datagrams":822998},"dir":"up","elapsed_s":10.3709808,"mbit_per_s":896.0584325833483,"op":"bulk","secs":10}
+$ stats-after
+ETH4,41439825417,26946776378
+WLAN,2418187484,1104768968
+$ stats-delta
+ETH4 rx_delta=4752171 tx_delta=1224040210
+WLAN rx_delta=278678 tx_delta=101243
+
+### throughput: P2 quinn bulk up run2
+$ stats-before
+ETH4,41440001977,26946831194
+WLAN,2418220516,1104770147
+$ "/d/target/release/qclient.exe" --server 10.0.0.3:4433 --pin 4685d379cf872c57613447a0d9c6b573a4431db27ce5927ec05508d0dcf7ce7f  bulk --dir up --secs 10
+{"bytes":1167785984,"conn":{"congestion_events":0,"cwnd":275813273,"lost_packets":0,"path_min_rtt_ms":0.5289,"path_rtt_ms":8.467141,"sent_packets":827236,"udp_rx_datagrams":45726,"udp_tx_datagrams":827235},"dir":"up","elapsed_s":10.3363885,"mbit_per_s":903.8251486000164,"op":"bulk","secs":10}
+$ stats-after
+ETH4,41444748886,28177374853
+WLAN,2418520836,1104794970
+$ stats-delta
+ETH4 rx_delta=4746909 tx_delta=1230543659
+WLAN rx_delta=300320 tx_delta=24823
+
+### throughput: P2 quinn bulk up run3
+$ stats-before
+ETH4,41444922188,28177427356
+WLAN,2418563138,1105114798
+$ "/d/target/release/qclient.exe" --server 10.0.0.3:4433 --pin 4685d379cf872c57613447a0d9c6b573a4431db27ce5927ec05508d0dcf7ce7f  bulk --dir up --secs 10
+{"bytes":1158152192,"conn":{"congestion_events":2,"cwnd":14195435,"lost_packets":106,"path_min_rtt_ms":0.4679,"path_rtt_ms":8.899704,"sent_packets":820617,"udp_rx_datagrams":45352,"udp_tx_datagrams":820616},"dir":"up","elapsed_s":10.3200615,"mbit_per_s":897.7870467147895,"op":"bulk","secs":10}
+$ stats-after
+ETH4,41449663072,29397955418
+WLAN,2419032027,1105139245
+$ stats-delta
+ETH4 rx_delta=4740884 tx_delta=1220528062
+WLAN rx_delta=468889 tx_delta=24447
+
+===== P3: Win<->Mac Wi-Fi 192.168.100.169 src=10.10.10.202 =====
+
+########################################
+===== PATH P3 dst=192.168.100.169 =====
+########################################
+# params: dst=192.168.100.169 iperf_port=5202 quic_port=4434 bind_iperf='-B 10.10.10.202' bind_quic='--bind 10.10.10.202:0'
+
+$ ping -n 20 -S 10.10.10.202 192.168.100.169
+
+’˝‘⁄ Ping 192.168.100.169 ¥” 10.10.10.202 æﬂ”– 32 ◊÷Ω⁄µƒ ˝æ›:
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=12ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=126ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=5ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=10ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=12ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=12ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=7ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=11ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=42ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=7ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=4ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=3ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=5ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=18ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=23ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=5ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=16ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=4ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=9ms TTL=63
+¿¥◊‘ 192.168.100.169 µƒªÿ∏¥: ◊÷Ω⁄=32  ±º‰=9ms TTL=63
+
+192.168.100.169 µƒ Ping Õ≥º∆–≈œ¢:
+     ˝æ›∞¸: “—∑¢ÀÕ = 20£¨“—Ω” ’ = 20£¨∂™ ß = 0 (0% ∂™ ß)£¨
+Õ˘∑µ––≥Ãµƒπ¿º∆ ±º‰(“‘∫¡√ÎŒ™µ•Œª):
+    ◊Ó∂Ã = 3ms£¨◊Ó≥§ = 126ms£¨∆Ωæ˘ = 17ms
+
+
+### throughput: P3 iperf3 TCP uplink run1
+$ stats-before
+ETH4,41451403365,29398482754
+WLAN,2420368492,1105194915
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 192.168.100.169 -p 5202 -t 10 -B 10.10.10.202
+Connecting to host 192.168.100.169, port 5202
+[  4] local 10.10.10.202 port 61716 connected to 192.168.100.169 port 5202
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-1.00   sec  13.6 MBytes   114 Mbits/sec                  
+[  4]   1.00-2.01   sec  8.88 MBytes  74.1 Mbits/sec                  
+[  4]   2.01-3.01   sec  11.1 MBytes  92.8 Mbits/sec                  
+[  4]   3.01-4.04   sec  8.25 MBytes  67.5 Mbits/sec                  
+[  4]   4.04-5.00   sec  8.62 MBytes  75.0 Mbits/sec                  
+[  4]   5.00-6.00   sec  6.62 MBytes  55.6 Mbits/sec                  
+[  4]   6.00-7.01   sec  4.62 MBytes  38.6 Mbits/sec                  
+[  4]   7.01-8.01   sec  3.50 MBytes  29.4 Mbits/sec                  
+[  4]   8.01-9.02   sec  5.88 MBytes  48.9 Mbits/sec                  
+[  4]   9.02-10.01  sec  4.88 MBytes  41.2 Mbits/sec                  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-10.01  sec  76.0 MBytes  63.7 Mbits/sec                  sender
+[  4]   0.00-10.18  sec  75.2 MBytes  62.0 Mbits/sec                  receiver
+
+iperf Done.
+$ stats-after
+ETH4,41472461564,29398822221
+WLAN,2421200809,1187896668
+$ stats-delta
+ETH4 rx_delta=21058199 tx_delta=339467
+WLAN rx_delta=832317 tx_delta=82701753
+
+### throughput: P3 iperf3 TCP uplink run2
+$ stats-before
+ETH4,41485837831,29398891522
+WLAN,2421300209,1187916009
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 192.168.100.169 -p 5202 -t 10 -B 10.10.10.202
+Connecting to host 192.168.100.169, port 5202
+[  4] local 10.10.10.202 port 61751 connected to 192.168.100.169 port 5202
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-1.01   sec  5.00 MBytes  41.6 Mbits/sec                  
+[  4]   1.01-2.01   sec  4.12 MBytes  34.3 Mbits/sec                  
+[  4]   2.01-3.01   sec  3.50 MBytes  29.5 Mbits/sec                  
+[  4]   3.01-4.00   sec  3.50 MBytes  29.5 Mbits/sec                  
+[  4]   4.00-5.00   sec  5.50 MBytes  46.1 Mbits/sec                  
+[  4]   5.00-6.02   sec  5.12 MBytes  42.5 Mbits/sec                  
+[  4]   6.02-7.00   sec  3.38 MBytes  28.7 Mbits/sec                  
+[  4]   7.00-8.01   sec  4.38 MBytes  36.4 Mbits/sec                  
+[  4]   8.01-9.01   sec  7.00 MBytes  59.1 Mbits/sec                  
+[  4]   9.01-10.01  sec  7.62 MBytes  63.8 Mbits/sec                  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-10.01  sec  49.1 MBytes  41.2 Mbits/sec                  sender
+[  4]   0.00-10.08  sec  47.8 MBytes  39.8 Mbits/sec                  receiver
+
+iperf Done.
+$ stats-after
+ETH4,41546986262,29399218914
+WLAN,2421985271,1240662135
+$ stats-delta
+ETH4 rx_delta=61148431 tx_delta=327392
+WLAN rx_delta=685062 tx_delta=52746126
+
+### throughput: P3 iperf3 TCP downlink(-R) run1
+$ stats-before
+ETH4,41561103576,29399289765
+WLAN,2422029076,1240664097
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 192.168.100.169 -p 5202 -t 10 -R -B 10.10.10.202
+Connecting to host 192.168.100.169, port 5202
+Reverse mode, remote host 192.168.100.169 is sending
+[  4] local 10.10.10.202 port 57346 connected to 192.168.100.169 port 5202
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-1.01   sec  11.8 MBytes  97.4 Mbits/sec                  
+[  4]   1.01-2.00   sec  7.50 MBytes  63.5 Mbits/sec                  
+[  4]   2.00-3.01   sec  8.75 MBytes  73.1 Mbits/sec                  
+[  4]   3.01-4.01   sec  11.0 MBytes  92.3 Mbits/sec                  
+[  4]   4.01-5.01   sec  6.88 MBytes  57.6 Mbits/sec                  
+[  4]   5.01-6.00   sec  11.0 MBytes  92.8 Mbits/sec                  
+[  4]   6.00-7.01   sec  4.88 MBytes  40.8 Mbits/sec                  
+[  4]   7.01-8.01   sec  7.62 MBytes  63.6 Mbits/sec                  
+[  4]   8.01-9.00   sec  6.25 MBytes  53.0 Mbits/sec                  
+[  4]   9.00-10.01  sec  8.50 MBytes  70.9 Mbits/sec                  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Retr
+[  4]   0.00-10.05  sec  84.8 MBytes  70.8 Mbits/sec  421            sender
+[  4]   0.00-10.01  sec  84.1 MBytes  70.5 Mbits/sec                  receiver
+
+iperf Done.
+$ stats-after
+ETH4,41623119858,29399618464
+WLAN,2511777243,1241006013
+$ stats-delta
+ETH4 rx_delta=62016282 tx_delta=328699
+WLAN rx_delta=89748167 tx_delta=341916
+
+### throughput: P3 iperf3 TCP downlink(-R) run2
+$ stats-before
+ETH4,41636472405,29399688997
+WLAN,2511935072,1241015710
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 192.168.100.169 -p 5202 -t 10 -R -B 10.10.10.202
+Connecting to host 192.168.100.169, port 5202
+Reverse mode, remote host 192.168.100.169 is sending
+[  4] local 10.10.10.202 port 56056 connected to 192.168.100.169 port 5202
+[ ID] Interval           Transfer     Bitrate
+[  4]   0.00-1.01   sec  13.5 MBytes   113 Mbits/sec                  
+[  4]   1.01-2.01   sec  10.8 MBytes  90.2 Mbits/sec                  
+[  4]   2.01-3.01   sec  5.12 MBytes  42.8 Mbits/sec                  
+[  4]   3.01-4.01   sec  4.50 MBytes  37.6 Mbits/sec                  
+[  4]   4.01-5.01   sec  2.75 MBytes  23.2 Mbits/sec                  
+[  4]   5.01-6.01   sec  6.62 MBytes  55.4 Mbits/sec                  
+[  4]   6.01-7.00   sec  5.38 MBytes  45.5 Mbits/sec                  
+[  4]   7.00-8.01   sec  3.00 MBytes  25.0 Mbits/sec                  
+[  4]   8.01-9.01   sec  1.62 MBytes  13.6 Mbits/sec                  
+[  4]   9.01-10.00  sec  2.75 MBytes  23.3 Mbits/sec                  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Retr
+[  4]   0.00-10.03  sec  56.2 MBytes  47.1 Mbits/sec  459            sender
+[  4]   0.00-10.00  sec  56.0 MBytes  47.0 Mbits/sec                  receiver
+
+iperf Done.
+$ stats-after
+ETH4,41698164139,29400029472
+WLAN,2635850279,1242690397
+$ stats-delta
+ETH4 rx_delta=61691734 tx_delta=340475
+WLAN rx_delta=123915207 tx_delta=1674687
+
+### throughput: P3 iperf3 UDP downlink(-R) rate=100M
+$ stats-before
+ETH4,41710965709,29400097094
+WLAN,2646674720,1242820005
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 192.168.100.169 -p 5202 -u -R -l 1400 -t 10 -b 100M -B 10.10.10.202
+Connecting to host 192.168.100.169, port 5202
+Reverse mode, remote host 192.168.100.169 is sending
+[  4] local 10.10.10.202 port 54796 connected to 192.168.100.169 port 5202
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-1.01   sec  5.94 MBytes  49.3 Mbits/sec  0.237 ms  114/4564 (2.5%)  
+[  4]   1.01-2.00   sec  6.42 MBytes  54.5 Mbits/sec  0.115 ms  133/4943 (2.7%)  
+[  4]   2.00-3.00   sec  7.23 MBytes  60.4 Mbits/sec  0.120 ms  81/5495 (1.5%)  
+[  4]   3.00-4.02   sec  2.92 MBytes  24.2 Mbits/sec  0.293 ms  5/2194 (0.23%)  
+[  4]   4.02-5.00   sec  5.22 MBytes  44.4 Mbits/sec  0.148 ms  0/3909 (0%)  
+[  4]   5.00-6.01   sec  10.5 MBytes  87.0 Mbits/sec  0.228 ms  34/7865 (0.43%)  
+[  4]   6.01-7.00   sec  9.13 MBytes  77.2 Mbits/sec  0.124 ms  242/7082 (3.4%)  
+[  4]   7.00-8.01   sec  12.2 MBytes   103 Mbits/sec  0.234 ms  7883/17058 (46%)  
+[  4]   8.01-9.01   sec  15.1 MBytes   127 Mbits/sec  0.167 ms  244/11585 (2.1%)  
+[  4]   9.01-10.00  sec  10.5 MBytes  88.8 Mbits/sec  0.163 ms  358/8223 (4.4%)  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-10.45  sec   125 MBytes   100 Mbits/sec  0.000 ms  0/93260 (0%)  sender
+[SUM]  0.0-10.4 sec  40 datagrams received out-of-order
+[  4]   0.00-10.00  sec  85.2 MBytes  71.5 Mbits/sec  0.163 ms  9094/72918 (12%)  receiver
+
+iperf Done.
+$ stats-after
+ETH4,41791127158,29400533887
+WLAN,2810366370,1243645289
+$ stats-delta
+ETH4 rx_delta=80161449 tx_delta=436793
+WLAN rx_delta=163691650 tx_delta=825284
+
+### throughput: P3 iperf3 UDP downlink(-R) rate=200M
+$ stats-before
+ETH4,41804977727,29400608202
+WLAN,2821335037,1243896022
+$ "/c/Users/Click/AppData/Local/Microsoft/WinGet/Packages/ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe/iperf3.exe" -c 192.168.100.169 -p 5202 -u -R -l 1400 -t 10 -b 200M -B 10.10.10.202
+Connecting to host 192.168.100.169, port 5202
+Reverse mode, remote host 192.168.100.169 is sending
+[  4] local 10.10.10.202 port 60856 connected to 192.168.100.169 port 5202
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-1.00   sec  9.12 MBytes  76.2 Mbits/sec  0.148 ms  43/6873 (0.63%)  
+[  4]   1.00-2.01   sec  8.11 MBytes  67.7 Mbits/sec  0.583 ms  271/6347 (4.3%)  
+[  4]   2.01-3.01   sec  10.4 MBytes  87.2 Mbits/sec  0.088 ms  2/7826 (0.026%)  
+[  4]   3.01-4.02   sec  17.7 MBytes   148 Mbits/sec  0.057 ms  215/13454 (1.6%)  
+[  4]   4.02-5.01   sec  14.0 MBytes   119 Mbits/sec  0.059 ms  8573/19093 (45%)  
+[  4]   5.01-6.01   sec  15.3 MBytes   128 Mbits/sec  0.257 ms  4726/16169 (29%)  
+[  4]   6.01-7.01   sec  18.9 MBytes   159 Mbits/sec  0.102 ms  10501/24693 (43%)  
+[  4]   7.01-8.01   sec  8.60 MBytes  71.8 Mbits/sec  0.335 ms  2518/8956 (28%)  
+[  4]   8.01-9.02   sec  11.4 MBytes  95.0 Mbits/sec  0.128 ms  2172/10677 (20%)  
+[  4]   9.02-10.00  sec  17.5 MBytes   149 Mbits/sec  0.091 ms  7609/20696 (37%)  
+- - - - - - - - - - - - - - - - - - - - - - - - -
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+[  4]   0.00-10.03  sec   239 MBytes   200 Mbits/sec  0.000 ms  0/179051 (0%)  sender
+[SUM]  0.0-10.0 sec  11 datagrams received out-of-order
+[  4]   0.00-10.00  sec   131 MBytes   110 Mbits/sec  0.091 ms  36630/134784 (27%)  receiver
+
+iperf Done.
+$ stats-after
+ETH4,41879958886,29401018448
+WLAN,3026660735,1244360650
+$ stats-delta
+ETH4 rx_delta=74981159 tx_delta=410246
+WLAN rx_delta=205325698 tx_delta=464628
+
+$ "/d/target/release/qclient.exe" --server 192.168.100.169:4434 --pin c843da94dad67b2a9f427838d88523816ee5f1d46d3673f33f86f56120576499 --bind 10.10.10.202:0 handshake --count 20
+{"count":20,"errors":0,"max_ms":137.8269,"min_ms":9.3913,"op":"handshake","p50_ms":29.0611,"p95_ms":127.0977}
+
+
+$ "/d/target/release/qclient.exe" --server 192.168.100.169:4434 --pin c843da94dad67b2a9f427838d88523816ee5f1d46d3673f33f86f56120576499 --bind 10.10.10.202:0 rtt --count 200
+{"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":3.8407,"path_rtt_ms":12.461988,"sent_packets":293,"udp_rx_datagrams":284,"udp_tx_datagrams":292},"count":200,"max_ms":118.9523,"min_ms":3.9560999999999997,"op":"rtt","p50_ms":11.196299999999999,"p95_ms":37.7431}
+
+
+### throughput: P3 quinn bulk down run1
+$ stats-before
+ETH4,41958402427,29401440515
+WLAN,3136105757,1246411361
+$ "/d/target/release/qclient.exe" --server 192.168.100.169:4434 --pin c843da94dad67b2a9f427838d88523816ee5f1d46d3673f33f86f56120576499 --bind 10.10.10.202:0 bulk --dir down --secs 10
+{"bytes":31981568,"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":6.5446,"path_rtt_ms":27.248708,"sent_packets":2802,"udp_rx_datagrams":22562,"udp_tx_datagrams":2801},"dir":"down","elapsed_s":10.8188827,"mbit_per_s":23.64870302180095,"op":"bulk","secs":10}
+$ stats-after
+ETH4,42023276785,29401784759
+WLAN,3245939390,1247968378
+$ stats-delta
+ETH4 rx_delta=64874358 tx_delta=344244
+WLAN rx_delta=109833633 tx_delta=1557017
+
+### throughput: P3 quinn bulk down run2
+$ stats-before
+ETH4,42036200819,29401853829
+WLAN,3254329578,1248095008
+$ "/d/target/release/qclient.exe" --server 192.168.100.169:4434 --pin c843da94dad67b2a9f427838d88523816ee5f1d46d3673f33f86f56120576499 --bind 10.10.10.202:0 bulk --dir down --secs 10
+{"bytes":38273024,"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":5.0081999999999995,"path_rtt_ms":15.966621,"sent_packets":3320,"udp_rx_datagrams":26970,"udp_tx_datagrams":3319},"dir":"down","elapsed_s":10.2767899,"mbit_per_s":29.79375806836335,"op":"bulk","secs":10}
+$ stats-after
+ETH4,42099257927,29402192198
+WLAN,3294861187,1248404824
+$ stats-delta
+ETH4 rx_delta=63057108 tx_delta=338369
+WLAN rx_delta=40531609 tx_delta=309816
+
+### throughput: P3 quinn bulk down run3
+$ stats-before
+ETH4,42112185552,29402267055
+WLAN,3294916711,1248409740
+$ "/d/target/release/qclient.exe" --server 192.168.100.169:4434 --pin c843da94dad67b2a9f427838d88523816ee5f1d46d3673f33f86f56120576499 --bind 10.10.10.202:0 bulk --dir down --secs 10
+{"bytes":63700992,"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":4.7753,"path_rtt_ms":10.551741,"sent_packets":4471,"udp_rx_datagrams":44879,"udp_tx_datagrams":4470},"dir":"down","elapsed_s":10.2009393,"mbit_per_s":49.95696190447874,"op":"bulk","secs":10}
+$ stats-after
+ETH4,42174152540,29402596726
+WLAN,3361904652,1248848834
+$ stats-delta
+ETH4 rx_delta=61966988 tx_delta=329671
+WLAN rx_delta=66987941 tx_delta=439094
+
+### throughput: P3 quinn bulk up run1
+$ stats-before
+ETH4,42187207240,29402665894
+WLAN,3361980719,1248858814
+$ "/d/target/release/qclient.exe" --server 192.168.100.169:4434 --pin c843da94dad67b2a9f427838d88523816ee5f1d46d3673f33f86f56120576499 --bind 10.10.10.202:0 bulk --dir up --secs 10
+{"bytes":87818240,"conn":{"congestion_events":10,"cwnd":3228134,"lost_packets":12,"path_min_rtt_ms":4.5446,"path_rtt_ms":13.859671,"sent_packets":61905,"udp_rx_datagrams":19375,"udp_tx_datagrams":61904},"dir":"up","elapsed_s":10.1331487,"mbit_per_s":69.33145272012047,"op":"bulk","secs":10}
+$ stats-after
+ETH4,42247737177,29402990238
+WLAN,3364323484,1341369207
+$ stats-delta
+ETH4 rx_delta=60529937 tx_delta=324344
+WLAN rx_delta=2342765 tx_delta=92510393
+
+### throughput: P3 quinn bulk up run2
+$ stats-before
+ETH4,42261356784,29403065343
+WLAN,3364383238,1341370077
+$ "/d/target/release/qclient.exe" --server 192.168.100.169:4434 --pin c843da94dad67b2a9f427838d88523816ee5f1d46d3673f33f86f56120576499 --bind 10.10.10.202:0 bulk --dir up --secs 10
+{"bytes":75169792,"conn":{"congestion_events":42,"cwnd":56724,"lost_packets":52,"path_min_rtt_ms":4.4224,"path_rtt_ms":10.208872000000001,"sent_packets":53029,"udp_rx_datagrams":16704,"udp_tx_datagrams":53028},"dir":"up","elapsed_s":10.7437179,"mbit_per_s":55.973019917062416,"op":"bulk","secs":10}
+$ stats-after
+ETH4,42324559409,29403402829
+WLAN,3366206992,1420642089
+$ stats-delta
+ETH4 rx_delta=63202625 tx_delta=337486
+WLAN rx_delta=1823754 tx_delta=79272012
+
+### throughput: P3 quinn bulk up run3
+$ stats-before
+ETH4,42336939988,29403469016
+WLAN,3366334942,1420665897
+$ "/d/target/release/qclient.exe" --server 192.168.100.169:4434 --pin c843da94dad67b2a9f427838d88523816ee5f1d46d3673f33f86f56120576499 --bind 10.10.10.202:0 bulk --dir up --secs 10
+{"bytes":43974656,"conn":{"congestion_events":49,"cwnd":364741,"lost_packets":66,"path_min_rtt_ms":3.9692,"path_rtt_ms":13.879976000000001,"sent_packets":31063,"udp_rx_datagrams":9445,"udp_tx_datagrams":31062},"dir":"up","elapsed_s":10.1251903,"mbit_per_s":34.744754180076995,"op":"bulk","secs":10}
+$ stats-after
+ETH4,42398840811,29403801820
+WLAN,3367346565,1467078124
+$ stats-delta
+ETH4 rx_delta=61900823 tx_delta=332804
+WLAN rx_delta=1011623 tx_delta=46412227
+
+===== MEASUREMENTS-DONE =====
+
+===== QSERVER LOGS (server-side conn stats) =====
+
+$ ssh mac cat ~/ws-r0-spikes/q4433.log q4434.log
+--- mac q4433.log:
+SPKI=779868425f4934b3092a8d151a71b81d97b82da94b057ebe4437eba93f2b626f
+LISTENING=10.0.0.2:4433
+SPIKE: trusting any client SPKI=57865a7f9046a8880dd98eb94cf3ddac86cb0a96e2e9a6875b160b278859ba35
+CONNECTION from=10.0.0.1:64858 rtt0=1.240728ms
+{"conn_closed":true,"remote":"10.0.0.1:64858","path_rtt_ms":1.240728,"path_min_rtt_ms":1.0334999999999999,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1377,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=3b821af6a83ed15debb57d32d2515840d77328e624bd168b134b00929df7e80e
+CONNECTION from=10.0.0.1:64860 rtt0=1.206843ms
+{"conn_closed":true,"remote":"10.0.0.1:64860","path_rtt_ms":1.2068429999999999,"path_min_rtt_ms":1.1305,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=a5f68bd1af1b8ce6850e8fe91534c9d90a5b70953631739580b169168736141e
+CONNECTION from=10.0.0.1:64861 rtt0=770.348¬µs
+{"conn_closed":true,"remote":"10.0.0.1:64861","path_rtt_ms":0.770348,"path_min_rtt_ms":0.744791,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2621}
+SPIKE: trusting any client SPKI=1ad1ae817b7047feaa7bfd294bca1e8c39989a67de11b706dfb5032811387632
+CONNECTION from=10.0.0.1:64862 rtt0=1.100895ms
+{"conn_closed":true,"remote":"10.0.0.1:64862","path_rtt_ms":1.100895,"path_min_rtt_ms":1.0161669999999998,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=edd0d5c244fd3d0ec51e63d25fa33b23efb51fb7ee680247dac3d515882754b2
+CONNECTION from=10.0.0.1:64863 rtt0=800.479¬µs
+{"conn_closed":true,"remote":"10.0.0.1:64863","path_rtt_ms":0.8004789999999999,"path_min_rtt_ms":0.795875,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=5885dfc9a3acaa05a524e510cc4c11764883eb2444516f76dfc82037cacd8634
+CONNECTION from=10.0.0.1:64864 rtt0=929.072¬µs
+{"conn_closed":true,"remote":"10.0.0.1:64864","path_rtt_ms":0.929072,"path_min_rtt_ms":0.850833,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2621}
+SPIKE: trusting any client SPKI=aee6c59644f0a314b4442c9563c2ceb4e497bb29a44507ff4926af34dbf77df3
+CONNECTION from=10.0.0.1:64865 rtt0=926.312¬µs
+{"conn_closed":true,"remote":"10.0.0.1:64865","path_rtt_ms":0.926312,"path_min_rtt_ms":0.916667,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=73739617bb6ff3e4f3d9818328b044a46e485246a2140ae5cf091345e1be9c07
+CONNECTION from=10.0.0.1:64866 rtt0=892.166¬µs
+{"conn_closed":true,"remote":"10.0.0.1:64866","path_rtt_ms":0.892166,"path_min_rtt_ms":0.892166,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2752}
+SPIKE: trusting any client SPKI=8f97a28d6c45839dfa914a01c94c973fba3f11929a23aa986279944b3c5e165d
+CONNECTION from=10.0.0.1:64867 rtt0=1.393875ms
+{"conn_closed":true,"remote":"10.0.0.1:64867","path_rtt_ms":1.393875,"path_min_rtt_ms":1.393875,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1377,"udp_rx_bytes":2752}
+SPIKE: trusting any client SPKI=2cc570adf016cde27e4dd021076656ecd45eb58999633fe0ee509d5f36a66b5f
+CONNECTION from=10.0.0.1:64868 rtt0=1.106427ms
+{"conn_closed":true,"remote":"10.0.0.1:64868","path_rtt_ms":1.106427,"path_min_rtt_ms":1.0271670000000002,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=483bc4e93b5cb4a2d2c64d61f7af7d26086b64272fdb7d535447a04db5b04d57
+CONNECTION from=10.0.0.1:64869 rtt0=829.374¬µs
+{"conn_closed":true,"remote":"10.0.0.1:64869","path_rtt_ms":0.8293740000000001,"path_min_rtt_ms":0.827791,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=8d59aa7081e724a6882af2071d4d58a092af22df89d2844d0769906f2cbe21ea
+CONNECTION from=10.0.0.1:64870 rtt0=950.233¬µs
+{"conn_closed":true,"remote":"10.0.0.1:64870","path_rtt_ms":0.950233,"path_min_rtt_ms":0.916583,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=785571bd762fd3cda1e948d92cc6e421284621dde9a5c156deb69f59a5d6c4d1
+CONNECTION from=10.0.0.1:64871 rtt0=843.042¬µs
+{"conn_closed":true,"remote":"10.0.0.1:64871","path_rtt_ms":0.843042,"path_min_rtt_ms":0.843042,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":5,"udp_tx_bytes":1376,"udp_rx_bytes":2840}
+SPIKE: trusting any client SPKI=cdf9495c0ff862967a1063db4b4ae85a4f833cd318404e070576e39b94072a7b
+CONNECTION from=10.0.0.1:64872 rtt0=1.213495ms
+{"conn_closed":true,"remote":"10.0.0.1:64872","path_rtt_ms":1.213495,"path_min_rtt_ms":1.1414170000000001,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=8afea8da65dfbfbf5f2e5e775330d0d2dde52a736884cad3466ea5f93db7ded0
+CONNECTION from=10.0.0.1:64873 rtt0=1.444995ms
+{"conn_closed":true,"remote":"10.0.0.1:64873","path_rtt_ms":1.4449949999999998,"path_min_rtt_ms":1.376417,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=367490b5772aab5618b9f24d842c700efec4417b51e3c1dc142ba65aa325f1b3
+CONNECTION from=10.0.0.1:64874 rtt0=1.434208ms
+{"conn_closed":true,"remote":"10.0.0.1:64874","path_rtt_ms":1.434208,"path_min_rtt_ms":1.361875,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=00d34a0315def85f115642c478fabbb4cbe362535e9d0a3d2632f573889afe7a
+CONNECTION from=10.0.0.1:64875 rtt0=1.079125ms
+{"conn_closed":true,"remote":"10.0.0.1:64875","path_rtt_ms":1.0791250000000001,"path_min_rtt_ms":1.0791250000000001,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2752}
+SPIKE: trusting any client SPKI=3a7b55a41080344410ba8f9d127d84d0d0c0f162427a3d56bd00fca13513ce84
+CONNECTION from=10.0.0.1:64876 rtt0=1.12737ms
+{"conn_closed":true,"remote":"10.0.0.1:64876","path_rtt_ms":1.12737,"path_min_rtt_ms":1.044792,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=80773ff814d578b7f898ac4aaa348c638135211e2c67d8a34826f02eb8537b1f
+CONNECTION from=10.0.0.1:64877 rtt0=1.227603ms
+{"conn_closed":true,"remote":"10.0.0.1:64877","path_rtt_ms":1.227603,"path_min_rtt_ms":1.136167,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=9a91db00c0cd8562d7c43ebc20eb2f77dce462782ef0d5a333950847fd771519
+CONNECTION from=10.0.0.1:64878 rtt0=1.04738ms
+{"conn_closed":true,"remote":"10.0.0.1:64878","path_rtt_ms":1.0473800000000002,"path_min_rtt_ms":0.987917,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=5f0afb583ce326e4ee0c46835f7d66959fb7e1094ab81de0606cf4753abe921e
+CONNECTION from=10.0.0.1:64879 rtt0=1.970041ms
+{"conn_closed":true,"remote":"10.0.0.1:64879","path_rtt_ms":0.23241,"path_min_rtt_ms":0.156083,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":250,"udp_tx_datagrams":250,"udp_rx_datagrams":253,"udp_tx_bytes":18713,"udp_rx_bytes":18772}
+SPIKE: trusting any client SPKI=2b5c90474789ad6c11704bacbde78782d35f34afaa2978756359239d623d7f8b
+CONNECTION from=10.0.0.1:64881 rtt0=1.138917ms
+{"conn_closed":true,"remote":"10.0.0.1:64881","path_rtt_ms":0.5489419999999999,"path_min_rtt_ms":0,"cwnd":67428,"lost_packets":10526,"congestion_events":1183,"sent_packets":1693273,"udp_tx_datagrams":1693273,"udp_rx_datagrams":146747,"udp_tx_bytes":2458107039,"udp_rx_bytes":6012060}
+SPIKE: trusting any client SPKI=748f219860d7573d84f47c82272f60e196a92bde6d33ab62a13ae075edd9a1b6
+CONNECTION from=10.0.0.1:51585 rtt0=1.344083ms
+{"conn_closed":true,"remote":"10.0.0.1:51585","path_rtt_ms":0.26581,"path_min_rtt_ms":0.028292,"cwnd":110319,"lost_packets":10819,"congestion_events":907,"sent_packets":1714284,"udp_tx_datagrams":1714284,"udp_rx_datagrams":131338,"udp_tx_bytes":2488359256,"udp_rx_bytes":5378234}
+SPIKE: trusting any client SPKI=d457020a9d78103d1e8d761019fefbfea46eb4070d8c9f95af2604cb2c3435da
+CONNECTION from=10.0.0.1:52371 rtt0=1.317584ms
+{"conn_closed":true,"remote":"10.0.0.1:52371","path_rtt_ms":0.766632,"path_min_rtt_ms":0.017708,"cwnd":119321,"lost_packets":10617,"congestion_events":923,"sent_packets":1745921,"udp_tx_datagrams":1745921,"udp_rx_datagrams":132254,"udp_tx_bytes":2534430423,"udp_rx_bytes":5419628}
+SPIKE: trusting any client SPKI=9d4340384fdb3a8e681156c64b5388dae5634a6c374461159e409349d2d2f01f
+CONNECTION from=10.0.0.1:65384 rtt0=1.27275ms
+{"conn_closed":true,"remote":"10.0.0.1:65384","path_rtt_ms":0.329694,"path_min_rtt_ms":0.06883299999999999,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":277853,"udp_tx_datagrams":277853,"udp_rx_datagrams":1342449,"udp_tx_bytes":11425591,"udp_rx_bytes":1949224561}
+SPIKE: trusting any client SPKI=9cec7c900d84e13cbba393c19d2ae1bf144f87936eee2658dc434a6f74a671d6
+CONNECTION from=10.0.0.1:65374 rtt0=1.361125ms
+{"conn_closed":true,"remote":"10.0.0.1:65374","path_rtt_ms":0.36762900000000004,"path_min_rtt_ms":0.068166,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":284686,"udp_tx_datagrams":284686,"udp_rx_datagrams":1327463,"udp_tx_bytes":11696503,"udp_rx_bytes":1927458516}
+SPIKE: trusting any client SPKI=aa36e46163d43b48ffe28dc092f0c0b477c1780c0fd7cd0f7314bf939bc6458d
+CONNECTION from=10.0.0.1:61610 rtt0=1.14075ms
+{"conn_closed":true,"remote":"10.0.0.1:61610","path_rtt_ms":0.336864,"path_min_rtt_ms":0.074167,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":283667,"udp_tx_datagrams":283667,"udp_rx_datagrams":1340051,"udp_tx_bytes":11663884,"udp_rx_bytes":1945738362}
+--- mac q4434.log:
+SPKI=c843da94dad67b2a9f427838d88523816ee5f1d46d3673f33f86f56120576499
+LISTENING=192.168.100.169:4434
+SPIKE: trusting any client SPKI=ddd993fb97801415f13877142801ef0808689f2999d558c199abbe562bb69806
+CONNECTION from=10.10.10.202:53535 rtt0=44.348792ms
+{"conn_closed":true,"remote":"10.10.10.202:53535","path_rtt_ms":46.142443,"path_min_rtt_ms":44.348791999999996,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":6,"udp_tx_datagrams":6,"udp_rx_datagrams":6,"udp_tx_bytes":3025,"udp_rx_bytes":2955}
+SPIKE: trusting any client SPKI=aa0443c98574fe55f971ad09e83a724e7b80832bf59e849be51ca804eda96699
+CONNECTION from=10.10.10.202:53537 rtt0=12.01625ms
+{"conn_closed":true,"remote":"10.10.10.202:53537","path_rtt_ms":12.348947,"path_min_rtt_ms":12.01625,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":5,"udp_tx_datagrams":5,"udp_rx_datagrams":3,"udp_tx_bytes":2991,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=652107853b1666bb83012b437cf4d79b5388ab582d32183b21ce911c25216d6b
+CONNECTION from=10.10.10.202:53538 rtt0=8.143166ms
+{"conn_closed":true,"remote":"10.10.10.202:53538","path_rtt_ms":8.438994,"path_min_rtt_ms":8.143166,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":5,"udp_tx_datagrams":5,"udp_rx_datagrams":3,"udp_tx_bytes":2991,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=530db65e3c8c3987ef6fc5be4082a2cf7c5e9decc6deefba7aa36937042a4e47
+CONNECTION from=10.10.10.202:53539 rtt0=37.789651ms
+{"conn_closed":true,"remote":"10.10.10.202:53539","path_rtt_ms":37.789651,"path_min_rtt_ms":37.788542,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=20e0efcfccfee2daf9560283608169caa3290698f771113716b4a5dfa26e02e5
+CONNECTION from=10.10.10.202:53540 rtt0=40.516614ms
+{"conn_closed":true,"remote":"10.10.10.202:53540","path_rtt_ms":40.516614,"path_min_rtt_ms":40.508375,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=7b21ea0a91f467ed4201958ef3800a527c2f35ab99893aecd476dfa601e11ae5
+CONNECTION from=10.10.10.202:53541 rtt0=111.95602ms
+{"conn_closed":true,"remote":"10.10.10.202:53541","path_rtt_ms":111.95602000000001,"path_min_rtt_ms":111.87683299999999,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=896b0938f97f2c1b63958bf39a25c80fa7571e578facc22bd87d99199a692160
+CONNECTION from=10.10.10.202:53542 rtt0=23.259562ms
+{"conn_closed":true,"remote":"10.10.10.202:53542","path_rtt_ms":23.259562000000003,"path_min_rtt_ms":23.200499999999998,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=6808469f8c661c1273696fbc8888269ed6ad0d1d35903cfb73104d2119354939
+CONNECTION from=10.10.10.202:53543 rtt0=21.603046ms
+{"conn_closed":true,"remote":"10.10.10.202:53543","path_rtt_ms":21.603046,"path_min_rtt_ms":21.565167,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=d5f5ecab256f0b9e1e000984e4e527ce0274d28be71b7b7c8c2eeca0da5fdcc5
+CONNECTION from=10.10.10.202:64085 rtt0=61.222125ms
+{"conn_closed":true,"remote":"10.10.10.202:64085","path_rtt_ms":61.222125000000005,"path_min_rtt_ms":61.222125000000005,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":6,"udp_tx_datagrams":6,"udp_rx_datagrams":4,"udp_tx_bytes":3025,"udp_rx_bytes":2752}
+SPIKE: trusting any client SPKI=21bc260ec40c2d336c2868df9d9f2b2ce019907f0cc992d32c120de5d7dd9528
+CONNECTION from=10.10.10.202:64086 rtt0=121.860047ms
+{"conn_closed":true,"remote":"10.10.10.202:64086","path_rtt_ms":121.860047,"path_min_rtt_ms":121.858959,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=f6ebe5009d24df5a4508fb896407f7949de7ade668186d8242f8b286cb1aa7c9
+CONNECTION from=10.10.10.202:64087 rtt0=26.906936ms
+{"conn_closed":true,"remote":"10.10.10.202:64087","path_rtt_ms":26.906935999999998,"path_min_rtt_ms":26.848457999999997,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=aa7ddf440f17106e07f86032df93cf2c225bb82bedad7edb108d75d461fada95
+CONNECTION from=10.10.10.202:64088 rtt0=24.167124ms
+{"conn_closed":true,"remote":"10.10.10.202:64088","path_rtt_ms":24.167124,"path_min_rtt_ms":24.060958,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=f9fcf50e19e1b4ea58acd45439776857e051d04b6aab62148e91408ae738cf24
+CONNECTION from=10.10.10.202:64089 rtt0=17.750557ms
+{"conn_closed":true,"remote":"10.10.10.202:64089","path_rtt_ms":17.750557,"path_min_rtt_ms":17.702833000000002,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=04f9fac35f0ce0c03f6ef5055db8ad5864739fe864c0075de36741397eb4632b
+CONNECTION from=10.10.10.202:64090 rtt0=11.295697ms
+{"conn_closed":true,"remote":"10.10.10.202:64090","path_rtt_ms":11.295697,"path_min_rtt_ms":11.279000000000002,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=9310ab6c39aaf7984cf87df8e8809c757745c436e0dd2ba6b64a7a97e0366974
+CONNECTION from=10.10.10.202:64091 rtt0=29.577218ms
+{"conn_closed":true,"remote":"10.10.10.202:64091","path_rtt_ms":29.577218,"path_min_rtt_ms":29.563,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1377,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=0348c6ad04e81b186512f2bfcc53110072f30e8b4485af75eaa5168b29c0aa89
+CONNECTION from=10.10.10.202:64092 rtt0=10.885817ms
+{"conn_closed":true,"remote":"10.10.10.202:64092","path_rtt_ms":10.885817000000001,"path_min_rtt_ms":10.794417000000001,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=5487642dd90469913fc9ddee392e04fe7ca0b95b365b4247e6c6ebc0a2134831
+CONNECTION from=10.10.10.202:64093 rtt0=9.482459ms
+{"conn_closed":true,"remote":"10.10.10.202:64093","path_rtt_ms":10.684448,"path_min_rtt_ms":9.482459,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":6,"udp_tx_datagrams":6,"udp_rx_datagrams":4,"udp_tx_bytes":3027,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=f7fdcd623a2456f0637a24285b333cdf991ec34f1a5065624122dcfc0c958e12
+CONNECTION from=10.10.10.202:64095 rtt0=51.519901ms
+{"conn_closed":true,"remote":"10.10.10.202:64095","path_rtt_ms":51.519901,"path_min_rtt_ms":51.453292,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=ceca74f040fefc3342189445588e7f3135378dc35aa23f26e627414df1feff12
+CONNECTION from=10.10.10.202:64098 rtt0=117.532927ms
+{"conn_closed":true,"remote":"10.10.10.202:64098","path_rtt_ms":117.532927,"path_min_rtt_ms":117.456,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=d953e1f6bc31e8fd2b0b50b65e6396b5bd6ca76d6781cb7c87bb6aa6c77920d5
+CONNECTION from=10.10.10.202:58220 rtt0=96.142765ms
+{"conn_closed":true,"remote":"10.10.10.202:58220","path_rtt_ms":96.14276500000001,"path_min_rtt_ms":96.1105,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1376,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=bd502143580a0a84f58b7badf27557440d6599cfab1864baf433a90ae12ba595
+CONNECTION from=10.10.10.202:51197 rtt0=10.13075ms
+{"conn_closed":true,"remote":"10.10.10.202:51197","path_rtt_ms":12.692760000000002,"path_min_rtt_ms":4.01225,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":285,"udp_tx_datagrams":285,"udp_rx_datagrams":292,"udp_tx_bytes":19684,"udp_rx_bytes":19975}
+SPIKE: trusting any client SPKI=5b57f547beb4152aa1b0ec769b82e165ed6b0c03f995d2180879a158be0ed8b2
+CONNECTION from=10.10.10.202:51199 rtt0=36.172875ms
+{"conn_closed":true,"remote":"10.10.10.202:51199","path_rtt_ms":27.660633,"path_min_rtt_ms":5.18875,"cwnd":76094,"lost_packets":193,"congestion_events":41,"sent_packets":22756,"udp_tx_datagrams":22756,"udp_rx_datagrams":2801,"udp_tx_bytes":33006848,"udp_rx_bytes":117403}
+SPIKE: trusting any client SPKI=9bf89e510b6ac18a161c575509e540fe17e482c1fea433dd92493fe348c9096a
+CONNECTION from=10.10.10.202:51063 rtt0=24.691083ms
+{"conn_closed":true,"remote":"10.10.10.202:51063","path_rtt_ms":13.118425,"path_min_rtt_ms":3.783458,"cwnd":94018,"lost_packets":228,"congestion_events":25,"sent_packets":27198,"udp_tx_datagrams":27198,"udp_rx_datagrams":3319,"udp_tx_bytes":39478298,"udp_rx_bytes":132795}
+SPIKE: trusting any client SPKI=d39cc7f50d257cf30b27d7d8002b6d2e6028a85ddc1706ce4ce6b639f013e16c
+CONNECTION from=10.10.10.202:50402 rtt0=10.237833ms
+{"conn_closed":true,"remote":"10.10.10.202:50402","path_rtt_ms":11.523814,"path_min_rtt_ms":3.204084,"cwnd":141593,"lost_packets":167,"congestion_events":29,"sent_packets":45047,"udp_tx_datagrams":45047,"udp_rx_datagrams":4470,"udp_tx_bytes":65393661,"udp_rx_bytes":180343}
+SPIKE: trusting any client SPKI=416c5bfe80488dd82fec5a4ff15ca64906da81c3f7f57a5511f0ca719c838eb5
+CONNECTION from=10.10.10.202:58116 rtt0=11.045417ms
+{"conn_closed":true,"remote":"10.10.10.202:58116","path_rtt_ms":10.578511,"path_min_rtt_ms":4.242167,"cwnd":12000,"lost_packets":5,"congestion_events":0,"sent_packets":19381,"udp_tx_datagrams":19381,"udp_rx_datagrams":61892,"udp_tx_bytes":782982,"udp_rx_bytes":89845774}
+SPIKE: trusting any client SPKI=020d815ac985d3ecd3e972a7adbf7092f8e7fe98a4897d4dac4335f43d88fec1
+CONNECTION from=10.10.10.202:56129 rtt0=12.122625ms
+{"conn_closed":true,"remote":"10.10.10.202:56129","path_rtt_ms":19.366889,"path_min_rtt_ms":4.616750000000001,"cwnd":12000,"lost_packets":5,"congestion_events":0,"sent_packets":16710,"udp_tx_datagrams":16710,"udp_rx_datagrams":52976,"udp_tx_bytes":677156,"udp_rx_bytes":76906374}
+SPIKE: trusting any client SPKI=14a9ce451414666416d6e2c68b10b7dfdaa91a3ecfc79ed12c410d60be1159ce
+CONNECTION from=10.10.10.202:56413 rtt0=7.605959ms
+{"conn_closed":true,"remote":"10.10.10.202:56413","path_rtt_ms":12.805137,"path_min_rtt_ms":3.891083,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":9446,"udp_tx_datagrams":9446,"udp_rx_datagrams":30996,"udp_tx_bytes":371606,"udp_rx_bytes":44984073}
+
+$ ssh 130 cat ~/ws-r0-spikes/q4433.log
+--- arch q4433.log:
+SPKI=4685d379cf872c57613447a0d9c6b573a4431db27ce5927ec05508d0dcf7ce7f
+LISTENING=10.0.0.3:4433
+SPIKE: trusting any client SPKI=1f8e55aed872eaecb441bfd23514972034a7f8932fd596464d90486029548160
+CONNECTION from=10.0.0.1:50488 rtt0=1.590066ms
+{"conn_closed":true,"remote":"10.0.0.1:50488","path_rtt_ms":1.590066,"path_min_rtt_ms":1.4194399999999998,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1377,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=6ba056c062086b144d621375d69415e4979c9bb525aff317371e32320172fafd
+CONNECTION from=10.0.0.1:50490 rtt0=1.507699ms
+{"conn_closed":true,"remote":"10.0.0.1:50490","path_rtt_ms":1.507699,"path_min_rtt_ms":1.373321,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1377,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=54ce1d287d144a742f9cbbe9ee27cf262f0bc3931cc5504b1a4a591627158d84
+CONNECTION from=10.0.0.1:50491 rtt0=1.772978ms
+{"conn_closed":true,"remote":"10.0.0.1:50491","path_rtt_ms":1.772978,"path_min_rtt_ms":1.6118540000000001,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1377,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=c49603ff581684d87494bd5bcfd37b3c014890c68fa3029e6e92b1c11ddec0ed
+CONNECTION from=10.0.0.1:50492 rtt0=1.712664ms
+{"conn_closed":true,"remote":"10.0.0.1:50492","path_rtt_ms":1.712664,"path_min_rtt_ms":1.57569,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1377,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=f59c9d09bda8f89fd456eb30ea485404d3c17e602453bf8487ce02a1ea4e4d64
+CONNECTION from=10.0.0.1:50493 rtt0=2.292077ms
+{"conn_closed":true,"remote":"10.0.0.1:50493","path_rtt_ms":2.292077,"path_min_rtt_ms":2.1394819999999997,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1377,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=e1f5678fa3198aef4e598557a61d41a9d4d84ffbf84e0fd228362e330ab288cb
+CONNECTION from=10.0.0.1:50494 rtt0=2.47552ms
+{"conn_closed":true,"remote":"10.0.0.1:50494","path_rtt_ms":2.47552,"path_min_rtt_ms":2.334197,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=66803771c268a2fc1a950eb175df0ea217ed733459f6e9b3749b74c69d36f72d
+CONNECTION from=10.0.0.1:50495 rtt0=1.862913ms
+{"conn_closed":true,"remote":"10.0.0.1:50495","path_rtt_ms":1.8629129999999998,"path_min_rtt_ms":1.70054,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1377,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=bfb7a61f4366e69490381aea54a360223ee1e331f68bc53dcadc0aa80616956a
+CONNECTION from=10.0.0.1:50496 rtt0=1.676792ms
+{"conn_closed":true,"remote":"10.0.0.1:50496","path_rtt_ms":1.676792,"path_min_rtt_ms":1.498639,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1377,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=ed0317c2f4106a9058b9aefef556f02214886b6f448700b81f89707282e555d1
+CONNECTION from=10.0.0.1:50497 rtt0=1.592902ms
+{"conn_closed":true,"remote":"10.0.0.1:50497","path_rtt_ms":1.592902,"path_min_rtt_ms":1.4665329999999999,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1377,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=9cbd7a1937863d0120ac02766382fd81dfcae38f8f033b1a2e5bee154926e8fe
+CONNECTION from=10.0.0.1:50498 rtt0=2.319159ms
+{"conn_closed":true,"remote":"10.0.0.1:50498","path_rtt_ms":2.319159,"path_min_rtt_ms":2.163812,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1377,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=f8391ac4853bbb842d47c8674bc3d31a67e0e5440a3e8ff9648b05b73b85dfb9
+CONNECTION from=10.0.0.1:50499 rtt0=1.495517ms
+{"conn_closed":true,"remote":"10.0.0.1:50499","path_rtt_ms":1.495517,"path_min_rtt_ms":1.315656,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1377,"udp_rx_bytes":2621}
+SPIKE: trusting any client SPKI=0e113c39db127aa74a3bac72c28f531b46b1f2ce8d11ef9d5589750f5b8cd384
+CONNECTION from=10.0.0.1:50500 rtt0=1.815804ms
+{"conn_closed":true,"remote":"10.0.0.1:50500","path_rtt_ms":1.815804,"path_min_rtt_ms":1.674328,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1377,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=4bbfd45272391c6237e80b9beb47992304167cbfb279a004e8891b226122e073
+CONNECTION from=10.0.0.1:50501 rtt0=1.581614ms
+{"conn_closed":true,"remote":"10.0.0.1:50501","path_rtt_ms":1.581614,"path_min_rtt_ms":1.428191,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1379,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=c0321ad209198a8776c2f0b20b96242707d3d8e5f5c2bbb64ca013b8c40802d0
+CONNECTION from=10.0.0.1:50502 rtt0=1.568367ms
+{"conn_closed":true,"remote":"10.0.0.1:50502","path_rtt_ms":1.568367,"path_min_rtt_ms":1.4453179999999999,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1377,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=9484ef4f1a5d1ddb41fe07d513b3a88a07eb0dcbadea4f5039b6bf9854e3d9fe
+CONNECTION from=10.0.0.1:50503 rtt0=2.08675ms
+{"conn_closed":true,"remote":"10.0.0.1:50503","path_rtt_ms":2.08675,"path_min_rtt_ms":1.956756,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=056b64b50a99407111d40e8c823d229b7b1c9742e604aadc4e9a2a9b94ee5d24
+CONNECTION from=10.0.0.1:50504 rtt0=2.130235ms
+{"conn_closed":true,"remote":"10.0.0.1:50504","path_rtt_ms":2.130235,"path_min_rtt_ms":1.9847620000000001,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1377,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=15bd560a37999a591f956d49977106cb66ee2f610152a196c240837b79c7efea
+CONNECTION from=10.0.0.1:50505 rtt0=1.672422ms
+{"conn_closed":true,"remote":"10.0.0.1:50505","path_rtt_ms":1.672422,"path_min_rtt_ms":1.6714930000000001,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1376,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=ea3748c9decd64717e80c47ca3f990128a23805a8ba9e53856947d2278e31f18
+CONNECTION from=10.0.0.1:50506 rtt0=1.728699ms
+{"conn_closed":true,"remote":"10.0.0.1:50506","path_rtt_ms":1.728699,"path_min_rtt_ms":1.58743,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":4,"udp_tx_bytes":1377,"udp_rx_bytes":2761}
+SPIKE: trusting any client SPKI=f395c8397b477376276d7244e7b3ca45d6a2ba1caff349abe430b7a77481d857
+CONNECTION from=10.0.0.1:54964 rtt0=1.776248ms
+{"conn_closed":true,"remote":"10.0.0.1:54964","path_rtt_ms":1.776248,"path_min_rtt_ms":1.6325070000000002,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1377,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=915a5aefd46d68842e7f989d725576d512a784a7401ec70f541ed34c9e36cd68
+CONNECTION from=10.0.0.1:54965 rtt0=1.797009ms
+{"conn_closed":true,"remote":"10.0.0.1:54965","path_rtt_ms":1.797009,"path_min_rtt_ms":1.6696879999999998,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":3,"udp_tx_datagrams":3,"udp_rx_datagrams":3,"udp_tx_bytes":1377,"udp_rx_bytes":2623}
+SPIKE: trusting any client SPKI=5f2a1d1537318d0e5069ac5620b3834f7e1cdd67c9695efaf08ff52571b8907a
+CONNECTION from=10.0.0.1:54966 rtt0=2.000401ms
+{"conn_closed":true,"remote":"10.0.0.1:54966","path_rtt_ms":0.48107,"path_min_rtt_ms":0.38771999999999995,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":243,"udp_tx_datagrams":243,"udp_rx_datagrams":246,"udp_tx_bytes":18503,"udp_rx_bytes":18556}
+SPIKE: trusting any client SPKI=800a6b8cffa007b6f51a26361ebc311244410fa8f448b5e73ad656dd71a75ba0
+CONNECTION from=10.0.0.1:54968 rtt0=1.79759ms
+{"conn_closed":true,"remote":"10.0.0.1:54968","path_rtt_ms":1.306498,"path_min_rtt_ms":0.338994,"cwnd":166098,"lost_packets":1192,"congestion_events":82,"sent_packets":821254,"udp_tx_datagrams":821254,"udp_rx_datagrams":76895,"udp_tx_bytes":1192443654,"udp_rx_bytes":3106265}
+SPIKE: trusting any client SPKI=b18ebc2f73dfff324cef506bd2f7df7bc7b2bb8582b30202a6b25deea7f48215
+CONNECTION from=10.0.0.1:64742 rtt0=1.810465ms
+{"conn_closed":true,"remote":"10.0.0.1:64742","path_rtt_ms":1.796378,"path_min_rtt_ms":0.295914,"cwnd":222809,"lost_packets":870,"congestion_events":80,"sent_packets":817286,"udp_tx_datagrams":817286,"udp_rx_datagrams":77927,"udp_tx_bytes":1186684206,"udp_rx_bytes":3148073}
+SPIKE: trusting any client SPKI=df4a5e0c9f148edadab4ed3a1e7af59146fe2423bdcf019b22e7b4e87882c061
+CONNECTION from=10.0.0.1:52089 rtt0=1.962498ms
+{"conn_closed":true,"remote":"10.0.0.1:52089","path_rtt_ms":2.208911,"path_min_rtt_ms":0.334949,"cwnd":346911,"lost_packets":641,"congestion_events":65,"sent_packets":822685,"udp_tx_datagrams":822685,"udp_rx_datagrams":77667,"udp_tx_bytes":1194526753,"udp_rx_bytes":3138211}
+SPIKE: trusting any client SPKI=ef2285ab8bcb5c909bb0dee764a0d97c12536109d702837973eb1f649cb86800
+CONNECTION from=10.0.0.1:49181 rtt0=1.853606ms
+{"conn_closed":true,"remote":"10.0.0.1:49181","path_rtt_ms":7.712448999999999,"path_min_rtt_ms":0.918327,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":45489,"udp_tx_datagrams":45489,"udp_rx_datagrams":822999,"udp_tx_bytes":1814402,"udp_rx_bytes":1189158377}
+SPIKE: trusting any client SPKI=5b6e08484c76ef2b15039c4ea1d418912e031d840aad4526d535088e66aa77a3
+CONNECTION from=10.0.0.1:56749 rtt0=1.745308ms
+{"conn_closed":true,"remote":"10.0.0.1:56749","path_rtt_ms":7.001877,"path_min_rtt_ms":0.49844799999999995,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":45727,"udp_tx_datagrams":45727,"udp_rx_datagrams":827236,"udp_tx_bytes":1824039,"udp_rx_bytes":1195480554}
+SPIKE: trusting any client SPKI=f1b8265d20452165a7b06b58c2c0a4375327928d4fe0510fbce5f74b4892aa58
+CONNECTION from=10.0.0.1:60420 rtt0=1.780707ms
+{"conn_closed":true,"remote":"10.0.0.1:60420","path_rtt_ms":6.872558,"path_min_rtt_ms":0.510371,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":45353,"udp_tx_datagrams":45353,"udp_rx_datagrams":820510,"udp_tx_bytes":1809037,"udp_rx_bytes":1185594271}
+
+===== KILL SERVERS =====
+
+$ ssh mac kill 37011 37012 37013 37014
+lsof 5201/5202/4433/4434:
+lsof-exit=1
+
+$ ssh 130 kill 117675 117676
+ss listeners:
+ss-grep-exit=1
+
+===== E1-DONE =====

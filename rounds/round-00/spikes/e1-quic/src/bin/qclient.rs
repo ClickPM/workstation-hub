@@ -13,6 +13,9 @@ struct Args {
     /// hex-encoded SHA-256 of the server's pinned SPKI
     #[arg(long)]
     pin: String,
+    /// local UDP socket address for the endpoint (default 0.0.0.0:0)
+    #[arg(long)]
+    bind: Option<SocketAddr>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -41,16 +44,17 @@ enum Cmd {
 fn make_endpoint(
     server: SocketAddr,
     pin: [u8; 32],
+    bind: Option<SocketAddr>,
 ) -> anyhow::Result<(quinn::Endpoint, e1_quic::Identity)> {
     let id = e1_quic::gen_identity();
     let tls =
         e15_spki_verifier::client_config(vec![id.cert_der.clone()], id.key_der.clone_key(), pin)?;
     let client_cfg = e1_quic::quinn_client_config(tls)?;
-    let bind: SocketAddr = if server.is_ipv4() {
+    let bind: SocketAddr = bind.unwrap_or(if server.is_ipv4() {
         "0.0.0.0:0".parse().unwrap()
     } else {
         "[::]:0".parse().unwrap()
-    };
+    });
     let mut ep = quinn::Endpoint::client(bind)?;
     ep.set_default_client_config(client_cfg);
     Ok((ep, id))
@@ -106,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
             let mut times = Vec::new();
             let mut errors = 0u32;
             for _ in 0..count {
-                let (ep, _id) = make_endpoint(args.server, pin)?;
+                let (ep, _id) = make_endpoint(args.server, pin, args.bind)?;
                 match connect(&ep, args.server).await {
                     Ok((conn, dt)) => {
                         times.push(dt.as_secs_f64() * 1000.0);
@@ -126,7 +130,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{summary}");
         }
         Cmd::Rtt { count } => {
-            let (ep, _id) = make_endpoint(args.server, pin)?;
+            let (ep, _id) = make_endpoint(args.server, pin, args.bind)?;
             let (conn, _) = connect(&ep, args.server).await?;
             let mut times = Vec::new();
             for i in 0..count {
@@ -152,7 +156,7 @@ async fn main() -> anyhow::Result<()> {
             ep.wait_idle().await;
         }
         Cmd::Bulk { dir, secs } => {
-            let (ep, _id) = make_endpoint(args.server, pin)?;
+            let (ep, _id) = make_endpoint(args.server, pin, args.bind)?;
             let (conn, _) = connect(&ep, args.server).await?;
             let start = Instant::now();
             let bytes: u64 = match dir.as_str() {

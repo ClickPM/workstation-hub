@@ -143,6 +143,21 @@ async fn handle_conn(conn: Connection) {
             }
         });
     }
+    let s = conn.stats();
+    println!(
+        "{{\"conn_closed\":true,\"remote\":\"{}\",\"path_rtt_ms\":{},\"path_min_rtt_ms\":{},\"cwnd\":{},\"lost_packets\":{},\"congestion_events\":{},\"sent_packets\":{},\"udp_tx_datagrams\":{},\"udp_rx_datagrams\":{},\"udp_tx_bytes\":{},\"udp_rx_bytes\":{}}}",
+        conn.remote_address(),
+        s.path.rtt.as_secs_f64() * 1000.0,
+        s.path.min_rtt.as_secs_f64() * 1000.0,
+        s.path.cwnd,
+        s.path.lost_packets,
+        s.path.congestion_events,
+        s.path.sent_packets,
+        s.udp_tx.datagrams,
+        s.udp_rx.datagrams,
+        s.udp_tx.bytes,
+        s.udp_rx.bytes,
+    );
 }
 
 #[tokio::main]

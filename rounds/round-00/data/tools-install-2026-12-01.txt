@@ -1,0 +1,175 @@
+# R0 tools install + verify log — 2026-12-01
+# Machines: ROG (Windows, user non-admin), Mac (macOS 27.x, ssh mac), Arch (ssh 130)
+
+## ROG: odin dev-2026-11a
+download: https://github.com/odin-lang/Odin/releases/download/dev-2026-11a/odin-windows-amd64-dev-2026-11a.zip
+expected sha256 (GitHub API digest): 259effedf2997293c8fa4a5e497496f8ebce9f826652d9dd353a9dd2113c31fd
+actual   sha256: 259effedf2997293c8fa4a5e497496f8ebce9f826652d9dd353a9dd2113c31fd
+digest match: yes
+install path: %LOCALAPPDATA%\Programs\Odin\dev-2026-11a\ (zip dist/ contents flattened to version root)
+user PATH updated (HKCU): + C:\Users\Click\AppData\Local\Programs\Odin\dev-2026-11a
+$ odin version
+C:\Users\Click\AppData\Local\Programs\Odin\dev-2026-11a\odin.exe version dev-2026-11-nightly:9a69916
+$ odin report
+Where to find more information and get into contact when you encounter a bug:
+
+	Website: https://odin-lang.org
+	GitHub:  https://github.com/odin-lang/Odin/issues
+
+
+Useful information to add to a bug report:
+
+	Odin:    dev-2026-11-nightly:9a69916
+	OS:      Windows 11 Professional (version: 26H2), build 26300.10075
+	CPU:     AMD Ryzen 9 8945HS w/ Radeon 780M Graphics
+	RAM:     32045 MiB
+	Backend: LLVM 22.1.8
+
+## ROG: premake v5.0.0
+download: https://github.com/premake/premake-core/releases/download/v5.0.0/premake-5.0.0-windows.zip
+expected sha256 (GitHub API digest): 15e63506eed5dfd526b96c8e957a7feff2be6cfe70f46e353bfe4813b82e2fdc
+actual   sha256: 15e63506eed5dfd526b96c8e957a7feff2be6cfe70f46e353bfe4813b82e2fdc
+digest match: yes
+install path: %LOCALAPPDATA%\Programs\premake\v5.0.0\premake5.exe
+user PATH updated (HKCU): + C:\Users\Click\AppData\Local\Programs\premake\v5.0.0
+$ premake5 --version
+premake5 (Premake Build Script Generator) 5.0.0
+
+## ROG: moonlight-qt v6.2.0 portable
+download: https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightPortable-x64-6.2.0.zip
+expected sha256 (GitHub API digest): 6f91d268b41ed5ca8066d9d7578dc403b8db190991ff48f00b1700465f8f7ebf
+actual   sha256: 6f91d268b41ed5ca8066d9d7578dc403b8db190991ff48f00b1700465f8f7ebf
+digest match: yes
+install path: %LOCALAPPDATA%\Programs\Moonlight\6.2.0\Moonlight.exe
+not launched (portable, verification only)
+$ (Get-Item Moonlight.exe).VersionInfo
+
+
+FileVersion     : 6.2.0.0
+ProductVersion  : 6.2.0.0
+FileDescription : Moonlight Game Streaming Client
+
+
+
+
+## ROG: iperf3 (winget ar51an.iPerf3, user scope)
+$ winget search iperf3
+iPerf3 ar51an.iPerf3 3.22.1 winget   (verbatim output in transcript; single hit, publisher ar51an)
+$ winget install --id ar51an.iPerf3 -e --scope user
+已成功安装 (installed successfully; PATH alias added)
+install path: C:\Users\Click\AppData\Local\Microsoft\WinGet\Packages\ar51an.iPerf3_Microsoft.Winget.Source_8wekyb3d8bbwe\iperf3.exe
+$ iperf3 --version
+iperf 3.22.1 (cJSON 1.7.15)
+CYGWIN_NT-10.0-26300 ckROG14air 3.6.12-1.x86_64 2026-10-26 00:32 UTC x86_64
+
+## Mac: brew install iperf3
+$ brew install iperf3
+==> Pouring iperf3--3.22.1.arm64_golden_gate.bottle.tar.gz
+🍺  /opt/homebrew/Cellar/iperf3/3.22.1: 12 files, 566.8KB
+$ iperf3 --version   (first attempt failed with "command not found": non-login ssh shell lacks /opt/homebrew/bin in PATH; rerun used PATH=/opt/homebrew/bin)
+iperf 3.22.1 (cJSON 1.7.15)
+Darwin ClcikdeMac-mini.local 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:47:07 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8132 arm64
+install path: /opt/homebrew/bin/iperf3 (Cellar/iperf3/3.22.1)
+
+## Mac: rcodesign
+$ brew install rcodesign
+Warning: No available formula with the name "rcodesign". Did you mean cosign?  -> fallback to cargo
+$ ~/.cargo/bin/cargo install apple-codesign --locked
+Installing /Users/clcik/.cargo/bin/rcodesign ; Installed package `apple-codesign v0.29.0` (executable `rcodesign`)
+$ rcodesign --version
+apple-codesign 0.29.0
+install path: /Users/clcik/.cargo/bin/rcodesign
+
+## Mac: Sunshine v2026.914.233613
+download: https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-macOS-arm64.dmg
+expected sha256 (GitHub API digest): 795f03a389c5726f9a7b15f501dc1ddf204b442cae565859ac83aae027a9e07c
+actual   sha256: 795f03a389c5726f9a7b15f501dc1ddf204b442cae565859ac83aae027a9e07c
+digest match: yes
+install: hdiutil attach -nobrowse -readonly -> sudo ditto /Volumes/Sunshine/Sunshine.app /Applications/Sunshine.app (ditto-ok) -> hdiutil detach (disk4 ejected)
+NOT re-signed, NOT launched
+install path: /Applications/Sunshine.app
+$ spctl -a -vv /Applications/Sunshine.app
+/Applications/Sunshine.app: accepted
+source=Notarized Developer ID
+origin=Developer ID Application: LizardByte LLC (F8XQ7XCN2R)
+$ codesign -dv --verbose=2 /Applications/Sunshine.app (filtered)
+Identifier=dev.lizardbyte.app.Sunshine
+Authority=Developer ID Application: LizardByte LLC (F8XQ7XCN2R)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+TeamIdentifier=F8XQ7XCN2R
+$ defaults read .../Info.plist CFBundleShortVersionString
+2026.914.233613
+
+## Arch: pacman -S iperf3 ddcutil
+$ sudo -n pacman -S --needed --noconfirm iperf3 ddcutil
+(install completed, hooks reloaded; verbatim tail in transcript)
+$ iperf3 --version
+iperf 3.22.1 (cJSON 1.7.15)
+Linux archlinux 7.3.6-arch1-2 #1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000 x86_64
+$ ddcutil --version
+ddcutil 3.0.2
+Copyright (C) 2015-2026 Sanford Rockowitz
+
+## Arch: Sunshine v2026.914.233613 (pacman -U)
+download: https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/sunshine-2026.914.233613-1-x86_64.pkg.tar.zst
+expected sha256 (GitHub API digest): 17eb8c4d823a2693038f40aeeab56943ef0d5d6ace8ac90b3693905b0acbba87
+actual   sha256: 17eb8c4d823a2693038f40aeeab56943ef0d5d6ace8ac90b3693905b0acbba87
+digest match: yes
+$ sudo -n pacman -U --noconfirm /tmp/sunshine.pkg.tar.zst
+(install completed, deps resolved from repos, 7 post-transaction hooks ran)
+$ pacman -Qi sunshine | head -5
+Name            : sunshine
+Version         : 2026.914.233613-1
+Description     : Self-hosted game stream host for Moonlight
+Architecture    : x86_64
+URL             : https://app.lizardbyte.dev/Sunshine
+$ getcap $(command -v sunshine)
+/usr/bin/sunshine cap_sys_admin,cap_sys_nice=p
+(no output = no caps)
+$ pacman -Ql sunshine | grep -i udev
+sunshine /usr/lib/udev/
+sunshine /usr/lib/udev/rules.d/
+sunshine /usr/lib/udev/rules.d/60-sunshine.rules
+
+## Arch: DDC runtime probe (no persistent config)
+$ sudo -n modprobe i2c-dev; echo rc=$?
+rc=0
+$ sudo -n ddcutil detect
+Invalid display
+   I2C bus:  /dev/i2c-13
+   DRM_connector:           card1-eDP-1
+   EDID synopsis:
+      Mfg id:               BOE - BOE
+      Model:                
+      Product code:         3156  (0x0c54)
+      Serial number:        
+      Binary serial number: 0 (0x00000000)
+      Manufacture year:     2023,  Week: 24
+   This is a laptop display.  Laptop displays do not support DDC/CI.
+
+
+## ROG: WinDbg
+$ winget install --id Microsoft.WinDbg -e --accept-source-agreements --accept-package-agreements
+FAILED twice: downloading https://windbg.download.prss.microsoft.com/dbazure/prod/1-2611-4001-0/windbg.msixbundle
+0x80190193 : Forbidden (403). Direct curl of the same URL also returns HTTP/1.1 403 Forbidden (Server: kngx/1.10.2 — China CDN edge).
+fallback: same package via msstore source
+$ winget search windbg --source msstore
+WinDbg 9PGJGD53TN86 Unknown
+$ winget install --id 9PGJGD53TN86 --source msstore --accept-source-agreements --accept-package-agreements
+已成功安装 (installed successfully)
+$ Get-AppxPackage *WinDbg*
+Microsoft.WinDbg 1.2611.4001.0
+InstallLocation: C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe
+cdb path: C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe\amd64\cdb.exe
+$ cdb -version
+cdb version 10.0.29680.1004
+
+## ROG: DirectX Graphics Tools (dxcap) — OPTIONAL ITEM, FAILED
+$ Start-Process powershell -Verb RunAs -Wait ... DISM /Online /Add-Capability /CapabilityName:Tools.Graphics.DirectX~~~~0.0.1.0
+UAC prompt was approved; DISM ran to 100% then failed:
+error 0x800f081f (CBS_E_SOURCE_MISSING — capability payload could not be downloaded; Windows Update source unreachable from this network)
+(log excerpt, UTF-16, machine-localized Chinese output omitted here; full log at C:\Users\Click\AppData\Local\Temp\dxcap-dism.log)
+$ Test-Path C:\Windows\System32\dxcap.exe
+False
+RESULT: not installed; recorded and moving on per instructions (optional item).

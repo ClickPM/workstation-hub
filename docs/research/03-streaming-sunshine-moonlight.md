@@ -143,6 +143,7 @@
      2. MVP：agent 结束本地 moonlight-qt，在新端点上执行 `moonlight.exe stream <new-ip> Desktop`（内部走 `/resume`）；
      3. V1：`ws_stream_switch_endpoint` 定格最后一帧并显示 HUD，在新 IP 上 `/resume`。
    - **切流路径禁止调用 `/api/apps/close`**，它只在用户显式“结束串流会话”时使用（`sunshine.end_session`）。
-   - **码率档位**（以 E1 实测为准）：雷电 150–250 Mbps（受 `bridge0` MTU 1500 与 Mac 软件网桥限制）；有线 LAN 80–120 Mbps；Wi‑Fi 30–60 Mbps。
+   - **码率档位**（以 E1 实测为准）：~~雷电 150–250 Mbps（受 `bridge0` MTU 1500 与 Mac 软件网桥限制）；有线 LAN 80–120 Mbps；Wi‑Fi 30–60 Mbps~~。
+     **E1 实测修正（2026-12-01，见 `rounds/round-00/E1-throughput.md`）**：Win↔Mac 雷电 iperf3 TCP 6.6–7.7 Gbit/s，UDP 下行 1 Gbit/s 丢包 0.03%、2 Gbit/s 丢包 1%——`bridge0` 不是瓶颈，雷电档可用 moonlight-qt 的码率上限；Win↔Arch 经 `bridge0` 实为 Arch 侧 **USB 千兆网卡**（`enp0s20f0u1`，1000 Mb/s）接入，TCP ≈ 948 Mbit/s，UDP 500 Mbit/s 丢包 0.02%，Arch 档按千兆线速留余量；Wi‑Fi（ROG MT7922 → 路由 → Mac）TCP 40–70 Mbit/s、UDP 100 Mbit/s 丢包 12%，Wi‑Fi 档应低于原估的 30–60 Mbps，具体值在 E4 / E6 用真实串流定。ROG 没有有线网口，「有线 LAN」档在本拓扑下不存在。
    - **重叠期**：旧会话被回收前（≤ 10s）会出现两路并行编码。M4 的余量预计足够，具体在 E4 测量。
    - **雷电恢复后不抢断**：LAN 串流期间雷电重新可用时，不打断当前画面，只提示“雷电已就绪，可切回”，由用户决定或在下次启动时自动升档。

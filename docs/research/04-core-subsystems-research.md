@@ -21,7 +21,7 @@
 1. **`master_attached`**：显示器接在 Windows 上，服务端画面靠串流显示，不需要 DDC。
 2. **`server_attached`**：显示器接在服务端上，只做电源与唤醒控制（`caffeinate -u`、Wayland DPMS、VCP `0xD6`）。
 3. **`shared_multi_input`**：同一台显示器接了多路输入，例如 `HDMI1 → Mac mini M4`、`USB‑C → ROG Windows`。模型如下：
-   `Monitor { edid_hash, usb_hub_vid_pid?, vcp_readback_reliable, auto_input_scan, inputs: [{ port_label, host_id, vcp_code, vcp_value }] }`
+   `Monitor { edid_hash, usb_hub_vid_pid?, auto_input_scan, inputs: [{ port_label, host_id, vcp_code, vcp_value, vcp_readback: active_only | unreliable }] }`（读回可靠性按输入标注，E13）
 
 ### 1.2 三端 DDC/CI 驱动实况
 | 平台 | 实现 | 坑点与对策 |
@@ -31,9 +31,10 @@
 | **Linux（Arch 无头）** | `libddcutil`（v2.2+），先把 DRM 连接器映射到 `/dev/i2c-*`，禁止盲扫 SMBus | 加载 `i2c-dev` 模块；无头服务端要把服务用户加入 `i2c` 组（`uaccess` 规则只对活跃 seat 生效，且唤醒后可能出现 `EACCES` 竞态，需要重试 200–500ms）。 |
 
 ### 1.3 `active_video_owner` 与脑裂自愈
-- **非活跃端口失联**：主机 A 用 DDC 把显示器切给主机 B 后，多数显示器会关闭非活跃端口的 I2C 应答，DisplayPort 还会拉低 HPD，于是 A 无法再单方面切回。所以切换命令**必须发给当前持有视频信号的主机**（这是对旧仓库 `monitor_usb_arrival.rs` 思路的推广）。
+- **非活跃端口失联**：主机 A 用 DDC 把显示器切给主机 B 后，多数显示器会关闭非活跃端口的 I2C 应答，于是 A 无法再单方面切回。所以切换命令**必须发给当前持有视频信号的主机**（这是对旧仓库 `monitor_usb_arrival.rs` 思路的推广）。
+  - **E13 实测（XMI27A1，2026-12-01）**：非当前源的 Windows 读 `0x60` 报 `ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND`，`SetVCPFeature` **返回成功但被静默丢弃**；USB‑C 与 HDMI 两路的 **HPD 都不随输入切换变化**，Windows 也收不到显示器 / USB Hub 的到达或移除事件。「DisplayPort 会拉低 HPD」在这台显示器上不成立，HPD / Hub 事件不能用来确认切换。
 - **owner 是推导出来的状态，不是权威值**：
-  - **输入证据**：各主机上报的 EDID 在线与 HPD 状态；Windows 端显示器内置 USB Hub 的接入与拔出（显示器自带 KVM 时，Hub 跟随当前输入）；VCP `0x60` 读回（仅在 `vcp_readback_reliable = true` 时采用）；最近一次切换命令及其时间戳。
+  - **输入证据**：各主机上报的 EDID 在线与 HPD 状态；Windows 端显示器内置 USB Hub 的接入与拔出（显示器自带 KVM 时，Hub 跟随当前输入）；VCP `0x60` 读回（只采用 `vcp_readback = active_only` 的输入：读到本输入值 → 本机是 owner，读失败 → 本机不是 owner；E13 实测这是 XMI27A1 上唯一可靠的 owner 判据）；最近一次切换命令及其时间戳。
   - **输出**：`Known(host, confidence)` 或 `Unknown`。
 - **脑裂来源**：
   - 用户按了显示器的物理按键；
@@ -44,7 +45,7 @@
   1. 任何证据变化都触发重新推导；
   2. 切换前重新探测一次；
   3. `display.set_vcp` 带上 `expected_owner`，服务端核对本机确实是当前视频源后才执行（比较后再设置）；
-  4. 若 owner 为 `Unknown`：按“当前能看到该 EDID 且 HPD 在线的主机”顺序逐个尝试，每次尝试后 3s 内用 HPD 或 USB Hub 事件确认结果；
+  4. 若 owner 为 `Unknown`：按“当前能看到该 EDID 且 HPD 在线的主机”顺序逐个尝试，每次尝试后 3s 内确认结果——优先用 `active_only` 输入的 `0x60` 读回，HPD / USB Hub 事件只在显示器确实会随输入变化时才可用（XMI27A1 不会，E13）；写入返回成功不算确认；
   5. 仍然失败，依次兜底：唤醒目标主机的视频输出并让其他主机熄屏，借助显示器的自动扫描；最后提示用户手动按显示器 OSD；
   6. UI 提供“我刚手动切过输入”按钮，用于强制重新同步；
   7. 每次切换后进入 4s 冷却期，防止来回乒乓。
@@ -77,7 +78,7 @@
   - quinn 默认启用 PMTUD；
   - Windows 的发送/接收分段卸载叫 **USO/URO**（不是 GSO），是否关闭由 E1/E12 实测决定；
   - 大流量走独立的数据连接，避免挤压心跳。
-- **吞吐预期**：MTU 1500 的软件网桥加上用户态 QUIC，单连接现实量级约 1–3 Gbps（E1 实测）。v1 中“100MB 只要 50–100ms”的说法作废。
+- **吞吐预期**：MTU 1500 的软件网桥加上用户态 QUIC，单连接现实量级约 1–3 Gbps（E1 实测 2026-12-01：Win↔Mac 雷电 quinn 单流下行 1.62–1.71、上行 1.40–1.44 Gbit/s，同路径 iperf3 TCP 6.6–7.7 Gbit/s，瓶颈不在网桥：下行受接收端丢包触发的拥塞控制压制，见 E1 记录）。v1 中“100MB 只要 50–100ms”的说法作废。
 - **Windows 网络类别**：USB4 网卡没有网关，会被识别为“未识别网络”，默认使用**公用**防火墙配置。QUIC 客户端的出站连接不受影响；mDNS 入站需要防火墙规则，或把网卡改为专用网络（一次性管理员操作，E12 确认）。
 
 ---
