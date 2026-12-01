@@ -106,8 +106,8 @@ sudo：Mac、Arch 均可免密 `sudo -n`；ROG 当前会话非管理员
 
 | 项 | 记录 | 机器 | 状态 | 结论 |
 |---|---|---|---|---|
-| E11 | [E11-build-diagnostics](E11-build-diagnostics.md) | ROG | 待工具 | — |
-| G1-UI | [G1-UI-cjk-dpi](G1-UI-cjk-dpi.md) | ROG | 待 E11 | — |
+| E11 | [E11-build-diagnostics](E11-build-diagnostics.md) | ROG | 已完成 | **通过（④ 限注入）**：`/MT` 构建、管道快照 / 增量 / resync、托盘唤醒约 0.1 ms、panic / 访问违例 + 归档 PDB 还原；Win+Ctrl+Shift+B 不触发设备丢失、dxcap 装不上，真实 TDR 记为残余风险；imgui 库需 `/Z7` |
+| G1-UI | [G1-UI-cjk-dpi](G1-UI-cjk-dpi.md) | ROG | 已完成（旧版 IME 按所有者裁定不测） | **通过**：新版微软拼音在 175% / 150% 下清晰、候选窗贴近；内存分阶梯后平稳（私有约 133–141 MB） |
 | G1-SNS | [G1-SNS-sensing](G1-SNS-sensing.md) | ROG | 已完成（修复 spike 的挂起回调注册后） | **通过**；已回改 research/04 |
 | E1 | [E1-throughput](E1-throughput.md) | 三端 | ① ③ 已测（雷电 / Arch / Wi‑Fi）；② 重启 Mac：所有者 2026-12-01 指示批次 C 不做，待定 | 码率档位已回改 research/03 |
 | E12 | [E12-firewall-standby](E12-firewall-standby.md) | ROG | 已完成 | **通过**：无需管理员步骤（mDNS 用 legacy 单播查询）；待机恢复约 8 s 重连；已回改 research/04、04 |

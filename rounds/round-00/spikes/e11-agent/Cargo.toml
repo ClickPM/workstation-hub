@@ -1,0 +1,28 @@
+[package]
+name = "e11-agent"
+version = "0.1.0"
+edition = "2024"
+
+[profile.release]
+panic = "abort"
+debug = "full"
+
+[dependencies]
+windows = { version = "=0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Memory",
+  "Win32_System_Kernel",
+  "Win32_System_IO",
+  "Win32_System_WindowsProgramming",
+  "Win32_System_SystemInformation",
+  "Win32_Storage_FileSystem",
+] }
+minicbor = { version = "0", features = ["std"] }
+anyhow = "1"
+serde_json = "1"

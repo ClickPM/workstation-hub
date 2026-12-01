@@ -1,0 +1,158 @@
+# e11-ui runtime validation 2026-12-01 (ROG, owner present)
+# All times local CST (UTC+8). User SID redacted as <SID>.
+
+## owner-present results (collected in owner's session, verbatim numbers)
+- visible idle: 2 wakeups / 0 frames per 10 s window
+- tray idle: 1 wakeup per 10 s, frames frozen (no rendering in tray)
+- delta latency visible: n=31 p50 92 us max 414 us
+- delta latency tray: n=31 p50 84 us p95 224 us max 441 us
+- tray + burst 5000 then restore: window shows seq=5062 hash=d5b700c6bf4f61b4 == agent state-hash (owner confirmed)
+- Win+Ctrl+Shift+B (~17:21:19-17:21:44): system logged LiveKernelEvent/WindowsBlackScreenDiagnostics
+  bursts but NO device loss in e11-ui (no device_loss log, Present kept succeeding) - does not
+  exercise the recovery path on this machine; dxcap not installable. e11-ui runs on AMD iGPU
+  (dump shows amdxx64, no NVIDIA UMD).
+- G1-UI: owner typed Chinese with new Microsoft Pinyin on both monitors (175% internal, 150%
+  external): clear text, candidate window next to the box, sizes correct after cross-DPI drag;
+  owner declined legacy-IME test.
+- RSS during that session: 81 MB idle -> 166 MB peak right after moving to 150% monitor -> 145 MB later.
+- saved owner logs: D:\target\e2-scratch\ui-log-run1.log / ui-log-run2.log / ui-jsonl-run2.jsonl / ui-jsonl-brokenfmt.jsonl
+- owner fixes kept: create_device IDXGIDevice vtable fix, dump type ThreadInfo|HandleData,
+  jlog brace escaping, tray-mode delta latency sampling, rss jsonl +wakeups/frames/tray.
+
+## owner-session startup crash analysis (fixed before this file's work)
+D:\target\e2-scratch\ui-startup-crash-fullmem.dmp: AV at startup in create_device main.odin @ 112.
+Root cause: code cast ID3D11Device to IDXGIObject and called GetParent - wrong vtable slot
+(actually called CreateTexture3D with garbage). Fix: QueryInterface(IDXGIDevice) -> GetAdapter ->
+adapter->GetParent(IFactory2). Verified by subsequent clean startups.
+
+## task 1: odin-imgui /Z7 rebuild + F9 recovery crash
+
+### build change (exact)
+D:\target\e11-deps\odin-imgui\premake5.lua: release CFLAGS line gained /Z7
+  (was: set CFLAGS=!CFLAGS! /O2 /D "NDEBUG"  now: set CFLAGS=!CFLAGS! /O2 /Z7 /D "NDEBUG")
+same edit applied to the generated build\build.bat (the .bat is regenerated from premake5.lua,
+both edited so either path reproduces it). Rebuilt via vcvars64 x64 env with python3 shim.
+Still /MT: /DEFAULTLIB:LIBCMT in dumpbin /directives (unchanged), no MSVCRT.
+/Z7 evidence: 8818 hits for '.debug$S' sections inside imgui_windows_x64.lib (grep -c);
+lib size 12,195,936 bytes. cdb `x e11_ui!ImGui_ImplDX11_*` now resolves exact function symbols
+(see below). Commit 5402a803e04966bbaf1c3a4632ed44e1a59f9af8, IMGUI_VERSION "1.92.9b".
+
+### reproduction (symbols present)
+e11-ui --agent-path ... --inject-device-lost-after-ms 4000 + agent tick 20:
+  [d3d] device loss (injected) reason=0 - recovering
+  [d3d] device recovered
+  [crash] unhandled exception code=c0000005 dump=...\ui-13440592276399368.dmp  (~125 ms after recovery)
+
+### accurate crash analysis (cdb, dump ui-13440592276399368.dmp)
+frames: e11_ui!<win32/dpi helper> <- ImGui::NewFrame+0x31d <- e11ui::render_frame main.odin @ 341
+crash instruction (uf @rip):
+  mov rcx,[rcx+50h]   ; rcx = viewport (or platform window) struct, +0x50 = platform data field
+  mov rcx,[rcx]       ; rcx == 0 -> AV reading 0x0
+  call MonitorFromWindow  (MONITOR_DEFAULTTONEAREST, edx=2)
+i.e. the win32-backend DPI-scale path in ImGui::NewFrame dereferences NULL viewport platform data.
+Note: nearest-symbol names (ImVector<wchar_t>::~ImVector etc.) are misleading due to linker ICF
+folding of small functions; line info for imgui frames does not reach the Odin-linked PDB even
+with /Z7 objects (Odin frames resolve with file:line; imgui frames resolve to exact functions
+via `x` but without source lines). The disassembly above is the reliable evidence.
+
+### root cause
+ImGui_ImplDX11_Shutdown() (1.92.9b-docking) calls ImGui_ImplDX11_ShutdownMultiViewportSupport()
+= ImGui::DestroyPlatformWindows(), which tears down viewport platform data mid-run; it also
+InvalidateDeviceObjects() (destroying every texture incl. the font atlas) and
+platform_io.ClearRendererHandlers(). The next core ImGui::NewFrame walks viewports whose
+platform data is now NULL and dereferences it in the DPI-scale path -> AV ~10-125 ms after
+"device recovered". The backend's own comment in InvalidateDeviceObjects documents the supported
+while-running recovery: InvalidateDeviceObjects + CreateDeviceObjects ("in order to allow e.g.
+calling InvalidateDeviceObjects while running"). Shutdown/Init is only safe at full app restart.
+
+### fix (spikes/e11-ui/main.odin recover_device)
+- no longer imdx11.Shutdown()/Init; now: imdx11.InvalidateDeviceObjects() -> release swapchain+RTV
+  (device/context kept) -> recreate swapchain on the same device -> imdx11.CreateDeviceObjects().
+  Textures marked destroyed are re-uploaded by the core on demand (1.92 texture lifecycle).
+- create_device refactored: swapchain creation split into create_swapchain(hwnd) re-queried factory.
+- caveat recorded: on a real DEVICE_REMOVED the ID3D11Device itself is dead; this spike keeps the
+  device (injected loss never invalidates it; real loss unobservable on this machine - see
+  Win+Ctrl+Shift+B note above). Product note: true device swap requires full renderer restart.
+
+### verification: F9 x5 in one process (PostMessage WM_KEYDOWN VK_F9 every 1.5 s)
+each cycle logged "F9 pressed" + "device loss (injected)" + "device recovered"; process alive
+throughout; then repeated a second 5x round (10 recoveries total in one process):
+  f9 1..5 alive=True rss=66.3 MB every cycle (flat)
+  rss jsonl frames counter keeps increasing across recoveries: 457 -> 660 over the second round
+  wakeups/frames/tray in rss events: frames=254, then 457, then 660 - rendering continues
+  jlog device_loss events: injected:true reason:0 x10
+PASS.
+
+## task 2: UI crash with archived PDB only
+archive dir: D:\target\e11-symbols\ui-20261201T095756Z\ (exe+pdb copied, build-dir pdb renamed away)
+ran: e11-ui --crash-av-after-ms 3000
+  [crash] --crash-av-after-ms fired
+  [crash] unhandled exception code=c000001d dump=...\ui-13440592679259213.dmp
+NOTE: code is c000001d (illegal instruction), not c0000005: crash_av writes through a nil ^u8,
+and the Odin -debug build inserts a nil-check assertion -> ud2 trap (frames show
+runtime::default_assertion_failure_proc). In a non-debug build this is a genuine AV.
+The crash path (log line + minidump + symbolization) is exercised end-to-end either way.
+cdb -z <dump> -lines -y <archive> -i <archive> (archive ONLY):
+  symbol path lines: OK D:\target\e11-symbols\ui-20261201T095756Z (pdb loaded from archive)
+  .ecxr frames resolve with file:line, e.g.
+    e11_ui!runtime::default_assertion_contextless_failure_proc+0x72 [core.odin @ 951]
+    e11_ui!e11ui::main+0x4129 [main.odin @ 659]
+  (crash_av itself is inlined; inline attribution noise lands on replica_hash/render_frame)
+PASS. build-dir pdb restored afterwards.
+
+## task 3: memory plateau (20 cross-monitor moves, 3 s apart)
+script: SetWindowPos alternating (200,200)@dpi168-internal / (-3500,100)@dpi144-external, 900x700,
+3 s apart, external PowerShell sampling of WorkingSet64 + PrivateMemorySize64 after each move:
+cycle,ws_mb,priv_mb,pos
+1,64.9,60,int        2,113,133.2,ext     3,103,133.2,int     4,113.3,133.1,ext
+5,103.3,133.1,int   6,113.2,132.9,ext   7,103.2,132.9,int   8,113.4,143.3,ext
+9,103.3,132.8,int   10,113.8,133.2,ext  11,103.7,133.1,int  12,113.9,133.1,ext
+13,103.8,133.1,int  14,114,133.2,ext    15,104,133.2,int    16,114.2,133.2,ext
+17,115,140.5,int    18,125.4,140.6,ext  19,115.3,140.6,int  20,125.5,140.6,ext
+idle 60 s -> final ws=126.7 priv=140.6 MB
+verdict: PLATEAUS in steps, no per-cycle linear growth. priv_bytes flat at 132.8-133.3 for
+cycles 2-16, single step to ~140.6 at cycle 17-18, flat again through idle. WS alternates with
+the active monitor (internal ~103-115, external ~113-125) - Windows trims working set on
+minimized/unpainted regions; the binding metric is priv_bytes. Steps are consistent with lazy
+per-scale font-atlas/glyph rebuilds at each DPI (G1-UI), not a leak: each new plateau is flat.
+compare owner session: 81 MB idle -> 166 peak -> 145 later (same scale, same step behavior).
+ui jsonl rss events now carry priv_bytes (added during this work).
+
+## task-1 rework (2026-12-01 evening) - supersedes the Invalidate/CreateDeviceObjects fix above
+The earlier same-device Invalidate/Create fix is SUPERSEDED: it did not simulate a real device
+loss (kept the ID3D11Device) and leaked the frame-latency waitable handle.
+### rework diff (main.odin)
+- recover_device: full device restart, variant (a) - imdx11.Shutdown -> imwin32.Shutdown ->
+  cleanup_device (RTV+swapchain+context+device) -> create_device -> imwin32.Init(g_hwnd) ->
+  imdx11.Init(g_device, g_ctx) -> dirty. variant (b) imgui-context recreation NOT needed:
+  re-initialising the win32 backend recreates the main viewport platform data, exactly the
+  NULL that the first crash analysis showed being dereferenced in NewFrame. no crash, no
+  misrendering across 10 recoveries.
+- frame-latency waitable now CloseHandle'd in cleanup_device (covers recovery + exit);
+  ResizeBuffers path keeps the same swapchain so the waitable stays valid there.
+- crash_av: writes through cast(^u8)uintptr(0x10) - a real c0000005 AV (see task-2 rerun).
+- recoveries log new_device=<ptr> to ui.log + device_recovered jlog; rss jlog +seq/hash.
+- BUILD.md documents the /Z7 requirement for the odin-imgui lib.
+
+### verification: 10 injected losses (F9 via PostMessage WM_KEYDOWN, 2 s apart), one process
+n,alive,ws_mb,priv_mb,handles
+1,True,62.9,55.1,1085   2,True,63.6,55.6,1085   3,True,64.7,56.2,1085   4,True,65.1,56.5,1085
+5,True,65.1,56.6,1085   6,True,66.1,57.8,1085   7,True,66.1,57.9,1085   8,True,65.9,57,1085
+9,True,66.1,57.9,1085   10,True,66,57.4,1085
+handles flat at 1085 across all 10 (waitable leak closed); ws/priv flat within noise.
+new device pointer per recovery (ui.log): 2a6d1116760 2a6d1112800 2a6e04282c0 2a6e04282c0
+2a6d3321420 2a6d1116760 2a6d10f1450 2a6d3320410 2a6d3320410 2a6d1197eb0
+(occasional repeats incl. consecutive ones are allocator reuse: the old device is fully
+released before the new CreateDevice - each cycle still creates a fresh device object).
+each cycle logged "device loss (injected) reason=0 - recovering" -> "device recovered new_device=".
+### convergence after the 10 recoveries
+ctl tick 100 (~2 s) then tick 0. delta_latency events kept arriving (lat_us 97/112... tray:false).
+ui rss jlog: seq=21 hash=a900915aa5770dff == ctl state-hash seq=21 hash=a900915aa5770dff. PASS.
+
+## task 2 rerun with real AV
+archive D:\target\e11-symbols\ui-20261201T100522Z\ (fresh), build pdb renamed away.
+[crash] --crash-av-after-ms fired
+[crash] unhandled exception code=c0000005 dump=...\ui-13440593125996362.dmp
+cdb archive-only (-y/-i = archive): symbol loads OK from archive;
+.ecxr frame 0: e11ui::crash_av [main.odin @ 96] (inlined in e11ui::main+0x1840 [main.odin @ 544])
+Access violation c0000005. PASS. pdb restored.

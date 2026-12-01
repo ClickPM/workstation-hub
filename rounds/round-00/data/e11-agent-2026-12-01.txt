@@ -1,0 +1,297 @@
+# e11-agent headless tests (rewritten) 2026-12-01
+test-sid=<SID>
+
+## build facts
+$ rustc --version / cargo --version
+rustc 1.98.1 (48a229cea 2026-09-01)
+cargo 1.98.1 (797e8a9bc 2026-08-05)
+$ cl version
+Microsoft (R) C/C++ Optimizing Compiler version 19.44.35229 for x64
+$ odin version
+C:\Users\Click\AppData\Local\Programs\Odin\dev-2026-11a\odin.exe version dev-2026-11-nightly:9a69916
+$ premake5 version
+premake5 (Premake Build Script Generator) 5.0.0
+$ odin-imgui git
+5402a803e04966bbaf1c3a4632ed44e1a59f9af8 Mon Sep 21 20:48:30 2026 -0300
+$ IMGUI_VERSION evidence
+Dear ImGui 1.92.9b (19291)
+$ imgui lib /MT evidence (dumpbin /directives | DEFAULTLIB)
+   /DEFAULTLIB:LIBCMT
+   /DEFAULTLIB:OLDNAMES
+   /DEFAULTLIB:d3dcompiler
+   /DEFAULTLIB:dwmapi
+   /DEFAULTLIB:gdi32
+   /DEFAULTLIB:imm32
+   /DEFAULTLIB:kernel32
+   /DEFAULTLIB:shell32
+   /DEFAULTLIB:user32
+   /DEFAULTLIB:uuid.lib
+$ agent dumpbin /dependents
+    api-ms-win-core-synch-l1-2-0.dll
+    kernel32.dll
+    advapi32.dll
+    dbghelp.dll
+    oleaut32.dll
+    KERNEL32.dll
+    ntdll.dll
+$ ui dumpbin /dependents
+    KERNEL32.dll
+    bcrypt.dll
+    ADVAPI32.dll
+    dbghelp.dll
+    PSAPI.DLL
+    SHELL32.dll
+    USER32.dll
+    d3d11.dll
+    D3DCOMPILER_47.dll
+    GDI32.dll
+    dwmapi.dll
+    IMM32.dll
+
+## T1: snapshot+delta convergence
+--- precheck: processes=0 pipe-exists=False
+$ start agent
+--- agent startup:
+pipe=\\.\pipe\workstation-hub.<SID>
+sddl-requested=D:P(A;;GA;;;<SID>)
+sddl=D:P(A;;GA;;;<SID>)
+first-instance-created
+$ ctl tick 1
+connected+verified
+sent debug.tick
+$ ctl sub --secs 5 (background)
+$ ctl tick 0
+connected+verified
+sent debug.tick
+--- subscriber output:
+connected+verified
+snapshot seq=20 hash=0957fcc540d544a3
+server-hash-in-snapshot=0957fcc540d544a3 local=0957fcc540d544a3
+FINAL hash=d3c2eb75a319eacd seq=1077 deltas=1057 resyncs=0
+$ ctl state-hash
+connected+verified
+sent debug.state_hash
+state_hash seq=1077 hash=d3c2eb75a319eacd
+--- postcheck: processes=0 pipe-exists=False
+
+## T2: burst overflow - stalled vs normal subscriber
+--- precheck: processes=0 pipe-exists=False
+$ start agent
+rss-before(ws/private)=6758400/1400832
+$ stalled subscriber --stall-ms 50 --secs 90 (bg)
+$ normal subscriber --secs 25 (bg)
+$ ctl burst 5000
+connected+verified
+sent debug.burst
+waiting for normal subscriber...
+--- normal subscriber output:
+connected+verified
+snapshot seq=0 hash=efb1ffb539100dff
+server-hash-in-snapshot=efb1ffb539100dff local=efb1ffb539100dff
+resync_required seq=279
+snapshot seq=279 hash=3eaf18a0b8efd22e
+server-hash-in-snapshot=3eaf18a0b8efd22e local=3eaf18a0b8efd22e
+resync_required seq=591
+snapshot seq=591 hash=193f9e22a51c2697
+server-hash-in-snapshot=193f9e22a51c2697 local=193f9e22a51c2697
+resync_required seq=931
+snapshot seq=931 hash=8013a89acc3672cc
+server-hash-in-snapshot=8013a89acc3672cc local=8013a89acc3672cc
+resync_required seq=1253
+snapshot seq=1253 hash=58ba0071836c52ac
+server-hash-in-snapshot=58ba0071836c52ac local=58ba0071836c52ac
+resync_required seq=1621
+snapshot seq=1621 hash=30d5820c686e7dbe
+server-hash-in-snapshot=30d5820c686e7dbe local=30d5820c686e7dbe
+resync_required seq=1943
+snapshot seq=1943 hash=e6fcd15697d015f2
+server-hash-in-snapshot=e6fcd15697d015f2 local=e6fcd15697d015f2
+resync_required seq=2285
+snapshot seq=2285 hash=188992682db6713a
+server-hash-in-snapshot=188992682db6713a local=188992682db6713a
+resync_required seq=2595
+snapshot seq=2595 hash=feb7f37ccf96bb26
+server-hash-in-snapshot=feb7f37ccf96bb26 local=feb7f37ccf96bb26
+resync_required seq=2903
+snapshot seq=2903 hash=a4264cf84562b007
+server-hash-in-snapshot=a4264cf84562b007 local=a4264cf84562b007
+resync_required seq=3228
+snapshot seq=3228 hash=64669790492ff81d
+server-hash-in-snapshot=64669790492ff81d local=64669790492ff81d
+resync_required seq=3528
+snapshot seq=3528 hash=aa46b7c2b11873ba
+server-hash-in-snapshot=aa46b7c2b11873ba local=aa46b7c2b11873ba
+resync_required seq=3837
+snapshot seq=3837 hash=fb12ea0ef992ff40
+server-hash-in-snapshot=fb12ea0ef992ff40 local=fb12ea0ef992ff40
+resync_required seq=4132
+snapshot seq=4132 hash=26f98e77d051d6e0
+server-hash-in-snapshot=26f98e77d051d6e0 local=26f98e77d051d6e0
+resync_required seq=4433
+snapshot seq=4433 hash=1588a8865324ae82
+server-hash-in-snapshot=1588a8865324ae82 local=1588a8865324ae82
+resync_required seq=4738
+snapshot seq=4738 hash=1d8868ef51ef4442
+server-hash-in-snapshot=1d8868ef51ef4442 local=1d8868ef51ef4442
+FINAL hash=8615b627bcb09752 seq=5000 deltas=1160 resyncs=15
+$ ctl state-hash (after normal done)
+connected+verified
+sent debug.state_hash
+state_hash seq=5000 hash=8615b627bcb09752
+waiting for stalled subscriber (up to ~90s)...
+--- stalled subscriber output:
+connected+verified
+snapshot seq=0 hash=efb1ffb539100dff
+server-hash-in-snapshot=efb1ffb539100dff local=efb1ffb539100dff
+resync_required seq=413
+snapshot seq=413 hash=057f1b78aad0140d
+server-hash-in-snapshot=057f1b78aad0140d local=057f1b78aad0140d
+resync_required seq=819
+snapshot seq=819 hash=23849b8814a95b48
+server-hash-in-snapshot=23849b8814a95b48 local=23849b8814a95b48
+resync_required seq=1190
+snapshot seq=1190 hash=39036a7e6f8fc5ab
+server-hash-in-snapshot=39036a7e6f8fc5ab local=39036a7e6f8fc5ab
+resync_required seq=1585
+snapshot seq=1585 hash=eae7e223c3090528
+server-hash-in-snapshot=eae7e223c3090528 local=eae7e223c3090528
+resync_required seq=1983
+snapshot seq=1983 hash=2ec677c73c305661
+server-hash-in-snapshot=2ec677c73c305661 local=2ec677c73c305661
+resync_required seq=2370
+snapshot seq=2370 hash=b09546dcb93a55b2
+server-hash-in-snapshot=b09546dcb93a55b2 local=b09546dcb93a55b2
+resync_required seq=4993
+snapshot seq=4993 hash=7dde71d400fc24df
+server-hash-in-snapshot=7dde71d400fc24df local=7dde71d400fc24df
+FINAL hash=8615b627bcb09752 seq=5000 deltas=922 resyncs=7
+$ ctl state-hash (final)
+connected+verified
+sent debug.state_hash
+state_hash seq=5000 hash=8615b627bcb09752
+rss-after(ws/private)=7073792/1720320
+--- postcheck: processes=0 pipe-exists=False
+
+## T3: first-instance enforcement + squatter + verify
+--- precheck: processes=0 pipe-exists=False
+$ start agent #1
+$ start agent #2 (must fail)
+second-exit=3
+pipe=\\.\pipe\workstation-hub.<SID>
+sddl-requested=D:P(A;;GA;;;<SID>)
+sddl=D:P(A;;GA;;;<SID>)
+create-first-instance-error=CreateNamedPipeW failed: 拒绝访问。 (0x80070005)
+create-first-instance-code=HRESULT(0x80070006)
+$ start squatter
+squatter holding \\.\pipe\workstation-hub.<SID>
+$ real agent against squatter (must refuse)
+agent-exit=3
+pipe=\\.\pipe\workstation-hub.<SID>
+sddl-requested=D:P(A;;GA;;;<SID>)
+sddl=D:P(A;;GA;;;<SID>)
+create-first-instance-error=CreateNamedPipeW failed: 拒绝访问。 (0x80070005)
+create-first-instance-code=HRESULT(0x80070006)
+$ ctl verify against squatter (must fail - different image)
+ctl-error=server image mismatch: got D:\target\e11-scratch-squatter.exe, want D:\target\release\e11-agent.exe
+verify-exit=2
+--- postcheck: processes=0 pipe-exists=False
+
+## T4: idle 60s - CPU time + RSS
+--- precheck: processes=0 pipe-exists=False
+$ start agent
+cpu-before=0 rss-before(ws/private)=6746112/1396736
+sleeping 60s...
+cpu-after=0 rss-after(ws/private)=6750208/1380352
+cpu-delta=0.000
+--- postcheck: processes=0 pipe-exists=False
+
+## T5: panic + minidump + archived PDB symbolization
+--- precheck: processes=0 pipe-exists=False
+archived exe+pdb to /d/target/e11-symbols/agent-20261201T084038Z
+build-dir pdb renamed to .pdb.moved
+$ start agent
+$ ctl panic
+connected+verified
+sent debug.panic
+panic-ctl-exit=0
+--- agent stdout:
+pipe=\\.\pipe\workstation-hub.<SID>
+sddl-requested=D:P(A;;GA;;;<SID>)
+sddl=D:P(A;;GA;;;<SID>)
+first-instance-created
+SystemTime { intervals: 134405880407222688 } [server] client connected
+SystemTime { intervals: 134405880407229892 } [server] hello kind=cli
+SystemTime { intervals: 134405880407233719 } [server] panic captured: panicked at src\server.rs:177:13:
+debug.panic requested by cli client
+SystemTime { intervals: 134405880408011632 } [server] minidump written: C:\Users\Click\AppData\Local\WorkstationHubSpike\dumps\agent-1796114440723.dmp
+SystemTime { intervals: 134405880408018841 } [server] panic hook done, aborting
+--- agent.log:
+SystemTime { intervals: 134405880407222688 } [server] client connected
+SystemTime { intervals: 134405880407229892 } [server] hello kind=cli
+SystemTime { intervals: 134405880407233719 } [server] panic captured: panicked at src\server.rs:177:13:
+debug.panic requested by cli client
+SystemTime { intervals: 134405880408011632 } [server] minidump written: C:\Users\Click\AppData\Local\WorkstationHubSpike\dumps\agent-1796114440723.dmp
+SystemTime { intervals: 134405880408018841 } [server] panic hook done, aborting
+--- dumps:
+total 68
+drwxr-xr-x 1 Click 197121     0 Dec  1 16:40 .
+drwxr-xr-x 1 Click 197121     0 Dec  1 16:40 ..
+-rw-r--r-- 1 Click 197121 66064 Dec  1 16:40 agent-1796114440723.dmp
+dump=C:\Users\Click\AppData\Local/WorkstationHubSpike/dumps/agent-1796114440723.dmp
+$ cdb -z dump -lines -y archive -i archive
+--- cdb: pdb load evidence:
+OK                                             D:\target\e11-symbols\agent-20261201T084038Z
+OK                                             D:\target\e11-symbols\agent-20261201T084038Z
+OK                                             D:\target\e11-symbols\agent-20261201T084038Z
+OK                                             D:\target\e11-symbols\agent-20261201T084038Z
+Symbol search path is: D:\target\e11-symbols\agent-20261201T084038Z
+Executable search path is: D:\target\e11-symbols\agent-20261201T084038Z
+0:000> cdb: Reading initial command '.symfix-; lm v m e11_agent; ~*kn; q'
+              ^ Syntax error in '.symfix-; lm v m e11_agent; ~*kn; q'
+--- cdb: panicking thread frames (e11_agent lines with file:line):
+--- cdb raw excerpt (first kn thread block):
+0:000> cdb: Reading initial command '.symfix-; lm v m e11_agent; ~*kn; q'
+              ^ Syntax error in '.symfix-; lm v m e11_agent; ~*kn; q'
+0:000> NatVis script unloaded from 'C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe\amd64\Visualizers\atlmfc.natvis'
+NatVis script unloaded from 'C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe\amd64\Visualizers\concurrency.natvis'
+NatVis script unloaded from 'C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe\amd64\Visualizers\cpp_rest.natvis'
+NatVis script unloaded from 'C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe\amd64\Visualizers\ObjectiveC.natvis'
+NatVis script unloaded from 'C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe\amd64\Visualizers\stl.natvis'
+NatVis script unloaded from 'C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe\amd64\Visualizers\Windows.Data.Json.natvis'
+NatVis script unloaded from 'C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe\amd64\Visualizers\Windows.Devices.Geolocation.natvis'
+NatVis script unloaded from 'C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe\amd64\Visualizers\Windows.Devices.Sensors.natvis'
+NatVis script unloaded from 'C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe\amd64\Visualizers\Windows.Media.natvis'
+NatVis script unloaded from 'C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe\amd64\Visualizers\windows.natvis'
+NatVis script unloaded from 'C:\Program Files\WindowsApps\Microsoft.WinDbg_1.2611.4001.0_x64__8wekyb3d8bbwe\amd64\Visualizers\winrt.natvis'
+build-dir pdb restored
+--- postcheck: processes=0 pipe-exists=False
+
+## all-done
+
+## T5-addendum: corrected cdb invocation (-cf command file)
+The `-c ".symfix-; ..."` form failed with `Syntax error in '.symfix-'` (this cdb
+build rejects the command string). Re-ran with a command script file instead:
+  $ cdbX64.exe -z <dump> -lines -y <archive> -i <archive> -cf e11-cdb-cmds.txt
+  (cmds: !lmi e11_agent / lm v m e11_agent / ~*kn / q)
+The build-dir PDB was renamed away during this run, so symbol resolution could
+only have come from the archive dir (the sole -y/-i path); file:line resolution
+succeeds throughout, proving the archived PDB matches and loads.
+
+--- !lmi e11_agent evidence:
+0:000> !lmi e11_agent
+Loaded Module Info: [e11_agent] 
+         Module: e11-agent
+   Base Address: 00007ff79cb80000
+--- panicking thread frames (abridged, e11_agent frames only):
+e11_agent!e11_agent::crash::install::closure$1+0x135 [D:\variFlight_work\workstation-hub-round-00\rounds\round-00\spikes\e11-agent\src\crash.rs @ 109]
+e11_agent!e11_agent::server::handle_client+0x1e6 [D:\variFlight_work\workstation-hub-round-00\rounds\round-00\spikes\e11-agent\src\server.rs @ 153]
+e11_agent!e11_agent::server::handle_debug+0x21f [D:\variFlight_work\workstation-hub-round-00\rounds\round-00\spikes\e11-agent\src\server.rs @ 177]
+e11_agent!e11_agent::server::run+0x4f5 [D:\variFlight_work\workstation-hub-round-00\rounds\round-00\spikes\e11-agent\src\server.rs @ 240]
+e11_agent!e11_agent::server::run::closure$0+0x5 [D:\variFlight_work\workstation-hub-round-00\rounds\round-00\spikes\e11-agent\src\server.rs @ 230]
+e11_agent!e11_agent::server::run::closure$1+0x21 [D:\variFlight_work\workstation-hub-round-00\rounds\round-00\spikes\e11-agent\src\server.rs @ 237]
+e11_agent!e11_agent::server::serve_instances+0x388 [D:\variFlight_work\workstation-hub-round-00\rounds\round-00\spikes\e11-agent\src\server.rs @ 270]
+e11_agent!e11_agent::server::serve_instances::closure$0+0x5 [D:\variFlight_work\workstation-hub-round-00\rounds\round-00\spikes\e11-agent\src\server.rs @ 279]
+e11_agent!e11_agent::server::ticker+0x74 [D:\variFlight_work\workstation-hub-round-00\rounds\round-00\spikes\e11-agent\src\server.rs @ 74]
+e11_agent!e11_agent::winpipe::accept_pipe+0xbf [D:\variFlight_work\workstation-hub-round-00\rounds\round-00\spikes\e11-agent\src\winpipe.rs @ 143]
+--- ticker thread (condvar fix evidence):
+08 00000074`5b6ff8f0 00007ff7`9cb97d89     e11_agent!e11_agent::server::ticker+0x74 [D:\variFlight_work\workstation-hub-round-00\rounds\round-00\spikes\e11-agent\src\server.rs @ 74]
