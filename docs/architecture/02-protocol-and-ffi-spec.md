@@ -277,7 +277,8 @@ trigger = "master_session_locked"
 actions = [{ host = "arch-130", type = "custom_hook", name = "pause-jobs", delivery = "at_most_once" }]
 ```
 
-### 3.4 `daemon.toml`（服务端）
+### 3.4 `daemon.toml`（服务端，mac `~/Library/Application Support/WorkstationHub/`，linux `$XDG_CONFIG_HOME/workstation-hub/`）
+路径与 01 § 五第 6 条的密钥目录相同；未设 `XDG_CONFIG_HOME` 或其值不是绝对路径时为 `~/.config/workstation-hub/`。`[network]` 是唯一必填节，所以文件不存在、解析失败或校验失败时 daemon 都拒绝启动，不回退为缺省配置。
 ```toml
 [network]
 listen = ["10.0.0.2:7443", "192.168.100.169:7443"]   # 显式地址，禁止 0.0.0.0；不含 Wi‑Fi en1 所在共享网段
