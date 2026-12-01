@@ -1,20 +1,32 @@
 //! ws-core 握手冒烟工具；R2 的测试客户端基础。
 
+#[cfg(unix)]
 use std::net::{IpAddr, SocketAddr};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
 use ws_core::HostId;
+#[cfg(unix)]
 use ws_core::client::CallError;
+#[cfg(unix)]
 use ws_core::client::{ConnectOptions, connect_control};
+#[cfg(unix)]
 use ws_core::identity::Identity;
+#[cfg(unix)]
 use ws_core::server::{PeerInfo, ServiceHandler, serve};
+#[cfg(unix)]
 use ws_core::tls::TrustStore;
+#[cfg(unix)]
 use ws_proto::RawCbor;
+#[cfg(unix)]
 use ws_proto::wire::rpc::{
     DisplayListParams, HostInfoParams, HostInfoResult, HostNetworkInterfacesParams,
     HostPrivacyStatusParams, RpcCall, RpcResult, SunshineStatusParams, WireError,
 };
 
+#[cfg(unix)]
 fn rpc_call(name: &str) -> Option<RpcCall> {
     Some(match name {
         "host.info" => RpcCall::HostInfo(HostInfoParams {}),
@@ -26,7 +38,9 @@ fn rpc_call(name: &str) -> Option<RpcCall> {
     })
 }
 
+#[cfg(unix)]
 struct ExampleHandler;
+#[cfg(unix)]
 impl ServiceHandler for ExampleHandler {
     async fn handle(&self, _peer: &PeerInfo, call: RpcCall) -> Result<RpcResult, WireError> {
         match call {
@@ -63,21 +77,26 @@ impl ServiceHandler for ExampleHandler {
     }
 }
 
+#[cfg(unix)]
 fn parse_host(text: &str) -> HostId {
     text.parse().expect("invalid hex host id")
 }
+#[cfg(unix)]
 fn opt_value(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
+#[cfg(unix)]
 fn load(path: &str) -> Identity {
     Identity::load_or_create(std::path::Path::new(path)).expect("identity load_or_create")
 }
+#[cfg(unix)]
 fn hold(args: &[String]) -> u64 {
     opt_value(args, "--hold-secs")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -179,4 +198,10 @@ async fn main() {
         }
         _ => std::process::exit(2),
     }
+}
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("handshake example requires a unix host");
+    std::process::exit(2);
 }

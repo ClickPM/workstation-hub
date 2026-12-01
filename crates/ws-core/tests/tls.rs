@@ -842,7 +842,6 @@ fn server_config_with_client_verifier(
 
 #[test]
 fn tls13_signature_failure_rejected_client_side() {
-    use rustls::client::danger::ServerCertVerifier as _;
     let (server_id, client_id) = ids();
     let other = Identity::generate().unwrap();
     let verifier = Arc::new(ws_core::tls::PinnedServerVerifier::new(
