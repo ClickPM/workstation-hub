@@ -182,6 +182,25 @@ struct Pending {
     result: watch::Sender<Option<Response>>,
 }
 
+impl Pending {
+    fn new() -> Self {
+        let (tx, _) = watch::channel(None);
+        Self { result: tx }
+    }
+
+    fn complete(&self, r: Response) {
+        self.result.send_replace(Some(r));
+    }
+
+    async fn wait(&self) -> Option<Response> {
+        let mut rx = self.result.subscribe();
+        match rx.wait_for(|value| value.is_some()).await {
+            Ok(value) => value.clone(),
+            Err(_) => None,
+        }
+    }
+}
+
 struct SessionState {
     host: HostId,
     seq: u64,
@@ -921,19 +940,17 @@ async fn process_request<H: ServiceHandler>(
             }
             return response;
         } else {
-            let (tx, _) = watch::channel(None);
-            let pending = Arc::new(Pending { result: tx });
-            sess.pending.insert(req.request_id, (method, pending));
+            sess.pending
+                .insert(req.request_id, (method, Arc::new(Pending::new())));
             sess.dedup.insert(req.request_id, now, DedupState::Pending);
             None
         }
     };
 
     if let Some(pending) = pending_for_wait {
-        let mut rx = pending.result.subscribe();
-        return match rx.wait_for(|value| value.is_some()).await {
-            Ok(value) => value.clone().expect("some"),
-            Err(_) => Response {
+        return match pending.wait().await {
+            Some(response) => response,
+            None => Response {
                 request_id: req.request_id,
                 method,
                 outcome: Err(wire_error(ErrorCode::Internal, "pending request lost")),
@@ -979,7 +996,7 @@ async fn process_request<H: ServiceHandler>(
         }
     };
     if let Some(pending) = pending {
-        let _ = pending.result.send(Some(response.clone()));
+        pending.complete(response.clone());
     }
     response
 }
@@ -1113,4 +1130,25 @@ pub async fn serve<H: ServiceHandler>(
         endpoints: StdMutex::new(endpoints),
         tasks: Mutex::new(tasks),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dedup_pending_complete_before_wait_is_visible() {
+        let pending = Pending::new();
+        let response = Response {
+            request_id: RequestId::from(rand::random::<[u8; 16]>()),
+            method: RpcMethod::HostInfo,
+            outcome: Ok(RpcResult::SessionPing(SessionPingResult {})),
+        };
+        // 原请求在重复方订阅前完成：结果必须仍然可读。
+        pending.complete(response.clone());
+        let got = tokio::time::timeout(Duration::from_secs(1), pending.wait())
+            .await
+            .expect("wait must not hang");
+        assert_eq!(got, Some(response));
+    }
 }
