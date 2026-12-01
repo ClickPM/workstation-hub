@@ -1,0 +1,342 @@
+//! Sunshine 日志的纯文本解析器。
+
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureBackend {
+    Sck,
+    AvFoundation,
+    Kms,
+    NvFbc,
+    Wayland,
+    X11,
+    Portal,
+    KWin,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmError {
+    NotStarted,
+    NoSelection,
+    OtherSelected(u32),
+    NotEnumerated,
+    CaptureFailed,
+}
+
+/// 最后一次启动以来的日志切片。
+pub fn current_run(log: &str) -> &str {
+    if let Some(pos) = log
+        .rmatch_indices("Sunshine version:")
+        .next()
+        .map(|(p, _)| p)
+    {
+        let start = log[..pos].rfind('\n').map(|p| p + 1).unwrap_or(0);
+        &log[start..]
+    } else {
+        log
+    }
+}
+
+/// 当前运行日志里的 Sunshine version 字段。
+pub fn version(run: &str) -> Option<&str> {
+    let line = run.lines().find(|l| l.contains("Sunshine version:"))?;
+    line.split("Sunshine version:")
+        .nth(1)?
+        .split_whitespace()
+        .next()
+}
+
+/// 是否已经出现 `Starting main loop`。
+pub fn startup_complete(run: &str) -> bool {
+    run.lines().any(|l| l.contains("Starting main loop"))
+}
+
+/// 当前运行中 `config: 'key' = value` 的值。
+pub fn configured_value<'a>(run: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("config: '{key}' = ");
+    for line in run.lines() {
+        if let Some(pos) = line.find(&needle) {
+            return Some(line[pos + needle.len()..].trim());
+        }
+    }
+    None
+}
+
+/// 已发现的编码器，格式如 `HEVC: hevc_vt [videotoolbox]`。
+pub fn found_encoders(run: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in run.lines() {
+        if let Some(pos) = line.find("Found H.264 encoder: ") {
+            out.push(format!(
+                "H.264: {}",
+                line[pos + "Found H.264 encoder: ".len()..].trim()
+            ));
+        } else if let Some(pos) = line.find("Found HEVC encoder: ") {
+            out.push(format!(
+                "HEVC: {}",
+                line[pos + "Found HEVC encoder: ".len()..].trim()
+            ));
+        }
+    }
+    out
+}
+
+/// 捕获后端。macOS 的 AVFoundation 回退行优先；无回退时钉版 Sunshine 默认 SCK。
+pub fn capture_backend(run: &str) -> CaptureBackend {
+    if run.contains("Screencasting with KMS") {
+        return CaptureBackend::Kms;
+    }
+    if run.contains("Screencasting with NvFBC") {
+        return CaptureBackend::NvFbc;
+    }
+    if run.contains("Screencasting with Wayland's protocol") {
+        return CaptureBackend::Wayland;
+    }
+    if run.contains("Screencasting with X11") {
+        return CaptureBackend::X11;
+    }
+    if run.contains("Screencasting with XDG portal") {
+        return CaptureBackend::Portal;
+    }
+    if run.contains("Screencasting with KWin ScreenCast") {
+        return CaptureBackend::KWin;
+    }
+    if run.contains("SCCapture stream failed to start; using AVFoundation for this display")
+        || run.contains("reinitializing capture on AVFoundation")
+    {
+        return CaptureBackend::AvFoundation;
+    }
+    if cfg!(target_os = "macos") {
+        CaptureBackend::Sck
+    } else {
+        CaptureBackend::Unknown
+    }
+}
+
+fn active_sessions_from_line(line: &str) -> Option<u32> {
+    let pos = line.find("active sessions: ")?;
+    let rest = &line[pos + "active sessions: ".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// 最近一次 `active sessions: N` 减去其后 CLIENT DISCONNECTED 数量，下限 0。
+pub fn active_sessions(run: &str) -> u32 {
+    let mut current = 0u32;
+    let mut disconnects = 0u32;
+    for line in run.lines() {
+        if let Some(n) = active_sessions_from_line(line) {
+            current = n;
+            disconnects = 0;
+        } else if line.contains("CLIENT DISCONNECTED") {
+            disconnects = disconnects.saturating_add(1);
+        }
+    }
+    current.saturating_sub(disconnects)
+}
+
+/// `Currently available display devices:` 后 JSON 数组中的 display_name 列表。
+pub fn available_display_names(run: &str) -> Vec<String> {
+    let mut lines = run.lines();
+    while let Some(line) = lines.next() {
+        if !line.contains("Currently available display devices:") {
+            continue;
+        }
+        let mut json = String::new();
+        let mut started = false;
+        for line in lines.by_ref() {
+            let trimmed = line.trim();
+            if !started {
+                if trimmed == "[" {
+                    started = true;
+                    json.push_str(trimmed);
+                }
+                continue;
+            }
+            json.push_str(trimmed);
+            if trimmed == "]" {
+                break;
+            }
+        }
+        if !started {
+            return Vec::new();
+        }
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&json) else {
+            return Vec::new();
+        };
+        return items
+            .iter()
+            .filter_map(|item| {
+                item.get("display_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+/// 所有 `Configuring selected display (N) to stream` 选择。
+pub fn selected_displays(run: &str) -> Vec<u32> {
+    const NEEDLE: &str = "Configuring selected display (";
+    run.lines()
+        .filter_map(|line| {
+            let pos = line.find(NEEDLE)?;
+            let rest = &line[pos + NEEDLE.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+fn has_capture_failure(run: &str) -> bool {
+    run.contains("SCCapture setup failed, trying AVFoundation...")
+        || run.contains("Video setup failed.")
+        || run.contains("is not a valid macOS capture display id")
+}
+
+/// 确认指定 display id 已被选择、已枚举且捕获没有失败。
+pub fn confirm_selected_display(run: &str, id: u32) -> Result<(), ConfirmError> {
+    if !startup_complete(run) {
+        return Err(ConfirmError::NotStarted);
+    }
+    let selected = selected_displays(run);
+    if selected.is_empty() {
+        return Err(ConfirmError::NoSelection);
+    }
+    if let Some(other) = selected.iter().copied().find(|selected| *selected != id) {
+        return Err(ConfirmError::OtherSelected(other));
+    }
+    if !available_display_names(run)
+        .iter()
+        .any(|name| name == &id.to_string())
+    {
+        return Err(ConfirmError::NotEnumerated);
+    }
+    if has_capture_failure(run) {
+        return Err(ConfirmError::CaptureFailed);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RUN: &str = "[2026-12-01 01:31:38.461]: Info: Sunshine version: 2026.1128.53041 commit: abc\n[2026-12-01 01:31:38.462]: Info: config: 'lan_encryption_mode' = 2\n[2026-12-01 01:31:38.463]: Info: config: 'wan_encryption_mode' = 2\n[2026-12-01 01:31:38.464]: Info: Currently available display devices:\n[\n  {\n    \"display_name\": \"3\"\n  },\n  {\n    \"display_name\": \"7\"\n  }\n]\n[2026-12-01 01:31:38.465]: Info: Found H.264 encoder: h264_vt [videotoolbox]\n[2026-12-01 01:31:38.466]: Info: Found HEVC encoder: hevc_vt [videotoolbox]\n[2026-12-01 01:31:38.467]: Info: Configuring selected display (3) to stream\n[2026-12-01 01:31:38.468]: Info: Starting main loop\n";
+
+    #[test]
+    fn current_run_uses_last_version_line() {
+        let text = format!("old junk\n{RUN}{RUN}");
+        let current = current_run(&text);
+        assert_eq!(current.matches("Sunshine version:").count(), 1);
+        assert_eq!(version(current), Some("2026.1128.53041"));
+    }
+
+    #[test]
+    fn parses_config_encoders_and_startup() {
+        assert!(startup_complete(RUN));
+        assert_eq!(configured_value(RUN, "lan_encryption_mode"), Some("2"));
+        assert_eq!(
+            found_encoders(RUN),
+            vec![
+                "H.264: h264_vt [videotoolbox]",
+                "HEVC: hevc_vt [videotoolbox]"
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_displays_and_confirms_selected() {
+        assert_eq!(available_display_names(RUN), vec!["3", "7"]);
+        assert_eq!(selected_displays(RUN), vec![3]);
+        assert_eq!(confirm_selected_display(RUN, 3), Ok(()));
+    }
+
+    #[test]
+    fn confirm_rejects_stale_not_enumerated_and_capture_failure() {
+        let other = RUN.replace("display (3)", "display (7)");
+        assert_eq!(
+            confirm_selected_display(&other, 3),
+            Err(ConfirmError::OtherSelected(7))
+        );
+        assert_eq!(
+            confirm_selected_display(RUN, 9),
+            Err(ConfirmError::OtherSelected(3))
+        );
+        let missing = RUN.replace("\"display_name\": \"3\"", "\"display_name\": \"8\"");
+        assert_eq!(
+            confirm_selected_display(&missing, 3),
+            Err(ConfirmError::NotEnumerated)
+        );
+        let failed = format!("{RUN}[x]: Error: SCCapture setup failed, trying AVFoundation...\n");
+        assert_eq!(
+            confirm_selected_display(&failed, 3),
+            Err(ConfirmError::CaptureFailed)
+        );
+        let invalid = format!("{RUN}[x]: Error: 3 is not a valid macOS capture display id\n");
+        assert_eq!(
+            confirm_selected_display(&invalid, 3),
+            Err(ConfirmError::CaptureFailed)
+        );
+    }
+
+    #[test]
+    fn confirm_not_started_and_no_selection() {
+        assert_eq!(
+            confirm_selected_display("", 3),
+            Err(ConfirmError::NotStarted)
+        );
+        let no_selection = RUN.replace(
+            "[2026-12-01 01:31:38.467]: Info: Configuring selected display (3) to stream\n",
+            "",
+        );
+        assert_eq!(
+            confirm_selected_display(&no_selection, 3),
+            Err(ConfirmError::NoSelection)
+        );
+    }
+
+    #[test]
+    fn active_sessions_floor_and_disconnects_after_last_count() {
+        let run = "[x] New streaming session started [active sessions: 2]\n[x] CLIENT DISCONNECTED\n[x] CLIENT DISCONNECTED\n[x] CLIENT DISCONNECTED\n";
+        assert_eq!(active_sessions(run), 0);
+        let run = "[x] CLIENT DISCONNECTED\n[x] New streaming session started [active sessions: 2]\n[x] CLIENT DISCONNECTED\n";
+        assert_eq!(active_sessions(run), 1);
+    }
+
+    #[test]
+    fn capture_backends() {
+        assert_eq!(
+            capture_backend("[x] Screencasting with KMS\n"),
+            CaptureBackend::Kms
+        );
+        assert_eq!(
+            capture_backend("[x] Screencasting with NvFBC\n"),
+            CaptureBackend::NvFbc
+        );
+        assert_eq!(
+            capture_backend("[x] Screencasting with Wayland's protocol\n"),
+            CaptureBackend::Wayland
+        );
+        assert_eq!(
+            capture_backend("[x] Screencasting with X11\n"),
+            CaptureBackend::X11
+        );
+        assert_eq!(
+            capture_backend("[x] Screencasting with XDG portal\n"),
+            CaptureBackend::Portal
+        );
+        assert_eq!(
+            capture_backend("[x] Screencasting with KWin ScreenCast\n"),
+            CaptureBackend::KWin
+        );
+        assert_eq!(
+            capture_backend(
+                "[x] SCCapture stream failed to start; using AVFoundation for this display\n"
+            ),
+            CaptureBackend::AvFoundation
+        );
+    }
+}

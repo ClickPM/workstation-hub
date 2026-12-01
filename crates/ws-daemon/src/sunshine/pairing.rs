@@ -1,0 +1,693 @@
+//! `sunshine.pair_begin`：按来源地址发现 pending pairing，提交 PIN，并保证失败路径不留孤儿会话。
+
+use std::fmt;
+use std::net::IpAddr;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::sunshine::api::ApiError;
+
+/// 恰好 4 个 ASCII 数字的 PIN；Debug 不泄露值。
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pin(String);
+
+impl Pin {
+    pub fn new(value: &str) -> Result<Self, &'static str> {
+        if value.len() == 4 && value.bytes().all(|b| b.is_ascii_digit()) {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err("pin must be exactly 4 ASCII digits")
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Pin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Pin(****)")
+    }
+}
+
+impl FromStr for Pin {
+    type Err = &'static str;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+/// 32 个十六进制字符的 pairing id；日志与错误只出现 sha256 前缀标签。
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct PairingId(String);
+
+impl PairingId {
+    pub fn new(value: &str) -> Result<Self, &'static str> {
+        if value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err("pairing_id must be 32 hex characters")
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// 非敏感的 sha256 8 字符标签。
+    pub fn tag(&self) -> String {
+        let digest = Sha256::digest(self.0.as_bytes());
+        digest.iter().take(4).map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+impl fmt::Debug for PairingId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PairingId(tag:{})", self.tag())
+    }
+}
+
+impl FromStr for PairingId {
+    type Err = &'static str;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPairing {
+    pub id: PairingId,
+    pub name: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PairRequest {
+    pub pin: Pin,
+    pub client_name: String,
+    pub peer: IpAddr,
+    pub timeout: Duration,
+}
+
+impl PairRequest {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.client_name.is_empty() || self.client_name.len() > 128 {
+            return Err("client_name must be 1..=128 bytes");
+        }
+        if self.timeout.is_zero() || self.timeout > Duration::from_secs(30) {
+            return Err("timeout must be > 0 and <= 30 seconds");
+        }
+        Ok(())
+    }
+}
+
+#[allow(async_fn_in_trait)]
+pub trait PinApi: Send + Sync {
+    async fn pending_pairings(&self) -> Result<Vec<PendingPairing>, ApiError>;
+    async fn submit_pin(&self, id: &PairingId, pin: &Pin, name: &str) -> Result<bool, ApiError>;
+    async fn cancel_pairing(&self, id: &PairingId) -> Result<bool, ApiError>;
+}
+
+impl<T: PinApi + ?Sized> PinApi for Arc<T> {
+    async fn pending_pairings(&self) -> Result<Vec<PendingPairing>, ApiError> {
+        T::pending_pairings(self.as_ref()).await
+    }
+
+    async fn submit_pin(&self, id: &PairingId, pin: &Pin, name: &str) -> Result<bool, ApiError> {
+        T::submit_pin(self.as_ref(), id, pin, name).await
+    }
+
+    async fn cancel_pairing(&self, id: &PairingId) -> Result<bool, ApiError> {
+        T::cancel_pairing(self.as_ref(), id).await
+    }
+}
+
+impl PinApi for crate::sunshine::api::SunshineApi {
+    async fn pending_pairings(&self) -> Result<Vec<PendingPairing>, ApiError> {
+        crate::sunshine::api::SunshineApi::pending_pairings(self).await
+    }
+
+    async fn submit_pin(&self, id: &PairingId, pin: &Pin, name: &str) -> Result<bool, ApiError> {
+        crate::sunshine::api::SunshineApi::submit_pin(self, id, pin, name).await
+    }
+
+    async fn cancel_pairing(&self, id: &PairingId) -> Result<bool, ApiError> {
+        crate::sunshine::api::SunshineApi::cancel_pairing(self, id).await
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairSuccess {
+    pub pairing_tag: String,
+    pub elapsed: Duration,
+}
+
+#[derive(Debug)]
+pub struct PairFailure {
+    pub error: PairError,
+    pub cleanup: Cleanup,
+}
+
+#[derive(Debug)]
+pub enum Cleanup {
+    NotNeeded,
+    Deleted(usize),
+    Failed(ApiError),
+}
+
+#[derive(Debug, Error)]
+pub enum PairError {
+    #[error("invalid argument: {0}")]
+    InvalidArgument(&'static str),
+    #[error("another pairing is in flight")]
+    Busy,
+    #[error("no matching pairing session (other pending: {other_pending})")]
+    NoMatchingSession { other_pending: usize },
+    #[error("ambiguous matching sessions: {count}")]
+    Ambiguous { count: usize },
+    #[error("PIN rejected")]
+    PinRejected,
+    #[error("pairing timed out")]
+    Timeout,
+    #[error("pairing cancelled")]
+    Cancelled,
+    #[error(transparent)]
+    Api(#[from] ApiError),
+}
+
+/// 单实例 pairing 协调器。
+pub struct PairingCoordinator {
+    inflight: Mutex<Option<watch::Sender<bool>>>,
+    poll_interval: Duration,
+    post_grace: Duration,
+}
+
+impl PairingCoordinator {
+    pub fn new(post_grace: Duration) -> Self {
+        Self {
+            inflight: Mutex::new(None),
+            poll_interval: Duration::from_millis(250),
+            post_grace,
+        }
+    }
+
+    /// conf `ping_timeout`（毫秒，默认 10000，clamp 1..60 秒）+ 2 秒。
+    pub fn post_grace_from_conf(conf: &crate::sunshine::conf::SunshineConf) -> Duration {
+        let ms = conf
+            .get("ping_timeout")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(10_000)
+            .clamp(1_000, 60_000);
+        Duration::from_millis(ms) + Duration::from_secs(2)
+    }
+
+    /// 请求取消当前 pairing；返回是否有在途操作。
+    pub fn pair_cancel(&self) -> bool {
+        let guard = self
+            .inflight
+            .lock()
+            .expect("pairing inflight mutex poisoned");
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 执行 pairing。错误路径的 DELETE 清理结果放入 `PairFailure.cleanup`。
+    pub async fn pair_begin<A: PinApi>(
+        &self,
+        api: &A,
+        req: PairRequest,
+    ) -> Result<PairSuccess, PairFailure> {
+        if let Err(reason) = req.validate() {
+            return Err(PairFailure {
+                error: PairError::InvalidArgument(reason),
+                cleanup: Cleanup::NotNeeded,
+            });
+        }
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        {
+            let mut guard = self
+                .inflight
+                .lock()
+                .expect("pairing inflight mutex poisoned");
+            if guard.is_some() {
+                return Err(PairFailure {
+                    error: PairError::Busy,
+                    cleanup: Cleanup::NotNeeded,
+                });
+            }
+            *guard = Some(cancel_tx);
+        }
+        let result = self.pair_inner(api, &req, &mut cancel_rx).await;
+        *self
+            .inflight
+            .lock()
+            .expect("pairing inflight mutex poisoned") = None;
+        result
+    }
+
+    async fn pair_inner<A: PinApi>(
+        &self,
+        api: &A,
+        req: &PairRequest,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<PairSuccess, PairFailure> {
+        let start = Instant::now();
+        let deadline = start + req.timeout;
+        let matched = loop {
+            let pending = match api.pending_pairings().await {
+                Ok(p) => p,
+                Err(e) => return Err(failure(PairError::Api(e), Cleanup::NotNeeded)),
+            };
+            let matches: Vec<_> = pending
+                .iter()
+                .filter(|p| parse_session_ip(&p.address) == Some(normalize_ip(req.peer)))
+                .cloned()
+                .collect();
+            match matches.len() {
+                1 => break matches[0].clone(),
+                0 => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(failure(
+                            PairError::NoMatchingSession {
+                                other_pending: pending.len(),
+                            },
+                            Cleanup::NotNeeded,
+                        ));
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(now + self.poll_interval) => {}
+                        changed = cancel_rx.changed() => {
+                            if changed.is_ok() && *cancel_rx.borrow() {
+                                return Err(failure(PairError::Cancelled, Cleanup::NotNeeded));
+                            }
+                        }
+                    }
+                }
+                n => {
+                    let cleanup = delete_all(api, &matches).await;
+                    return Err(failure(PairError::Ambiguous { count: n }, cleanup));
+                }
+            }
+        };
+        let tag = matched.id.tag();
+        tracing::info!(pairing_tag = %tag, peer = %req.peer, "submitting sunshine pairing PIN");
+        let post_deadline = std::cmp::max(deadline, Instant::now() + self.post_grace);
+        let mut submit = Box::pin(api.submit_pin(&matched.id, &req.pin, &req.client_name));
+        let outcome = tokio::select! {
+            result = &mut submit => SubmitOutcome::Done(result),
+            _ = tokio::time::sleep_until(post_deadline) => SubmitOutcome::Deadline,
+            _ = cancel_rx.changed() => SubmitOutcome::Cancelled,
+        };
+        drop(submit);
+        match outcome {
+            SubmitOutcome::Done(Ok(true)) => {
+                let elapsed = start.elapsed();
+                tracing::info!(pairing_tag = %tag, peer = %req.peer, elapsed_ms = elapsed.as_millis(), "sunshine pairing succeeded");
+                Ok(PairSuccess {
+                    pairing_tag: tag,
+                    elapsed,
+                })
+            }
+            SubmitOutcome::Done(Ok(false)) => {
+                let cleanup = delete_one(api, &matched.id).await;
+                Err(failure(PairError::PinRejected, cleanup))
+            }
+            SubmitOutcome::Done(Err(e)) => {
+                let cleanup = delete_one(api, &matched.id).await;
+                Err(failure(PairError::Api(e), cleanup))
+            }
+            SubmitOutcome::Deadline => {
+                let cleanup = delete_one(api, &matched.id).await;
+                Err(failure(PairError::Timeout, cleanup))
+            }
+            SubmitOutcome::Cancelled => {
+                let cleanup = delete_one(api, &matched.id).await;
+                Err(failure(PairError::Cancelled, cleanup))
+            }
+        }
+    }
+}
+
+enum SubmitOutcome {
+    Done(Result<bool, ApiError>),
+    Deadline,
+    Cancelled,
+}
+
+fn failure(error: PairError, cleanup: Cleanup) -> PairFailure {
+    PairFailure { error, cleanup }
+}
+
+async fn delete_one<A: PinApi>(api: &A, id: &PairingId) -> Cleanup {
+    let tag = id.tag();
+    match api.cancel_pairing(id).await {
+        Ok(true) => Cleanup::Deleted(1),
+        Ok(false) => {
+            tracing::warn!(pairing_tag = %tag, "sunshine pairing cleanup DELETE returned false");
+            Cleanup::Deleted(0)
+        }
+        Err(e) => {
+            tracing::warn!(pairing_tag = %tag, error = %e, "sunshine pairing cleanup DELETE failed");
+            Cleanup::Failed(e)
+        }
+    }
+}
+
+async fn delete_all<A: PinApi>(api: &A, matches: &[PendingPairing]) -> Cleanup {
+    let mut deleted = 0usize;
+    let mut first_error = None;
+    for item in matches {
+        match api.cancel_pairing(&item.id).await {
+            Ok(true) => deleted += 1,
+            Ok(false) => {
+                tracing::warn!(pairing_tag = %item.id.tag(), "sunshine ambiguous cleanup DELETE returned false")
+            }
+            Err(e) => {
+                tracing::warn!(pairing_tag = %item.id.tag(), error = %e, "sunshine ambiguous cleanup DELETE failed");
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+    }
+    match first_error {
+        Some(e) => Cleanup::Failed(e),
+        None => Cleanup::Deleted(deleted),
+    }
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+fn parse_session_ip(value: &str) -> Option<IpAddr> {
+    value.parse::<IpAddr>().ok().map(normalize_ip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    #[derive(Default)]
+    struct MockPinApi {
+        pending: StdMutex<Vec<PendingPairing>>,
+        calls: StdMutex<Vec<&'static str>>,
+        submit_result: StdMutex<VecDeque<Result<bool, ApiError>>>,
+        submit_delay: StdMutex<Option<Duration>>,
+        delete_fails: StdMutex<bool>,
+    }
+
+    impl MockPinApi {
+        fn add(&self, id: &str, address: &str) {
+            self.pending.lock().unwrap().push(PendingPairing {
+                id: id.parse().unwrap(),
+                name: "roth".to_owned(),
+                address: address.to_owned(),
+            });
+        }
+    }
+
+    impl PinApi for MockPinApi {
+        async fn pending_pairings(&self) -> Result<Vec<PendingPairing>, ApiError> {
+            self.calls.lock().unwrap().push("pending");
+            Ok(self.pending.lock().unwrap().clone())
+        }
+
+        async fn submit_pin(
+            &self,
+            _id: &PairingId,
+            _pin: &Pin,
+            _name: &str,
+        ) -> Result<bool, ApiError> {
+            self.calls.lock().unwrap().push("submit");
+            let delay = *self.submit_delay.lock().unwrap();
+            tokio::time::sleep(delay.unwrap_or(Duration::from_secs(10))).await;
+            self.submit_result
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(true))
+        }
+
+        async fn cancel_pairing(&self, id: &PairingId) -> Result<bool, ApiError> {
+            self.calls.lock().unwrap().push("delete");
+            if *self.delete_fails.lock().unwrap() {
+                return Err(ApiError::Status(500));
+            }
+            let mut pending = self.pending.lock().unwrap();
+            let before = pending.len();
+            pending.retain(|p| &p.id != id);
+            Ok(pending.len() != before)
+        }
+    }
+
+    fn id(n: u8) -> String {
+        format!("{:032x}", n)
+    }
+
+    fn req() -> PairRequest {
+        PairRequest {
+            pin: Pin::new("1234").unwrap(),
+            client_name: "client".to_owned(),
+            peer: "192.0.2.10".parse().unwrap(),
+            timeout: Duration::from_secs(2),
+        }
+    }
+
+    fn coordinator() -> PairingCoordinator {
+        PairingCoordinator::new(Duration::from_secs(12))
+    }
+
+    fn peer_left(api: &MockPinApi) -> bool {
+        api.pending
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| parse_session_ip(&p.address) == Some("192.0.2.10".parse().unwrap()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn normal_pairing_success_without_delete() {
+        let api = MockPinApi::default();
+        api.add(&id(1), "192.0.2.10");
+        *api.submit_result.lock().unwrap() = VecDeque::from([Ok(true)]);
+        let c = coordinator();
+        let r = c.pair_begin(&api, req()).await.unwrap();
+        assert_eq!(r.pairing_tag, id(1).parse::<PairingId>().unwrap().tag());
+        assert!(!api.calls.lock().unwrap().contains(&"delete"));
+        assert!(peer_left(&api));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_appearing_after_polls_succeeds() {
+        let api = Arc::new(MockPinApi::default());
+        let api2 = Arc::clone(&api);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            api2.add(&id(1), "192.0.2.10");
+        });
+        let result = coordinator().pair_begin(&api, req()).await;
+        assert!(result.is_ok());
+        assert!(
+            api.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| **call == "pending")
+                .count()
+                >= 3
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pin_rejected_deletes_once() {
+        let api = MockPinApi::default();
+        api.add(&id(1), "192.0.2.10");
+        *api.submit_result.lock().unwrap() = VecDeque::from([Ok(false)]);
+        let start = Instant::now();
+        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        assert!(matches!(err.error, PairError::PinRejected));
+        assert!(matches!(err.cleanup, Cleanup::Deleted(1)));
+        assert!(!peer_left(&api));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_session_times_out_without_post_or_delete() {
+        let api = MockPinApi::default();
+        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        assert!(matches!(
+            err.error,
+            PairError::NoMatchingSession { other_pending: 0 }
+        ));
+        let calls = api.calls.lock().unwrap();
+        assert!(!calls.contains(&"submit"));
+        assert!(!calls.contains(&"delete"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hanging_post_times_out_at_post_deadline_and_deletes() {
+        let api = MockPinApi::default();
+        api.add(&id(1), "192.0.2.10");
+        *api.submit_delay.lock().unwrap() = Some(Duration::from_secs(60));
+        let start = Instant::now();
+        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        assert!(matches!(err.error, PairError::Timeout));
+        assert!(matches!(err.cleanup, Cleanup::Deleted(1)));
+        assert_eq!(start.elapsed(), Duration::from_secs(12));
+        assert!(!peer_left(&api));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ambiguous_sessions_are_deleted_without_post() {
+        let api = MockPinApi::default();
+        api.add(&id(1), "192.0.2.10");
+        api.add(&id(2), "::ffff:192.0.2.10");
+        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        assert!(matches!(err.error, PairError::Ambiguous { count: 2 }));
+        assert!(matches!(err.cleanup, Cleanup::Deleted(2)));
+        let calls = api.calls.lock().unwrap();
+        assert!(!calls.contains(&"submit"));
+        assert!(!peer_left(&api));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_address_is_untouched() {
+        let api = MockPinApi::default();
+        api.add(&id(1), "192.0.2.99");
+        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        assert!(matches!(
+            err.error,
+            PairError::NoMatchingSession { other_pending: 1 }
+        ));
+        assert_eq!(api.pending.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_while_polling_deletes_nothing() {
+        let api = MockPinApi::default();
+        let c = Arc::new(coordinator());
+        let c2 = Arc::clone(&c);
+        let task = tokio::spawn(async move { c2.pair_begin(&api, req()).await });
+        tokio::task::yield_now().await;
+        assert!(c.pair_cancel());
+        let err = task.await.unwrap().unwrap_err();
+        assert!(matches!(err.error, PairError::Cancelled));
+        assert!(matches!(err.cleanup, Cleanup::NotNeeded));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_during_post_deletes_session() {
+        let api = Arc::new(MockPinApi::default());
+        api.add(&id(1), "192.0.2.10");
+        *api.submit_delay.lock().unwrap() = Some(Duration::from_secs(30));
+        let c = Arc::new(coordinator());
+        let c2 = Arc::clone(&c);
+        let api2 = Arc::clone(&api);
+        let task = tokio::spawn(async move { c2.pair_begin(&api2, req()).await });
+        while !api.calls.lock().unwrap().contains(&"submit") {
+            tokio::task::yield_now().await;
+        }
+        assert!(c.pair_cancel());
+        let err = task.await.unwrap().unwrap_err();
+        assert!(matches!(err.error, PairError::Cancelled));
+        assert!(matches!(err.cleanup, Cleanup::Deleted(1)));
+        assert!(!peer_left(&api));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn v4_mapped_peer_matches_plain_v4() {
+        let api = MockPinApi::default();
+        api.add(&id(1), "192.0.2.10");
+        let mut r = req();
+        r.peer = "::ffff:192.0.2.10".parse().unwrap();
+        assert!(coordinator().pair_begin(&api, r).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn validation_and_busy() {
+        let api = Arc::new(MockPinApi::default());
+        let mut r = req();
+        r.client_name = String::new();
+        assert!(matches!(
+            coordinator().pair_begin(&api, r).await.unwrap_err().error,
+            PairError::InvalidArgument(_)
+        ));
+        let mut r = req();
+        r.timeout = Duration::from_secs(31);
+        assert!(matches!(
+            coordinator().pair_begin(&api, r).await.unwrap_err().error,
+            PairError::InvalidArgument(_)
+        ));
+
+        api.add(&id(1), "192.0.2.10");
+        *api.submit_delay.lock().unwrap() = Some(Duration::from_secs(30));
+        let c = Arc::new(coordinator());
+        let c2 = Arc::clone(&c);
+        let api2 = Arc::clone(&api);
+        let first = tokio::spawn(async move { c2.pair_begin(&api2, req()).await });
+        while !api.calls.lock().unwrap().contains(&"submit") {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            c.pair_begin(&api, req()).await.unwrap_err().error,
+            PairError::Busy
+        ));
+        assert!(c.pair_cancel());
+        let _ = first.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_api_error_still_deletes_matched_session() {
+        let api = MockPinApi::default();
+        api.add(&id(1), "192.0.2.10");
+        *api.submit_result.lock().unwrap() = VecDeque::from([Err(ApiError::Status(500))]);
+        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        assert!(matches!(err.error, PairError::Api(ApiError::Status(500))));
+        assert!(matches!(err.cleanup, Cleanup::Deleted(1)));
+        assert!(!peer_left(&api));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delete_failure_reports_cleanup_failed() {
+        let api = MockPinApi::default();
+        api.add(&id(1), "192.0.2.10");
+        *api.submit_result.lock().unwrap() = VecDeque::from([Ok(false)]);
+        *api.delete_fails.lock().unwrap() = true;
+        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        assert!(matches!(err.error, PairError::PinRejected));
+        assert!(matches!(err.cleanup, Cleanup::Failed(_)));
+        assert!(peer_left(&api));
+    }
+
+    #[test]
+    fn pin_and_id_validation_debug() {
+        assert!(Pin::new("1234").is_ok());
+        assert!(Pin::new("123").is_err());
+        assert!(Pin::new("12x4").is_err());
+        assert_eq!(format!("{:?}", Pin::new("1234").unwrap()), "Pin(****)");
+        let pid = PairingId::new(&id(1)).unwrap();
+        assert_eq!(pid.tag().len(), 8);
+        assert!(!format!("{pid:?}").contains(&id(1)));
+    }
+}
