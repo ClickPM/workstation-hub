@@ -41,8 +41,8 @@ ssh.exe -o BatchMode=yes -o StrictHostKeyChecking=yes -- <target> <固定命令>
 
 **现场一次性清单（无法远程完成的部分）**：
 - **macOS**：
-  - 在 Mac 前为 Sunshine 授予“屏幕录制”“辅助功能”“系统录音”；
-  - 如果 E7 证实会弹窗，在“隐私与安全性 → 从其他 App 粘贴”中把 WorkStationDaemon 设为“始终允许”；
+  - 在 Mac 前为 Sunshine 授予“屏幕录制”“辅助功能”（27.2.1 + 预发布版上“系统录音”未单独弹窗，E3）；授予屏幕录制后需重启 Sunshine；
+  - **仅当** `privacy_status` 报告 `accessBehavior ≠ alwaysAllow` 时，在“隐私与安全性 → 从其他 App 粘贴”中把 WorkStationDaemon 设为“始终允许”（E7：27.2.1 上为 `alwaysAllow`，不弹窗）；
   - 确认 Sunshine 为官方签名（Team ID `F8XQ7XCN2R`），**不要重签**。
 - **Arch**（需要 root）：
   - logind 合盖设为 `ignore`；
