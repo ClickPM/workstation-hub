@@ -791,16 +791,15 @@ impl Actor {
 
     /// Standby 槽位变空或被替换后：重新评估所有 Idle 端点的补建时刻。
     fn rebuild_standby(&mut self, now: Instant) {
-        if self.active.is_none() {
-            return;
-        }
         for index in 0..self.slots.len() {
             if Some(index) == self.active || self.slots[index].kind != SlotKind::Idle {
                 continue;
             }
-            let better = self.standby.is_none_or(|sb| {
-                self.cfg.endpoints[index].priority < self.cfg.endpoints[sb].priority
-            });
+            // 无 Active（如主备经同一 via_host 同时失效）：所有可达 Idle 端点都参与恢复。
+            let better = self.active.is_none()
+                || self.standby.is_none_or(|sb| {
+                    self.cfg.endpoints[index].priority < self.cfg.endpoints[sb].priority
+                });
             let (nr, blocked, _, _) = availability(&self.cfg, index);
             if better && !nr && !blocked && self.slots[index].next_attempt.is_none() {
                 self.slots[index].next_attempt = Some(now);

@@ -236,6 +236,56 @@ async fn failover_via_host_down_within_3s() {
     f.server.shutdown().await;
 }
 
+// PR 自动审查 #1：主备经同一 via_host 同时失效时，第三端点必须接任并承载 RPC。
+#[tokio::test]
+async fn failover_via_host_down_both_to_third_endpoint_within_3s() {
+    let f = fixture(Duration::ZERO).await;
+    let endpoints = f
+        .proxies
+        .iter()
+        .enumerate()
+        .map(|(i, p)| EndpointSpec {
+            id: format!("ep{i}"),
+            priority: i as u32,
+            addr: p.addr,
+            via_host: (i < 2).then(|| "dep".to_owned()),
+            bind: None,
+        })
+        .collect();
+    let (handle, _events) = channel_params(&f, ChannelParams::default(), endpoints);
+    wait_active_standby(&handle, 0, 1).await;
+    // C 建连成功后因不够优先被 on_connected 关闭、回到 Idle：
+    // 第三条连接已被接受，且在线连接回落到主备两条。
+    wait_until(|| {
+        let s = f.server.stats();
+        s.connections_accepted == 3 && s.live_connections == 2
+    })
+    .await;
+    let t0 = Instant::now();
+    f.env.set_host_up("dep", false);
+    let (_, _, at) = wait_switch(&handle, 2).await;
+    let elapsed = at - t0;
+    println!(
+        "failover scenario=via_host_down_both elapsed_ms={}",
+        elapsed.as_millis()
+    );
+    assert!(elapsed <= Duration::from_secs(3), "elapsed {elapsed:?}");
+    {
+        let s = handle.status();
+        let s = s.borrow();
+        assert!(s.endpoints[0].blocked_by_dependency);
+        assert!(s.endpoints[1].blocked_by_dependency);
+    }
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        handle.call(set_vcp_call(), Delivery::AtLeastOnce),
+    )
+    .await;
+    assert!(matches!(out, Ok(Ok(_))), "rpc via third endpoint: {out:?}");
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
 #[tokio::test]
 async fn failover_egress_down_within_300ms() {
     let f = fixture(Duration::ZERO).await;
