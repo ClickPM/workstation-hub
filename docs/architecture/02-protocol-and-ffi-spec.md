@@ -70,7 +70,7 @@
 
 ### 1.5 载荷字段
 
-`request` 信封字段为 `request_id`（16 字节）、`delivery`（`at_least_once` 缺省 / `at_most_once`）、`method`、`params`；`request_id` 与 `delivery` 不重复出现在 params 中。`response` 信封字段为 `request_id`、`method`，且 `result` 与 `error` 恰有一个。`error` 形状为 `{ code, message }`。服务端能解析出信封的 `request_id` 与 `method`、但 `params` 缺失或类型 / 取值不合法时，回 `invalid_params`，Stream 0 继续读下一帧；信封本身无法解析（缺 `request_id` / `method`、键重复，或字段类型错误，含 `delivery`）按 § 1.1 关闭连接。响应编码后不合法或超过 1 MiB 帧上限时，服务端改回同 `request_id`、同 `method` 的 `internal` 错误；Stream 0 写入失败按 § 1.1 关闭连接。
+`request` 信封字段为 `request_id`（16 字节）、`delivery`（`at_least_once` 缺省 / `at_most_once`）、`method`、`params`；`request_id` 与 `delivery` 不重复出现在 params 中。`response` 信封字段为 `request_id`、`method`，且 `result` 与 `error` 恰有一个。`error` 形状为 `{ code, message }`。服务端能解析出信封的 `request_id` 与 `method`、但 `params` 缺失或类型 / 取值不合法时，回 `invalid_params`，Stream 0 继续读下一帧；信封本身无法解析（缺 `request_id` / `method`、任一顶层键重复（含未知键），或字段类型错误，含 `delivery`）按 § 1.1 关闭连接；没通过 § 1.1 结构检查（截断、深度超限、indefinite 长度）的帧不做信封辨认，同样关闭连接。响应编码后不合法、成功结果的类型与 `method` 不符，或超过 1 MiB 帧上限时，服务端改回同 `request_id`、同 `method` 的 `internal` 错误；Stream 0 写入失败按 § 1.1 关闭连接。
 
 | 方法 | params | result |
 |---|---|---|
