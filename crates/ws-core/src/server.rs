@@ -65,11 +65,11 @@ pub struct ServerLimits {
     pub max_sessions_per_peer: usize,
     /// 每会话连接上限。
     pub max_connections_per_session: usize,
-    /// 每会话同时在执行的 RPC 上限；许可从帧读完持有到响应进入发送阶段。
+    /// 每会话同时在执行的 RPC 上限：只覆盖正在执行处理器的任务。
     pub max_inflight_per_session: usize,
     /// 每连接事件队列。
     pub event_queue_per_connection: usize,
-    /// 每连接等待写入响应的任务上限（发送阶段并发约束）。
+    /// 每连接执行中 + 写出中任务的合计上限；耗尽时读循环停止读取（背压）。
     pub response_queue_per_connection: usize,
 }
 impl Default for ServerLimits {
@@ -392,6 +392,40 @@ fn publish_inner(shared: &Shared, host: Option<HostId>, body: EventBody) {
 async fn write_frame(send: &mut quinn::SendStream, msg: &ControlMessage) -> Result<(), ()> {
     let frame = encode_frame(msg).map_err(|_| ())?;
     send.write_all(&frame).await.map_err(|_| ())
+}
+
+/// 响应统一写出：编码失败降级为 internal 错误响应（再失败则关闭连接）；
+/// 写失败立即关闭连接。返回是否成功写出。
+async fn write_response(
+    response_send: &Mutex<quinn::SendStream>,
+    conn: &quinn::Connection,
+    response: Response,
+) -> bool {
+    let request_id = response.request_id;
+    let method = response.method;
+    let frame = match encode_frame(&ControlMessage::Response(response)) {
+        Ok(frame) => frame,
+        Err(_) => {
+            let fallback = ControlMessage::Response(Response {
+                request_id,
+                method,
+                outcome: Err(wire_error(ErrorCode::Internal, "response not encodable")),
+            });
+            match encode_frame(&fallback) {
+                Ok(frame) => frame,
+                Err(_) => {
+                    conn.close(0u32.into(), b"response write failed");
+                    return false;
+                }
+            }
+        }
+    };
+    let mut guard = response_send.lock().await;
+    if guard.write_all(&frame).await.is_err() {
+        conn.close(0u32.into(), b"response write failed");
+        return false;
+    }
+    true
 }
 
 async fn read_frame(recv: &mut quinn::RecvStream) -> Result<Vec<u8>, ()> {
@@ -767,11 +801,7 @@ async fn handle_connection<H: ServiceHandler>(
                         method,
                         outcome: Err(wire_error(ErrorCode::InvalidParams, "invalid params")),
                     };
-                    let mut guard = response_send.lock().await;
-                    if write_frame(&mut guard, &ControlMessage::Response(response))
-                        .await
-                        .is_err()
-                    {
+                    if !write_response(&response_send, &conn, response).await {
                         break;
                     }
                     continue;
@@ -785,6 +815,13 @@ async fn handle_connection<H: ServiceHandler>(
                     .stats
                     .requests_received
                     .fetch_add(1, Ordering::Relaxed);
+                // 先取每连接发送位再取会话执行许可：发送位排队发生在读循环里
+                // （背压停止读取），执行许可只覆盖真正在执行的任务，
+                // 停滞连接的写出排队因此不再耗尽会话在途配额。
+                let slot = match send_slots.clone().acquire_owned().await {
+                    Ok(slot) => slot,
+                    Err(_) => break,
+                };
                 let permit = match inflight.clone().acquire_owned().await {
                     Ok(permit) => permit,
                     Err(_) => break,
@@ -793,16 +830,12 @@ async fn handle_connection<H: ServiceHandler>(
                 let handler2 = handler.clone();
                 let peer2 = peer.clone();
                 let response_send2 = response_send.clone();
-                let send_slots2 = send_slots.clone();
+                let conn2 = conn.clone();
                 tokio::spawn(async move {
                     let response = process_request(&shared2, handler2, &peer2, req).await;
-                    // 发送阶段受每连接响应队列约束；拿到发送位后才释放执行许可。
-                    let Ok(_slot) = send_slots2.acquire_owned().await else {
-                        return;
-                    };
                     drop(permit);
-                    let mut guard = response_send2.lock().await;
-                    let _ = write_frame(&mut guard, &ControlMessage::Response(response)).await;
+                    write_response(&response_send2, &conn2, response).await;
+                    drop(slot);
                 });
             }
             _ => {

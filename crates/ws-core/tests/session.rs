@@ -1107,3 +1107,196 @@ async fn stale_lease_after_session_eviction_is_not_left_online() {
     c2.close();
     server.shutdown().await;
 }
+
+// #6: 停滞旧连接不得耗尽会话执行许可。
+#[tokio::test]
+async fn stalled_old_connection_does_not_starve_session_inflight() {
+    use ws_proto::frame::{MAX_CONTROL_FRAME_LEN, encode_frame, parse_frame_header};
+    use ws_proto::version::{API_MIN_REVISION, API_REVISION};
+    use ws_proto::wire::hello::ClientHello;
+    use ws_proto::wire::message::ControlMessage;
+
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.limits.max_inflight_per_session = 4;
+    config.limits.response_queue_per_connection = 2;
+    let (server, _handler) = start_with(config).await;
+    let addr = server.local_addrs()[0];
+
+    let c_new = connect(addr, cid.clone(), sid.host_id(), None).await;
+    let session = c_new.server_hello().session_id;
+
+    // c_old：raw quinn，小接收窗口，resume 同会话，写 100 请求永不读响应。
+    let verifier = Arc::new(ws_core::tls::PinnedServerVerifier::new(
+        sid.host_id(),
+        ws_core::tls::ring_provider(),
+    ));
+    let tls = ws_core::tls::client_tls_config(&cid, verifier, ws_core::ALPN_CONTROL).unwrap();
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut cc = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut tc = quinn::TransportConfig::default();
+    tc.stream_receive_window(quinn::VarInt::from_u32(2048));
+    tc.receive_window(quinn::VarInt::from_u32(2048));
+    cc.transport_config(Arc::new(tc));
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(cc);
+    let conn = ep.connect(addr, "workstation-hub").unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = ClientHello {
+        api_revision: API_REVISION,
+        api_min_revision: API_MIN_REVISION,
+        capabilities: vec![],
+        resume: Some(Resume {
+            session_id: session,
+            last_event_seq: 0,
+        }),
+    };
+    send.write_all(&encode_frame(&ControlMessage::ClientHello(hello)).unwrap())
+        .await
+        .unwrap();
+    let mut head = [0u8; 4];
+    recv.read_exact(&mut head).await.unwrap();
+    let len = parse_frame_header(head, MAX_CONTROL_FRAME_LEN).unwrap();
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await.unwrap();
+
+    for _ in 0..100 {
+        let req = Request {
+            request_id: RequestId::from(rand::random::<[u8; 16]>()),
+            delivery: Delivery::AtLeastOnce,
+            call: RpcCall::HostInfo(HostInfoParams {}),
+        };
+        let frame = encode_frame(&ControlMessage::Request(req)).unwrap();
+        send.write_all(&frame).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // 新连接调用必须在 3s 内完成：停滞连接的写出排队不得占用会话执行许可。
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        c_new.call(RpcCall::HostInfo(HostInfoParams {}), Delivery::AtLeastOnce),
+    )
+    .await;
+    assert!(
+        matches!(out, Ok(Ok(_))),
+        "c_new call must complete despite stalled c_old: {out:?}"
+    );
+    drop(send);
+    drop(recv);
+    c_new.close();
+    server.shutdown().await;
+}
+
+// #7a: 超大响应降级为 internal 错误而非卡死。
+struct BigErrorHandler {
+    inner: TestHandler,
+}
+impl ws_core::server::ServiceHandler for BigErrorHandler {
+    async fn handle(
+        &self,
+        peer: &ws_core::server::PeerInfo,
+        call: RpcCall,
+    ) -> Result<ws_proto::wire::rpc::RpcResult, ws_proto::wire::rpc::WireError> {
+        if matches!(call, RpcCall::HostInfo(_)) {
+            return Err(ws_proto::wire::rpc::WireError {
+                code: ErrorCode::NotSupported,
+                message: "x".repeat((1 << 20) + 16),
+            });
+        }
+        self.inner.handle(peer, call).await
+    }
+    async fn state_snapshot(&self, peer: &ws_core::server::PeerInfo) -> ws_proto::RawCbor {
+        self.inner.state_snapshot(peer).await
+    }
+}
+
+#[tokio::test]
+async fn oversized_response_becomes_internal_error() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let handler = Arc::new(BigErrorHandler {
+        inner: TestHandler::default(),
+    });
+    let server = serve(cfg(sid.clone(), cid.clone()), handler).await.unwrap();
+    let addr = server.local_addrs()[0];
+    let c = connect(addr, cid.clone(), sid.host_id(), None).await;
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        c.call(RpcCall::HostInfo(HostInfoParams {}), Delivery::AtLeastOnce),
+    )
+    .await
+    .expect("oversized response must not hang");
+    match out {
+        Err(ws_core::client::CallError::Remote(e)) => {
+            assert_eq!(e.code, ErrorCode::Internal, "must be degraded to internal");
+        }
+        other => panic!("expected Remote(Internal), got {other:?}"),
+    }
+    // 连接仍然可用。
+    let second = tokio::time::timeout(
+        Duration::from_secs(3),
+        c.call(
+            RpcCall::SessionPing(ws_proto::wire::rpc::SessionPingParams {}),
+            Delivery::AtLeastOnce,
+        ),
+    )
+    .await;
+    assert!(matches!(second, Ok(Ok(_))), "connection must stay usable");
+    c.close();
+    server.shutdown().await;
+}
+
+// #7b: 响应写出失败即关闭连接。
+#[tokio::test]
+async fn response_write_failure_closes_connection() {
+    use ws_proto::frame::{MAX_CONTROL_FRAME_LEN, encode_frame, parse_frame_header};
+    use ws_proto::version::{API_MIN_REVISION, API_REVISION};
+    use ws_proto::wire::hello::ClientHello;
+    use ws_proto::wire::message::ControlMessage;
+
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let (server, _handler) = start_with(cfg(sid.clone(), cid.clone())).await;
+    let addr = server.local_addrs()[0];
+
+    let verifier = Arc::new(ws_core::tls::PinnedServerVerifier::new(
+        sid.host_id(),
+        ws_core::tls::ring_provider(),
+    ));
+    let tls = ws_core::tls::client_tls_config(&cid, verifier, ws_core::ALPN_CONTROL).unwrap();
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let cc = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(cc);
+    let conn = ep.connect(addr, "workstation-hub").unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = ClientHello {
+        api_revision: API_REVISION,
+        api_min_revision: API_MIN_REVISION,
+        capabilities: vec![],
+        resume: None,
+    };
+    send.write_all(&encode_frame(&ControlMessage::ClientHello(hello)).unwrap())
+        .await
+        .unwrap();
+    let mut head = [0u8; 4];
+    recv.read_exact(&mut head).await.unwrap();
+    let len = parse_frame_header(head, MAX_CONTROL_FRAME_LEN).unwrap();
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await.unwrap();
+
+    // 停止接收后立即发一个请求：服务端响应必然写失败。
+    recv.stop(0u32.into()).unwrap();
+    let req = Request {
+        request_id: RequestId::from(rand::random::<[u8; 16]>()),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::HostInfo(HostInfoParams {}),
+    };
+    send.write_all(&encode_frame(&ControlMessage::Request(req)).unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), conn.closed())
+        .await
+        .expect("server must close the connection within 2s");
+    server.shutdown().await;
+}
