@@ -48,7 +48,18 @@ scripts/review.sh --scope since --base <sha> --note "<本轮要点>"
 
 > 每登记一种，写清：所有者指定日期、命令原文、实测平台、耗时基线、踩过的坑。**未登记的执行器第一次用时，按 § 0 的失败口径谨慎判断。**
 
-（暂无。下面是参考仓库 AcpAgentClient 在 Windows 上实测过的形态，**仅供参考，本仓库未实测**：）
+### Codex CLI（所有者指定 2026-12-01，R1 / R2 起用）
+
+```bash
+scripts/review.sh --exec 'codex exec -s read-only -m gpt-6.2-sol -c model_reasoning_effort=xhigh --skip-git-repo-check "$(cat "$REVIEW_PROMPT")"'
+```
+
+- 实测平台：Mac mini（codex-cli 0.172.0，2026-12-01 冒烟通过：`-s read-only` 下 stdout 只有终稿，进度与 token 统计走 stderr，正好对上 `review.sh` 的 `.out.md` / `.err.log` 分流）。
+- `-s read-only` 由沙箱强制只读、禁网，满足 § 0 独立性 ①。
+- 耗时基线：首次完整审查后回填。
+- 额度受限时的替换（所有者预先指定）：Antigravity `agy` / `gemini-4-neon` `high`；首次使用前先前台冒烟，并核对审查前后 `git status --porcelain` 不变。
+
+（下面是参考仓库 AcpAgentClient 在 Windows 上实测过的形态，**仅供参考，本仓库未实测**：）
 
 ```bash
 # cursor CLI：--mode ask 强制只读且终稿走正常文本通道；--force 压住审批弹窗（后台无 TTY 会永远挂起）

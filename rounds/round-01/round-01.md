@@ -1,0 +1,142 @@
+# Round 01 — 工程骨架 + `ws-proto` / `ws-core`
+
+> 状态：未开始　里程碑：M1-①　分支：`round-01`（独立 worktree，由 T3 建立，路径开工时填）　基线：`main` = <开工时填>
+
+## 角色（由所有者指定；空着就先问，不自选）
+
+- 总监督：Claude（T3 主会话）/ Claude Opus 5.5（所有者指定 2026-12-01）：派发任务、判定审查结论、异常兜底；不写产品代码。
+- 开发者（主会话）：Devin Fusion（Claude Opus 5.5 + SWE-2.1）/ `thought_level = xhigh`，经 T3 `delegate_task` 派发（所有者指定 2026-12-01）
+- 审查者：Codex CLI / `gpt-6.2-sol`，`model_reasoning_effort = xhigh`，`codex exec -s read-only`（所有者指定 2026-12-01；只读由沙箱强制，模型独立于开发者）
+- **额度受限时的替换**（所有者预先指定 2026-12-01）：开发者或审查者任一方因额度受限无法继续，替换为 Antigravity（`agy`）/ `gemini-4-neon`、`high`。两方同时落到 Gemini 时违反「审查模型独立于开发者」→ 停下等所有者。
+
+## 目标
+
+建起 Cargo workspace 与门禁（`validate.sh` + GitHub Actions + `cargo deny`），并按 02 § 一 / § 二实现 `ws-proto` 与 `ws-core`。验收以三项为准：
+- `validate.sh` 与 CI 全绿；
+- SPKI 校验器的负向测试全部拒绝；
+- 故障注入下，Active 失效与 `via_host` 下线都在 ≤ 3 s 内降档到 Standby（E1 通过标准）。
+
+## 前置
+
+- Phase 0′：E1、E12、E15 已出结论（R0，2026-12-01）。spike 可参考，但**不拷贝进 `crates/`**（规则 11），尤其是 `rounds/round-00/spikes/e15-spki-verifier`、`e1-quic`。
+- 机器：Mac mini（本机，主开发）、Arch 130（SSH `130`，Linux 构建、测试与跨机握手）。Windows 由 CI 的 Windows runner 构建。
+- 上游钉版本（规则 5，本轮落 `pins/upstream.json`，取自 R0 实测）：
+  - Rust `1.98.1`
+  - Odin `dev-2026-11a`（`dev-2026-11-nightly:9a69916`）
+  - `Capati/odin-imgui` `5402a80`（Dear ImGui 1.92.9b docking；完整提交号用 `git ls-remote` 解析后写入）
+  - Sunshine `v2026.1128.53041`（官方预发布版，Team ID `F8XQ7XCN2R`）
+  - moonlight-qt `v6.2.0`
+  - V1 的 `moonlight-common-c` / FFmpeg 留空，V1 立项时补。
+- **本轮是 R2 的上游**：骨架提交（交付物 A）一落地就通知总监督，R2 从这个提交分出。
+
+## 裁定门
+
+| # | 问题 | 推荐 | 备选 | 状态 |
+|---|---|---|---|---|
+| 1 | 开发者 / 审查者 | —（所有者指定） | — | 已裁定（2026-12-01），见「角色」 |
+| 2 | rustls 加密后端 | **`ring`**（R0 spike 已用；许可证 Apache-2.0 AND ISC，过 `cargo deny`） | `aws-lc-rs`（`aws-lc-sys` 含 OpenSSL 许可证成分，与 GPL 兼容性存疑） | 按推荐开工，待确认 |
+| 3 | 自签身份证书生成 | **`rcgen` 作为 `ws-core` 正式依赖**（MIT OR Apache-2.0；daemon / agent 首次启动都要生成 Ed25519 身份） | 只作 dev-dependency，身份证书另行手写 DER | 按推荐开工，待确认 |
+| 4 | 一次性建好全部 crate 空壳 | **建**：`ws-daemon` / `ws-agent` / `ws-cli` 空 crate 与 workspace members 一次写全，避免并行轮次在 `Cargo.toml` 上反复冲突 | 各轮自建 | 按推荐开工，待确认 |
+| 5 | 配置 Schema 类型放哪一轮 | **R1 在 `ws-proto` 里落 02 § 三全部 Schema 的类型 + 解析 + 校验**（01 § 3.1 布局：配置 Schema 归 `ws-proto`；R2 要 `daemon.toml`、R3 要 `hosts.toml`） | 各轮按需加 | 按推荐开工，待确认 |
+
+## 交付物
+
+**A. 骨架提交（先落地、先推送，供 R2 分支）**
+- `Cargo.toml`（workspace；members 为 `crates/{ws-proto,ws-core,ws-daemon,ws-agent,ws-cli}`；`[profile.release] panic = "abort"`）、`Cargo.lock`
+- `rust-toolchain.toml`（`1.98.1`，components `rustfmt` / `clippy`，targets `aarch64-apple-darwin` / `x86_64-unknown-linux-gnu` / `x86_64-pc-windows-msvc`）
+- `.cargo/config.toml`：Windows MSVC 目标开 `+crt-static`
+- `pins/upstream.json`：内容见「前置」
+- `deny.toml`：许可证白名单与 GPL-3.0-or-later 兼容；`ring` 的 `Apache-2.0 AND ISC` 显式放行；禁 OpenSSL 许可证
+- `scripts/validate.sh`，依次运行：
+  - `cargo fmt --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test --workspace`
+  - `cargo deny check`
+  - **`unsafe` 位置门**（规则 6：只允许出现在 `crates/ws-agent/src/win32/` 与 `crates/ws-daemon/src/platform/`）
+  - **forbid 门**：`ws-proto` / `ws-core` / `ws-cli` 的 crate 根有 `#![forbid(unsafe_code)]`
+  - **画板索引一致性**：`design/README.md` 列出的每个 `.dc.html` 都有同名 `.png`，反之亦然
+  - `--quick` 只跑静态检查。
+- `.github/workflows/ci.yml`：
+  - Linux：fmt / clippy / test / deny / 位置门；
+  - macOS（`aarch64-apple-darwin`）与 Windows（`x86_64-pc-windows-msvc`）：`cargo build --workspace`。
+- `crates/{ws-daemon,ws-agent,ws-cli}`：空壳。`ws-cli` 带 `#![forbid(unsafe_code)]`；`ws-agent` 只在 Windows 编译出 `main`，其余平台编出空 `main`。
+- `scripts/fetch-imgui.sh`：按 pins 把 `Capati/odin-imgui` 拉到 `client-odin/vendor/imgui/` 并校验提交号；`.gitignore` 加 `client-odin/vendor/imgui/`。
+- `AGENTS.md`「本地开发」与「仓库结构」按落地情况改写（AGENTS 原文要求「落地后改写本段」）。
+
+**B. `ws-proto`**（`#![forbid(unsafe_code)]`）
+- 帧 `[u32 BE 长度][CBOR map]`（`minicbor`），控制连接单帧上限 1 MB；未知 key 忽略，未知枚举值映射为 `Unknown`。
+- `ClientHello` / `ServerHello`：版本区间协商；不兼容时返回带升级提示的错误。
+- 02 § 1.3 的全部 RPC 与事件类型：请求 / 响应 / 事件，含 `request_id`、`delivery`、`seq`。
+- 02 § 4.1 `ws-local`：帧与 `LocalHello`、方法目录、`state.snapshot` / `state.delta` / `resync_required`。
+- 02 § 三配置 Schema：`hosts.toml` / `displays.toml` / `policies.toml` / `daemon.toml` 的类型、解析与校验。`daemon.toml` 的 `listen` 拒绝 `0.0.0.0` / `::`（规则 2）。
+- 错误码目录。
+
+**C. `ws-core`**（`#![forbid(unsafe_code)]`）
+- 身份：Ed25519 自签证书生成与加载，私钥文件 `0600`（规则 8）。`host_id = SHA-256(SPKI)` 只从已认证的对端证书推导（规则 4）。
+- SPKI 校验器（客户端 / 服务端两侧）：先验有效期，再比对锚定 SPKI；`verify_tls13_signature` 委托 rustls；拒绝 TLS 1.2；**严禁** `HandshakeSignatureValid::assertion()` 直返（规则 7）。
+- quinn 端点：ALPN `wsh/1`（控制）与 `wsh-data/1`（数据）。控制连接 Stream 0 / 1 / 2 的分工按 02 § 1.1；`keep_alive_interval = 1000ms`。
+- 会话：128 位 `session_id`，断线后保留 10 min；事件重放环（1024 条 / 120 s），超出时返回 `snapshot_required`。
+- RPC 去重缓存：4096 条 / 10 min；`at_least_once` / `at_most_once` 两类投递，后者先落账，响应丢失时返回 `unknown_outcome`。
+- 信道管理（02 § 二）：
+  - 错峰 250 ms 并发握手；
+  - 双连接热备：Standby 每 5 s 保活；
+  - 升档要求 K=3 次探测通过，且距上次切换 ≥ 8 s；
+  - 降档条件：出口网卡下线、3 s 没收到任何包、`via_host` 下线（→ `blocked_by_dependency`）；
+  - 切换时用原 `request_id` 重发未完成的 RPC；
+  - 指数退避，上限 30 s；
+  - `not_reachable_from_here` 直接跳过；
+  - 出口网卡分类通过注入的 trait 完成（平台实现在 R3 `ws-agent/src/win32/`，本轮用测试替身）。
+- `PresenceLease`：15 s / 3 s。
+- 所有通道一律有界（规则 12）。
+
+**新增直接依赖**（规则 1 清单之外的写明理由与许可证）：
+
+| 依赖 | 许可证 | 理由 |
+|---|---|---|
+| `rcgen` | MIT OR Apache-2.0 | 生成 Ed25519 自签身份证书 |
+| `x509-parser` | MIT OR Apache-2.0 | 从对端证书取 SPKI、有效期 |
+| `sha2` | MIT OR Apache-2.0 | 计算 SPKI 指纹 |
+| `thiserror` | MIT OR Apache-2.0 | 错误类型 |
+| `tracing` / `tracing-subscriber` | MIT | 日志（规则 8：不记敏感内容） |
+| `rand` | MIT OR Apache-2.0 | `session_id` / `request_id` |
+
+另有只用于测试的 dev-dependency 若干，以 `cargo deny` 通过为准。
+
+## 验收
+
+| # | 检查 | 命令 / 期望 | 平台 |
+|---|---|---|---|
+| 1 | 本地门禁 | `scripts/validate.sh` 全绿，`--quick` 可用 | Mac、Arch |
+| 2 | CI | PR 上 Linux / macOS / Windows 三个 job 全绿 | GitHub Actions |
+| 3 | `unsafe` 门 | 在 `ws-core` 临时插一行 `unsafe {}`，`validate.sh` 失败；撤回后通过（记录命令与输出） | Mac |
+| 4 | 帧与 Schema | 单测：未知 key 被忽略；未知枚举 → `Unknown`；超过 1 MB 的帧被拒；版本区间不兼容时报清晰错误；`daemon.toml` 的 `listen = ["0.0.0.0:7443"]` 被拒；02 § 三的示例配置逐份能解析 | Mac、Arch |
+| 5 | 校验器负向测试 | 换密钥、SPKI 不同、过期、未生效、TLS 1.2 一律握手失败，并带 `pinned_key_mismatch` 或对应错误；正向路径通过；客户端、服务端两侧都覆盖 | Mac、Arch |
+| 6 | 会话与幂等 | 重连带 `last_event_seq`：在环内补发缺失事件，超出范围返回 `snapshot_required`；重复 `request_id` 只执行一次并返回缓存结果；`at_most_once` 响应丢失时得到 `unknown_outcome`，且不会自动重试 | Mac、Arch |
+| 7 | 故障注入降档（E1 通过标准） | 集成测试，≥ 3 个端点（多地址 / 多端口）。场景：Active 静默丢包、Active 端点关闭、`via_host` 依赖的主机下线。三种场景从故障发生到 Standby 升为 Active 都 **≤ 3 s**（测试里断言并打印实测值），切换期间在途 RPC 不重复执行 | Mac、Arch |
+| 8 | 升档防抖 | 更高优先级端点间歇可达时，满足 K=3 且 ≥ 8 s 才升档；抖动期间不来回切 | Mac、Arch |
+| 9 | 跨机握手 | `ws-core` 的 example：Mac 当服务端（监听 `10.0.0.2`），Arch 当客户端（`10.0.0.3`）；再反过来测一次。双向 mTLS + 锚定 SPKI + Hello 协商成功；换一把未锚定的密钥则失败。命令与输出记入本卡 | Mac ↔ Arch |
+| 10 | 拉取 imgui | `scripts/fetch-imgui.sh` 拉到 pins 指定的提交；`git status` 不显示 `client-odin/vendor/imgui/` | Mac |
+| 11 | 资源 | 跨机握手 example 空闲时 RSS 记入本卡（为 R2 / R3 的 ≤ 30 MB 预算提供基线） | Mac、Arch |
+
+## 禁止
+
+- 默认继承：不加画板没有的界面功能（规则 3）；不越过运行单元边界（规则 2）；不在上游源码里改代码（规则 5）；不在 Phase 0′ 结论前写依赖它的产品代码（规则 11）。
+- 本轮不写任何平台代码：`ws-agent` / `ws-daemon` / `ws-cli` 只是空壳，`client-odin/` 只放 vendor 拉取位。
+- 改契约（02）先改文档、同一提交或前序提交，并在本卡记一笔（规则 4）。
+- 不把 R0 spike 原样拷进 `crates/`。
+
+## 代码审查
+
+- 审查器与模型：Codex CLI / `gpt-6.2-sol` xhigh（所有者指定 2026-12-01）
+- 发起方式：`scripts/review.sh --exec 'codex exec -s read-only -m gpt-6.2-sol -c model_reasoning_effort=xhigh --skip-git-repo-check "$(cat "$REVIEW_PROMPT")"'`
+- 审查范围与基准提交：前两轮 `--scope branch`（`main...HEAD`）；第 3 轮起 `--scope since --base <上一轮已审提交>`
+- 第 N 轮 findings：
+- 结论：
+
+## 失败处理
+
+同一验收项针对性整改后连续 2 次验证仍不过 → 写 `rounds/round-01/BLOCKED.md`，停下呼人。禁止放宽验收标准自我通过。
+
+## 本轮实测
+
+<!-- 完成后回填：实际数字（含资源预算，规则 12）、踩的坑、与设计 / 计划的偏离及原因；平台相关改动附目标机命令与输出（规则 10）。 -->

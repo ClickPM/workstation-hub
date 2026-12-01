@@ -60,8 +60,8 @@
 | 轮次 | 状态 | 分支 → 合并提交 | 开发者 / 审查者 | 审查结论 | 任务卡 |
 |---|---|---|---|---|---|
 | R0 | 已完成（2026-12-01，已合并 main） | `round-00` → 快进合并（2026-12-01，所有者指示） | Devin / Fusion；免审（所有者指定） | 未审查（所有者指定） | [round-00](rounds/round-00/round-00.md) |
-| R1 | 未开始 | — | — | — | — |
-| R2 | 未开始 | — | — | — | — |
+| R1 | 待开工（任务卡已建，2026-12-01） | `round-01` → — | Devin Fusion / Codex `gpt-6.2-sol`（总监督 Claude Opus 5.5） | — | [round-01](rounds/round-01/round-01.md) |
+| R2 | 待开工（任务卡已建，与 R1 并行，2026-12-01） | `round-02` → — | Devin Fusion / Codex `gpt-6.2-sol`（总监督 Claude Opus 5.5） | — | [round-02](rounds/round-02/round-02.md) |
 | R3 | 未开始 | — | — | — | — |
 | R4 | 未开始 | — | — | — | — |
 | R5 | 未开始 | — | — | — | — |
