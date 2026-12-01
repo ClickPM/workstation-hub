@@ -1257,3 +1257,22 @@ fn peek_head_rejects_invalid_envelope() {
     dup.push(("type", EnvelopeVal::Str("request")));
     assert!(Request::peek_head(&envelope(&dup)).is_none());
 }
+
+#[test]
+fn admin_url_rejects_bracketed_ipv4() {
+    use ws_proto::config::daemon::DaemonConfig;
+    // 方括号内必须是 IPv6：括号 IPv4 拒绝（前置误收）。
+    assert!(DaemonConfig::from_toml_str(&daemon_admin_url("https://[127.0.0.1]:47990")).is_err());
+    assert!(DaemonConfig::from_toml_str(&daemon_admin_url("https://[::1]:47990")).is_ok());
+    assert!(DaemonConfig::from_toml_str(&daemon_admin_url("https://127.0.0.1:47990")).is_ok());
+}
+
+#[test]
+fn link_kind_accepts_other() {
+    let toml = valid_hosts_toml().replace("kind_hint = \"wired\"", "kind_hint = \"other\"");
+    let hosts = HostsFile::from_toml_str(&toml).unwrap();
+    assert!(hosts
+        .to_toml_string()
+        .unwrap()
+        .contains("kind_hint = \"other\""));
+}

@@ -91,6 +91,8 @@ pub enum LinkKind {
     Wired,
     /// Wi-Fi。
     Wifi,
+    /// 其他或无法分类的链路。
+    Other,
 }
 
 /// 主机操作系统。

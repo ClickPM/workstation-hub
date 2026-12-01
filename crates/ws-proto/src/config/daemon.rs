@@ -208,6 +208,8 @@ fn valid_loopback_https(url: &str) -> bool {
     if authority.contains('@') {
         return false;
     }
+    // 方括号内只接受 IPv6 回环；无括号只接受 IPv4 回环（无括号 IPv6 已被冒号检查拒绝）。
+    let bracketed = authority.starts_with('[');
     let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
         let Some((host, after)) = v6.split_once(']') else {
             return false;
@@ -217,6 +219,9 @@ fn valid_loopback_https(url: &str) -> bool {
             None if after.is_empty() => None,
             _ => return false,
         };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
         (host, port)
     } else if let Some((host, port)) = authority.rsplit_once(':') {
         if host.contains(':') {
@@ -233,7 +238,10 @@ fn valid_loopback_https(url: &str) -> bool {
     {
         return false;
     }
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    if bracketed {
+        return host.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 impl DaemonConfig {
