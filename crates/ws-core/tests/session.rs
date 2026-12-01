@@ -1496,3 +1496,113 @@ async fn event_stream_failure_closes_connection() {
         .expect("server must close the connection within 2s");
     server.shutdown().await;
 }
+
+fn host_info_req() -> ws_proto::wire::rpc::Request {
+    ws_proto::wire::rpc::Request {
+        request_id: RequestId::from(rand::random::<[u8; 16]>()),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::HostInfo(ws_proto::wire::rpc::HostInfoParams {}),
+    }
+}
+
+// #4: 写队列中排队的请求，调用方超时取消后不得再被写出。
+#[tokio::test]
+async fn queued_request_cancelled_before_write_is_not_sent() {
+    use support::FakeServer;
+    use ws_proto::wire::ids::SessionId;
+
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let mut fake = FakeServer::start(&server_id, client_id.host_id(), Some(1024)).await;
+    let opts = ConnectOptions::new(fake.addr, client_id.clone(), server_id.host_id());
+    let connect = tokio::spawn(async move { ws_core::client::connect_control(opts).await });
+    let mut fc = fake.next(Duration::from_secs(5)).await.expect("hello");
+    fc.reply_hello(SessionId::from(rand::random::<[u8; 16]>()))
+        .await;
+    let client = Arc::new(connect.await.unwrap().unwrap());
+
+    // 30 个已知 id 的请求并发 send_request；写侧约 11 帧后被流控卡住。
+    let mut reqs: Vec<_> = (0..30).map(|_| host_info_req()).collect();
+    let mut handles = Vec::new();
+    for req in &reqs {
+        let c = client.clone();
+        let r = req.clone();
+        handles.push(tokio::spawn(async move { c.send_request(r).await }));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let aborted_ids: Vec<_> = reqs.split_off(25).iter().map(|r| r.request_id).collect();
+    let kept_ids: Vec<_> = reqs.iter().map(|r| r.request_id).collect();
+    for h in handles.drain(25..) {
+        h.abort();
+    }
+    let got = fc.read_request_ids(Duration::from_secs(2)).await;
+    for id in &aborted_ids {
+        assert!(
+            !got.contains(id),
+            "aborted request must not be written: {id:?}"
+        );
+    }
+    for id in &kept_ids {
+        assert!(got.contains(id), "queued request must be written: {id:?}");
+    }
+    for h in handles {
+        h.abort();
+    }
+}
+
+// #5: 同 request_id 重复在途必须立即拒绝。
+#[tokio::test]
+async fn duplicate_inflight_request_id_is_rejected() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let handler = Arc::new(TestHandler {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let mut config = cfg(server_id.clone(), client_id.clone());
+    config.listen = vec![loopback()];
+    let server = serve(config, handler.clone()).await.unwrap();
+    let client = Arc::new(
+        connect(
+            server.local_addrs()[0],
+            client_id,
+            server_id.host_id(),
+            None,
+        )
+        .await,
+    );
+    let req = ws_proto::wire::rpc::Request {
+        request_id: RequestId::from(rand::random::<[u8; 16]>()),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::DisplaySetVcp(ws_proto::wire::rpc::SetVcpParams {
+            edid_hash: "x".into(),
+            code: 0x10,
+            value: 50,
+            expected_owner: "owner".into(),
+            switch_cooldown_s: None,
+        }),
+    };
+    let c2 = client.clone();
+    let r2 = req.clone();
+    let first = tokio::spawn(async move { c2.send_request(r2).await });
+    wait_until(|| {
+        handler
+            .executions
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 1
+    })
+    .await;
+    let dup = tokio::time::timeout(Duration::from_secs(1), client.send_request(req)).await;
+    match dup {
+        Ok(Err(ws_core::client::CallError::DuplicateRequestId)) => {}
+        other => panic!("duplicate must be rejected immediately, got {other:?}"),
+    }
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(3), first)
+        .await
+        .expect("first request must finish within 3s")
+        .unwrap()
+        .expect("first request must get a response");
+    server.shutdown().await;
+}

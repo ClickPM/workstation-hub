@@ -212,3 +212,149 @@ impl Drop for UdpProxy {
         self.task.abort();
     }
 }
+
+// ---------- FakeServer：可控裸 quinn 控制服务端 ----------
+
+use ws_core::HostId;
+use ws_core::tls::server_tls_config;
+use ws_proto::frame::{MAX_CONTROL_FRAME_LEN, encode_frame, parse_frame_header};
+use ws_proto::version::{API_MIN_REVISION, API_REVISION};
+use ws_proto::wire::event::ControlStateSnapshot;
+use ws_proto::wire::hello::ResumeResult;
+use ws_proto::wire::hello::{ClientHello, ServerHello};
+use ws_proto::wire::ids::{InstanceId, RequestId, SessionId};
+use ws_proto::wire::message::ControlMessage;
+
+pub struct FakeConn {
+    pub conn: quinn::Connection,
+    pub hello: ClientHello,
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub events: Option<quinn::SendStream>,
+}
+
+impl FakeConn {
+    /// 在 Stream 0 写 ServerHello，开 uni 流写空快照并保留该流。
+    pub async fn reply_hello(&mut self, session_id: SessionId) {
+        let hello = ServerHello {
+            api_revision: API_REVISION,
+            api_min_revision: API_MIN_REVISION,
+            capabilities: vec![],
+            instance_id: InstanceId::from(rand::random::<[u8; 16]>()),
+            session_id,
+            resume_result: ResumeResult::SnapshotRequired,
+        };
+        self.send
+            .write_all(&encode_frame(&ControlMessage::ServerHello(hello)).unwrap())
+            .await
+            .unwrap();
+        let mut events = self.conn.open_uni().await.unwrap();
+        let snapshot = ControlStateSnapshot {
+            seq: 0,
+            state: RawCbor::from_bytes(vec![0xf6]).expect("valid null CBOR"),
+        };
+        events
+            .write_all(&encode_frame(&ControlMessage::StateSnapshot(snapshot)).unwrap())
+            .await
+            .unwrap();
+        self.events = Some(events);
+    }
+
+    /// 在 total 时间内持续读 Stream 0 帧，收集 Request 的 request_id。
+    pub async fn read_request_ids(&mut self, total: Duration) -> Vec<RequestId> {
+        let deadline = tokio::time::Instant::now() + total;
+        let mut ids = Vec::new();
+        loop {
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remain.is_zero() {
+                break;
+            }
+            let step = async {
+                let mut head = [0u8; 4];
+                self.recv.read_exact(&mut head).await.ok()?;
+                let len = parse_frame_header(head, MAX_CONTROL_FRAME_LEN).ok()?;
+                let mut body = vec![0u8; len];
+                self.recv.read_exact(&mut body).await.ok()?;
+                let msg = ws_proto::frame::decode_payload::<ControlMessage>(&body).ok()?;
+                if let ControlMessage::Request(req) = msg {
+                    ids.push(req.request_id);
+                }
+                Some(())
+            };
+            match tokio::time::timeout(remain, step).await {
+                Ok(Some(())) => {}
+                _ => break,
+            }
+        }
+        ids
+    }
+}
+
+pub struct FakeServer {
+    pub addr: SocketAddr,
+    rx: tokio::sync::mpsc::UnboundedReceiver<FakeConn>,
+    _ep: quinn::Endpoint,
+}
+
+impl FakeServer {
+    pub async fn start(server: &Identity, client: HostId, stream_window: Option<u32>) -> Self {
+        let tls = server_tls_config(server, TrustStore::new([client])).unwrap();
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        if let Some(n) = stream_window {
+            let mut t = quinn::TransportConfig::default();
+            t.stream_receive_window(quinn::VarInt::from_u32(n));
+            t.receive_window(quinn::VarInt::from_u32(n.max(65536)));
+            cfg.transport_config(Arc::new(t));
+        }
+        let ep = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = ep.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<FakeConn>();
+        let accept_ep = ep.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = accept_ep.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    let accepted =
+                        tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await;
+                    let Ok(Ok((send, mut recv))) = accepted else {
+                        return;
+                    };
+                    let mut head = [0u8; 4];
+                    if recv.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    let Ok(len) = parse_frame_header(head, MAX_CONTROL_FRAME_LEN) else {
+                        return;
+                    };
+                    let mut body = vec![0u8; len];
+                    if recv.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let Ok(msg) = ws_proto::frame::decode_payload::<ControlMessage>(&body) else {
+                        return;
+                    };
+                    let ControlMessage::ClientHello(hello) = msg else {
+                        return;
+                    };
+                    let _ = tx.send(FakeConn {
+                        conn,
+                        hello,
+                        send,
+                        recv,
+                        events: None,
+                    });
+                });
+            }
+        });
+        Self { addr, rx, _ep: ep }
+    }
+
+    pub async fn next(&mut self, timeout: Duration) -> Option<FakeConn> {
+        tokio::time::timeout(timeout, self.rx.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+}
