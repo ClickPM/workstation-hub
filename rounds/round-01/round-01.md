@@ -496,3 +496,37 @@
 | 8 升档 streak / 距上次切换 | 3 / 18795–18805 ms | 3 / 18787–18806 ms | 3 / 18794–18816 ms | 持平 |
 
 8. **失败项**：无。**待现场**：无。
+
+### 审查第 3 轮整改（R1-G，采纳 7 条：#1 #3 #5 #6 #7 #8 #9；#2 不采纳、#4 记 BACKLOG，均未做；本批不做同类自查）
+
+1. **提交**（未 push）：`0cbd9c6 docs(02)`（契约先行，规则 4）→ `a9e8539` #6 → `5f52e0e` #7 → `a755e25` #5 → `3cf1cb8` #1 → `2f8bdab` #3 → `a50334f` #8 → `885882f` #9 → `007d7ad` #7 测试 helper 清理（删掉恒无操作的参数）。代码提交逐个检出跑 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --locked -- -D warnings`，8/8 通过（`/tmp/ws-r1g-evidence/per-commit.txt`）。
+2. **02 改动**（`0cbd9c6`，§ 1.5）：任一顶层键重复（含未知键）属于信封错误（#7）；没通过 § 1.1 结构检查（截断、深度超限、indefinite 长度）的帧不做信封辨认，直接关连接（#6）；成功结果的类型与 `method` 不符，与其他编码失败一样改回 `internal`（#5）。#1 #3 #8 #9 不涉及契约。
+3. **逐条**（前置 / 后置输出在 Mac `/tmp/ws-r1g-evidence/{pre,post}-r3-*.txt`）：
+
+| # | 改法 | 测试 | 修复前 |
+|---|---|---|---|
+| 1 | 读循环申请发送位和执行许可时，同时 `select` `conn.closed()`；连接已关就退出读循环，脱附并调用 `on_disconnected`，已开始的处理器照常完成 | `closed_conn_waiting_for_send_slot_detaches`（发送上限 1）、`closed_conn_waiting_for_inflight_permit_detaches`（执行上限 1）。两者每会话连接上限都是 1，处理器被闸住；第二个请求停在等待上时关闭连接，3s 内带 resume 重连必须成功 | 均失败（`resume reconnect must succeed within 3s`：旧连接没有脱附，被拒 `too many session connections`） |
+| 3 | `spawn_connect` 改用 `lock_owned` 持 Hello 锁；Hello 成功后不写共享会话，guard 随 `Internal::Connected` 交给 actor。actor 在 `on_connected` 确认该尝试仍有效后，用 `adopt_session` 采纳会话（原逻辑整段搬入；与 Active 冲突仍按 `session mismatch` 走原 Err 分支），处理完才释放锁。作废的尝试不再发布会话，会话采纳与下一次 Hello 仍串行 | `stale_hello_does_not_back_off_other_endpoint`（两个假服务端：A 的 Hello 挂起 → A 出口断开 → B 出口恢复、停在 Hello 锁上 → 放行 A；B 必须在 700ms 内发出不带 resume 的 Hello） | 失败 5/5（`B hello must arrive within 700ms without backoff`：B 看到 `(S, baseline=false)` 后进入 1s 退避）；修复后 10/10 |
+| 5 | `Response` 编码前核对成功结果的变体与 `method`（新增私有 `RpcResult::method()`），不符即编码错误；服务端 `write_response` 已有的回退改回同 `request_id`、同 `method` 的 `internal`。server.rs 未改 | `response_encode_rejects_result_method_mismatch`（ws-proto）、`mismatched_result_variant_becomes_internal_error`（`host.info` 处理器返回 `SessionPing` 结果；同连接的后续调用必须成功） | 均失败（编码返回 Ok；客户端解码失败后关闭连接，调用得到 `Closed`） |
+| 6 | `peek_head` 去掉开头的 `scan_type`，`type` 判别移到 `EnvelopeHead::decode` 第一步。`decode_payload` 先做结构检查（定长、深度 ≤ 32、顶层 map）才调用 decode，`skip` 与信封解析因此只作用在已校验的字节上 | `peek_head_checks_frame_structure_before_scanning`（ws-proto 单测，用 `#[cfg(test)]` 计数器统计 `scan_type` 调用；深度 40、`0x9f 0xff`、截断三种载荷必须返回 None 且计数为 0，合法信封作对照返回 Some）；`malformed_frame_structure_closes_connection`（同样三种载荷经 Stream 0 发出，必须没有响应帧并关闭连接） | 单测失败（计数为 1：结构检查前已经遍历了载荷）。server 测试修复前就通过：旧代码随后的 `decode_payload` 同样返回 None，外部行为不变，差别只在结构检查前多做的那次遍历 |
+| 7 | `decode_request_envelope` 用 `HashSet` 检查全部顶层键唯一（不按对端声明的长度预分配），取代原来只查已知字段的四处判断；只出现一次的未知键照旧跳过 | `request_envelope_rejects_duplicate_unknown_keys` | 失败（含两个同名未知键的请求解码为 Ok；params 不合法时 `peek_head` 返回 Some） |
+| 8 | `send_request` 等许可之前先查同 id 是否在途；拿到许可后在插入锁内的复核保留 | `duplicate_id_rejected_before_waiting_for_permit`（32 个在途请求占满客户端许可，再发同 id 必须在 500ms 内得到 `DuplicateRequestId`） | 失败（`Elapsed`：卡在等许可） |
+| 9 | `FAIL_TMP_SYNC` 与 `identity::tests` 改为 `#[cfg(all(test, unix))]` | Windows 交叉编译仍受 ring / MSVC 头文件限制；改为临时把 identity.rs 里的 `unix` 翻成 `windows`，再编译 lib 单测目标（`cargo test -p ws-core --lib --no-run`），已还原 | 失败（`no associated function load_or_create`，identity.rs:268/273）；修复后 lib 单测目标编译干净 |
+
+4. **附带发现（未改，待裁定）**：`crates/ws-core/tests/unit.rs` 的 `identity_file_created_0600`、`identity_reload_same_host_id`、`identity_rejects_group_readable_key` 直接调用 `Identity::load_or_create`（第 101、116、125 行），没有 unix 门，真实 Windows 上 `--all-targets` 仍会在这里编译失败（翻转编译的输出里可见 `unit.rs:101`）。问题从 R1 起就有，CI 的 Windows runner 只跑 `cargo build --workspace`，所以没暴露。本批只修这 7 条，未改。
+5. **对外 API 变化**（R2 接线用）：没有新增公开项，以下是行为变化。
+   - `Response` 编码时，成功结果的变体与 `method` 不符会返回编码错误（`encode_frame` 返回 Err），服务端据此回 `internal`：`ws-daemon` 的处理器必须返回与方法对应的结果变体。
+   - 请求信封里任一顶层键重复（含未知键）即解码失败，服务端关闭连接。
+   - `ControlClient::send_request`：同 id 在途时，即使许可已占满也立即返回 `DuplicateRequestId`。
+   - 服务端：读循环等发送位或执行许可时，连接一关闭就立即脱附并调用 `on_disconnected`，此时该连接上已开始的处理器可能还在执行。
+6. **验收 1（最终态 `007d7ad`，两机加锁，均未等锁）**：Mac / Arch `scripts/validate.sh` 均 7 步全过，计数一致：ws-core lib 3、failover 28、session 43、tls 25、unit 12、identity_cwd 1、ws-proto lib 1 + protocol 63。Arch 上的 `.git` 指向 Mac 路径，不能 `git log`；改为比对 `crates/` 下全部 `.rs` 的 sha256，两机一致。failover 连跑 Mac 10/10、Arch 5/5，每次 28/28，无偶发失败。日志：Mac `/tmp/ws-r1g-evidence/Z-mac-{validate,loop,failover-<i>}.txt`，Arch 拷回 Mac `/tmp/ws-r1g-evidence/arch/`。
+7. **验收 7–8 实测**：连跑命令没有带 `--nocapture`，日志里取不到时序；每台机器另跑了一次带 `--nocapture` 的（均 28/28），下表是这一次的单点值。
+
+| 项 | Mac | Arch | 第 2 轮整改（区间） | 变化 |
+|---|---|---|---|---|
+| 7 静默丢包 `Liveness` | 2750 ms | 2745 ms | 2746–2751 / 2745–2751 ms | 持平 |
+| 7 端点关闭 `ConnectionLost` | 0 ms | 0 ms | 0–1 ms | 无 |
+| 7 `via_host` 下线 / 出口下线 | 0 ms | 0 ms | 0 ms | 无 |
+| 8 升档 streak / 距上次切换 | 3 / 18801 ms | 3 / 18790 ms | 3 / 18787–18806 ms | 持平 |
+
+8. **失败项**：无。**待现场**：无。
