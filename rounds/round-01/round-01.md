@@ -1,6 +1,6 @@
 # Round 01 — 工程骨架 + `ws-proto` / `ws-core`
 
-> 状态：进行中　里程碑：M1-①　分支：`round-01`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-dfb68cd0-45bc55f4e4bcb8ce`）　基线：`main` = `df6bcfb`　骨架提交（R2 分支点）= `82f40f5`（CI 三平台全绿于 `0c794d4`，2026-12-01）　PR：[#1](https://github.com/ClickPM/workstation-hub/pull/1)（draft）
+> 状态：已完成（2026-12-01，审查第 5 轮收口，经 PR #1 `--merge` 合入 `main`）　里程碑：M1-①　分支：`round-01`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-dfb68cd0-45bc55f4e4bcb8ce`）　基线：`main` = `df6bcfb`　骨架提交（R2 分支点）= `82f40f5`（CI 三平台全绿于 `0c794d4`，2026-12-01）　PR：[#1](https://github.com/ClickPM/workstation-hub/pull/1)
 
 ## 角色（由所有者指定；空着就先问，不自选）
 
@@ -202,7 +202,14 @@
        - **留给 R3**：R3 的 `ws-agent` 会跑在核数更多的 Windows 机器上，届时上界会按核数放大，已记 BACKLOG P5（最小修法：限制信封顶层键的个数）。
     2. [P2] 连接已关闭、读任务还没清表时，重复 ID 的提前检查返回 `DuplicateRequestId`，而不是 `Closed`（`client.rs:647`）→ 采纳（第 3 轮 #8 整改引入）→ 提前检查之前先看 `close_reason()`。
     3. [P2] 两个断线脱附测试可能在第二个请求还没被服务端读到时就断线，导致假通过（`tests/session.rs:1836`）→ 采纳 → 用 `server.stats().requests_received == 2` 代替固定等待。
-- 结论：
+  - **第 5 轮**（2026-12-01，`--scope since --base 910e529`，`910e529..7a5ecc8`，代码 2 个文件 +34/−10；产物 `.review/runs/20261201-130825-37509-review.out.md`；审查前后 `git status --porcelain` 一致）：`findings: 2（high 0 / P2 2 / P3 0）`，并确认第 4 轮 #3 的整改有效。判定：两条都不在本轮修，记 BACKLOG。
+    1. [P2] 两个同 ID 的调用都通过了提前查重，随后连接被并发关闭；读任务清表前，后拿到表锁的那个调用返回 `DuplicateRequestId`，而不是 `Closed`（`client.rs:646`）→ **记 BACKLOG，本轮不改**。它只影响错误分类：两种返回值都是本地失败，不会重发，也不会丢数据；而且只有调用方违规地并发复用同一 ID 才会触发。`send_request` 的错误分类在第 3 轮 #8、第 4 轮 #2 和本条连续三轮被报，按防循环规则停在这里。
+    2. [P2] `closed_client_duplicate_id_returns_closed` 用 500 ms 超时，若实现回归成「先等许可」，读任务清表后仍能在时限内返回 `Closed`，测试会假通过（`tests/session.rs:1928`）→ **记 BACKLOG，本轮不改**。这是测试强度问题，修法是在 `close()` 后只 poll 一次、断言立即 `Ready(Err(Closed))`。产品代码由第 4 轮 #2 的整改和本轮审查共同确认正确。
+- 结论：**收口**（2026-12-01）。共审查 5 轮，findings 依次为 24 → 19 → 9 → 3 → 2，最新一轮 high 为 0。
+  - 采纳并整改的条目，全部经过下一轮复审。
+  - 不采纳的 4 条都写了理由：第 1 轮 #11、第 3 轮 #2、第 4 轮 #1 是前提不成立或审查越界；第 3 轮 #4 降为 P3。
+  - 第 3 轮 #4、第 4 轮 #1、第 5 轮两条 P2，以及既有的 Windows `--all-targets` 问题，都已记入 BACKLOG。
+  - 验收 1–11 全部通过，没有待现场项。
 
 ## 失败处理
 
