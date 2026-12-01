@@ -1,0 +1,62 @@
+# E6 moonlight-qt 6.2.0 window behaviour 2026-12-01 (ROG, owner present)
+# helper: spikes/e6-window/e6-win.ps1 (per-monitor-v2 aware; lists monitors with effective DPI and the moonlight SDL_app window; 'move' = SetWindowPos NOSIZE|NOZORDER|NOACTIVATE)
+# monitors: 0x408AF = ROG internal 2880x1800 @ dpi 168 (175%); 0xB0927 = XMI27A1 3840x2160 @ dpi 144 (150%) left of it
+# stream: Moonlight.exe stream 10.0.0.2 Desktop --resolution 3840x2160 --fps 60 --capture-system-keys always --display-mode windowed|borderless
+
+17:04:28.840 monitor 0x408AF rect=(0,0)-(2880,1800) dpi=168
+17:04:28.846 monitor 0xB0927 rect=(-3840,-169)-(0,1991) dpi=144
+17:04:28.912 pid=6016 hwnd=0x60F1A class=SDL_app rect=(276,158)-(2604,1518) size=2328x1360 dpi=168 monitor=0x408AF style=0x16CF0000 exstyle=0x100 iconic=False foreground=False
+17:04:46.378 monitor 0x408AF rect=(0,0)-(2880,1800) dpi=168
+17:04:46.386 monitor 0xB0927 rect=(-3840,-169)-(0,1991) dpi=144
+17:04:46.438 pid=6016 hwnd=0x60F1A class=SDL_app rect=(276,158)-(2604,1518) size=2328x1360 dpi=168 monitor=0x408AF style=0x16CF0000 exstyle=0x100 iconic=False foreground=False
+17:04:46.494 SetWindowPos(-3500,100) -> True
+17:04:48.003 after: hwnd=0x60F1A class=SDL_app rect=(-3500,100)-(-1174,1452) size=2326x1352 dpi=144 monitor=0xB0927 style=0x16CF0000 exstyle=0x100 iconic=False foreground=False
+17:08:34.471 pid=6016 hwnd=0x60F1A class=SDL_app rect=(214,184)-(2542,1544) size=2328x1360 dpi=168 monitor=0x408AF style=0x16CF0000 exstyle=0x100 iconic=False foreground=False
+--- borderless:
+17:08:48.456 monitor 0x408AF rect=(0,0)-(2880,1800) dpi=168
+17:08:48.464 monitor 0xB0927 rect=(-3840,-169)-(0,1991) dpi=144
+17:08:48.513 pid=12132 hwnd=0x120D98 class=SDL_app rect=(0,0)-(2880,1800) size=2880x1800 dpi=168 monitor=0x408AF style=0x96020000 exstyle=0x0 iconic=False foreground=False
+17:09:10.722 SetWindowPos(-3840,-169) -> True
+17:09:12.231 after: hwnd=0x120D98 class=SDL_app rect=(-3840,-169)-(0,1991) size=3840x2160 dpi=144 monitor=0xB0927 style=0x96020000 exstyle=0x0 iconic=False foreground=False
+17:09:15.848 pid=12132 hwnd=0x120D98 class=SDL_app rect=(-3840,-169)-(0,1991) size=3840x2160 dpi=144 monitor=0xB0927 style=0x96020000 exstyle=0x0 iconic=False foreground=False
+17:09:49.935 pid=12132 hwnd=0x120D98 class=SDL_app rect=(277,165)-(2603,1517) size=2326x1352 dpi=168 monitor=0x408AF style=0x16CF0000 exstyle=0x100 iconic=False foreground=True
+------------------
+Incoming frame rate from network: 40.67 FPS
+Decoding frame rate: 40.67 FPS
+Rendering frame rate: 40.17 FPS
+Host processing latency min/max/average: 21.9/40.1/28.6 ms
+Frames dropped by your network connection: 0.00%
+Frames dropped due to network jitter: 1.22%
+Average network latency: 1 ms (variance: 0 ms)
+Average decoding time: 0.90 ms
+Average frame queue delay: 0.01 ms
+Average rendering time (including monitor V-sync latency): 0.60 ms
+00:01:11 - SDL Info (0): Stopping input stream...
+
+## windowed session summary
+------------------
+Incoming frame rate from network: 29.00 FPS
+Decoding frame rate: 29.00 FPS
+Rendering frame rate: 28.97 FPS
+Host processing latency min/max/average: 20.9/44.1/23.0 ms
+Frames dropped by your network connection: 5.77%
+Frames dropped due to network jitter: 0.04%
+Average network latency: 18 ms (variance: 7 ms)
+Average decoding time: 0.74 ms
+Average frame queue delay: 0.02 ms
+Average rendering time (including monitor V-sync latency): 0.46 ms
+00:04:14 - SDL Info (0): Stopping input stream...
+
+## borderless session summary
+------------------
+Incoming frame rate from network: 40.67 FPS
+Decoding frame rate: 40.67 FPS
+Rendering frame rate: 40.17 FPS
+Host processing latency min/max/average: 21.9/40.1/28.6 ms
+Frames dropped by your network connection: 0.00%
+Frames dropped due to network jitter: 1.22%
+Average network latency: 1 ms (variance: 0 ms)
+Average decoding time: 0.90 ms
+Average frame queue delay: 0.01 ms
+Average rendering time (including monitor V-sync latency): 0.60 ms
+00:01:11 - SDL Info (0): Stopping input stream...

@@ -111,13 +111,13 @@ sudo：Mac、Arch 均可免密 `sudo -n`；ROG 当前会话非管理员
 | G1-SNS | [G1-SNS-sensing](G1-SNS-sensing.md) | ROG | 已完成（修复 spike 的挂起回调注册后） | **通过**；已回改 research/04 |
 | E1 | [E1-throughput](E1-throughput.md) | 三端 | ① ③ 已测（雷电 / Arch / Wi‑Fi）；② 重启 Mac：所有者 2026-12-01 指示批次 C 不做，待定 | 码率档位已回改 research/03 |
 | E12 | [E12-firewall-standby](E12-firewall-standby.md) | ROG | 已完成 | **通过**：无需管理员步骤（mDNS 用 legacy 单播查询）；待机恢复约 8 s 重连；已回改 research/04、04 |
-| E3 | [E3-sunshine-stable](E3-sunshine-stable.md) | Mac | TCC / 配对 / 加密串流 / 升级保留授权已过；稳定版不达标 → D2 改裁，预发布版 4K60 达标 | **主项通过**（预发布版）；虚拟屏 / 压测 / 复确认弹窗待测；已回改规则 5 等 |
-| E2 | [E2-virtual-display](E2-virtual-display.md) | Mac | 未开始 | — |
-| E4 | [E4-stream-failover](E4-stream-failover.md) | ROG + Mac | 待 E3 | — |
-| E5 | [E5-auto-pairing](E5-auto-pairing.md) | ROG + Mac | 待 E3 | — |
+| E3 | [E3-sunshine-stable](E3-sunshine-stable.md) | Mac | TCC / 配对 / 加密串流 / 升级保留授权已过；稳定版不达标 → D2 改裁，预发布版 4K60 达标 | **主项通过**（预发布版）；压测 / 复确认弹窗待测（虚拟屏采集随 D1 改裁取消）；已回改规则 5 等 |
+| E2 | [E2-virtual-display](E2-virtual-display.md) | Mac | 已完成 | **通过（D1 改裁）**：`CGVirtualDisplay` 可用；XMI27A1 切输入 HPD 不掉、串流不断、窗口不重排；有虚拟屏时 `m1ddc` 崩溃。所有者裁定：切到 Mac 不维持串流、默认采集物理屏、Mac DDC 自实现 IOAVService；已回改 README / 01 / 02 / 03 / research/03 / research/04 / ROUNDS / 审计记录 |
+| E4 | [E4-stream-failover](E4-stream-failover.md) | ROG + Mac | 已完成 | **通过**：拔雷电后约 2.6 s 恢复（带 `--absolute-mouse` 约 6 s），无 503、无 `undo`；待解决：moonlight 会改用 mDNS 地址，雷电路径靠旧仓库 `/32` 路由；已回改 01 |
+| E5 | [E5-auto-pairing](E5-auto-pairing.md) | ROG + Mac | 已完成 | **通过**：一次成功；PIN 错 / 并发 / 过期可识别；moonlight 固定上报 `roth`，改为按地址匹配唯一会话；已回改 02 / research/03 |
 | E7 | [E7-clipboard-privacy](E7-clipboard-privacy.md) | Mac | 已完成 | **通过**：不弹窗，`accessBehavior = alwaysAllow`；已回改 research/04、04 清单 |
 | E8 | [E8-remote-bootstrap](E8-remote-bootstrap.md) | ROG + Mac | 已登录态完成；登录窗口态不测（所有者：本批不重启） | 部分通过；macOS 现场清单已定稿 |
 | E9 | [E9-headless-coldboot](E9-headless-coldboot.md) | Arch | 启动链 / RDP 共存 / uinput / setcap 通过；强制 EDID 本机不可行；60 分钟空闲通过（62 分钟无挂起） | 启用退路：HDMI 4K 假负载（待采购） |
-| E6 | [E6-sidecar-window](E6-sidecar-window.md) | ROG + Mac | 待 E3 | — |
+| E6 | [E6-sidecar-window](E6-sidecar-window.md) | ROG + Mac | 已完成 | **通过**：windowed / borderless 跨 DPI 挪屏、Win 键、最小化还原正常；Alt‑Tab 需先 `Ctrl+Alt+Shift+Z`；V1 内嵌降为可选 |
 | E13 | [E13-ddc](E13-ddc.md) | ROG + Mac（Arch 未接显示器） | 已完成 | **通过**；读回按输入标注，已回改 02 / research/04 |
 | E15 | [E15-security-smoke](E15-security-smoke.md) | 三端 | ①②③④ 通过；⑤ pf 待做 | — |

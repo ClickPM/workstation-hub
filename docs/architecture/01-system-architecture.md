@@ -7,10 +7,10 @@
 > 2. 信任引导 MVP 仅走 SSH；mDNS + CPace 配对延后到 M3；身份锚定公钥 SPKI 而非证书指纹或自声明字段（P0-5）。
 > 3. 信道模型按 **Windows 本机出口网卡** 分类，引入 `via_host` 依赖，以“双连接热备 + 幂等 RPC”替代 Make-Before-Break（P0-1、C1–C3）。
 > 4. MVP 串流为 **独立顶层窗口** 的 `moonlight-qt`，不建立任何跨进程 owner/parent 关系（P0-2）；Sunshine 切流只走 `/resume`，禁止 `apps/close`（P0-3）。
-> 5. Mac 采集目标改为 `ws-daemon` 托管的 **常驻虚拟屏**（`CGVirtualDisplay`），不再依赖专有 BetterDisplay（P0-4、F19）。
+> 5. Mac 采集目标改为 `ws-daemon` 托管的 **常驻虚拟屏**（`CGVirtualDisplay`），不再依赖专有 BetterDisplay（P0-4、F19）。**2026-12-01 D1 改裁**：默认采集物理屏，虚拟屏只用于切走输入会掉 HPD 的显示器（§ 4.3 第 4 条）。
 >
 > **v2.1（同日）待定项收口**（见审计记录 §四）：
-> - 常驻虚拟屏已定（D1）；
+> - 采集目标（D1）：原定常驻虚拟屏，2026-12-01 经 E2 改裁为默认采集物理屏、虚拟屏按需；
 > - Sunshine 跟进官方预发布版（D2，2026-12-01 改裁；原为只用稳定版）；
 > - **剪贴板只做 Windows ↔ macOS，Linux 不做剪贴板同步**（D4）；
 > - 不采用像素哈希（D5）；
@@ -33,7 +33,7 @@ graph TB
     end
 
     subgraph mac["Mac mini M4（macOS 27.2.1，bridge0 = 雷电×3 + 有线×2）"]
-        MAC_D["WorkStationDaemon.app（ws-daemon，Aqua LaunchAgent）\nIOAVService → m1ddc 回退 · NSPasteboard\n常驻虚拟屏 (CGVirtualDisplay) · caffeinate/pmset\nprivacy_status 自检 · 仅监听 bridge0 地址"]
+        MAC_D["WorkStationDaemon.app（ws-daemon，Aqua LaunchAgent）\nIOAVService DDC（跳过无 IORegistry 路径的显示器） · NSPasteboard\n按需虚拟屏 (CGVirtualDisplay) · caffeinate/pmset\nprivacy_status 自检 · 仅监听 bridge0 地址"]
         MAC_SUN["Sunshine.app（官方 Developer ID + 公证，禁止重签）\n预发布版（ScreenCaptureKit 采集 + 原生 VideoToolbox）+ Core Audio Tap\nHEVC · lan_encryption_mode=2 · pf 限定 bridge0"]
         MAC_D -->|"https://127.0.0.1:47990\nGET/POST /api/pin（pairing_id）"| MAC_SUN
     end
@@ -60,7 +60,7 @@ graph TB
 |---|---|---|
 | **`ws-ui.exe`（Odin，`client-odin/`）** | 1. Win32 窗口、托盘、Per-Monitor V2 DPI（`WM_DPICHANGED` 时重设缩放与字号）。<br>2. D3D11 设备与 Waitable Flip-Model SwapChain、Dear ImGui 界面（单视口、事件驱动重绘）。<br>3. 将 agent 推送的状态快照渲染为界面；把用户意图转为 `ws-local` 请求。<br>4. V1：持有 `libwsstream`，负责视频合成、串流 HUD、`WH_KEYBOARD_LL` 捕获与 `Win→Cmd` 映射。 | **禁止**持有业务状态（主机表、信道、策略、剪贴板）；<br>**禁止**直接访问网络、注册表文件或硬件 API（DDC、电源）；<br>**禁止**与任何外部进程窗口建立 owner/parent 关系。 |
 | **`ws-agent.exe`（Rust，`crates/ws-agent`）** | 1. 所有网络：quinn mTLS、信道管理（双连接热备）、数据连接、mDNS（M3）。<br>2. Host 注册表与 `hosts.toml` 的**唯一写者**；Host Actor 差量协调。<br>3. 策略引擎与 Win32 感知：WTS 会话、`PowerRegisterSuspendResumeNotification`、`GUID_CONSOLE_DISPLAY_STATE` / `GUID_LIDSWITCH_STATE_CHANGE`、`CM_Register_Notification`、`NotifyIpInterfaceChange`、`INetworkListManagerEvents`。<br>4. 本地 DDC（`dxva2.dll`）、Windows 剪贴板（`AddClipboardFormatListener` + `CF_HDROP`/PNG/`CF_DIBV5`）。<br>5. 串流编排：Sunshine 配对、启动 moonlight-qt、选择目标端点与码率档。<br>6. 本地 IPC 服务（命名管道），供 `ws-ui` 与 `ws.exe` 使用。 | **禁止**创建可见 UI（仅一个用于接收系统广播的隐藏顶层窗口，**非** `HWND_MESSAGE`）；<br>**禁止**以管理员身份运行或修改系统路由表；<br>**禁止**通过远端 QUIC 接受特权操作。 |
-| **`ws-daemon`（Rust，mac/linux）** | 1. QUIC 服务端、信任库、会话重放缓冲。<br>2. 平台能力：DDC、显示电源、剪贴板（**仅 mac**）、常驻虚拟屏（mac）、`privacy_status` 自检。<br>3. Sunshine 本机托管（`127.0.0.1:47990`）：配对、状态、显式结束会话。<br>4. 本地 CLI / UDS（`0600`）特权接口。 | macOS 上**禁止**实现自动锁屏；<br>**禁止**监听 `0.0.0.0`（必须显式列出地址）；<br>**禁止**在切流路径调用 `/api/apps/close`。 |
+| **`ws-daemon`（Rust，mac/linux）** | 1. QUIC 服务端、信任库、会话重放缓冲。<br>2. 平台能力：DDC（mac 为进程内 IOAVService，枚举时跳过没有 IORegistry 路径的显示器）、显示电源、剪贴板（**仅 mac**）、按需虚拟屏（mac）、`privacy_status` 自检。<br>3. Sunshine 本机托管（`127.0.0.1:47990`）：配对、状态、显式结束会话。<br>4. 本地 CLI / UDS（`0600`）特权接口。 | macOS 上**禁止**实现自动锁屏；<br>**禁止**监听 `0.0.0.0`（必须显式列出地址）；<br>**禁止**在切流路径调用 `/api/apps/close`。 |
 | **`libwsstream`（C++，`stream-engine/`，仅 V1）** | 链接于 `ws-ui.exe` 进程内：GameStream HTTP/配对 + `moonlight-common-c` + FFmpeg D3D11VA + Opus/WASAPI；**自持 D3D11 设备**（与 UI 同一适配器 LUID），以 NT 共享句柄 + `IDXGIKeyedMutex` 向 UI 交付帧。 | **禁止**管理窗口；<br>**禁止**自行做信道探测（端点与码率由 agent 经 UI 下发）；<br>**禁止**与 UI 共用 immediate context。 |
 
 > MVP 阶段 Windows 侧唯一的进程内跨语言边界是 **Odin ↔ Dear ImGui（C++）**；Rust 与 Odin 之间只有进程间协议，不存在 C-ABI、CRT 冲突与跨分配器释放问题。
@@ -129,11 +129,12 @@ workstation-hub/                       # LICENSE: GPL-3.0-or-later
 ### 4.3 串流工作流（MVP）
 1. **配对**（一次性，优先经雷电路径）：agent 生成 4 位 PIN → 启动 `moonlight.exe pair <ip> --pin <PIN>` → 经控制连接调用 `sunshine.pair_begin`，daemon 在本机轮询 `GET /api/pin`，等到对应待配对会话出现后，带 `pairing_id` 调用 `POST /api/pin`。
 2. **启动**：agent 启动 `moonlight.exe stream <ip> Desktop --display-mode windowed|borderless`，作为**独立顶层窗口**运行。`borderless` 的实际含义是在 moonlight-qt 所在显示器上**无边框全屏**；Odin 只负责启动、退出，以及首次出现时一次性移动到目标显示器（不建立 owner 关系）。
-3. **切换信道**：活动端点下线 → agent 结束本地 moonlight-qt 进程 → 在新端点重新执行 `stream`（内部走 `/resume`）。旧会话由 Sunshine 的 `ping_timeout`（默认 10s）回收；**切流路径禁止调用 `/api/apps/close`**。MVP 预期 3–6s 恢复画面（以 Phase 0 E4 实测为准）。
-4. **Mac 采集目标（已定，D1）**：`ws-daemon` 在启动时创建并常驻一块虚拟屏，分辨率与主控屏一致，以“扩展”方式排列，**不设为主显示器**；Sunshine 的 `output_name` 固定指向它，与 DDC 输入切换解耦。
+3. **切换信道**：活动端点下线 → agent 结束本地 moonlight-qt 进程 → 在新端点重新执行 `stream`（内部走 `/resume`）。旧会话由 Sunshine 的 `ping_timeout`（默认 10s）回收；**切流路径禁止调用 `/api/apps/close`**。E4 实测：不带 `--absolute-mouse` 约 2.6s 恢复画面，带上时 moonlight 的启动警告多耗 3–4s（约 6s）；未出现 503，也未触发 prep-cmd 的 `undo`。**待解决**：moonlight-qt 会改用 mDNS 学到的地址，不一定使用命令行给出的端点（E4 中雷电路径靠的是旧仓库的 `/32` 主机路由），R3 前需验证在不改路由的前提下如何让它按信道选端点。
+4. **Mac 采集目标（D1，2026-12-01 经 E2 改裁）**：默认采集**物理屏**，Sunshine 不设 `output_name`（采集主显示器），串流画面就是 Mac 的真实桌面和窗口。
+   - **串流只在显示器归主控端时存在**：`active_video_owner` 变为 Mac 时，agent 结束本地 moonlight-qt 进程（同样不调用 `/api/apps/close`）；切回主控端后重新执行 `stream`（内部走 `/resume`）。所有者裁定：显示器在 Mac 上时不需要维持串流。
+   - **虚拟屏只用于切走输入会掉 HPD 的显示器**（`displays.toml` 对该输入标注 `hpd_on_switch_away = "dropped"`）：agent 经 `display.ensure_capture_target { target = "virtual" }` 让 `ws-daemon` 创建虚拟屏（扩展排列，**不设为主显示器**），daemon **每次创建后**把它当前的 `CGDirectDisplayID` 写入 Sunshine `output_name` 并重启 Sunshine。显示器编号每次重建都会变；Sunshine 指向不存在的编号时不报错，约 7s 后静默改采物理屏（E2）。
    - Sunshine 跟进**官方预发布版**，当前 v2026.1128.53041，ScreenCaptureKit 采集 + 原生 VideoToolbox 编码（D2，2026-12-01 改裁，见 [E3](../../rounds/round-00/E3-sunshine-stable.md)）。
-   - 窗口归属规则：显示器切走输入后，若 HDMI 的 HPD 消失，macOS 会把窗口迁到剩余显示器，也就是虚拟屏，这是可接受的；若 HPD 保持，物理屏上的窗口不会出现在串流画面里，UI 要提示用户。
-   - 以上行为由 Phase 0 E2 验证。
+   - E2 实测（XMI27A1，[E2](../../rounds/round-00/E2-virtual-display.md)）：切输入时 HDMI HPD 不掉，物理屏保持在线，窗口不被重排；串流期间 Sunshine 持有防熄屏断言，Mac 熄屏导致采集中断时 Sunshine 会立刻把屏幕重新点亮；不串流时 Mac 熄屏，显示器约 5s 后自动扫描到其他输入。
 
 ### 4.4 资源预算
 - `ws-daemon` / `ws-agent` 空闲 RSS ≤ 30MB，传输峰值 ≤ 80MB：有界通道（`mpsc::channel(32)`，单片 256KB）、限制 `stream_receive_window`、图片解码前检查尺寸（≤ 1 亿像素）。

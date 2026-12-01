@@ -1,0 +1,272 @@
+# E2 phase 1 - CGVirtualDisplay spike evidence 2026-12-01
+# spike: rounds/round-00/spikes/e2-vdisplay (WSVDisplay), LaunchAgent dev.workstationhub.e2vdisplay on mac (gui/501)
+# mac timestamps PST (-08:00), ROG CST (UTC+8)
+## check a: state capture with spike running
+$ ssh mac system_profiler SPDisplaysDataType (with vdisplay)
+Graphics/Displays:
+
+    Apple M4:
+
+      Chipset Model: Apple M4
+      Type: GPU
+      Bus: Built-In
+      Total Number of Cores: 10
+      Vendor: Apple (0x106b)
+      Metal Support: Metal 4
+      Displays:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Mirror: Off
+          Online: Yes
+          Rotation: Supported
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Mirror: Off
+          Online: Yes
+          Rotation: Supported
+
+
+$ ssh mac defaults read com.apple.spaces spans-displays
+Error: Could not find key 'spans-displays' in domain 'com.apple.spaces'.
+rc=1
+
+$ ssh mac launchctl print gui/501/dev.workstationhub.e2vdisplay | head -8
+	state = running
+	pid = 88040
+		state = active
+		state = active
+
+## check a+b: bootout (true before state) then bootstrap cycles
+
+$ ssh mac 'launchctl bootout gui/501/dev.workstationhub.e2vdisplay; sleep 2; system_profiler SPDisplaysDataType | grep -c "Workstation Hub Virtual"'
+vdisplay-in-profiler-after-bootout=0
+Graphics/Displays:
+
+    Apple M4:
+
+      Chipset Model: Apple M4
+      Type: GPU
+      Bus: Built-In
+      Total Number of Cores: 10
+      Vendor: Apple (0x106b)
+      Metal Support: Metal 4
+      Displays:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Mirror: Off
+          Online: Yes
+          Rotation: Supported
+
+
+## ID-stability cycle 1: bootstrap
+$ ssh mac 'launchctl bootstrap gui/501 ~/Library/LaunchAgents/dev.workstationhub.e2vdisplay.plist; sleep 4'
+	state = running
+	pid = 88681
+$ tail of vdisplay.jsonl created/applied/snap events for this cycle
+{"hidpi":1,"t":"2026-11-30T22:56:45.470-08:00","ev":"created","targetPt":"1920x1080","altPx":"2880x1800","primPx":"3840x2160","displayID":6}
+{"order":"primary-first","t":"2026-11-30T22:56:45.562-08:00","ok":true,"ev":"applied","displayID":6}
+{"ev":"snap.windows","windows":[{"bounds":{"h":968,"y":32,"x":0,"w":1920},"pid":59773,"owner":"Grok Bot","display":3},{"display":3,"owner":"Parsec","pid":748,"bounds":{"h":967,"x":0,"y":30,"w":1900}}],"why":"after-create-3s","t":"2026-11-30T22:56:48.830-08:00"}
+
+## ID-stability cycle 2: bootstrap
+$ ssh mac 'launchctl bootstrap gui/501 ~/Library/LaunchAgents/dev.workstationhub.e2vdisplay.plist; sleep 4'
+Bootstrap failed: 5: Input/output error
+Try re-running the command as root for richer errors.
+	state = running
+	pid = 88681
+$ tail of vdisplay.jsonl created/applied/snap events for this cycle
+{"hidpi":1,"t":"2026-11-30T22:56:45.470-08:00","ev":"created","targetPt":"1920x1080","altPx":"2880x1800","primPx":"3840x2160","displayID":6}
+{"order":"primary-first","t":"2026-11-30T22:56:45.562-08:00","ok":true,"ev":"applied","displayID":6}
+{"ev":"snap.windows","windows":[{"bounds":{"h":968,"y":32,"x":0,"w":1920},"pid":59773,"owner":"Grok Bot","display":3},{"display":3,"owner":"Parsec","pid":748,"bounds":{"h":967,"x":0,"y":30,"w":1900}}],"why":"after-create-3s","t":"2026-11-30T22:56:48.830-08:00"}
+
+## ID-stability cycle 2 (corrected): bootout then bootstrap
+$ bootout; sleep 2; bootstrap; sleep 4
+	state = running
+	pid = 88983
+$ created/applied + snapshot tail
+{"t":"2026-11-30T22:57:39.542-08:00","primPx":"3840x2160","displayID":7,"targetPt":"1920x1080","ev":"created","hidpi":1,"altPx":"2880x1800"}
+{"ev":"applied","t":"2026-11-30T22:57:39.637-08:00","displayID":7,"order":"primary-first","ok":true}
+{"ev":"snap.windows","t":"2026-11-30T22:57:42.934-08:00","windows":[{"pid":59773,"bounds":{"w":1920,"h":968,"x":0,"y":32},"owner":"Grok Bot","display":3},{"owner":"Parsec","pid":748,"display":3,"bounds":{"y":30,"w":1900,"x":0,"h":967}}],"why":"after-create-3s"}
+
+## check b: SIGKILL disappearance timing
+$ kill -9 then poll system_profiler every ~1s
+killing pid=88983 at 22:57:44.080557000
+poll1 22:57:44.320955000 count=0
+
+## check c: bootstrap fresh instance, then SIGUSR2 mode toggle x2
+$ bootstrap; sleep 4; pid; kill -USR2; sleep 2; kill -USR2; sleep 2
+Bootstrap failed: 5: Input/output error
+Try re-running the command as root for richer errors.
+pid=
+zsh:kill:1: not enough arguments
+sent USR2 #1 at 22:58:04.124696000
+zsh:kill:1: not enough arguments
+sent USR2 #2 at 22:58:06.141423000
+--- reconfig events count:
+0
+--- sigusr2 events:
+
+## check c (retry, bootout first): SIGUSR2 mode toggle x2
+pid=89410
+sent USR2 #1
+sent USR2 #2
+--- reconfig count: 0
+--- sigusr2 events:
+{"t":"2026-11-30T22:58:40.599-08:00","mode_before_h":-1,"target":"alt","ev":"sigusr2.begin","mode_before_w":-1,"displayID_before":8}
+{"t":"2026-11-30T22:58:40.682-08:00","displayID_after":8,"mode_after_h":-1,"ev":"sigusr2.applied","ok":true,"mode_after_w":-1}
+{"t":"2026-11-30T22:58:40.738-08:00","displays":[{"pixelsHigh":1080,"bounds":{"w":1920,"h":1080,"x":0,"y":0},"refresh":60,"ours":false,"isMain":true,"modeHeight":1080,"isOnline":true,"pixelsWide":1920,"isBuiltin":false,"modeWidth":1920,"model":10145,"id":3,"vendor":25001,"isAsleep":false,"serial":274},{"isAsleep":false,"isBuiltin":false,"refresh":-1,"ours":true,"serial":1,"bounds":{"h":2160,"y":0,"x":1920,"w":3840},"modeHeight":-1,"pixelsWide":3840,"pixelsHigh":2160,"vendor":22355,"id":8,"isOnline":true,"isMain":false,"modeWidth":-1,"model":1}],"ev":"snap.displays","why":"sigusr2"}
+{"why":"sigusr2","ev":"snap.windows","windows":[{"display":3,"pid":59773,"owner":"Grok Bot","bounds":{"w":1920,"h":968,"x":0,"y":32}},{"display":3,"pid":748,"owner":"Parsec","bounds":{"h":967,"y":30,"x":0,"w":1900}}],"t":"2026-11-30T22:58:40.745-08:00"}
+{"t":"2026-11-30T22:58:42.604-08:00","mode_before_h":-1,"target":"primary","ev":"sigusr2.begin","mode_before_w":-1,"displayID_before":8}
+{"t":"2026-11-30T22:58:42.690-08:00","displayID_after":8,"mode_after_h":-1,"ev":"sigusr2.applied","ok":true,"mode_after_w":-1}
+{"t":"2026-11-30T22:58:42.763-08:00","displays":[{"pixelsHigh":1080,"bounds":{"w":1920,"h":1080,"x":0,"y":0},"refresh":60,"ours":false,"isMain":true,"modeHeight":1080,"isOnline":true,"pixelsWide":1920,"isBuiltin":false,"modeWidth":1920,"model":10145,"id":3,"vendor":25001,"isAsleep":false,"serial":274},{"isAsleep":false,"isBuiltin":false,"refresh":-1,"ours":true,"serial":1,"bounds":{"h":1080,"y":0,"x":1920,"w":1920},"modeHeight":-1,"pixelsWide":1920,"pixelsHigh":1080,"vendor":22355,"id":8,"isOnline":true,"isMain":false,"modeWidth":-1,"model":1}],"ev":"snap.displays","why":"sigusr2"}
+{"why":"sigusr2","ev":"snap.windows","windows":[{"display":3,"pid":59773,"owner":"Grok Bot","bounds":{"w":1920,"h":968,"x":0,"y":32}},{"display":3,"pid":748,"owner":"Parsec","bounds":{"h":967,"y":30,"x":0,"w":1900}}],"t":"2026-11-30T22:58:42.765-08:00"}
+--- reconfig events:
+
+## check d (partial, no stream): sunshine conf backup + startup display devices block
+$ cp conf backup; open -a Sunshine; sleep; grep display devices block
+-rw-------  1 clcik  staff  103 Nov 30 23:00 /Users/clcik/.config/sunshine/sunshine.conf.bak-e2
+opened at 23:00:08
+--- display devices block:
+[2026-11-30 23:00:08.417]: Info: Currently available display devices:
+[
+  {
+    "device_id": "macos-cg-9190f391cc73b7c4",
+    "display_name": "3",
+    "edid": null,
+    "friendly_name": "3",
+    "info": {
+      "hdr_state": null,
+      "origin_point": {
+        "x": 0,
+        "y": 0
+      },
+      "primary": true,
+      "refresh_rate": {
+        "type": "rational",
+        "value": {
+          "denominator": 1,
+          "numerator": 60
+        }
+      },
+      "resolution": {
+        "height": 2160,
+        "width": 3840
+      },
+      "resolution_scale": {
+        "type": "rational",
+        "value": {
+          "denominator": 100,
+          "numerator": 100
+--- any output_name errors:
+[2026-11-30 23:00:08.450]: Info: Configuring selected display (3) to stream
+[2026-11-30 23:00:08.859]: Info: Configuring selected display (3) to stream
+[2026-11-30 23:00:08.879]: Info: Configuring selected display (3) to stream
+[2026-11-30 23:00:08.894]: Info: Configuring selected display (3) to stream
+[2026-11-30 23:00:08.945]: Info: Configuring selected display (3) to stream
+[2026-11-30 23:00:08.961]: Info: Configuring selected display (3) to stream
+[2026-11-30 23:00:08.979]: Info: Configuring selected display (3) to stream
+[2026-11-30 23:00:08.994]: Info: Configuring selected display (3) to stream
+
+## check f: spike RSS after idle
+$ ps -o rss= -p <spike pid>
+pid=89410 rss= 13024 KB
+
+## final state checks
+--- system_profiler virtual:
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Mirror: Off
+          Online: Yes
+          Rotation: Supported
+--- sunshine running: 89937 /Applications/Sunshine.app/Contents/MacOS/Sunshine
+--- spike: 	state = running
+
+## DEFERRED (owner away, ROG thunderbolt unplugged): moonlight stream part of check d; all of check e (sunshine target robustness streams). output_name left unset in sunshine.conf (only the 4 enforced keys + sunshine_name as before; backup at ~/.config/sunshine/sunshine.conf.bak-e2)
+    "device_id": "macos-cg-9190f391cc73b7c4",
+    "display_name": "3",
+      "primary": true,
+        "height": 2160,
+        "width": 3840
+    "device_id": "macos-cg-184238060979187f",
+    "display_name": "8",
+      "primary": false,
+        "height": 2160,
+        "width": 3840
+
+## follow-up (v2 AppKit spike, single-mode SIGUSR2, UUID stability)
+$ ssh mac zsh /tmp/e2-followup-mac.sh
+=== SIGUSR2 single-mode toggle test ===
+pid=93138
+sent USR2 #1 (to alt) 23:07:41
+--- system_profiler virtual (expect UI looks like 1440x900):
+        Workstation Hub Virtual:
+          Resolution: 2880 x 1800
+          UI Looks like: 2880 x 1800 @ 60.00Hz
+          Mirror: Off
+          Online: Yes
+          Rotation: Supported
+{"t":"2026-11-30T23:07:41.509-08:00","ev":"sigusr2.begin","mode_before_h":1080,"target":"alt","mode_before_w":1920,"displayID_before":9}
+{"displayID_after":9,"mode_after_h":1080,"ev":"sigusr2.applied","ok":true,"mode_after_w":1920,"copymode_nil":false,"t":"2026-11-30T23:07:41.804-08:00","all_modes_count":24}
+{"why":"sigusr2","t":"2026-11-30T23:07:41.804-08:00","ev":"snap.displays","displays":[{"isOnline":true,"refresh":60,"vendor":25001,"serial":274,"isAsleep":false,"pixelsHigh":1080,"ours":false,"modeWidth":1920,"model":10145,"uuid":"C3744EFA-E4AB-4CEA-A860-2B75E3B13CC1","id":3,"isMain":true,"bounds":{"w":1920,"x":0,"h":1080,"y":0},"pixelsWide":1920,"isBuiltin":false,"modeHeight":1080},{"modeHeight":1080,"isMain":false,"pixelsHigh":1080,"ours":true,"isAsleep":false,"isBuiltin":false,"pixelsWide":1920,"refresh":60,"modeWidth":1920,"model":1,"bounds":{"x":1920,"h":1080,"y":0,"w":1920},"serial":1,"isOnline":true,"vendor":22355,"uuid":"7BCB7FCC-C973-49BA-9285-AAEC6BC34809","id":9}]}
+{"windows":[{"display":3,"bounds":{"x":0,"h":968,"y":32,"w":1920},"pid":59773,"owner":"Grok Bot"},{"display":3,"owner":"Parsec","pid":748,"bounds":{"w":1900,"x":0,"h":967,"y":30}}],"ev":"snap.windows","t":"2026-11-30T23:07:41.879-08:00","why":"sigusr2"}
+sent USR2 #2 (back to primary) 23:07:44
+--- system_profiler virtual (expect UI looks like 1920x1080):
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 3840 x 2160 @ 60.00Hz
+          Mirror: Off
+          Online: Yes
+          Rotation: Supported
+--- sigusr2 events tail:
+{"ev":"sigusr2.begin","mode_before_h":1800,"t":"2026-11-30T23:07:44.747-08:00","mode_before_w":2880,"target":"primary","displayID_before":9}
+{"displayID_after":9,"mode_after_h":1800,"ev":"sigusr2.applied","ok":true,"mode_after_w":2880,"copymode_nil":false,"t":"2026-11-30T23:07:45.051-08:00","all_modes_count":25}
+{"why":"sigusr2","t":"2026-11-30T23:07:45.052-08:00","ev":"snap.displays","displays":[{"modeHeight":1080,"isMain":true,"pixelsHigh":1080,"ours":false,"isAsleep":false,"isBuiltin":false,"pixelsWide":1920,"refresh":60,"modeWidth":1920,"model":10145,"bounds":{"w":1920,"x":0,"h":1080,"y":0},"serial":274,"isOnline":true,"vendor":25001,"uuid":"C3744EFA-E4AB-4CEA-A860-2B75E3B13CC1","id":3},{"isOnline":true,"refresh":60,"vendor":22355,"serial":1,"isAsleep":false,"pixelsHigh":1800,"ours":true,"modeWidth":2880,"model":1,"uuid":"7BCB7FCC-C973-49BA-9285-AAEC6BC34809","id":9,"isMain":false,"bounds":{"x":1920,"h":1800,"y":0,"w":2880},"pixelsWide":2880,"isBuiltin":false,"modeHeight":1800}]}
+{"windows":[{"display":3,"bounds":{"x":0,"h":968,"y":32,"w":1920},"pid":59773,"owner":"Grok Bot"},{"display":3,"owner":"Parsec","pid":748,"bounds":{"w":1900,"x":0,"h":967,"y":30}}],"ev":"snap.windows","t":"2026-11-30T23:07:45.127-08:00","why":"sigusr2"}
+--- reconfig count now: 12
+--- reconfig flags seen:
+   6 ["begin"]
+   3 ["desktopShape"]
+   1 ["moved","setMode","add","enabled","desktopShape"]
+   2 ["setMode","desktopShape"]
+
+=== stability cycle 1 ===
+--- created event:
+{"primPx":"3840x2160","hidpi":1,"targetPt":"1920x1080","ev":"created","altPx":"2880x1800","displayID":10,"t":"2026-11-30T23:07:50.085-08:00"}
+--- latest display snapshot (ids + uuids):
+[{"id":3,"isMain":true,"isOnline":true,"pixelsWide":1920,"isAsleep":false,"isBuiltin":false,"pixelsHigh":1080,"modeWidth":1920,"bounds":{"y":0,"h":1080,"x":0,"w":1920},"modeHeight":1080,"model":10145,"uuid":"C3744EFA-E4AB-4CEA-A860-2B75E3B13CC1","serial":274,"ours":false,"vendor":25001,"refresh":60},{"modeWidth":1920,"model":1,"vendor":22355,"isMain":false,"refresh":60,"serial":1,"pixelsWide":1920,"id":10,"isAsleep":false,"pixelsHigh":1080,"uuid":"7BCB7FCC-C973-49BA-9285-AAEC6BC34809","isBuiltin":false,"bounds":{"y":0,"h":1080,"w":1920,"x":1920},"isOnline":true,"modeHeight":1080,"ours":true}]}
+--- restarting sunshine:
+--- sunshine display devices block:
+    "device_id": "macos-cg-9190f391cc73b7c4",
+    "display_name": "3",
+      "primary": true,
+    "device_id": "macos-cg-b1b56b4218d8babc",
+    "display_name": "10",
+      "primary": false,
+
+=== stability cycle 2 ===
+--- created event:
+{"hidpi":1,"ev":"created","primPx":"3840x2160","t":"2026-11-30T23:08:08.237-08:00","displayID":11,"targetPt":"1920x1080","altPx":"2880x1800"}
+--- latest display snapshot (ids + uuids):
+[{"ours":false,"isOnline":true,"isBuiltin":false,"modeHeight":1080,"id":3,"vendor":25001,"refresh":60,"model":10145,"uuid":"C3744EFA-E4AB-4CEA-A860-2B75E3B13CC1","isMain":true,"isAsleep":false,"pixelsWide":1920,"modeWidth":1920,"serial":274,"pixelsHigh":1080,"bounds":{"w":1920,"h":1080,"x":0,"y":0}},{"isAsleep":false,"isMain":false,"model":1,"pixelsHigh":1080,"refresh":60,"isBuiltin":false,"uuid":"7BCB7FCC-C973-49BA-9285-AAEC6BC34809","isOnline":true,"modeHeight":1080,"pixelsWide":1920,"vendor":22355,"id":11,"serial":1,"ours":true,"modeWidth":1920,"bounds":{"y":0,"h":1080,"w":1920,"x":1920}}],"ev":"snap.displays"}
+--- restarting sunshine:
+--- sunshine display devices block:
+    "device_id": "macos-cg-9190f391cc73b7c4",
+    "display_name": "3",
+      "primary": true,
+    "device_id": "macos-cg-b1b56c4218d8bc6f",
+    "display_name": "11",
+      "primary": false,
+
+=== final states ===
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Mirror: Off
+          Online: Yes
+          Rotation: Supported
+spike: 	state = running  sunshine: running

@@ -2,7 +2,7 @@
 
 > **修订版 v2（2026-11-30，红队审计后）**
 > - 原 Phase 0（3–5 天）只覆盖了工具链和单机串流，漏掉了网络拓扑、DDC 与显示拓扑耦合、剪贴板隐私、远程引导、无头启动链路等关键前置验证，因此扩为 **Phase 0′（2–3 周）**。
-> - **v2.1 待定项收口**（审计记录 §四）：采集目标定为常驻虚拟屏（D1）；Sunshine 用稳定版（D2；2026-12-01 经 E3 改裁为跟进官方预发布版）；Linux 剪贴板移出范围，删除 E10（D4）；不采用像素哈希，删除 E14（D5）。实验由 15 项减为 **13 项**。
+> - **v2.1 待定项收口**（审计记录 §四）：采集目标定为常驻虚拟屏（D1；2026-12-01 经 E2 改裁为默认采集物理屏、虚拟屏按需）；Sunshine 用稳定版（D2；2026-12-01 经 E3 改裁为跟进官方预发布版）；Linux 剪贴板移出范围，删除 E10（D4）；不采用像素哈希，删除 E14（D5）。实验由 15 项减为 **13 项**。
 > - 原 Phase 1 MVP（2.5–3.5 周）按原范围的现实工作量约 23–31 人周（审计 W1），现拆为 **M1 / M2 / M3** 三个里程碑；V1 内嵌串流单独立项。
 > - 执行原则不变：Phase 0′ 每个门禁都必须有明确结论（通过，或启用退路）之后才进入编码。
 
@@ -27,7 +27,7 @@
 | 实验 | 步骤 | 通过标准 | 退路 |
 |---|---|---|---|
 | **E3** Sunshine 稳定版验证（D2） | 安装官方 DMG（当前稳定版 v2026.914，AVFoundation 采集），用 `spctl -a -vv` 确认 `Notarized Developer ID` 且 Team ID 为 `F8XQ7XCN2R`，**不重签**。让它采集常驻虚拟屏，在雷电下 4K60 压测 30 分钟，检查光标、点击、修饰键；升级到下一个正式版后 TCC 授权是否保留；周期性复确认弹窗的频率，以及显示器切在 Windows 输入时会怎样 | 稳定版在 27.2.1 上能稳定采集虚拟屏；升级后授权保留 | Mac 串流回退到 Parsec，控制面不受影响；SCK 后端进入正式版后再复测 |
-| **E2** 常驻虚拟屏验证（D1） | ① 用 `CGVirtualDisplay` 原型创建一块与主控屏同分辨率的虚拟屏，扩展排列、不设为主屏，作为 Sunshine 的 `output_name`。② 串流期间用 `m1ddc` 把显示器在 HDMI 与 USB‑C 之间来回切换，记录 `system_profiler SPDisplaysDataType`、窗口位置和 Sunshine 日志（是否出现 503 “Is a display connected”）。③ 记录 HDMI 的 HPD 是否随输入切换消失，以及窗口是否迁移到虚拟屏。④ Mac 熄屏后，显示器是否自动扫描并切到 Windows 输入 | DDC 来回切换中串流不断，物理屏上的窗口不被重排；回填 HPD 行为与窗口归属规则 | 若 `CGVirtualDisplay` 在 27.2.1 上不可用，临时改用用户自装的 BetterDisplay 创建虚拟屏；若仍不行，串流期间禁止把显示器切离 Mac，并在 UI 中提示 |
+| **E2** 常驻虚拟屏验证（D1） | ① 用 `CGVirtualDisplay` 原型创建一块与主控屏同分辨率的虚拟屏，扩展排列、不设为主屏，作为 Sunshine 的 `output_name`。② 串流期间用 `m1ddc` 把显示器在 HDMI 与 USB‑C 之间来回切换，记录 `system_profiler SPDisplaysDataType`、窗口位置和 Sunshine 日志（是否出现 503 “Is a display connected”）。③ 记录 HDMI 的 HPD 是否随输入切换消失，以及窗口是否迁移到虚拟屏。④ Mac 熄屏后，显示器是否自动扫描并切到 Windows 输入 | DDC 来回切换中串流不断，物理屏上的窗口不被重排；回填 HPD 行为与窗口归属规则 | 若 `CGVirtualDisplay` 在 27.2.1 上不可用，临时改用用户自装的 BetterDisplay 创建虚拟屏；若仍不行，串流期间禁止把显示器切离 Mac，并在 UI 中提示。**2026-12-01 改裁后**：所有者裁定显示器切到 Mac 时不需要维持串流，采集目标默认改为物理屏（D1），见 [E2](../../rounds/round-00/E2-virtual-display.md) |
 | **E4** 切流恢复 | 在 `10.0.0.2` 上串流时拔掉主控雷电线，在 `192.168.100.169` 上执行 `moonlight stream … Desktop`（内部走 `/resume`）。分别测 `ping_timeout` = 10s 和 3s | 恢复画面 ≤ 6s；无 503；未触发 prep-cmd 的 `undo` | 加大 `ping_timeout`，接受更长恢复时间 |
 | **E5** 自动配对 | 脚本执行 `moonlight pair <ip> --pin N`，同时 `GET /api/pin` → `POST /api/pin {pairing_id, pin, name}`。再测配对过期、两个配对并发时能否正确拒绝 | 一次成功；异常情况可识别 | 退回手动在 Sunshine Web UI 输入 PIN |
 | **E7** 剪贴板隐私 | 一个用 `rcodesign` 签名的测试 `.app` 作为 LaunchAgent，在后台读取通用剪贴板：先在默认设置下测，再加上 `defaults write <bundle-id> EnablePasteboardPrivacyDeveloperPreview -bool yes` 测；读取 `accessBehavior` | 不弹窗；或者一次“始终允许”后长期有效 | 弹窗无法消除时，Mac→其他端方向改为用户显式触发同步（快捷键） |
@@ -56,7 +56,7 @@
 ### M1 — 控制面闭环（6–8 周）
 **目标**：完全替代旧仓库的 3 个 exe 和 PowerShell 事件桥。
 1. `ws-proto` / `ws-core`：quinn 双向认证、SPKI 校验器（含负向测试）、会话重放与 RPC 幂等、双连接热备信道管理（`via_host`、按出口网卡分类）。
-2. `ws-daemon`（mac/linux）：仅监听显式地址；DDC（mac 为 IOAVService，失败时回退 m1ddc；linux 为 libddcutil）；显示电源；`privacy_status`；Sunshine 托管（只接受稳定版、强制配置项、pf/nftables 规则、`pairing_id` 配对）；常驻虚拟屏（`CGVirtualDisplay`，D1）。
+2. `ws-daemon`（mac/linux）：仅监听显式地址；DDC（mac 为进程内 IOAVService，枚举时跳过没有 IORegistry 路径的显示器，不再回退 m1ddc——E2：有虚拟屏时 m1ddc 崩溃；linux 为 libddcutil）；显示电源；`privacy_status`；Sunshine 托管（跟进官方预发布版、强制配置项、pf/nftables 规则、`pairing_id` 配对）；采集目标（默认物理屏，切走输入会掉 HPD 的显示器才用 `CGVirtualDisplay` 虚拟屏，D1 改裁）。
 3. `ws-agent` + `ws.exe`：Win32 感知、策略引擎（`policies.toml` 中 3 条核心规则）、本地 DDC、Host 注册表与 CLI（`ws hosts list|check|put|remove|bootstrap`）、SSH 引导（加固版，见 arch/04 §1.1）。
 4. `ws-ui`（最小版）：托盘、主机与信道状态页、手动切换信道、DDC 切换、“启动串流”按钮。
 5. 串流：一次性自动配对；moonlight-qt 作为独立窗口启动；切换信道时在新端点重新执行 `/resume`。
@@ -93,7 +93,7 @@
 | 小文件自动落盘默认开启 | 默认关闭，可按主机开启，单项 ≤ 8MB（D6） | 避免每次复制都推送数据、频繁写盘 |
 | RGBA 像素 SHA-256 | 删除（D5） | 开销大，且跨系统转换后哈希本就不稳定 |
 | Linux（Arch）剪贴板同步 | 移出范围（D4）；需要时使用 GNOME RDP（`:3389`）会话自带的剪贴板 | GNOME 不提供 data-control，候选方案都依赖私有 API 或合成器内扩展，维护成本高 |
-| 虚拟屏 15–30s 宽限期 | 改为常驻虚拟屏 | 与 DDC 切换解耦，不需要状态机 |
+| 虚拟屏 15–30s 宽限期 | 改为常驻虚拟屏；2026-12-01 再改为默认采集物理屏、虚拟屏按需（D1 改裁） | 显示器切到 Mac 时结束串流、切回时 `/resume`，仍不需要宽限期状态机 |
 | BetterDisplay 依赖 | 改用 `CGVirtualDisplay` 自实现 | 专有软件，不能随 GPL 包分发 |
 | 串流 HUD、自定义 VCP 界面、导入导出、Home 同步、TCP 转发 | 移到 V1 / V2 | 不在最小可用闭环内 |
 

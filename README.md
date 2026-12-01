@@ -28,7 +28,7 @@
    - “熄屏不锁屏”需按主机显式开启。
 5. **服务端与客户端集成串流**
    - 服务端托管上游官方 Sunshine 预发布版（跟进 GitHub Releases 最新 pre-release），用 `pairing_id` 自动配对，免去手抄 PIN；
-   - Mac 端采集常驻虚拟屏，与 DDC 输入切换解耦；
+   - Mac 端默认采集物理屏（串的是 Mac 的真实桌面和窗口）；显示器切到 Mac 时结束串流，切回主控端时经 `/resume` 重连；只有切走输入会掉 HPD 的显示器才启用虚拟屏；
    - MVP 用 `moonlight-qt` 作为独立窗口；
    - V1 用 `libwsstream` 实现零拷贝内嵌，单独立项。
 6. **Windows ↔ macOS 富剪贴板**
@@ -105,7 +105,7 @@
 Phase 0′ (2–3 周)        M1 (6–8 周)              M2 (4–6 周)            M3 (4–6 周)             V1 (10–16 周，单独立项)
 13 项实机实验             控制面闭环                界面与剪贴板            发现、配对与文件         内嵌零拷贝串流
 - 拓扑/吞吐/防火墙        - QUIC mTLS + SPKI       - ws-ui 完整界面        - mDNS + CPace          - libwsstream
-- 常驻虚拟屏 × DDC 切换   - 热备信道 + via_host    - Win↔Mac 文本/图片     - Win↔Mac 文件按需拉取  - 自持设备 + keyed mutex
+- 采集目标 × DDC 切换     - 热备信道 + via_host    - Win↔Mac 文本/图片     - Win↔Mac 文件按需拉取  - 自持设备 + keyed mutex
 - Sunshine 预发布版/配对/切流 - SSH 引导 + CLI       - 诊断页                - 策略编辑器            - HUD + 键鼠捕获
 - macOS 剪贴板隐私        - C/S DDC + 3 条策略
 - Arch 无头启动链         - moonlight-qt 独立窗口
@@ -123,4 +123,5 @@ Phase 0′ (2–3 周)        M1 (6–8 周)              M2 (4–6 周)        
 | v2 | 2026-11-30 | 根据[红队审计](docs/reviews/2026-11-30-red-team-audit.md)修订：Windows 拆为双进程；信任模型改为 SSH 引导 + SPKI 锚定；信道改为按出口网卡分类 + `via_host` + 双连接热备；Sunshine 配对与切流按 v2026.914 源码重写；MVP 串流改为独立窗口；剪贴板改为“元数据公告 + 文件按需拉取”；Phase 0 扩为 2–3 周 15 项实验；工期重估 |
 | v2.1 | 2026-11-30 | Phase 0′ 待定项收口（[审计记录 §四](docs/reviews/2026-11-30-red-team-audit.md)）：Mac 采集常驻虚拟屏；Sunshine 只用稳定版；Linux 剪贴板同步移出范围（删除 E10）；不采用像素哈希（删除 E14）；文件自动落盘默认关闭、单项 ≤ 8MB；macOS 剪贴板授权是否弹窗仍待 E7 实测。实验减为 13 项，M2 调为 4–6 周，总排期 16–23 周 |
 | — | 2026-12-01 | D2 改裁（Phase 0′ E3 实测）：Sunshine 由「只用稳定版」改为**跟进官方预发布版**——稳定版 v2026.914（FFmpeg VideoToolbox 封装 + AVFoundation）在 M4 上 4K 约 30 FPS、主机处理延迟约 100 ms；预发布版 v2026.1128.53041（原生 VideoToolbox #6086 + ScreenCaptureKit #5511）4K60 下所有者评定跟手可接受（[E3](rounds/round-00/E3-sunshine-stable.md)） |
+| — | 2026-12-01 | D1 改裁（Phase 0′ E2 实测）：Mac 采集目标由「常驻虚拟屏」改为**默认采集物理屏**——XMI27A1 切输入时 HDMI HPD 不掉（E13 / E2），而串虚拟屏时 Mac 的窗口都留在物理屏、串流里看不到；所有者裁定显示器切到 Mac 时不需要维持串流（agent 结束 moonlight，切回时 `/resume`）；虚拟屏只用于切走输入会掉 HPD 的显示器。Mac DDC 由 `ws-daemon` 经 IOAVService 自实现，枚举时跳过没有 IORegistry 路径的显示器，不再回退 `m1ddc`（E2：有虚拟屏时 `m1ddc` 崩溃）（[E2](rounds/round-00/E2-virtual-display.md)） |
 | — | 2026-11-30 | 归档 `ws-ui` 设计稿 v2.1（[`design/`](design/README.md)，六张画板 + PNG 基准）；按 AcpAgentClient 的 AI 自动化开发流程初始化开发规则与约束（[`AGENTS.md`](AGENTS.md)、[`ROUNDS.md`](ROUNDS.md)、`rounds/`、`iterations/`、独立审查），开发者 / 审查者的 agent 与模型留待开发阶段由所有者指定 |

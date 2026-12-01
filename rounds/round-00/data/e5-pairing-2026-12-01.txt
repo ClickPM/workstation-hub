@@ -1,0 +1,88 @@
+# E5 auto-pairing 2026-12-01 (ROG moonlight-qt 6.2.0 -> Mac Sunshine v2026.1128.53041 over USB4 10.0.0.2)
+# driver: spikes/e5-pair/e5-lib.sh (ROG) + e5_pin.py (Mac, Sunshine admin API on localhost). PINs, pairing ids and credentials are never printed: pairing ids appear as sha256[:8] tags.
+# identities: portable = moonlight run with cwd=install dir (portable.dat), uniqueid 7b66...; registry = run from another cwd -> HKCU identity 1c0e... (created by accident at 16:32 by a non-portable launch)
+# P1 happy path / P2 wrong PIN / P3 two concurrent requests / P4 expiry. Mac clock = PST, ROG = CST.
+
+17:33:40.959 == E5 start
+01:33:41.079 POST /api/clients/unpair 200 {'status': True}
+01:33:41.313 GET /api/clients/list 200 [] {'status': True}
+17:33:47.174 == P2 wrong PIN
+17:33:47.338 moonlight[p2] pair 10.0.0.2 identity=portable started
+01:33:48.290 matched 'roth' from 10.0.0.1 3acacf8e after 0.82s
+01:33:58.310 POST /api/pin 200 {'status': False} 10.02s
+01:34:02.588 GET /api/pin 200 []
+01:34:02.809 GET /api/clients/list 200 [] {'status': True}
+17:34:16.669 moonlight[p2] exit=0
+17:34:17.724 == P3 concurrent: two identities pair at once
+17:34:17.862 moonlight[p3a] pair 10.0.0.2 identity=portable started
+17:34:17.916 moonlight[p3b] pair 10.0.0.2 identity=registry started
+01:34:21.082 GET /api/pin 200 [('roth', '10.0.0.1', '9e3e1a36'), ('roth', '10.0.0.1', '438ac49f')]
+01:34:21.309 REFUSE: 2 pending sessions named 'roth' [('10.0.0.1', '9e3e1a36'), ('10.0.0.1', '438ac49f')]
+01:34:21.521 DELETE /api/pin 9e3e1a36 200 {'status': True}
+01:34:21.526 DELETE /api/pin 438ac49f 200 {'status': True}
+17:34:23.777 moonlight[p3b] exit=0
+01:34:24.798 GET /api/pin 200 []
+01:34:25.025 GET /api/clients/list 200 [] {'status': True}
+17:34:30.895 moonlight[p3a] exit=0
+17:34:42.224 == P4 expiry: pair, never submit
+17:34:42.300 moonlight[p4] pair 10.0.0.2 identity=portable started
+01:35:12.507 GET /api/pin 200 [('roth', '10.0.0.1', 'bdc12281')]
+01:35:42.810 GET /api/pin 200 [('roth', '10.0.0.1', 'bdc12281')]
+01:36:13.086 GET /api/pin 200 [('roth', '10.0.0.1', 'bdc12281')]
+01:36:43.352 GET /api/pin 200 [('roth', '10.0.0.1', 'bdc12281')]
+01:37:13.626 GET /api/pin 200 [('roth', '10.0.0.1', 'bdc12281')]
+01:37:43.908 GET /api/pin 200 [('roth', '10.0.0.1', 'bdc12281')]
+01:38:14.175 GET /api/pin 200 [('roth', '10.0.0.1', 'bdc12281')]
+01:38:44.442 GET /api/pin 200 [('roth', '10.0.0.1', 'bdc12281')]
+17:38:49.569 moonlight[p4] exit=0
+01:39:14.721 GET /api/pin 200 [('roth', '10.0.0.1', 'bdc12281')]
+01:39:44.985 GET /api/pin 200 []
+01:40:15.248 GET /api/pin 200 []
+01:40:45.519 GET /api/pin 200 []
+17:40:45.628 -- late submit after expiry window
+01:40:50.924 FAIL: no pending session named 'roth' within 5.0s; pending=[]
+17:40:51.143 == P4 end
+17:40:52.102 note: owner closed the p4 pairing window ~17:38:49 (moonlight exit at 00:04:07 coincides; moonlight's own timeout not established)
+17:40:52.141 == P1 happy path (restore pairing)
+17:40:52.237 moonlight[p1] pair 10.0.0.2 identity=portable started
+01:40:53.191 matched 'roth' from 10.0.0.1 cdf4e240 after 0.81s
+01:40:53.220 POST /api/pin 200 {'status': True} 0.03s
+01:40:56.501 GET /api/clients/list 200 [('ROG', '27119A71-45AE-DA2F-319F-1F9CCDB797B7', True)] {'status': True}
+17:41:15.105 moonlight[p1] exit=0
+
+## moonlight[p2] log excerpt
+00:00:00 - Qt Info: Loaded unique ID from settings: "7b66b451a349cb9f"
+00:00:00 - Qt Debug: Current Moonlight version: "6.2.0"
+00:00:00 - Qt Info: Pairing with server generation: 7
+00:00:00 - Qt Critical: Incorrect PIN
+00:00:01 - Qt Debug: Latest version of Moonlight for this platform is: "6.2.0"
+
+## moonlight[p3a] log excerpt
+00:00:00 - Qt Info: Loaded unique ID from settings: "7b66b451a349cb9f"
+00:00:00 - Qt Debug: Current Moonlight version: "6.2.0"
+00:00:00 - Qt Info: Pairing with server generation: 7
+00:00:01 - Qt Debug: Latest version of Moonlight for this platform is: "6.2.0"
+00:00:03 - Qt Warning: Request failed: 400 "Pairing request cancelled by operator"
+
+## moonlight[p3b] log excerpt
+00:00:00 - Qt Info: Loaded unique ID from settings: "1c0e002255965411"
+00:00:00 - Qt Warning: "mac-mini-m4" has no MAC address stored
+00:00:00 - Qt Debug: Current Moonlight version: "6.2.0"
+00:00:00 - Qt Info: Pairing with server generation: 7
+00:00:01 - Qt Debug: Latest version of Moonlight for this platform is: "6.2.0"
+00:00:03 - Qt Warning: Request failed: 400 "Pairing request cancelled by operator"
+
+## moonlight[p4] log excerpt
+00:00:00 - Qt Info: Pairing with server generation: 7
+00:00:01 - Qt Debug: Latest version of Moonlight for this platform is: "6.2.0"
+00:01:44 - Qt Warning: Retrying to obtain clipboard.
+00:01:44 - Qt Warning: Retrying to obtain clipboard.
+00:04:07 - Qt Warning: Aborting timed out request for "http://192.168.100.169:47989/pair?uniqueid=7b66b451a349cb9f&uuid=U&devicename=roth&updateState=1&phrase=getservercert&salt=4a7b7c946cff6d7db6ba40
+00:04:07 - Qt Warning: "pair" request failed with error: QNetworkReply::OperationCanceledError
+
+## moonlight[p1] log excerpt
+00:00:00 - Qt Info: Loaded unique ID from settings: "7b66b451a349cb9f"
+00:00:00 - Qt Debug: Current Moonlight version: "6.2.0"
+00:00:00 - Qt Info: Pairing with server generation: 7
+00:00:01 - Qt Debug: Latest version of Moonlight for this platform is: "6.2.0"
+00:00:03 - Qt Info: "mac-mini-m4" is now at "192.168.100.169:47989"

@@ -4,7 +4,7 @@
 >
 > **相对 v1 的变更**：编码定为 CBOR（审计 C4）；大流量改走独立数据连接（C3）；新增会话序号、重放缓冲与 RPC 幂等（C1）；身份只从握手推导（P0-5）；以“双连接热备”替代 Make-Before-Break，信道类型按本机出口网卡判定（P0-1、C2）；Sunshine 配对改用 `pairing_id`，去掉切流路径中的 `reset_stream`（P0-3）；删除 Odin↔Rust C-ABI，改为 `ws-local` 进程间协议（P0-6）。
 >
-> **v2.1**：剪贴板相关的 RPC 只在 Windows ↔ macOS 之间使用，Linux 版 `ws-daemon` 不声明 `clipboard` 能力（D4）；`capture_target` 固定为常驻虚拟屏（D1）；Sunshine 跟进官方预发布版（D2，2026-12-01 改裁；原为只接受正式发布版）。
+> **v2.1**：剪贴板相关的 RPC 只在 Windows ↔ macOS 之间使用，Linux 版 `ws-daemon` 不声明 `clipboard` 能力（D4）；`capture_target` 原定为常驻虚拟屏（D1；2026-12-01 经 E2 改裁为默认物理屏，按显示器的 HPD 行为启用虚拟屏）；Sunshine 跟进官方预发布版（D2，2026-12-01 改裁；原为只接受正式发布版）。
 
 ---
 
@@ -40,13 +40,13 @@
 | 自检 | `host.info` / `host.privacy_status` | C→S | OS 版本、Sunshine 状态。macOS 额外返回：Sunshine 的屏幕录制、辅助功能、系统录音 TCC 状态，以及 ws-daemon 的剪贴板访问策略（`NSPasteboard.accessBehavior`）；Arch 额外返回：`i2c` 权限、`gsd-power` 挂起设置、GDM 自动登录、Sunshine `setcap` 状态 |
 | 自检 | `host.network_interfaces` | C→S | 列出远端接口，**含网桥成员关系**（如 `bridge0: [en0 wired, en7 usb-ethernet, en2..en4 thunderbolt]`）与监听状态；只作为提示，客户端最终仍按本机出口网卡判定 |
 | 显示 | `display.list` | C→S | `edid_hash`、`uuid`、`connector`、`hpd`、`ddc_capable`、是否为虚拟屏 |
-| 显示 | `display.read_vcp` | C→S | `{ edid_hash, code }` → `{ value, max }`；用于推导 owner，可靠性由该输入的 `vcp_readback` 标注（`active_only`：本机是当前源时可靠，读失败即判定本机不是当前源；`unreliable`：不参与推导）。E13 实测：XMI27A1 上 Windows 为 `active_only`（非当前源时报 `ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND`），Mac `m1ddc` 为 `unreliable` |
+| 显示 | `display.read_vcp` | C→S | `{ edid_hash, code }` → `{ value, max }`；用于推导 owner，可靠性由该输入的 `vcp_readback` 标注（`active_only`：本机是当前源时可靠，读失败即判定本机不是当前源；`unreliable`：不参与推导）。E13 实测：XMI27A1 上 Windows 为 `active_only`（非当前源时报 `ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND`），Mac 为 `unreliable`（E13 经 `m1ddc` 测得，它同样走 IOAVService；`ws-daemon` 自实现后复测） |
 | 显示 | `display.set_vcp` | C→S | `{ request_id, edid_hash, code, value, expected_owner }`；服务端先校验本机确为当前视频源（比较后再设置），并执行冷却时间（`switch_cooldown_s`）；**幂等**。**写入返回成功不代表生效**（E13：非当前源的 `SetVCPFeature` 返回成功、被显示器静默丢弃），切换结果以 `active_only` 输入的读回确认 |
-| 显示 | `display.ensure_capture_target` | C→S | mac：确保常驻虚拟屏存在、Sunshine `output_name` 指向它；**不设为主显示器**（除非 E3 证明必须这样做） |
+| 显示 | `display.ensure_capture_target` | C→S | mac：`{ request_id, target: physical\|virtual }`，**幂等**。`physical`（默认）：确保没有本项目创建的虚拟屏、Sunshine 不设 `output_name`；`virtual`（仅当该输入 `hpd_on_switch_away = "dropped"`）：确保虚拟屏存在（**不设为主显示器**），把它当前的 `CGDirectDisplayID` 写入 `output_name` 并重启 Sunshine，再从 Sunshine 日志确认选中的就是该编号（指向不存在的编号时 Sunshine 静默改采物理屏，E2）。返回 `{ target, display_id }` |
 | 电源 | `policy.report_master_state` | C→S | `{ state: awake\|idle\|sleeping\|lid_closed }`；只能尽力投递，以租约过期为准 |
 | 电源 | `policy.exec_action` | C→S | `{ request_id, action: display_wake\|display_sleep\|custom_hook, delivery }`；`custom_hook` 必须为 `at_most_once` |
 | Sunshine | `sunshine.status` | C→S | 版本、运行状态、会话数、编码器、采集后端（AVFoundation / SCK / KMS） |
-| Sunshine | `sunshine.pair_begin` | C→S | `{ request_id, pin, client_name, timeout_s ≤ 30 }`：服务端轮询 `GET /api/pin`，按名称匹配到唯一一个待配对会话后 `POST /api/pin {pairing_id, pin, name}`；匹配不到或出现多个时失败，不做猜测 |
+| Sunshine | `sunshine.pair_begin` | C→S | `{ request_id, pin, client_name, timeout_s ≤ 30 }`：服务端轮询 `GET /api/pin`，要求**恰好一个**待配对会话的 `address` 属于发起方主控端已认证控制连接的对端地址，再 `POST /api/pin {pairing_id, pin, name: client_name}`；没有或多于一个时失败，不做猜测。**名称不参与匹配**（E5：moonlight-qt 固定上报 `roth`）。失败、超时或取消时立即 `DELETE /api/pin` 清理该会话（moonlight 放弃后 Sunshine 仍会保留到 5 分钟过期）。PIN 错误时 `POST /api/pin` 要等约 `ping_timeout` 才返回 `false` |
 | Sunshine | `sunshine.pair_cancel` | C→S | `DELETE /api/pin {pairing_id}` |
 | Sunshine | `sunshine.end_session` | C→S | **仅用户显式“结束串流会话”时调用**（`POST /api/apps/close`）；切流路径禁止使用 |
 | 剪贴板 | `clipboard.offer` | 双向（仅 Win ↔ Mac） | 只含元数据：`{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name, size, mtime}], image?{w, h} }`；**不预先计算内容哈希** |
@@ -163,7 +163,7 @@ label = "工位主屏 4K"
 mode = "shared_multi_input"         # master_attached | server_attached | shared_multi_input
 edid_hash = "xmi27a1-…"
 usb_hub_vid_pid = "VID_1A86&PID_8091"
-auto_input_scan = true              # 信号丢失时显示器是否会自动切换输入（脑裂来源）；E13 有间接证据，E2 ④ 直接确认
+auto_input_scan = true              # 信号丢失时显示器是否会自动切换输入（脑裂来源）；E2 ④ 确认：不串流时 Mac 熄屏，约 5s 后扫描到 USB-C
 switch_cooldown_s = 4
 
   [[monitors.inputs]]
@@ -172,6 +172,7 @@ switch_cooldown_s = 4
   vcp_code = 0x60
   vcp_value = 16
   vcp_readback = "active_only"      # active_only | unreliable（E13：按输入标注，不是整台显示器一个布尔值）
+  hpd_on_switch_away = "kept"       # kept | dropped：显示器切走该输入后此主机是否仍看到 HPD；dropped 时 Mac 采集改用虚拟屏（D1 改裁）
 
   [[monitors.inputs]]
   host_id = "mac-mini-m4"
@@ -179,6 +180,7 @@ switch_cooldown_s = 4
   vcp_code = 0x60
   vcp_value = 17
   vcp_readback = "unreliable"       # E13：m1ddc get input 无论是否为当前源都返回随机值
+  hpd_on_switch_away = "kept"       # E13 / E2：XMI27A1 切到 USB-C 后 Mac 的 HDMI 仍在线
 ```
 
 ### 3.3 `policies.toml`
@@ -223,8 +225,7 @@ enforce = { origin_web_ui_allowed = "pc", lan_encryption_mode = 2, wan_encryptio
 restrict_media_ports_to = ["bridge0"]                 # 生成 pf（mac）/ nftables（linux）规则
 
 [display]
-capture_target = "virtual"                            # 已定为常驻虚拟屏（D1）；physical 仅用于排障
-virtual = { width = 2880, height = 1800, hz = 120 }   # 示例，按主控屏实际分辨率填写
+virtual = { width = 2880, height = 1800, hz = 120 }   # 只在 agent 请求 virtual 采集目标时使用（D1 改裁：默认采集物理屏）；按主控屏实际分辨率填写
 
 [power]
 allow_remote_display_sleep = false                    # 开启前须接受“熄屏不锁屏”的物理安全取舍

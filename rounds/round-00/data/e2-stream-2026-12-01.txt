@@ -1,0 +1,593 @@
+# E2 stream / DDC / display-sleep / stale output_name evidence 2026-12-01 (owner present)
+# ROG CST (UTC+8), Mac PST (-08:00); snap.sh = ROG 0x60 readback + Mac system_profiler + spike SIGUSR1 snapshot + filtered Sunshine log
+# Sunshine output_name = 11 (virtual display id at the time); moonlight-qt 6.2.0 -> 10.0.0.2 (mDNS-updated to 192.168.100.169, routed over USB4 by the old repo's /32 host route)
+# 16:31 ROG readback = 16; ~16:32:01 old workstation-dashboard.exe started and the monitor went to Mac HDMI; owner closed the dashboard before the manual cycles
+
+## baseline: streaming display 11, monitor on ROG USB-C  rog=16:33:47.432
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":65.6886,"last_error":3223725449,"max":null,"ok":false,"t":"1796114027525","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 632,224 K
+mac=00:33:47
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+## baseline-2: dashboard closed by owner; monitor on Mac HDMI  rog=16:36:21.977
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":55.12220000000001,"last_error":3223725449,"max":null,"ok":false,"t":"1796114182062","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 627,392 K
+mac=00:36:22
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+=== cycle 1: Mac -> ROG (16:36:23.315)
+## cycle 1 after Mac set input 16 (expect ROG active)  rog=16:36:29.589
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":57.588899999999995,"last_error":3223725449,"max":null,"ok":false,"t":"1796114189673","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 626,728 K
+mac=00:36:29
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+=== cycle 1: ROG -> Mac (16:36:30.982)
+{"code":"60","elapsed_ms":58.677600000000005,"last_error":0,"ok":true,"t":"1796114191068","value":17}
+## cycle 1 after ROG set 60 17 (expect Mac active)  rog=16:36:37.179
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":51.467999999999996,"last_error":3223725449,"max":null,"ok":false,"t":"1796114197256","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 627,496 K
+mac=00:36:37
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+=== cycle 2: Mac -> ROG (16:36:38.462)
+## cycle 2 after Mac set input 16 (expect ROG active)  rog=16:36:44.750
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":63.865199999999994,"last_error":3223725449,"max":null,"ok":false,"t":"1796114204840","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 626,732 K
+mac=00:36:45
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+=== cycle 2: ROG -> Mac (16:36:46.076)
+{"code":"60","elapsed_ms":53.3371,"last_error":0,"ok":true,"t":"1796114206156","value":17}
+## cycle 2 after ROG set 60 17 (expect Mac active)  rog=16:36:52.251
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":65.5057,"last_error":3223725449,"max":null,"ok":false,"t":"1796114212337","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 626,984 K
+mac=00:36:52
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+=== cycle 3: Mac -> ROG (16:36:53.550)
+## cycle 3 after Mac set input 16 (expect ROG active)  rog=16:36:59.819
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":60.6354,"last_error":3223725449,"max":null,"ok":false,"t":"1796114219903","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 626,832 K
+mac=00:37:00
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+=== cycle 3: ROG -> Mac (16:37:01.078)
+{"code":"60","elapsed_ms":58.7787,"last_error":0,"ok":true,"t":"1796114221161","value":17}
+## cycle 3 after ROG set 60 17 (expect Mac active)  rog=16:37:07.255
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":56.5853,"last_error":3223725449,"max":null,"ok":false,"t":"1796114227335","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 626,848 K
+mac=00:37:07
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+## manual-1: owner OSD -> USB-C (ROG); owner: moonlight picture stayed fine  rog=16:38:49.562
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":16,"elapsed_ms":59.1116,"last_error":0,"max":22,"ok":true,"t":"1796114329648","vcp_type":1}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 627,636 K
+mac=00:38:49
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+=== manual cycle 1: ROG -> Mac (16:38:56.832)
+{"code":"60","elapsed_ms":65.6087,"last_error":0,"ok":true,"t":"1796114336921","value":17}
+## manual-1b: after ROG set 60 17 (expect Mac active)  rog=16:39:03.034
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":64.8644,"last_error":3223725449,"max":null,"ok":false,"t":"1796114343119","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 627,656 K
+mac=00:39:03
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+## manual-2: owner OSD -> USB-C again; owner: windows unchanged, stream never dropped  rog=16:41:07.197
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":53.4131,"last_error":3223725449,"max":null,"ok":false,"t":"1796114467279","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 628,864 K
+mac=00:41:07
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+=== manual cycle 2: ROG -> Mac (16:41:08.540)
+{"code":"60","elapsed_ms":58.469300000000004,"last_error":0,"ok":true,"t":"1796114468626","value":17}
+## manual-2b: after ROG set 60 17 (expect Mac active)  rog=16:41:14.722
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":63.492000000000004,"last_error":3223725449,"max":null,"ok":false,"t":"1796114474810","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 627,840 K
+mac=00:41:15
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+## sleep-pre: monitor on Mac HDMI (owner confirmed)  rog=16:43:30.059
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":57.510600000000004,"last_error":3223725449,"max":null,"ok":false,"t":"1796114610141","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 627,816 K
+mac=00:43:30
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+20
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.146]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.161]: Info: // Ignore any errors mentioned above, they are not relevant. //
+[2026-12-01 00:33:28.259]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:33:28.357]: Info: CLIENT CONNECTED
+[2026-12-01 00:33:28.363]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+=== pmset displaysleepnow (16:43:31.349)
+rc=0
+16:43:31 {"attempt":0,"code":"60","current":null,"elapsed_ms":64.9141
+16:43:33 {"attempt":0,"code":"60","current":null,"elapsed_ms":58.1295
+16:43:35 {"attempt":0,"code":"60","current":null,"elapsed_ms":53.8542
+16:43:38 {"attempt":0,"code":"60","current":null,"elapsed_ms":55.4835
+16:43:40 {"attempt":0,"code":"60","current":null,"elapsed_ms":53.0893
+16:43:42 {"attempt":0,"code":"60","current":null,"elapsed_ms":55.4062
+16:43:44 {"attempt":0,"code":"60","current":null,"elapsed_ms":58.5674
+16:43:46 {"attempt":0,"code":"60","current":null,"elapsed_ms":58.7666
+16:43:48 {"attempt":0,"code":"60","current":null,"elapsed_ms":56.5963
+16:43:51 {"attempt":0,"code":"60","current":null,"elapsed_ms":51.7026
+16:43:53 {"attempt":0,"code":"60","current":null,"elapsed_ms":57.0817
+16:43:55 {"attempt":0,"code":"60","current":null,"elapsed_ms":64.2533
+16:43:57 {"attempt":0,"code":"60","current":null,"elapsed_ms":65.718,
+16:43:59 {"attempt":0,"code":"60","current":null,"elapsed_ms":65.6226
+16:44:02 {"attempt":0,"code":"60","current":null,"elapsed_ms":51.876,
+## sleep-post: ~35s after displaysleepnow  rog=16:44:04.250
+--- rog ddc get 60:
+{"attempt":0,"code":"60","current":null,"elapsed_ms":59.007799999999996,"last_error":3223725449,"max":null,"ok":false,"t":"1796114644331","vcp_type":0}
+--- moonlight proc:
+
+Moonlight.exe 17864 Console 1 627,832 K
+mac=00:44:04
+--- system_profiler:
+        Mi Monitor:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Main Display: Yes
+          Online: Yes
+        Workstation Hub Virtual:
+          Resolution: 3840 x 2160 (2160p/4K UHD 1 - Ultra High Definition)
+          UI Looks like: 1920 x 1080 @ 60.00Hz
+          Online: Yes
+--- spike last snaps:
+windows: [('Grok Bot', 3, {'w': 1920, 'h': 968, 'x': 0, 'y': 32}), ('Parsec', 3, {'y': 30, 'h': 967, 'w': 1900, 'x': 0})]
+displays: [(3, {'y': 0, 'h': 1080, 'w': 1920, 'x': 0}, True, False, True), (11, {'w': 1920, 'h': 1080, 'x': 1920, 'y': 0}, False, False, True)]
+--- reconfig events since start:
+24
+--- sunshine log tail (filtered):
+[2026-12-01 00:33:28.405]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:33:28.438]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:33:28.729]: Info: Using macOS system audio tap for capture.
+[2026-12-01 00:43:31.414]: Error: SCCapture stream stopped: 找不到任何要捕捉的显示器或窗口
+[2026-12-01 00:43:31.414]: Warning: SCCapture stream stopped unexpectedly; reinitializing capture
+[2026-12-01 00:43:31.608]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:43:31.649]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:43:31.658]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+## stream ended (taskkill WM_CLOSE) - moonlight summary
+Global video stats
+------------------
+Incoming frame rate from network: 29.61 FPS
+Decoding frame rate: 29.61 FPS
+Rendering frame rate: 29.59 FPS
+Host processing latency min/max/average: 21.2/44.5/23.0 ms
+Frames dropped by your network connection: 0.00%
+Frames dropped due to network jitter: 0.01%
+Average network latency: 1 ms (variance: 0 ms)
+Average decoding time: 0.56 ms
+Average frame queue delay: 0.01 ms
+Average rendering time (including monitor V-sync latency): 0.41 ms
+00:11:59 - SDL Info (0): Stopping input stream...
+   pid 500(WindowServer): [0x00112f3d0009a2b5] 00:00:19 UserIsActive named: "com.apple.iohideventsystem.queue.tickle.nxevent service:IOHIDSystem pid:2
+   pid 748(parsecd): [0x000000f9000582d7] 312:58:06 PreventUserIdleDisplaySleep named: "Parsec Hosting"  
+=== no-stream pmset displaysleepnow (16:45:35.480)
+rc=0
+16:45:35 {"attempt":0,"code":"60","current":null,"elapsed_ms":53.2893
+16:45:37 {"attempt":0,"code":"60","current":null,"elapsed_ms":62.1811
+16:45:40 {"attempt":0,"code":"60","current":16,"elapsed_ms":62.377700
+16:45:42 {"attempt":0,"code":"60","current":16,"elapsed_ms":63.358,"l
+16:45:44 {"attempt":0,"code":"60","current":16,"elapsed_ms":55.6805,"
+16:45:46 {"attempt":0,"code":"60","current":16,"elapsed_ms":53.422900
+16:45:48 {"attempt":0,"code":"60","current":16,"elapsed_ms":66.8299,"
+16:45:50 {"attempt":0,"code":"60","current":16,"elapsed_ms":65.101199
+16:45:53 {"attempt":0,"code":"60","current":16,"elapsed_ms":62.8383,"
+16:45:55 {"attempt":0,"code":"60","current":16,"elapsed_ms":65.7923,"
+16:45:57 {"attempt":0,"code":"60","current":16,"elapsed_ms":54.013400
+16:45:59 {"attempt":0,"code":"60","current":16,"elapsed_ms":60.9519,"
+16:46:01 {"attempt":0,"code":"60","current":16,"elapsed_ms":65.8358,"
+16:46:03 {"attempt":0,"code":"60","current":16,"elapsed_ms":56.9704,"
+16:46:06 {"attempt":0,"code":"60","current":16,"elapsed_ms":53.955000
+16:46:08 {"attempt":0,"code":"60","current":16,"elapsed_ms":53.0479,"
+16:46:10 {"attempt":0,"code":"60","current":16,"elapsed_ms":65.6842,"
+16:46:12 {"attempt":0,"code":"60","current":16,"elapsed_ms":65.0189,"
+16:46:14 {"attempt":0,"code":"60","current":16,"elapsed_ms":64.2466,"
+16:46:17 {"attempt":0,"code":"60","current":16,"elapsed_ms":66.2543,"
+16:46:19 {"attempt":0,"code":"60","current":16,"elapsed_ms":61.4235,"
+16:46:21 {"attempt":0,"code":"60","current":16,"elapsed_ms":51.7681,"
+16:46:23 {"attempt":0,"code":"60","current":16,"elapsed_ms":60.3647,"
+16:46:25 {"attempt":0,"code":"60","current":16,"elapsed_ms":64.7739,"
+16:46:27 {"attempt":0,"code":"60","current":16,"elapsed_ms":55.626799
+## m1ddc vs virtual display causality (16:46:53)
+--- a. virtual present:
+rc=139
+--- b. bootout virtual display:
+        Mi Monitor:
+[1] Mi Monitor (C3744EFA-E4AB-4CEA-A860-2B75E3B13CC1)
+rc=0
+-127
+rc=0
+--- c. bootstrap again:
+{"displayID":12,"altPx":"2880x1800","primPx":"3840x2160","hidpi":1,"t":"2026-12-01T00:46:58.628-08:00","targetPt":"1920x1080","ev":"created"}
+rc=139
+--- d. display ids now:
+[(3, 'C3744EFA-E4AB-4CEA-A860-2B75E3B13CC1', {'h': 1080, 'y': 0, 'x': 0, 'w': 1920}, True), (12, '7BCB7FCC-C973-49BA-9285-AAEC6BC34809', {'x': 1920, 'y': 0, 'w': 1920, 'h': 1080}, False)]
+output_name = 11
+
+## stream 1 moonlight launch + summary
+00:00:05 - Qt Info: Launch response: "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"200\"><sessionUrl0>rtspenc://192.168.100.169:48010</sessionUrl0><gamesession>1</gamesession></root>"
+00:00:05 - SDL Info (0): Received first video packet after 0 ms
+Global video stats
+------------------
+Incoming frame rate from network: 29.61 FPS
+Decoding frame rate: 29.61 FPS
+Rendering frame rate: 29.59 FPS
+Host processing latency min/max/average: 21.2/44.5/23.0 ms
+Frames dropped by your network connection: 0.00%
+Frames dropped due to network jitter: 0.01%
+Average network latency: 1 ms (variance: 0 ms)
+Average decoding time: 0.56 ms
+Average frame queue delay: 0.01 ms
+Average rendering time (including monitor V-sync latency): 0.41 ms
+00:11:59 - SDL Info (0): Stopping input stream...
+
+## stream 2 (stale output_name=11, virtual recreated as 12): moonlight /resume timing
+00:00:05 - Qt Info: Executing request: "https://192.168.100.169:47984/resume?…appid=881448767&mode=3840x2160x60&additionalStates=1&sops=1&rikey=R&rikeyid=R&localAudioPlayMode=0&surroundAudioInfo=196
+00:00:14 - Qt Info: Launch response: "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"200\"><sessionUrl0>rtspenc://192.168.100.169:48010</sessionUrl0><resume>1</resume></root>"
+00:00:14 - SDL Info (0): Received first video packet after 0 ms
+
+## Sunshine log excerpts (Mac): 00:43:3x displaysleepnow during stream; 00:47 stale output_name fallback
+[2026-12-01 00:43:31.414]: Error: SCCapture stream stopped: 找不到任何要捕捉的显示器或窗口
+[2026-12-01 00:43:31.414]: Warning: SCCapture stream stopped unexpectedly; reinitializing capture
+[2026-12-01 00:43:31.608]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:43:31.649]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:43:31.658]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:47:15.125]: Info: Display device configuration is disabled. Reverting any active display device configuration.
+[2026-12-01 00:47:16.133]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:47:16.188]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:47:16.228]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:47:17.264]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:47:18.317]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:47:19.356]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:47:19.401]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:47:20.444]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:47:21.495]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:47:22.550]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:47:23.602]: Info: Configuring selected display (11) to stream
+[2026-12-01 00:47:23.716]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:47:23.752]: Info: CLIENT CONNECTED
+[2026-12-01 00:47:23.753]: Info: Configuring selected display (3) to stream
+[2026-12-01 00:47:23.785]: Info: VideoToolbox session uses low-latency rate control
+[2026-12-01 00:47:23.821]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+
+## pmset log around both displaysleepnow runs
+2026-12-01 00:43:31 -0800 Notification        	Display is turned off                                                      	          
+2026-12-01 00:43:31 -0800 Assertions          	PID 28884(Sunshine) Summary PreventUserIdleDisplaySleep "Sunshine display capture" 00:10:03  id:0x0x50000a2b4 [System: PrevIdle PrevDisp DeclUser kDisp] 
+2026-12-01 00:43:31 -0800 Assertions          	PID 500(WindowServer) Summary UserIsActive "com.apple.iohideventsystem.queue.tickle.nxevent service:IOHIDSystem pid:28884 process:Sunshine" 00:00:07  id:
+2026-12-01 00:43:31 -0800 Assertions          	PID 28884(Sunshine) Released PreventUserIdleDisplaySleep "Sunshine display capture" 00:10:03  id:0x0x50000a2b4 [System: PrevIdle PrevDisp DeclUser IntPre
+2026-12-01 00:43:31 -0800 Assertions          	PID 28884(Sunshine) Created UserIsActive "libdisplaydevice display detection" 00:00:00  id:0x0x90000a2db [System: PrevIdle PrevDisp DeclUser IntPrevDisp 
+2026-12-01 00:43:31 -0800 Assertions          	PID 28884(Sunshine) Released UserIsActive "libdisplaydevice display detection" 00:00:00  id:0x0x90000a2db [System: PrevIdle PrevDisp DeclUser IntPrevDisp
+2026-12-01 00:43:31 -0800 Assertions          	PID 28884(Sunshine) Created PreventUserIdleDisplaySleep "Sunshine display capture" 00:00:00  id:0x0x50000a2dc [System: PrevIdle PrevDisp DeclUser IntPrev
+2026-12-01 00:43:31 -0800 Notification        	Display is turned on                                                       	          
+2026-12-01 00:43:52 -0800 Assertions          	PID 492(bluetoothd) Created UserIsActive "Bluetooth LE HID Activity" 00:00:00  id:0x0x90000a2e0 [System: PrevIdle PrevDisp DeclUser IntPrevDisp kDisp]   
+2026-12-01 00:43:56 -0800 Assertions          	PID 504(loginwindow) Created UserIsActive "Loginwindow User Activity" 00:00:00  id:0x0x90000a2e3 [System: PrevIdle PrevDisp DeclUser IntPrevDisp kDisp]  
+2026-12-01 00:43:56 -0800 Assertions          	PID 504(loginwindow) Released UserIsActive "Loginwindow User Activity" 00:00:00  id:0x0x90000a2e3 [System: PrevIdle PrevDisp DeclUser IntPrevDisp kDisp] 
+2026-12-01 00:45:22 -0800 Assertions          	PID 28884(Sunshine) Released PreventUserIdleDisplaySleep "Sunshine display capture" 00:01:51  id:0x0x50000a2dc [System: PrevIdle PrevDisp DeclUser IntPre
+2026-12-01 00:45:35 -0800 Notification        	Display is turned off                                                      	          
+2026-12-01 00:45:35 -0800 Assertions          	PID 492(bluetoothd) Summary UserIsActive "Bluetooth LE HID Activity" 00:01:30  id:0x0x90000a2e0 [System: PrevIdle PrevDisp DeclUser IntPrevDisp kDisp]   
+2026-12-01 00:45:35 -0800 Assertions          	PID 500(WindowServer) Summary UserIsActive "com.apple.iohideventsystem.queue.tickle.nxevent service:IOHIDSystem pid:28884 process:Sunshine" 00:00:19  id:
+2026-12-01 00:46:53 -0800 Assertions          	PID 34979(caffeinate) Created UserIsActive "caffeinate command-line tool" 00:00:00  id:0x0x90000a43e [System: PrevIdle PrevDisp DeclUser IntPrevDisp kDis
+2026-12-01 00:46:54 -0800 Notification        	Display is turned on                                                       	          
+2026-12-01 00:46:55 -0800 Assertions          	PID 34979(caffeinate) TimedOut UserIsActive "caffeinate command-line tool" 00:00:02  id:0x0x90000a43e [System: PrevIdle PrevDisp DeclUser IntPrevDisp kDi

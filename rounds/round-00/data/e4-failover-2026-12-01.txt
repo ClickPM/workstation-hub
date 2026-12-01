@@ -1,0 +1,110 @@
+# E4 stream failover 2026-12-01 (owner unplugged the ROG USB4 cable twice)
+# runner: D:\target\e2-scratch\e4-failover.ps1 (copy in spikes/e4-failover/); ROG CST, Mac PST (clock offset < 0.3 s, measured via time.time())
+# Sunshine global_prep_cmd do/undo wrote unix timestamps to ~/.ws-e4/prep.log (test-only, removed afterwards)
+
+## run pt10: runner log
+16:53:13.571 == pt10 start
+16:53:13.745 moonlight#1 pid=24852 -> 10.0.0.2
+16:53:27.395 moonlight#1 udp local addrs: 10.0.0.1
+16:53:27.453 route 192.168.100.169 via: 以太网 4 (USB4)
+16:53:27.454 READY - unplug the Thunderbolt cable now
+16:54:06.046 USB4 link down detected (status=)
+16:54:06.069 moonlight#1 killed
+16:54:06.080 moonlight#2 pid=2980 -> 192.168.100.169
+## run pt10: moonlight#2 timeline
+00:00:00 - Qt Info: "<同网段他人主机>" is now online at "10.10.x.x:47989"
+00:00:01 - Qt Info: "mac-mini-m4" is now online at "192.168.100.169:47989"
+00:00:01 - Qt Warning: 启用远程桌面鼠标模式可能会导致游戏出现问题。
+00:00:05 - Qt Info: Executing request: "https://192.168.100.169:47984/resume?…appid=881448767&mode=3840x2160x60&additionalStates=1&sops=1&rikey=R&rikeyid=R&localAudioPlayMode=0&s
+00:00:05 - Qt Info: Launch response: "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"200\"><sessionUrl0>rtspenc://192.168.100.169:48010</sessionUrl0><resume>1</res
+00:00:05 - Qt Info: Found matching interface: "WLAN" "E8:65:38:27:5F:99" QFlags<QNetworkInterface::InterfaceFlag>(IsUp|IsRunning|CanBroadcast|CanMulticast)
+00:00:05 - Qt Info: Interface Type: QNetworkInterface::Wifi
+00:00:06 - SDL Info (0): Received first video packet after 100 ms
+
+## run pt3-noabs: runner log
+16:57:16.102 == pt3-noabs start
+16:57:16.231 moonlight#1 pid=18820 -> 10.0.0.2
+16:57:29.397 moonlight#1 udp local addrs: 10.0.0.1
+16:57:29.439 route 192.168.100.169 via: 以太网 4 (USB4)
+16:57:29.440 READY - unplug the Thunderbolt cable now
+16:57:49.119 USB4 link down detected (status=)
+16:57:49.148 moonlight#1 killed
+16:57:49.162 moonlight#2 pid=11952 -> 192.168.100.169
+16:57:51.737 first video packet seen: 00:00:02 - SDL Info (0): Received first video packet after 100 ms
+16:57:51.740 route 192.168.100.169 via: WLAN
+16:57:51.797 moonlight#2 udp local addrs: 10.10.10.202,0.0.0.0
+16:57:51.798 == pt3-noabs end (moonlight#2 left running)
+## run pt3-noabs: moonlight#2 timeline
+00:00:00 - Qt Info: "<同网段他人主机>" is now online at "10.10.x.x:47989"
+00:00:01 - Qt Info: "mac-mini-m4" is now online at "192.168.100.169:47989"
+00:00:02 - Qt Info: Executing request: "https://192.168.100.169:47984/resume?…appid=881448767&mode=3840x2160x60&additionalStates=1&sops=1&rikey=R&rikeyid=R&localAudioPlayMode=0&s
+00:00:02 - Qt Info: Launch response: "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"200\"><sessionUrl0>rtspenc://192.168.100.169:48010</sessionUrl0><resume>1</res
+00:00:02 - Qt Info: Found matching interface: "WLAN" "E8:65:38:27:5F:99" QFlags<QNetworkInterface::InterfaceFlag>(IsUp|IsRunning|CanBroadcast|CanMulticast)
+00:00:02 - Qt Info: Interface Type: QNetworkInterface::Wifi
+00:00:02 - SDL Info (0): Received first video packet after 100 ms
+
+## Sunshine log (Mac, filtered)
+[2026-12-01 00:52:35.184]: Error: Couldn't accept incoming connections: Operation canceled
+[2026-12-01 00:52:35.980]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:52:36.478]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:52:36.496]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:52:36.512]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:52:36.563]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:52:36.579]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:52:36.597]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:52:36.611]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:52:36.631]: Warning: Installed Virtual HID Broker unknown is not supported by this version of Sunshine. Supported versions: >= 2026.914.1218. Restart Sunshine after updating. Click for instructions.
+[2026-12-01 00:53:19.007]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:53:19.150]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:53:19.182]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:53:19.213]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:53:19.270]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:53:19.288]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:53:19.305]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:53:19.320]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:53:19.821]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:53:19.846]: Info: CLIENT CONNECTED
+[2026-12-01 00:53:19.849]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:53:19.911]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:54:11.028]: Info: CLIENT DISCONNECTED
+[2026-12-01 00:54:11.485]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:54:11.617]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:54:11.649]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:54:11.677]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:54:11.732]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:54:11.751]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:54:11.766]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:54:11.781]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:54:11.912]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:54:11.965]: Info: CLIENT CONNECTED
+[2026-12-01 00:54:11.968]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:54:12.032]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:57:03.845]: Error: Couldn't accept incoming connections: Operation canceled
+[2026-12-01 00:57:05.698]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:06.158]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:06.174]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:06.189]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:06.247]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:06.264]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:06.280]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:06.298]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:06.314]: Warning: Installed Virtual HID Broker unknown is not supported by this version of Sunshine. Supported versions: >= 2026.914.1218. Restart Sunshine after updating. Click for instructions.
+[2026-12-01 00:57:17.745]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:17.874]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:17.902]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:17.925]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:17.980]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:17.999]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:18.015]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:18.032]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:18.151]: Info: New streaming session started [active sessions: 1]
+[2026-12-01 00:57:18.170]: Info: CLIENT CONNECTED
+[2026-12-01 00:57:18.174]: Info: Configuring selected display (12) to stream
+[2026-12-01 00:57:18.222]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-12-01 00:57:51.378]: Info: New streaming session started [active sessions: 2]
+[2026-12-01 00:57:51.413]: Info: CLIENT CONNECTED
+
+## prep.log (unix ts, do/undo)
+1796115199.721 do
+1796115425.387 undo
+1796115438.066 do

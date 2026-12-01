@@ -11,6 +11,7 @@
 >
 > **v2.1 决策**：Mac 采集常驻虚拟屏（D1）；Sunshine 只用稳定版（D2）。
 > **2026-12-01 改裁（E3 实测）**：D2 改为**跟进官方预发布版**，见 § 2.1「视频采集」。
+> **2026-12-01 改裁（E2 实测）**：D1 改为**默认采集物理屏**，显示器切到 Mac 时结束串流，虚拟屏只用于切走输入会掉 HPD 的显示器，见 § 2.1「显示拓扑耦合」。
 
 ---
 
@@ -20,7 +21,7 @@
 - **分发形态**：
   - macOS 官方提供 `Sunshine-macOS-arm64.dmg`，内含 `Sunshine.app`；
   - Arch 官方提供 `sunshine-<ver>-x86_64.pkg.tar.zst`。
-- **跨端分辨率匹配**：由 `ws-daemon` 托管的常驻虚拟屏负责（见 §2.1），不依赖专有的 BetterDisplay。
+- **跨端分辨率匹配**：默认采集物理屏，由 moonlight 缩放；只有启用虚拟屏时才按主控屏分辨率创建（见 §2.1），不依赖专有的 BetterDisplay。
 
 ---
 
@@ -57,6 +58,10 @@
   - **决策（D1）：采用常驻虚拟屏，不采集物理屏。**
     - 窗口归属：显示器切走输入后，若 HDMI 的 HPD 消失，macOS 会把窗口迁到虚拟屏，这是可接受的；若 HPD 保持，物理屏上的窗口不会出现在串流画面里，UI 需要提示用户。
     - E2 负责验证实现以及上述行为。
+  - **D1 改裁（2026-12-01，E2 实测）：默认采集物理屏。**
+    - XMI27A1 切输入时 HDMI 的 HPD 不掉，物理屏一直在线，串流不受影响、窗口不被重排；反而串虚拟屏时 Mac 的窗口都留在物理屏上，串流里只有空桌面。
+    - 所有者裁定显示器切到 Mac 时不需要维持串流：agent 结束 moonlight，切回主控端时 `/resume`。
+    - 虚拟屏只用于切走输入会掉 HPD 的显示器。启用时要注意：显示器编号每次重建都会变，Sunshine 的 `output_name` 必须在每次创建后重写并重启 Sunshine，否则它约 7s 后静默改采物理屏；运行中用 `applySettings` 切模式会丢掉 HiDPI，只能在创建时定模式；显示器重配置回调要在 AppKit 运行循环里才收得到；只要虚拟屏存在 `m1ddc` 就会崩溃（Mac DDC 因此改为 `ws-daemon` 自实现 IOAVService，跳过没有 IORegistry 路径的显示器）。
   - v1 的“把虚拟屏设为主显示器”变通（针对 `libvirtualhid` 鼠标坐标被限制在主屏的问题），只有在 E3 证明当前版本仍有此问题时才重新评估。
 - **光标与点击**：macOS 15 上出现过光标消失（`#3433`）等问题，需要在 27.2.1 上重新验证（E3）。Windows 的 `Win`/`Alt`/`Ctrl` 需要在客户端映射为 `Cmd`/`Opt`/`Ctrl`。
 - **`loginwindow`**：Mac 锁屏后，登录窗口的安全输入会阻断注入的按键，所以 Sunshine 无法远程解锁。本项目已砍掉“离开时自动锁屏”，但 Mac 自身节能锁屏或手动锁屏依然会造成这个问题，UI 需要说明。
@@ -97,7 +102,7 @@
 - **免手抄 PIN 的自动配对流程**：
   1. `ws-agent` 生成随机 4 位 PIN，执行 `moonlight.exe pair <ip> --pin <PIN>`（MVP；V1 改为 `ws_stream_pair_begin`）；
   2. 通过已认证的控制连接调用 `sunshine.pair_begin { pin, client_name }`；
-  3. `ws-daemon` 在本机轮询 `GET /api/pin`（最长 30s），按名称匹配到**唯一**一个待配对会话后，带上 `pairing_id` 提交。匹配不到或匹配到多个时直接失败，不做猜测；
+  3. `ws-daemon` 在本机轮询 `GET /api/pin`（最长 30s），要求**恰好一个**待配对会话的 `address` 属于发起方主控端的控制连接对端地址，再带上 `pairing_id` 提交。匹配不到或匹配到多个时直接失败，不做猜测，并 `DELETE /api/pin` 清理。**E5 实测**：moonlight-qt 在 `/pair` 里固定上报 `devicename=roth`，名称不能用来匹配；同一台机器上的两个 moonlight 身份连地址都相同，只能拒绝；PIN 错误时 `POST` 约 10s（`ping_timeout`）后返回 `false`；待配对会话 5 分钟过期，moonlight 放弃后会话仍会残留；
   4. Sunshine 完成证书交换并持久化，此后 moonlight 以证书锚定 Sunshine 的 HTTPS 证书。
 - **残余风险**：GameStream 的 `/pair` 走明文 HTTP 47989，只有 4 位 PIN，局域网内的主动中间人可以穷举。
   - 缓解：配对只做一次，且优先在雷电端点上完成；
@@ -146,7 +151,7 @@
    - 应用已在运行时再调 `/launch`，返回 400 `An app is already running on this host`；
    - **调用 `POST /api/apps/close` 之后，`/resume` 必然返回 503 `No running app to resume`**，只能重新 `/launch`，而 `/launch` 会触发 `configure_display` 和 prep-cmd。所以 v1 的“遇 503 就 `apps/close` 再重连”在因果上是反的（审计 P0-3）。
 3. **修订后的工程方案**：
-   - **采集目标与切流解耦**：Mac 的常驻虚拟屏不绑定 prep-cmd，也不需要 15–30s 的宽限期状态机。
+   - **采集目标与切流解耦**：采集目标（默认物理屏，按需虚拟屏）不绑定 prep-cmd，也不需要 15–30s 的宽限期状态机；显示器切到 Mac 时 agent 只结束本地 moonlight。
    - **切换路径**：
      1. 检测到断线：本机网卡下线事件 ≤ 300ms，或 Active 连接 3s 内未收到任何包；
      2. MVP：agent 结束本地 moonlight-qt，在新端点上执行 `moonlight.exe stream <new-ip> Desktop`（内部走 `/resume`）；

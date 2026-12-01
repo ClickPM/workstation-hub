@@ -27,7 +27,7 @@
 | 平台 | 实现 | 坑点与对策 |
 |---|---|---|
 | **Windows（`ws-agent`）** | `Dxva2.dll`（`GetPhysicalMonitorsFromHMONITOR`、`SetVCPFeature`、`GetVCPFeatureAndVCPFeatureReply`、能力串）+ `EnumDisplayDevicesW` 按 EDID 匹配 | 1. 廉价 USB‑C 扩展坞和主动转接线常屏蔽 AUX/I2C。2. 各厂商 `0x60` 编码不统一（小米 USB‑C=`0x10`、HDMI=`0x11`）。社区经验显示，LG 部分型号要用私有 `0xF4`，且需要特殊的 I2C 源地址，`Dxva2` 发不出来，只能在 Linux 上用 `ddcutil --i2c-source-addr` 实现；三星 Tizen 系列完全禁用 DDC/CI；Dell 连续发命令需间隔 ≥50ms。3. 发现显示器时解析 MCCS 能力串，允许用户自定义并测试 VCP 值。 |
-| **macOS Apple Silicon（M4）** | ① 进程内私有 IOKit `IOAVService` → ② 回退到 `m1ddc` CLI（本机已安装在 `/opt/homebrew/bin/m1ddc`）| Intel 时代的 `IOI2CInterface` 已废弃。旧仓库已在 Mac mini M4 的 HDMI 2.1 口上实证 `m1ddc` 可稳定切换（`monitor_usb_arrival.rs:186-219`）。BetterDisplay 只作为用户自装的可选回退，不作为依赖。 |
+| **macOS Apple Silicon（M4）** | 进程内私有 IOKit `IOAVService`，枚举时跳过没有 IORegistry 路径的显示器（虚拟屏）；**不再回退 `m1ddc`**（E2：只要存在 `CGVirtualDisplay`，`m1ddc` 在 `IORegistryEntryCopyFromPath` 处空指针崩溃）| Intel 时代的 `IOI2CInterface` 已废弃。旧仓库已在 Mac mini M4 的 HDMI 2.1 口上实证 `m1ddc` 可稳定切换（`monitor_usb_arrival.rs:186-219`）。BetterDisplay 只作为用户自装的可选回退，不作为依赖。 |
 | **Linux（Arch 无头）** | `libddcutil`（v2.2+），先把 DRM 连接器映射到 `/dev/i2c-*`，禁止盲扫 SMBus | 加载 `i2c-dev` 模块；无头服务端要把服务用户加入 `i2c` 组（`uaccess` 规则只对活跃 seat 生效，且唤醒后可能出现 `EACCES` 竞态，需要重试 200–500ms）。 |
 
 ### 1.3 `active_video_owner` 与脑裂自愈
@@ -49,7 +49,7 @@
   5. 仍然失败，依次兜底：唤醒目标主机的视频输出并让其他主机熄屏，借助显示器的自动扫描；最后提示用户手动按显示器 OSD；
   6. UI 提供“我刚手动切过输入”按钮，用于强制重新同步；
   7. 每次切换后进入 4s 冷却期，防止来回乒乓。
-- **与串流的关系**：Mac 的采集目标已改为常驻虚拟屏（research/03 §2.1），DDC 切换不再中断串流。策略引擎在 Mac 有活跃串流会话时，**不**对 Mac 下发 `display_sleep`。
+- **与串流的关系**：Mac 默认采集物理屏（D1 改裁，research/03 §2.1）。显示器切到 Mac 时 agent 结束本地 moonlight（不需要维持串流），切回主控端后 `/resume`；XMI27A1 切输入时 HPD 不掉，切到主控端的过程中串流不受影响（E2）。策略引擎在 Mac 有活跃串流会话时，**不**对 Mac 下发 `display_sleep`——即使下发，Sunshine 也会立刻把屏幕点亮（E2）。
 
 ---
 
