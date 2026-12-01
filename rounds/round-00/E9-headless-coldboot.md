@@ -1,6 +1,6 @@
 # E9 — 无头冷启动链
 
-> 来源：[`03`](../../docs/architecture/03-phase0-validation-and-roadmap.md) § 一 G4　机器：Arch　状态：启动链通过（内屏 1920×1200）；>1080p 启用退路（HDMI 假负载，待采购）；60 分钟空闲待复核　任务卡：[round-00](round-00.md)
+> 来源：[`03`](../../docs/architecture/03-phase0-validation-and-roadmap.md) § 一 G4　机器：Arch　状态：启动链通过（内屏 1920×1200）；>1080p 启用退路（HDMI 假负载，待采购）；60 分钟空闲通过　任务卡：[round-00](round-00.md)
 
 ## 步骤（照抄 03）
 
@@ -105,10 +105,18 @@ Rejected mode: "3840x2160": 30 297000 … (CLOCK_HIGH)
 
 **设置 → 显示器页闪退**：`gnome-control-center` SIGSEGV 于 `cc_display_monitor_set_active`（两次 coredump，13:43）。所有者说明：RDP 里不会；以前用 noVNC 时也会——即只有「合盖内屏」这一块物理输出、没有 RDP 虚拟屏时触发，是**既有上游问题**，与本轮改动无关，不进 BACKLOG。
 
-**空闲 60 分钟**：起点 2026-12-01 14:05:43（本次开机 14:02:35），起点前本次开机日志无任何挂起尝试（`journalctl -b | grep -i suspend` 只有内核与 rtkit 的启动信息），四个 sleep target 均 masked。**待复核**：`journalctl --since "2026-12-01 14:05:43" | grep -i -E "suspend|sleep"` 与 `uptime -s` 不变。
+**空闲 60 分钟**：起点 2026-12-01 14:05:43（本次开机 14:02:35），起点前本次开机日志无任何挂起尝试（`journalctl -b | grep -i suspend` 只有内核与 rtkit 的启动信息），四个 sleep target 均 masked。**复核（2026-12-01 15:08:03，空闲 62 分钟）：通过**——期间无人操作 GNOME 会话（只有开发者的 SSH 只读查询），无任何挂起尝试，未重启，Sunshine 进程一直在：
+
+```text
+$ journalctl --since "2026-12-01 14:05:43" | grep -iE "suspend|sleep|hibernat|PM: |lid " | grep -v COMMAND=   → （空）
+$ journalctl --since "2026-12-01 14:05:43" | grep -iE "PM: suspend|Suspending|systemd-sleep" | wc -l          → 0
+$ uptime -s → 2026-12-01 14:02:35（与起点相同）；/proc/uptime 3927 s
+$ systemctl show -p UnitFileState sleep.target suspend.target hibernate.target hybrid-sleep.target → masked ×4
+$ pgrep -a sunshine → 11774 /usr/bin/sunshine（与 14:05 同一 PID）
+```
 
 ## 结论
 
-**启动链通过；高分辨率启用退路**：合盖冷启动 → GDM 自动登录 → GNOME → Sunshine（KMS + VAAPI，预发布版）→ 加密串流 → RDP 共存 → uinput 注入全部无人值守可用，`setcap` 包升级后保留；但只能采到内屏 1920×1200。强制 EDID 在本机 HDMI 口（DP++）上被 i915 限到 165 MHz，**所有者 2026-12-01 选择退路：外接 HDMI 4K 假负载**（待采购；到货后补测 4K60 与 mutter 关闭合盖内屏后的单屏行为）。空闲 60 分钟不睡眠待复核。
+**启动链通过；高分辨率启用退路**：合盖冷启动 → GDM 自动登录 → GNOME → Sunshine（KMS + VAAPI，预发布版）→ 加密串流 → RDP 共存 → uinput 注入全部无人值守可用，`setcap` 包升级后保留；但只能采到内屏 1920×1200。强制 EDID 在本机 HDMI 口（DP++）上被 i915 限到 165 MHz，**所有者 2026-12-01 选择退路：外接 HDMI 4K 假负载**（待采购；到货后补测 4K60 与 mutter 关闭合盖内屏后的单屏行为）。空闲 60 分钟不睡眠：通过（实测 62 分钟无挂起）。
 
 已回改 [research/03 § 2.2](../../docs/research/03-streaming-sunshine-moonlight.md)。

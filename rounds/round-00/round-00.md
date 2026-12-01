@@ -117,7 +117,7 @@ sudo：Mac、Arch 均可免密 `sudo -n`；ROG 当前会话非管理员
 | E5 | [E5-auto-pairing](E5-auto-pairing.md) | ROG + Mac | 待 E3 | — |
 | E7 | [E7-clipboard-privacy](E7-clipboard-privacy.md) | Mac | 已完成 | **通过**：不弹窗，`accessBehavior = alwaysAllow`；已回改 research/04、04 清单 |
 | E8 | [E8-remote-bootstrap](E8-remote-bootstrap.md) | ROG + Mac | 已登录态完成；登录窗口态不测（所有者：本批不重启） | 部分通过；macOS 现场清单已定稿 |
-| E9 | [E9-headless-coldboot](E9-headless-coldboot.md) | Arch | 启动链 / RDP 共存 / uinput / setcap 通过；强制 EDID 本机不可行；60 分钟空闲待复核 | 启用退路：HDMI 4K 假负载（待采购） |
+| E9 | [E9-headless-coldboot](E9-headless-coldboot.md) | Arch | 启动链 / RDP 共存 / uinput / setcap 通过；强制 EDID 本机不可行；60 分钟空闲通过（62 分钟无挂起） | 启用退路：HDMI 4K 假负载（待采购） |
 | E6 | [E6-sidecar-window](E6-sidecar-window.md) | ROG + Mac | 待 E3 | — |
 | E13 | [E13-ddc](E13-ddc.md) | ROG + Mac（Arch 未接显示器） | 已完成 | **通过**；读回按输入标注，已回改 02 / research/04 |
 | E15 | [E15-security-smoke](E15-security-smoke.md) | 三端 | ①②③④ 通过；⑤ pf 待做 | — |
