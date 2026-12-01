@@ -3,7 +3,7 @@
 use crate::codec::RawCbor;
 use crate::wire::ids::RequestId;
 use crate::wire::message::{EnvelopePayload, encode_envelope, scan_type};
-use crate::wire::rpc::WireError;
+use crate::wire::rpc::{Delivery, WireError};
 use minicbor::{Decode, Decoder, Encode, Encoder, decode, encode};
 
 /// 每个状态订阅者的有界队列长度。
@@ -190,6 +190,8 @@ wire_struct! {
 pub struct LocalRequest {
     /// 请求标识。
     pub request_id: RequestId,
+    /// 投递语义；缺省为 `at_least_once`。
+    pub delivery: Delivery,
     /// 本地方法。
     pub method: LocalMethod,
     /// 不透明参数对象。
@@ -198,7 +200,7 @@ pub struct LocalRequest {
 
 impl LocalRequest {
     pub(crate) fn wire_field_count(&self) -> u64 {
-        if self.params.is_some() { 3 } else { 2 }
+        if self.params.is_some() { 4 } else { 3 }
     }
 
     pub(crate) fn encode_wire_fields<W: encode::Write, C>(
@@ -208,6 +210,8 @@ impl LocalRequest {
     ) -> Result<(), encode::Error<W::Error>> {
         e.str("request_id")?;
         self.request_id.encode(e, ctx)?;
+        e.str("delivery")?;
+        self.delivery.encode(e, ctx)?;
         e.str("method")?;
         self.method.encode(e, ctx)?;
         if let Some(params) = &self.params {
@@ -235,6 +239,7 @@ impl<'b, C> Decode<'b, C> for LocalRequest {
             .map()?
             .ok_or_else(|| decode::Error::message("indefinite maps are not supported"))?;
         let mut request_id = None;
+        let mut delivery = None;
         let mut method = None;
         let mut params = None;
         for _ in 0..len {
@@ -245,6 +250,12 @@ impl<'b, C> Decode<'b, C> for LocalRequest {
                         return Err(decode::Error::message("duplicate key request_id"));
                     }
                     request_id = Some(RequestId::decode(d, ctx)?);
+                }
+                "delivery" => {
+                    if delivery.is_some() {
+                        return Err(decode::Error::message("duplicate key delivery"));
+                    }
+                    delivery = Some(Delivery::decode(d, ctx)?);
                 }
                 "method" => {
                     if method.is_some() {
@@ -264,6 +275,7 @@ impl<'b, C> Decode<'b, C> for LocalRequest {
         Ok(Self {
             request_id: request_id
                 .ok_or_else(|| decode::Error::message("missing required key request_id"))?,
+            delivery: delivery.unwrap_or_default(),
             method: method.ok_or_else(|| decode::Error::message("missing required key method"))?,
             params,
         })

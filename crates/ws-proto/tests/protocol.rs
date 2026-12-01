@@ -1,4 +1,4 @@
-use minicbor::{Decode, Encoder};
+use minicbor::{Decode, Encode, Encoder};
 use std::io::Read;
 use ws_proto::RawCbor;
 use ws_proto::config::daemon::DaemonConfig;
@@ -642,6 +642,7 @@ fn local_messages_roundtrip() {
         }),
         LocalMessage::Request(LocalRequest {
             request_id: RequestId::from([1; 16]),
+            delivery: Delivery::AtLeastOnce,
             method: LocalMethod::HostsList,
             params: Some(raw.clone()),
         }),
@@ -1100,4 +1101,95 @@ fn request_peek_head_extracts_envelope() {
     };
     let frame = encode_frame(&ControlMessage::Request(req)).unwrap();
     assert!(Request::peek_head(&frame[4..]).is_none());
+}
+
+fn daemon_admin_url(url: &str) -> String {
+    daemon_with_listen("\"127.0.0.1:7443\"") + &format!("\n[sunshine]\nadmin_url = \"{url}\"\n")
+}
+
+#[test]
+fn admin_url_rejects_userinfo_and_bad_host() {
+    for url in [
+        "https://127.0.0.1:47990@evil.example/",
+        "https://user@127.0.0.1:47990",
+        "https://127.0.0.1:",
+        "https://127.0.0.1:abc",
+        "https://[::1]x:1",
+    ] {
+        assert!(
+            DaemonConfig::from_toml_str(&daemon_admin_url(url)).is_err(),
+            "{url} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn admin_url_accepts_loopback_forms() {
+    for url in [
+        "https://127.0.0.1:47990",
+        "https://[::1]:47990/x",
+        "https://127.0.0.1",
+    ] {
+        assert!(
+            DaemonConfig::from_toml_str(&daemon_admin_url(url)).is_ok(),
+            "{url} must be accepted"
+        );
+    }
+}
+
+#[test]
+fn policies_action_rejects_unknown_fields() {
+    let input = r#"
+[[rules]]
+id = "r1"
+trigger = "master_usb_arrived"
+actions = [
+  { type = "display_sleep", host = "abc", hots = "typo" },
+]
+"#;
+    assert!(PoliciesFile::from_toml_str(input).is_err());
+}
+
+#[test]
+fn local_request_preserves_delivery() {
+    // 手工编码带 delivery = at_most_once 的本地请求信封。
+    let mut buf = Vec::new();
+    let mut e = Encoder::new(&mut buf);
+    e.map(4).unwrap();
+    e.str("type").unwrap().str("request").unwrap();
+    e.str("request_id").unwrap().bytes(&[3u8; 16]).unwrap();
+    e.str("delivery").unwrap().str("at_most_once").unwrap();
+    e.str("method").unwrap().str("hosts.list").unwrap();
+    let msg: LocalMessage = decode_cbor(&buf);
+    let LocalMessage::Request(req) = msg else {
+        panic!("expected request");
+    };
+    // 重新编码后 delivery 必须保留（修复前被当作未知键丢弃）。
+    let mut out = Vec::new();
+    let mut e2 = Encoder::new(&mut out);
+    req.encode(&mut e2, &mut ()).unwrap();
+    let needle: &[u8] = b"at_most_once";
+    assert!(
+        out.windows(needle.len()).any(|w| w == needle),
+        "delivery must survive the roundtrip"
+    );
+}
+
+#[test]
+fn encode_frame_rejects_illformed_raw_cbor() {
+    let indefinite = RawCbor::from_bytes(vec![0xbf, 0xff]).unwrap();
+    let snap = ControlMessage::StateSnapshot(ControlStateSnapshot {
+        seq: 1,
+        state: indefinite,
+    });
+    assert!(encode_frame(&snap).is_err());
+    // 约 40 层定长嵌套数组，超过 32 层上限。
+    let mut deep = vec![0x81; 40];
+    deep.push(0xf6);
+    let deep = RawCbor::from_bytes(deep).unwrap();
+    let snap = ControlMessage::StateSnapshot(ControlStateSnapshot {
+        seq: 1,
+        state: deep,
+    });
+    assert!(encode_frame(&snap).is_err());
 }
