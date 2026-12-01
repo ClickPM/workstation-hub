@@ -94,16 +94,16 @@
 |---|---|---|---|---|
 | E11 | [E11-build-diagnostics](E11-build-diagnostics.md) | ROG | 待工具 | — |
 | G1-UI | [G1-UI-cjk-dpi](G1-UI-cjk-dpi.md) | ROG | 待 E11 | — |
-| G1-SNS | [G1-SNS-sensing](G1-SNS-sensing.md) | ROG | 未开始 | — |
-| E1 | [E1-throughput](E1-throughput.md) | 三端 | 未开始 | — |
-| E12 | [E12-firewall-standby](E12-firewall-standby.md) | ROG | 未开始 | — |
+| G1-SNS | [G1-SNS-sensing](G1-SNS-sensing.md) | ROG | 启动冒烟通过，待现场 A | — |
+| E1 | [E1-throughput](E1-throughput.md) | 三端 | Wi‑Fi 档 quinn 已测，待 iperf3 / 现场 B | — |
+| E12 | [E12-firewall-standby](E12-firewall-standby.md) | ROG | ① QUIC 通过；mDNS / S0ix 待现场 | — |
 | E3 | [E3-sunshine-stable](E3-sunshine-stable.md) | Mac | 待工具 | — |
 | E2 | [E2-virtual-display](E2-virtual-display.md) | Mac | 未开始 | — |
 | E4 | [E4-stream-failover](E4-stream-failover.md) | ROG + Mac | 待 E3 | — |
 | E5 | [E5-auto-pairing](E5-auto-pairing.md) | ROG + Mac | 待 E3 | — |
 | E7 | [E7-clipboard-privacy](E7-clipboard-privacy.md) | Mac | 待工具 | — |
 | E8 | [E8-remote-bootstrap](E8-remote-bootstrap.md) | ROG + Mac | 待工具 | — |
-| E9 | [E9-headless-coldboot](E9-headless-coldboot.md) | Arch | 待工具 | — |
+| E9 | [E9-headless-coldboot](E9-headless-coldboot.md) | Arch | 现状已快照，待工具 / 现场 D | — |
 | E6 | [E6-sidecar-window](E6-sidecar-window.md) | ROG + Mac | 待 E3 | — |
 | E13 | [E13-ddc](E13-ddc.md) | 三端 | 待现场 B | — |
-| E15 | [E15-security-smoke](E15-security-smoke.md) | 三端 | 未开始 | — |
+| E15 | [E15-security-smoke](E15-security-smoke.md) | 三端 | ①②③ 通过；④⑤ 待 Sunshine | — |

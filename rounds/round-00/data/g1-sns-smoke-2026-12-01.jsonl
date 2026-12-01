@@ -1,0 +1,22 @@
+{"t":"2026-12-01T10:52:57.264","src":"setup","event":"startup","detail":"secs=15 pid=38248","initial":false}
+{"t":"2026-12-01T10:52:57.264","src":"memory","event":"at-start","detail":"workingset=7991296 privateusage=1347584","initial":false}
+{"t":"2026-12-01T10:52:57.272","src":"setup","event":"window-created","detail":"visible=false overlapped=true message-only=false","initial":false}
+{"t":"2026-12-01T10:52:57.277","src":"setup","event":"wts-registered","detail":"","initial":false}
+{"t":"2026-12-01T10:52:57.277","src":"setup","event":"power-setting-registered","detail":"6FE69556-704A-47A0-8F24-C28D936FDA47","initial":false}
+{"t":"2026-12-01T10:52:57.277","src":"setup","event":"power-setting-registered","detail":"BA3E0F4D-B817-4094-A2D1-D56379E6A0F3","initial":false}
+{"t":"2026-12-01T10:52:57.278","src":"setup","event":"suspend-resume-registered","detail":"","initial":false}
+{"t":"2026-12-01T10:52:57.278","src":"setup","event":"power-callback-registered","detail":"rc=0","initial":false}
+{"t":"2026-12-01T10:52:57.278","src":"setup","event":"cm-registered","detail":"E6F07B5F-EE97-4A90-B076-33F57BF4EAA7","initial":false}
+{"t":"2026-12-01T10:52:57.278","src":"setup","event":"cm-registered","detail":"F18A0E88-C30C-11D0-8815-00A0C906BED8","initial":false}
+{"t":"2026-12-01T10:52:57.278","src":"setup","event":"cm-registered","detail":"A5DCBF10-6530-11D2-901F-00C04FB951ED","initial":false}
+{"t":"2026-12-01T10:52:57.280","src":"ipinterface","event":"MibInitialNotification","detail":"row=null","initial":true}
+{"t":"2026-12-01T10:52:57.281","src":"ipinterface","event":"MibInitialNotification","detail":"row=null","initial":true}
+{"t":"2026-12-01T10:52:57.281","src":"setup","event":"ipinterface-registered","detail":"rc=0","initial":false}
+{"t":"2026-12-01T10:52:57.281","src":"unicastaddr","event":"MibInitialNotification","detail":"row=null","initial":true}
+{"t":"2026-12-01T10:52:57.281","src":"unicastaddr","event":"MibInitialNotification","detail":"row=null","initial":true}
+{"t":"2026-12-01T10:52:57.281","src":"setup","event":"unicast-registered","detail":"rc=0","initial":false}
+{"t":"2026-12-01T10:52:57.281","src":"powerbroadcast","event":"PBT_POWERSETTINGCHANGE","detail":"display-on value=1 guid=6FE69556-704A-47A0-8F24-C28D936FDA47","initial":true}
+{"t":"2026-12-01T10:52:57.281","src":"powerbroadcast","event":"PBT_POWERSETTINGCHANGE","detail":"lid-open value=1 guid=BA3E0F4D-B817-4094-A2D1-D56379E6A0F3","initial":true}
+{"t":"2026-12-01T10:53:12.300","src":"setup","event":"unregistered","detail":"","initial":false}
+{"t":"2026-12-01T10:53:12.300","src":"memory","event":"at-exit","detail":"workingset=10584064 privateusage=1802240","initial":false}
+{"t":"2026-12-01T10:53:12.300","src":"setup","event":"shutdown","detail":"","initial":false}

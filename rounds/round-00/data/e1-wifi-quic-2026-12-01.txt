@@ -1,0 +1,66 @@
+# E1 Wi-Fi QUIC measurement 2026-12-01, ROG(10.10.10.202/21 WLAN) -> Mac(192.168.100.169)
+$ ssh mac "nohup ~/ws-r0-spikes/e1-quic/target/release/qserver --listen 192.168.100.169:4433 --trust-any > ~/ws-r0-spikes/qserver.log 2>&1 & echo $!"
+SERVERPID=11128
+SPKI=ad1ac1c21bda94879dcb27225b1852eb9756a1170fed54d01aa62aa13349341d
+LISTENING=192.168.100.169:4433
+
+$ ping -n 20 192.168.100.169
+
+正在 Ping 192.168.100.169 具有 32 字节的数据:
+来自 192.168.100.169 的回复: 字节=32 时间=8ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=12ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=8ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=7ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=5ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=10ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=84ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=5ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=5ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=10ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=6ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=10ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=7ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=5ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=6ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=5ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=10ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=9ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=16ms TTL=63
+来自 192.168.100.169 的回复: 字节=32 时间=5ms TTL=63
+
+192.168.100.169 的 Ping 统计信息:
+    数据包: 已发送 = 20，已接收 = 20，丢失 = 0 (0% 丢失)，
+往返行程的估计时间(以毫秒为单位):
+    最短 = 5ms，最长 = 84ms，平均 = 11ms
+
+$ qclient --server 192.168.100.169:4433 --pin ad1ac1c21bda94879dcb27225b1852eb9756a1170fed54d01aa62aa13349341d handshake --count 20
+{"count":20,"errors":0,"max_ms":33.5,"min_ms":8.3064,"op":"handshake","p50_ms":9.7418,"p95_ms":25.2834}
+
+$ qclient --server 192.168.100.169:4433 --pin ad1ac1c21bda94879dcb27225b1852eb9756a1170fed54d01aa62aa13349341d rtt --count 200
+{"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":5.0088,"path_rtt_ms":8.588137,"sent_packets":253,"udp_rx_datagrams":244,"udp_tx_datagrams":252},"count":200,"max_ms":42.6124,"min_ms":5.1895,"op":"rtt","p50_ms":6.4488,"p95_ms":14.779499999999999}
+
+$ qclient --server 192.168.100.169:4433 --pin ad1ac1c21bda94879dcb27225b1852eb9756a1170fed54d01aa62aa13349341d bulk --dir down --secs 10   # run 1
+{"bytes":57933824,"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":3.7435,"path_rtt_ms":11.408192,"sent_packets":3906,"udp_rx_datagrams":40820,"udp_tx_datagrams":3905},"dir":"down","elapsed_s":10.2829838,"mbit_per_s":45.071605772635756,"op":"bulk","secs":10}
+
+$ qclient --server 192.168.100.169:4433 --pin ad1ac1c21bda94879dcb27225b1852eb9756a1170fed54d01aa62aa13349341d bulk --dir down --secs 10   # run 2
+{"bytes":72089600,"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":3.7228,"path_rtt_ms":8.415753,"sent_packets":5124,"udp_rx_datagrams":50788,"udp_tx_datagrams":5123},"dir":"down","elapsed_s":10.1897787,"mbit_per_s":56.597578512671724,"op":"bulk","secs":10}
+
+$ qclient --server 192.168.100.169:4433 --pin ad1ac1c21bda94879dcb27225b1852eb9756a1170fed54d01aa62aa13349341d bulk --dir down --secs 10   # run 3
+{"bytes":84344832,"conn":{"congestion_events":0,"cwnd":12000,"lost_packets":0,"path_min_rtt_ms":3.1580000000000004,"path_rtt_ms":7.765795,"sent_packets":5501,"udp_rx_datagrams":59421,"udp_tx_datagrams":5500},"dir":"down","elapsed_s":10.134322300000001,"mbit_per_s":66.58152721272738,"op":"bulk","secs":10}
+
+$ qclient --server 192.168.100.169:4433 --pin ad1ac1c21bda94879dcb27225b1852eb9756a1170fed54d01aa62aa13349341d bulk --dir up --secs 10   # run 1
+{"bytes":282460160,"conn":{"congestion_events":2,"cwnd":185446890,"lost_packets":5,"path_min_rtt_ms":4.0981000000000005,"path_rtt_ms":28.330515000000002,"sent_packets":199088,"udp_rx_datagrams":60850,"udp_tx_datagrams":199087},"dir":"up","elapsed_s":10.2489871,"mbit_per_s":220.47849782150664,"op":"bulk","secs":10}
+
+$ qclient --server 192.168.100.169:4433 --pin ad1ac1c21bda94879dcb27225b1852eb9756a1170fed54d01aa62aa13349341d bulk --dir up --secs 10   # run 2
+{"bytes":251002880,"conn":{"congestion_events":5,"cwnd":59313931,"lost_packets":577,"path_min_rtt_ms":4.0587,"path_rtt_ms":6.445005999999999,"sent_packets":177500,"udp_rx_datagrams":50050,"udp_tx_datagrams":177499},"dir":"up","elapsed_s":10.0759105,"mbit_per_s":199.28948753564254,"op":"bulk","secs":10}
+
+$ qclient --server 192.168.100.169:4433 --pin ad1ac1c21bda94879dcb27225b1852eb9756a1170fed54d01aa62aa13349341d bulk --dir up --secs 10   # run 3
+{"bytes":282984448,"conn":{"congestion_events":1,"cwnd":121445290,"lost_packets":6,"path_min_rtt_ms":3.9959000000000002,"path_rtt_ms":17.413127,"sent_packets":199457,"udp_rx_datagrams":58177,"udp_tx_datagrams":199456},"dir":"up","elapsed_s":10.0873762,"mbit_per_s":224.42660401621583,"op":"bulk","secs":10}
+
+$ qclient --server 192.168.100.169:4433 --pin <64 hex zeros> rtt --count 1   # negative test
+Error: the cryptographic handshake failed: error 46: invalid peer certificate: Other(OtherError(PinnedKeyMismatch { expected: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], actual: [173, 26, 193, 194, 27, 218, 148, 135, 157, 203, 39, 34, 91, 24, 82, 235, 151, 86, 161, 23, 15, 237, 84, 208, 26, 166, 42, 161, 51, 73, 52, 29] }))
+
+$ ssh mac "kill 11128; lsof -nP -iUDP:4433"
+--lsof--
+lsof-rc=1
+qserver pid 11128 gone

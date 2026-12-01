@@ -24,5 +24,7 @@
 |---|---|---|
 | 开发机身份 | 工作副本有两份：Mac mini `/Users/clcik/Projects/workstation-hub`；ROG `D:\variFlight_work\workstation-hub`（R0 起在 ROG 上开发，2026-12-01）。ROG 经 SSH 别名 `mac`（`192.168.100.169`）/ `130`（`192.168.100.130`）免密访问另两台 | 在 ROG 上开发时，mac / linux 项经 SSH 在目标机执行；需要 GUI / 现场的步骤仍须所有者在目标机前完成 |
 | ROG 是否在桌面拓扑 | 2026-12-01：**不在**——无雷电网卡、XMI27A1 未接，走 WLAN `10.10.10.0/21`（Public）经 `10.10.10.1` 路由到 `192.168.100.x` | `Get-NetAdapter`、`Find-NetRoute -RemoteIPAddress 10.0.0.2`、`WmiMonitorID`；雷电 / DDC 类实验须先接回桌面 |
+| ROG 的 cargo 产物位置 | 用户级环境变量 `CARGO_TARGET_DIR=D:\target`（2026-12-01 实测）：所有 spike 共用 `D:\target\release\`，工程目录下**没有** `target/` | `echo $CARGO_TARGET_DIR`；找不到 exe 时先看这里 |
+| ROG 上结束后台原生进程 | Git Bash（msys）的 `kill $!` 杀不掉后台启动的原生 Windows exe（2026-12-01 实测） | 用 `taskkill /PID <pid> /F` 或 PowerShell `Stop-Process` |
 | 画板渲染浏览器 | Edge（`/Applications/Microsoft Edge.app`） | 没有时设 `BROWSER=<Chromium 系浏览器>` 再跑 `scripts/render-design.sh` |
 | 审查执行器 | 未指定（由所有者在开发阶段指定） | 指定并实测后登记到 `docs/review-workflow.md` § 2 |

@@ -20,6 +20,31 @@
 
 ## 实测
 
+### 2026-12-01 · 现状快照（只读，SSH `130`）
+
+```text
+$ uname -a        → Linux archlinux 7.3.6-arch1-2 x86_64
+$ cat /proc/cmdline
+BOOT_IMAGE=/vmlinuz-linux root=UUID=… rw rootflags=subvol=@ zswap.enabled=0 rootfstype=btrfs loglevel=5 resume=UUID=…
+$ lspci -k | grep -A3 VGA → Intel Raptor Lake-P [UHD Graphics]，Subsystem Lenovo 3c44，driver i915（modules i915, xe）
+$ /sys/class/drm/card1-*  → eDP-1 connected/enabled；DP-1、DP-2、HDMI-A-1 disconnected
+$ cat /proc/acpi/button/lid/*/state → closed
+$ logind.conf(.d)  → HandleLidSwitch=ignore, HandleLidSwitchExternalPower=ignore, HandleLidSwitchDocked=ignore
+$ /etc/gdm/custom.conf → AutomaticLoginEnable=True, AutomaticLogin=chenkun
+$ loginctl list-sessions → chenkun seat0 tty2（GDM 自动登录会话在）+ 若干非 seat 会话
+$ systemctl is-enabled sleep.target suspend.target → masked / masked
+$ gsettings get …power sleep-inactive-ac-type（用户） → 'nothing'
+$ ss -ltnp → *:3389 gnome-remote-desktop 在监听；47989/47990 无（Sunshine 未装）
+$ ls -l /dev/uinput → crw------- root root（普通用户无权写）
+$ ls /dev/i2c-* ; lsmod | grep i2c_dev → 都没有；用户组 chenkun, docker, wheel（无 i2c）
+```
+
+观察：
+- GPU 是 Intel（i915），**不是 NVIDIA**，`drm.edid_firmware` 可用。
+- 合盖状态下 `eDP-1` 仍为 connected / enabled，内核参数里**还没有** `video=<CONN>:e drm.edid_firmware=…`。需要实测：合盖冷启动时 GNOME 是否仍把 eDP 当活动输出（若是，强制 EDID 可能不必要；若否，再加内核参数）。
+- logind 合盖 ignore、GDM 自动登录、sleep/suspend target masked、用户侧 gsd 不挂起——链路的前三环已就位；**GDM 用户（`gdm`）侧的 `sleep-inactive-ac-type` 未核**（需要 sudo：`sudo -u gdm dbus-run-session gsettings get …`）。
+- `/dev/uinput` 仅 root 可写、无 `i2c-dev`：Sunshine 的输入注入与 E13 的 DDC 都需要所有者补 udev 规则 / 加组 / 加载模块。
+
 <!-- 每步：命令原文 + 原始输出摘录 + 观察；带日期 -->
 
 ## 结论

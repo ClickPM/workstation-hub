@@ -1,0 +1,33 @@
+{
+  "injection_after_double_dash": {
+    "destination_arg": "-oProxyCommand=cmd /c echo PWNED > C:\\Users\\Click\\AppData\\Local\\Temp\\ssh-probe-35104\\pwned.txt",
+    "exit_code": 255,
+    "injection_executed": false,
+    "pwned_file_exists": false,
+    "stderr": "hostname contains invalid characters"
+  },
+  "known_hosts_lookup": {
+    "cmd": "ssh-keygen -F 192.168.100.169",
+    "exit_code": 0,
+    "found": true,
+    "line_count": 2,
+    "stderr": ""
+  },
+  "normal_connect": {
+    "exit_code": 0,
+    "stderr": ""
+  },
+  "ssh_version": {
+    "note": "both binaries ship in the same OpenSSH-for-Windows installation; ssh-keygen has no -V flag",
+    "ssh_exe": "C:\\Windows\\System32\\OpenSSH\\ssh.exe",
+    "ssh_keygen_exe": "C:\\Windows\\System32\\OpenSSH\\ssh-keygen.exe",
+    "ssh_keygen_invocable": true,
+    "version_output": "OpenSSH_for_Windows_9.5p2, LibreSSL 3.8.2"
+  },
+  "unknown_host_refusal": {
+    "exit_code": 255,
+    "kh_bytes_after": 0,
+    "kh_still_empty": true,
+    "stderr": "No ED25519 host key is known for 192.168.100.169 and you have requested strict checking.\r\nHost key verification failed."
+  }
+}

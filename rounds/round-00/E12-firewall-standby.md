@@ -20,6 +20,25 @@ mDNS 不可用时，M3 只保留手动端点与 SSH 引导
 
 ## 实测
 
+### 2026-12-01 · 基线（ROG，Windows 11 专业版 10.0.26300）
+
+```text
+PS> Get-NetFirewallProfile   → Domain / Private / Public 均 Enabled=True，默认动作 NotConfigured（即系统默认：入站阻止、出站允许）
+PS> Get-NetConnectionProfile → WLAN "Variflight 2" = Public；Tailscale = Private
+PS> powercfg /a              → 可用：待机 (S0 低电量待机) 网络已断开连接；休眠；快速启动
+                               不可用：S1/S2/S3、混合睡眠；「待机(S0 低电量待机) 连接的网络」不支持
+PS> netsh int udp show global → URO enabled / USO enabled
+```
+
+- 当前就处在「公用配置文件」下，可以直接做 ① 的 QUIC 客户端连通性（出站）。
+- mDNS 收包要在**同一二层网段**有广播源：当前 ROG 在 `10.10.10.0/21`、Mac 在 `192.168.100.0/24`，中间隔着路由器，组播过不去，① 的 mDNS 部分留到接回桌面拓扑（USB4 网卡被识别为「未识别网络 → Public」）时做。
+- S0ix 形态是「网络已断开」：待机期间网卡断开，② 要测的是恢复后的重连耗时，而不是待机中保活。
+
+### 2026-12-01 · ① 公用配置文件下的 QUIC 客户端连通性 —— 通过
+
+在 WLAN = **Public**、防火墙三个配置文件全开、未加任何规则的状态下，ROG 上的 `qclient` 向 Mac `192.168.100.169:4433/udp` 发起 QUIC：握手 20/20 成功、RTT 200/200、上下行 bulk 各 3 次全部完成（原始输出 [`data/e1-wifi-quic-2026-12-01.txt`](data/e1-wifi-quic-2026-12-01.txt)）。期间没有出现防火墙弹窗。
+→ `ws-agent` 只做 QUIC **客户端**，出站 UDP 及其回包在 Public 下不需要任何管理员步骤。mDNS 收包（入站组播）仍待测。
+
 <!-- 每步：命令原文 + 原始输出摘录 + 观察；带日期 -->
 
 ## 结论

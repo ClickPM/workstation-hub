@@ -20,6 +20,20 @@ DDC 来回切换中串流不断，物理屏上的窗口不被重排；回填 HPD
 
 ## 实测
 
+### 2026-12-01 · 现状快照（只读，SSH `mac`）
+
+```text
+$ sw_vers → macOS 27.2.1 (26B131)
+$ system_profiler SPDisplaysDataType
+  Apple M4 · Displays: Mi Monitor  3840 x 2160, UI Looks like 1920 x 1080 @ 60.00Hz, Main Display: Yes, Online: Yes
+$ m1ddc display list → [1] Mi Monitor (C3744EFA-E4AB-4CEA-A860-2B75E3B13CC1)
+$ pmset -g → SleepDisabled 1；sleep 0（被 coreaudiod / caffeinate / powerd 阻止）；displaysleep 5（被 parsecd 阻止）
+$ pmset -g assertions → parsecd 持有 PreventUserIdleDisplaySleep "Parsec Hosting"（306 h）
+```
+
+- 当前只有一块物理屏（Mi Monitor = XMI27A1，HDMI 2.1），没有虚拟屏；`swiftc` / Xcode 可用，可写 `CGVirtualDisplay` 原型。
+- Parsec 仍在托管并阻止熄屏——④（Mac 熄屏后显示器是否自动扫描到 Windows 输入）要先停掉 Parsec 才能测，否则显示器永远不熄。
+
 <!-- 每步：命令原文 + 原始输出摘录 + 观察；带日期 -->
 
 ## 结论
