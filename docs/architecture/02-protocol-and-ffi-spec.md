@@ -34,7 +34,7 @@
 3. 握手完成后交换 `Hello`：
    - **`ClientHello`**：`api_revision`、`api_min_revision`、`capabilities`、`resume: { session_id, last_event_seq }?`
    - **`ServerHello`**：`api_revision`、`api_min_revision`、`capabilities`（如 `ddc`、`power_display`、`clipboard`、`sunshine`、`virtual_display`）、`instance_id`、`session_id`、`resume_result: replayed | snapshot_required`
-4. **任何自声明的 `host_id` 字段都不参与身份判定。** 版本协商规则：双方兼容当且仅当各自 `api_revision ≥ 对方 api_min_revision`；协商结果为双方 `api_revision` 的较小值。版本区间不兼容时，服务端发送 `hello_reject { code: "version_incompatible", api_revision, api_min_revision, message }` 代替 `server_hello` 并关闭连接；`message` 必须写清双方区间并指出应升级哪一侧。
+4. **任何自声明的 `host_id` 字段都不参与身份判定。** 版本协商规则：双方兼容当且仅当各自 `api_revision ≥ 对方 api_min_revision`；协商结果为双方 `api_revision` 的较小值。版本区间不兼容时，服务端发送 `hello_reject { code: "version_incompatible", api_revision, api_min_revision, message }` 代替 `server_hello`，在拒绝帧送达后（最长等 Hello 超时）主动关闭连接，不等对端关闭；`message` 必须写清双方区间并指出应升级哪一侧。
 
 ### 1.3 RPC 与事件目录
 
@@ -59,7 +59,7 @@
 | 本地 | `event.hosts_changed` | agent 内部 | 注册表变更后通知 Host Actor 做差量协调 |
 
 ### 1.4 会话、顺序与幂等（审计 C1）
-- **会话**：首次连接时服务端分配一个 128 位 `session_id`；断线后保留 10 分钟，期间换任何端点重连都能恢复同一会话。`session_id` 只对同一已认证 `host_id` 有效；无 `resume`、会话未知 / 过期 / 属于其他 host_id → 新建会话，`resume_result = snapshot_required` 并先推 `state_snapshot`。有效 `resume` 且缺失区间 `(last_event_seq, 当前 seq]` 为空或全部在环内 → `replayed` 并按序补发；否则（含 `last_event_seq > 当前 seq`）→ `snapshot_required` + `state_snapshot`。`state_snapshot.seq` 为推送时当前 seq，之后只发更大 seq。只有首条连接可以不带 `resume` 发 Hello；同一 Channel 的其他连接要等拿到 `session_id`、并且首份 `state_snapshot`（基线）已经送达后再 Hello。基线送达前，客户端不交付事件、不推进 `last_event_seq`；首条连接在送达基线前失效时，客户端丢弃该 `session_id`，下一条连接不带 `resume` 重新 Hello（新会话，服务端先推 `state_snapshot`）。Standby 也完成 Hello 并挂接同一会话；事件发往全部挂接连接，客户端按 seq 去重；RPC（`session.ping` 除外）与 `presence_lease` 只走 Active。
+- **会话**：首次连接时服务端分配一个 128 位 `session_id`；断线后保留 10 分钟，期间换任何端点重连都能恢复同一会话。`session_id` 只对同一已认证 `host_id` 有效；无 `resume`、会话未知 / 过期 / 属于其他 host_id → 新建会话，`resume_result = snapshot_required` 并先推 `state_snapshot`。有效 `resume` 且缺失区间 `(last_event_seq, 当前 seq]` 为空或全部在环内 → `replayed` 并按序补发；否则（含 `last_event_seq > 当前 seq`）→ `snapshot_required` + `state_snapshot`。`state_snapshot.seq` 为推送时当前 seq，之后只发更大 seq。只有首条连接可以不带 `resume` 发 Hello；同一 Channel 的其他连接要等拿到 `session_id`、并且首份 `state_snapshot`（基线）已经送达后再 Hello。基线送达前，客户端不交付事件、不推进 `last_event_seq`；首条连接在送达基线前失效时，客户端丢弃该 `session_id`，下一条连接不带 `resume` 重新 Hello（新会话，服务端先推 `state_snapshot`）；客户端已放弃的连接尝试（例如 Hello 进行中出口失效）即使随后握手成功，也按同样方式处理，不采用它拿到的 `session_id`。Standby 也完成 Hello 并挂接同一会话；事件发往全部挂接连接，客户端按 seq 去重；RPC（`session.ping` 除外）与 `presence_lease` 只走 Active。
 - **事件序号**：服务端事件带会话内单调递增的 `seq`；服务端保留重放环（最近 1024 条或 120 秒）。客户端重连时携带 `last_event_seq`：在环内就补发缺失事件；超出范围就返回 `snapshot_required`，并推送全量 `state_snapshot`。
 - **RPC 幂等**：每个请求带 128 位随机 `request_id`。服务端去重缓存按会话隔离，保存“请求 → 结果”（最多 4096 条，保留 10 分钟）。重复 `request_id` 在原请求仍执行中时等待同一结果，不再执行；同一 `request_id` 换 method → `invalid_params`。处理器执行不随连接断开而取消。
 - **两类投递语义**：
@@ -70,7 +70,7 @@
 
 ### 1.5 载荷字段
 
-`request` 信封字段为 `request_id`（16 字节）、`delivery`（`at_least_once` 缺省 / `at_most_once`）、`method`、`params`；`request_id` 与 `delivery` 不重复出现在 params 中。`response` 信封字段为 `request_id`、`method`，且 `result` 与 `error` 恰有一个。`error` 形状为 `{ code, message }`。服务端能解析出信封的 `request_id` 与 `method`、但 `params` 缺失或类型 / 取值不合法时，回 `invalid_params`，Stream 0 继续读下一帧；信封本身无法解析（缺 `request_id` / `method`，或字段类型错误）按 § 1.1 关闭连接。
+`request` 信封字段为 `request_id`（16 字节）、`delivery`（`at_least_once` 缺省 / `at_most_once`）、`method`、`params`；`request_id` 与 `delivery` 不重复出现在 params 中。`response` 信封字段为 `request_id`、`method`，且 `result` 与 `error` 恰有一个。`error` 形状为 `{ code, message }`。服务端能解析出信封的 `request_id` 与 `method`、但 `params` 缺失或类型 / 取值不合法时，回 `invalid_params`，Stream 0 继续读下一帧；信封本身无法解析（缺 `request_id` / `method`、键重复，或字段类型错误，含 `delivery`）按 § 1.1 关闭连接。响应编码后不合法或超过 1 MiB 帧上限时，服务端改回同 `request_id`、同 `method` 的 `internal` 错误；Stream 0 写入失败按 § 1.1 关闭连接。
 
 | 方法 | params | result |
 |---|---|---|
