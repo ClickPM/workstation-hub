@@ -491,14 +491,26 @@ enum InitialEvents {
 }
 
 async fn event_writer(
+    conn: quinn::Connection,
     mut send: quinn::SendStream,
     initial: InitialEvents,
     mut rx: mpsc::Receiver<ControlMessage>,
 ) {
+    write_events(&mut send, initial, &mut rx).await;
+    // 任何退出路径（写失败、快照 oneshot 丢失、发送端全部析构）都关闭整条
+    // 连接：发现的一方负责关闭，连接槽位不留到对端自己察觉。
+    conn.close(0u32.into(), b"event stream ended");
+}
+
+async fn write_events(
+    send: &mut quinn::SendStream,
+    initial: InitialEvents,
+    rx: &mut mpsc::Receiver<ControlMessage>,
+) {
     match initial {
         InitialEvents::Replay(events) => {
             for event in events {
-                if write_frame(&mut send, &ControlMessage::Event(event))
+                if write_frame(send, &ControlMessage::Event(event))
                     .await
                     .is_err()
                 {
@@ -508,7 +520,7 @@ async fn event_writer(
         }
         InitialEvents::Snapshot(snapshot) => {
             let Ok(snapshot) = snapshot.await else { return };
-            if write_frame(&mut send, &ControlMessage::StateSnapshot(snapshot))
+            if write_frame(send, &ControlMessage::StateSnapshot(snapshot))
                 .await
                 .is_err()
             {
@@ -517,7 +529,7 @@ async fn event_writer(
         }
     }
     while let Some(msg) = rx.recv().await {
-        if write_frame(&mut send, &msg).await.is_err() {
+        if write_frame(send, &msg).await.is_err() {
             break;
         }
     }
@@ -682,7 +694,7 @@ async fn handle_connection<H: ServiceHandler>(
     let (event_tx, event_rx) = mpsc::channel(shared.cfg.limits.event_queue_per_connection);
     let (snapshot_tx, snapshot_rx) = oneshot::channel();
     let now = Instant::now();
-    let (session_id, snapshot_needed, initial, snapshot_seq) = {
+    let (session_id, snapshot_needed, initial, snapshot_seq, inflight) = {
         let mut sessions = shared.sessions.lock().expect("sessions");
         // 挂接前复核信任：TLS 完成后、Hello 到达前信任可能已被撤销，
         // disconnect_peer 的扫描看不到尚未挂接的连接。锁序只许 sessions → trust。
@@ -739,6 +751,7 @@ async fn handle_connection<H: ServiceHandler>(
             SessionState::new(host, &shared.cfg)
         });
         let sess = sessions.get_mut(&session_id).expect("session");
+        let inflight = sess.inflight.clone();
         if sess.conns.len() >= shared.cfg.limits.max_connections_per_session {
             drop(sessions);
             conn.close(0u32.into(), b"too many session connections");
@@ -769,7 +782,7 @@ async fn handle_connection<H: ServiceHandler>(
             .lock()
             .expect("pending_hello")
             .remove(&conn_id);
-        (session_id, snapshot_needed, initial, current)
+        (session_id, snapshot_needed, initial, current, inflight)
     };
     // 此后任何提前返回都必须脱附；guard 负责。
     let conn_guard = ConnGuard {
@@ -801,7 +814,7 @@ async fn handle_connection<H: ServiceHandler>(
         conn.close(0u32.into(), b"event stream failed");
         return;
     };
-    tokio::spawn(event_writer(event_send, initial, event_rx));
+    tokio::spawn(event_writer(conn.clone(), event_send, initial, event_rx));
 
     let peer = PeerInfo {
         host_id: host,
@@ -827,11 +840,6 @@ async fn handle_connection<H: ServiceHandler>(
     });
 
     let response_send = Arc::new(Mutex::new(send));
-    let inflight = {
-        let sessions = shared.sessions.lock().expect("sessions");
-        sessions.get(&session_id).map(|s| s.inflight.clone())
-    };
-    let Some(inflight) = inflight else { return };
     let lease_conn = conn.clone();
     let lease_shared = shared.clone();
     let lease_handler = handler.clone();

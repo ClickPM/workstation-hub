@@ -1448,3 +1448,51 @@ async fn serve_rejects_zero_capacity_limits() {
         );
     }
 }
+
+// S2: 事件流快照不可编码导致 event_writer 退出时，服务端必须关闭连接。
+#[tokio::test]
+async fn event_stream_failure_closes_connection() {
+    use ws_proto::frame::encode_frame;
+    use ws_proto::version::{API_MIN_REVISION, API_REVISION};
+    use ws_proto::wire::hello::ClientHello;
+    use ws_proto::wire::message::ControlMessage;
+
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let config = cfg(sid.clone(), cid.clone());
+    let handler = Arc::new(TestHandler {
+        first_snapshot_invalid: true,
+        ..Default::default()
+    });
+    let server = serve(config, handler).await.unwrap();
+    let addr = server.local_addrs()[0];
+
+    let verifier = Arc::new(ws_core::tls::PinnedServerVerifier::new(
+        sid.host_id(),
+        ws_core::tls::ring_provider(),
+    ));
+    let tls = ws_core::tls::client_tls_config(&cid, verifier, ws_core::ALPN_CONTROL).unwrap();
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut cc = quinn::ClientConfig::new(Arc::new(crypto));
+    cc.transport_config(Arc::new(quinn::TransportConfig::default()));
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(cc);
+    let conn = ep.connect(addr, "workstation-hub").unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = ClientHello {
+        api_revision: API_REVISION,
+        api_min_revision: API_MIN_REVISION,
+        capabilities: vec![],
+        resume: None,
+    };
+    send.write_all(&encode_frame(&ControlMessage::ClientHello(hello)).unwrap())
+        .await
+        .unwrap();
+    // 读 ServerHello 确认握手完成，之后静默等待：快照写失败必须让服务端关连接。
+    let mut head = [0u8; 4];
+    let _ = recv.read_exact(&mut head).await;
+    tokio::time::timeout(Duration::from_secs(2), conn.closed())
+        .await
+        .expect("server must close the connection within 2s");
+    server.shutdown().await;
+}
