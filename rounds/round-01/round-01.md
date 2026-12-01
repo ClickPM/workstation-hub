@@ -361,3 +361,53 @@
 7. **固定端口测试改写**：`reconnects_after_server_restart` 改用 OS 分配端口 + 同端口重绑（5ms 轮询等待释放，截止 20s），删除 21000 段固定端口与 `high_free_ports`。同端口重绑成功即 shutdown 释放 socket 的证据（真实 daemon 重启就绑定 7443）。残余风险（注释写明）：释放出的端口在 ephemeral 范围内，测试进程内并发的 port-0 绑定理论上可能在 ≤5ms 窗口抢走它导致失败——属测试固有竞态，非产品缺陷。本地 10/10 + 两机门禁各一次全过。
 
 8. **合并注记**：`round-02` 合并时 02 § 3.4「信任库」会在「未知 key …」一行冲突——取 round-01 的版本；§ 1.1 现指向 § 3.2「`edid_hash` 定义」，该节在 round-02 上。
+
+### 审查第 1 轮整改（R1-E，23 条采纳项；#11 不采纳未做）
+
+1. **提交**（未 push）：`a4a8b83 docs(02)`（契约先行，规则 4）→ `54f680a` #1 → `e0f0bcf` #9 #10 #12 #13 #14 #20 #23 → `2fa2aef` #15 → `24fee2d` #16–#19 → `b3b02c3` #21 → `dde0e7e` #24 → `9b446f4` #2–#8 → `b73b661` #22 → `5cdfbf3` #14 #21 测试加固 → `2041e73` #5 #6 测试修正。`b3b02c3` 单独检出时有一处 unused import 未过 clippy，`dde0e7e` 已修（正文注明；未改写历史）。
+2. **02 改动**（`a4a8b83`）：§ 1.1 出帧前做与解码相同的校验（#19）、Stream 0 / 1 异常结束视为控制连接失效（#4）；§ 1.4 其他连接等首份快照（基线）送达后再 Hello、基线前不交付事件、首条连接在基线前失效则丢弃 `session_id` 重新 Hello（#3），升档后留在原连接上等待的请求在该连接关闭时按失效处理（#2）；§ 1.5 `params` 不合法回 `invalid_params` 并继续读 Stream 0（#20）；§ 2.2 接任 Active 的存活窗口从接任时刻起算并立即 ping（#5）、仅换出口网卡的可达端点立即重连（#6）；§ 3 `admin_url` 的 authority 不得含用户信息（#16）；§ 3.4 `trust remove` 覆盖尚未完成 Hello 的连接（#13）。#17 #18 原文已有要求，未改 02。
+3. **逐条**（前置 / 后置输出在 Mac `/tmp/ws-r1e-evidence/<条目>-{prefix,postfix}*.txt`）：
+
+| # | 改法 | 测试 | 修复前 |
+|---|---|---|---|
+| 1 | `Pending::{new, complete, wait}`，`complete` 用 `send_replace` | `server::tests::dedup_pending_complete_before_wait_is_visible`（先 complete 后 wait） | 失败（`wait` 挂死，1s 超时） |
+| 2 | `fail_conn_inflight` / `dispatch_pending` 统一处理连接失效：at_most_once → `UnknownOutcome`，其余原 `request_id` 在当前 Active 重发；接入 fail_active、替换旧 Standby、非 Active 连接关闭、env 关闭；`on_call_done` 忽略本地失败；client 的 Stream 0 读 / 写任务退出即关连接 | `standby_inflight_resent_after_promoted_conn_closes`（at_least_once / at_most_once） | 失败（`Err(Closed)`） |
+| 3 | `SharedSession.baseline`：基线前不发 resume Hello（退避重试）、排序器丢事件不推进序号；fail_active 在基线前清会话 | `standby_events_not_delivered_before_baseline_snapshot`、`first_conn_lost_before_baseline_gets_fresh_snapshot` | 均失败（首个交付是 `Event seq=1`；5s 内无快照） |
+| 4 | client Stream 1 读 / 解码失败即关连接（消费端离去除外） | `stream1_failure_reconnects_and_resyncs` | 失败（5s 无快照） |
+| 5 | `Actor.active_since`，存活判定与截止时刻用 `max(last_rx, active_since)`；Active ping 立即首发 | `promoted_standby_not_killed_by_stale_last_rx`（后建 Standby，5s keep-alive，静默 3.5s 后接任） | 失败（`stale_ms=3501 expired=true`，接任即被 Liveness 判死）。初版测试用了启动期 Standby（1s keep-alive），且回退不完整，曾误报「修复前通过」，已重写重测 |
+| 6 | Active 仅换网卡名时保持 Connected，由 fail_active 置 Idle 立即重连；只有不可达 / 被阻断才跳过 | `egress_interface_change_reconnects_single_endpoint`（断言出现新切换） | 失败（5s 未重连） |
+| 7 | 删除无消费者的 Standby `last_rx` 截止时刻；`next_attempt` 只对 Idle 生效，标记跳过时清除；定时器分支加 `trace!` | `idle_timer_does_not_spin`（两场景各数 3s 唤醒次数，上限 30） | 失败（3s 内 2357 次）；修复后 1 / 2 次 |
+| 8 | `Inflight.task` 存 `AbortHandle`，请求结束即中止发送任务；client 许可移入 pending 条目，写入前取消即移除，写入后取消只丢弃等待端、许可随在途请求持有到响应或连接清理 | `timed_out_calls_are_not_sent_later`、`cancelled_send_request_keeps_permit_until_response` | 均失败（超时后仍发出，执行 40 次；第 33 个请求被发出） |
+| 9 | 监听注册表与 accept 循环共享，锁内按 `Σ open_connections` 检查并同步 accept；控制路径全部退出点关连接 | `connection_cap_counts_full_quic_lifetime`、`connection_cap_includes_data_connections` | 均失败（16 个并发全部接受；数据连接在线时控制连接仍能连上） |
+| 10 | 读完整帧后再申请执行许可，响应进入发送阶段即释放 | `idle_connection_does_not_starve_session_inflight` | 失败（第 2 次调用挂死） |
+| 12 | 全部地址绑定成功后才启动任务，失败时关闭已建端点 | `serve_partial_bind_failure_releases_ports` | 失败（P1 未释放） |
+| 13 | 挂接前在会话锁内复核信任库；`disconnect_peer` 在锁内关闭 | `untrusted_midhandshake_connection_is_closed` | 失败（撤销后 Hello 仍成功） |
+| 14 | 每会话 `lease_serial`：续租与到期回调串行，到期前在锁内复核 deadline 与会话 | `lease_renewal_and_expiry_are_serialized` | 失败（最终状态 Expired）；加固后未修复版 5/5 失败、修复后 10/10 通过。该测试复现的是回调交叠（同一根因），审查所述「复核后到回调前」的窄窗口由同一把锁关闭，未单独复现 |
+| 15 | 唯一临时名 + `hard_link` 不覆盖发布，`AlreadyExists` 时回到加载分支 | `identity_concurrent_create_same_host_id`（20 轮 × 8 线程） | 失败（共享临时名 `File exists`） |
+| 16 | 按 URL 语法取 authority：拒绝 `@`、v6 括号后只许 `:port`、端口为 u16 数字、host 为回环 IP | `admin_url_rejects_userinfo_and_bad_host`、`admin_url_accepts_loopback_forms` | 失败（`https://127.0.0.1:47990@evil.example/` 被接受） |
+| 17 | `Action` 加 `deny_unknown_fields` | `policies_action_rejects_unknown_fields` | 失败（拼错的键被接受）。其余 config struct 均已拒绝未知字段，剩余单元枚举不适用 |
+| 18 | `LocalRequest.delivery`（复用 `Delivery`，总是编码，缺省 at_least_once，重复键报错） | `local_request_preserves_delivery` | 失败（往返后 delivery 丢失） |
+| 19 | `encode_frame` 出帧前复用 well-formed / 定长 / 深度 / 顶层 map 校验 | `encode_frame_rejects_illformed_raw_cbor` | 失败（indefinite 与 40 层嵌套都能出帧） |
+| 20 | `Request::peek_head` 取信封；类型化解码失败时回 `invalid_params` 并继续读，信封不可解析才关连接 | `malformed_params_rpc_returns_invalid_params`、`request_peek_head_extracts_envelope` | 失败（连接被终止，得到 `Closed`） |
+| 21 | 只补测试：两侧「锚定证书通过、握手签名错误」负例，断言 `InvalidCertificate(BadSignature)` 且不是 pin 失败；两侧灵敏度对照（签名校验退化为断言时握手成功） | `tls13_signature_failure_{rejected,accepted_when_signature_check_asserted}_{client,server}_side` | 生产校验器本就正确，测试直接通过；临时把生产 `verify_tls13_signature` 改为断言通过时两个负例失败（`21-prefix.txt`），已还原 |
+| 22 | 测试改为确认进入 handler 后只断回包方向，断言 `UnknownOutcome` 且执行恰好 +1 | `at_most_once_lost_response_yields_unknown_outcome_without_retry` | 通过（测试质量项，原产品行为正确） |
+| 23 | **偏离裁定**：未删除 `response_queue_per_connection`，改为让它生效（每连接发送阶段信号量，拿到发送位后才释放执行许可）。理由：#10 把执行许可提前到发送阶段释放后，等待写回的任务没有其他上限，违反规则 12「通道一律有界」 | `response_send_queue_bounds_pending_writes`（裸 quinn 客户端 2 KiB 接收窗口、不读响应） | 通过（修复前许可持有到写完，同样有界；该测试守的是 #10 之后的上限） |
+| 24 | `handshake` 示例按 `cfg(unix)` 编译，非 unix 给打印提示并退出 2 的入口 | 本机翻转 cfg 后 `cargo check --example handshake` 通过（`24-flipped-check.txt`），已还原；Windows 交叉检查仍受 ring / MSVC 头文件限制 | — |
+
+4. **对外 API 变化**（R2 接线用）：
+   - `ws_proto::local::LocalRequest` 新增 `delivery: Delivery`（构造处需补字段）。
+   - 新增 `ws_proto::wire::rpc::Request::peek_head(&[u8]) -> Option<(RequestId, RpcMethod)>`。
+   - `ServerLimits.response_queue_per_connection` 保留，语义改为每连接发送阶段上限；`max_inflight_per_session` 改为「读完帧到响应进入发送阶段」的执行许可。
+   - 行为变化：`ServerHandle::disconnect_peer` 前须先 `TrustStore::remove`；`ServiceHandler` 的 `on_lease` / `on_lease_expired` 同一会话内不再交叠；丢弃 `ControlClient`（或其 Stream 0 / 1 异常结束）会关闭连接；信道的 Standby 等首份快照送达后才 Hello。
+5. **验收 1（最终态 `2041e73`，两机加锁）**：Mac / Arch `scripts/validate.sh` 均 7 步全过，测试计数一致：ws-core lib 1、failover 24、session 26、tls 25、unit 12、ws-proto 58。failover 连跑 Mac 10/10、Arch 5/5 全绿，无偶发失败。日志 Mac `/tmp/ws-r1e-evidence/Z-mac-{validate,failover-x10}.txt`，Arch `~/ws-r1e-evidence/Z-arch-failover-x5.txt`。
+6. **验收 5–8 实测（与交付物 C 对照）**：
+
+| 项 | Mac | Arch | 交付物 C | 变化 |
+|---|---|---|---|---|
+| 7 静默丢包 `Liveness` | 2733–2744 ms（n=10） | 2744–2769 ms（n=5） | 2733–2743 / 2744–2760 ms | 持平（Arch 上限 +9 ms） |
+| 7 端点关闭 `ConnectionLost` | 0–2 ms | 0–2 ms | 0 ms | 计时粒度内 |
+| 7 `via_host` 下线 / 出口下线 | 0 ms | 0 ms | 0 ms | 无 |
+| 8 升档 streak / 距上次切换 | 3 / 18798–18816 ms | 3 / 18794–18807 ms | 3 / 18771–18803 ms | 持平 |
+
+   验收 5、6 的测试全部通过（计数见上）；新增测试见上表。
+7. **待现场**：无。
