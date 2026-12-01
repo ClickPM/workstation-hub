@@ -1,0 +1,6 @@
+{"access_behavior":"alwaysAllow","bundle":"dev.workstationhub.e7probe","change_count":13,"event":"start","os":"Version 27.2.1 (Build 26B131)","pid":60901,"privacy_preview_default":false,"t":"2026-12-01T05:27:12.022Z"}
+{"access_behavior":"alwaysAllow","change_count":14,"concealed":false,"event":"change","has_string_type":true,"pid":60901,"read_len":57,"read_ms":0.5,"read_ok":true,"t":"2026-12-01T05:30:15.933Z","type_count":4}
+{"access_behavior":"alwaysAllow","bundle":"dev.workstationhub.e7probe","change_count":14,"event":"start","os":"Version 27.2.1 (Build 26B131)","pid":62231,"privacy_preview_default":true,"t":"2026-12-01T05:31:05.470Z"}
+{"access_behavior":"alwaysAllow","change_count":15,"concealed":false,"event":"change","has_string_type":true,"pid":62231,"read_len":53,"read_ms":0.5,"read_ok":true,"t":"2026-12-01T05:31:49.404Z","type_count":4}
+{"access_behavior":"alwaysAllow","change_count":16,"concealed":false,"event":"change","has_string_type":true,"pid":62231,"read_len":145,"read_ms":0.40000000000000002,"read_ok":true,"t":"2026-12-01T05:31:51.802Z","type_count":6}
+{"access_behavior":"alwaysAllow","change_count":17,"concealed":false,"event":"change","has_string_type":true,"pid":62231,"read_len":29,"read_ms":0.40000000000000002,"read_ok":true,"t":"2026-12-01T05:32:54.602Z","type_count":2}

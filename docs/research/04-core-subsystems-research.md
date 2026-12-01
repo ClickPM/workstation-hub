@@ -133,7 +133,7 @@
 | 平台 | 监听与读写 | 坑点与对策 |
 |---|---|---|
 | **Windows（`ws-agent`）** | `AddClipboardFormatListener`；打开剪贴板失败时按 10–50ms 退避重试；图片同时写 `"PNG"` 和 `CF_DIBV5` | 很多 Electron 等应用只认真实路径的 `CF_HDROP`，用 `WM_RENDERFORMAT` 延迟渲染大文件会卡死粘贴方的 UI。因此文件拉取完成后才发布真实路径。写入远端来源的内容时设置 `CanUploadToCloudClipboard = 0`，避免被同步到微软云剪贴板。 |
-| **macOS** | Aqua 会话内每 200ms 轮询 `NSPasteboard.general.changeCount`（闲置或熄屏时退避到 500ms） | ① **剪贴板隐私（v1 遗漏）**：macOS 15.4 引入了 Pasteboard Privacy 预览，Apple 文档称 `accessBehavior` 对通用剪贴板默认是“询问”。在 27.x 上是否默认生效**尚未证实**。若生效，后台程序读取剪贴板内容会触发“从其他 App 粘贴”授权提示，据报道 MDM 也无法预置。E7 实测，并通过 `privacy_status` 上报。② **Finder `Cmd+V`**：`NSFilePromiseProvider` 面向拖放，Finder 粘贴文件需要已落盘文件的 `public.file-url`，因此文件拉取完成后才发布 URL。 |
+| **macOS** | Aqua 会话内每 200ms 轮询 `NSPasteboard.general.changeCount`（闲置或熄屏时退避到 500ms） | ① **剪贴板隐私（v1 遗漏）**：macOS 15.4 引入了 Pasteboard Privacy 预览，Apple 文档称 `accessBehavior` 对通用剪贴板默认是“询问”。~~在 27.x 上是否默认生效**尚未证实**。~~ **E7 实测（2026-12-01，macOS 27.2.1）：不生效**——自签 LaunchAgent `.app` 后台读取通用剪贴板不弹窗，`accessBehavior = alwaysAllow`，即使打开 `EnablePasteboardPrivacyDeveloperPreview` 也一样（[E7](../../rounds/round-00/E7-clipboard-privacy.md)）。若将来系统把默认值改为“询问”，后台读取会触发“从其他 App 粘贴”授权提示（据报道 MDM 也无法预置），所以仍通过 `privacy_status` 上报 `accessBehavior`。② **Finder `Cmd+V`**：`NSFilePromiseProvider` 面向拖放，Finder 粘贴文件需要已落盘文件的 `public.file-url`，因此文件拉取完成后才发布 URL。 |
 | **Arch（已移出范围，D4）** | — | Mutter 仍未实现 `ext-data-control-v1` / `wlr-data-control`（mutter#524 仍未关闭），`wl-clipboard`、`arboard` 这类后台工具在 GNOME 下无效。可行方案要么依赖私有 API（Mutter RemoteDesktop D-Bus 剪贴板，无兼容承诺），要么需要 portal 授权与 RemoteDesktop 会话，要么要在合成器进程内运行 Shell 扩展（每个大版本都要适配，且有阻塞合成器、开放剪贴板的风险）。维护成本与风险过高，因此不做。若将来恢复，候选方案见审计记录 F14。 |
 
 ### 4.2 传输模型（修订）
