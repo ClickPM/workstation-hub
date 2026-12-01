@@ -1040,6 +1040,29 @@ pub enum RpcResult {
 }
 
 impl RpcResult {
+    /// 该成功结果变体所属的方法。
+    fn method(&self) -> RpcMethod {
+        match self {
+            Self::HostInfo(_) => RpcMethod::HostInfo,
+            Self::HostPrivacyStatus(_) => RpcMethod::HostPrivacyStatus,
+            Self::HostNetworkInterfaces(_) => RpcMethod::HostNetworkInterfaces,
+            Self::DisplayList(_) => RpcMethod::DisplayList,
+            Self::DisplayReadVcp(_) => RpcMethod::DisplayReadVcp,
+            Self::DisplaySetVcp(_) => RpcMethod::DisplaySetVcp,
+            Self::DisplayEnsureCaptureTarget(_) => RpcMethod::DisplayEnsureCaptureTarget,
+            Self::PolicyReportMasterState(_) => RpcMethod::PolicyReportMasterState,
+            Self::PolicyExecAction(_) => RpcMethod::PolicyExecAction,
+            Self::SunshineStatus(_) => RpcMethod::SunshineStatus,
+            Self::SunshinePairBegin(_) => RpcMethod::SunshinePairBegin,
+            Self::SunshinePairCancel(_) => RpcMethod::SunshinePairCancel,
+            Self::SunshineEndSession(_) => RpcMethod::SunshineEndSession,
+            Self::SessionPing(_) => RpcMethod::SessionPing,
+            Self::ClipboardOffer(_) => RpcMethod::ClipboardOffer,
+            Self::ClipboardPull(_) => RpcMethod::ClipboardPull,
+            Self::Unknown { .. } => RpcMethod::Unknown,
+        }
+    }
+
     fn encode_value<W: encode::Write, C>(
         &self,
         e: &mut Encoder<W>,
@@ -1123,6 +1146,13 @@ impl Response {
         e: &mut Encoder<W>,
         ctx: &mut C,
     ) -> Result<(), encode::Error<W::Error>> {
+        // 成功结果变体必须与方法一致，否则编码失败：调用方（服务端
+        // write_response）回退为该 request_id / method 的 internal 错误。
+        if let Ok(result) = &self.outcome
+            && result.method() != self.method
+        {
+            return Err(encode::Error::message("result type does not match method"));
+        }
         e.str("request_id")?;
         self.request_id.encode(e, ctx)?;
         e.str("method")?;

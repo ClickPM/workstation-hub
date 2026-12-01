@@ -1331,3 +1331,59 @@ fn request_envelope_rejects_duplicate_unknown_keys() {
         Some(RpcMethod::DisplaySetVcp)
     );
 }
+
+#[test]
+fn response_encode_rejects_result_method_mismatch() {
+    use ws_proto::frame::encode_frame;
+    use ws_proto::wire::message::ControlMessage;
+    use ws_proto::wire::rpc::{
+        HostInfoResult, Response, RpcMethod, RpcResult, SessionPingResult, WireError,
+    };
+
+    fn resp(method: RpcMethod, outcome: Result<RpcResult, WireError>) -> ControlMessage {
+        ControlMessage::Response(Response {
+            request_id: ws_proto::wire::ids::RequestId::from([7u8; 16]),
+            method,
+            outcome,
+        })
+    }
+    let ping = || RpcResult::SessionPing(SessionPingResult {});
+    let host_info = || {
+        RpcResult::HostInfo(HostInfoResult {
+            os: "macos".into(),
+            os_version: "26".into(),
+            arch: "aarch64".into(),
+            hostname: "h".into(),
+            sunshine: None,
+        })
+    };
+    // 不匹配：Err。
+    assert!(encode_frame(&resp(RpcMethod::HostInfo, Ok(ping()))).is_err());
+    assert!(
+        encode_frame(&resp(
+            RpcMethod::HostInfo,
+            Ok(RpcResult::Unknown { result: None })
+        ))
+        .is_err()
+    );
+    // 匹配：Ok。
+    assert!(encode_frame(&resp(RpcMethod::HostInfo, Ok(host_info()))).is_ok());
+    assert!(encode_frame(&resp(RpcMethod::SessionPing, Ok(ping()))).is_ok());
+    assert!(
+        encode_frame(&resp(
+            RpcMethod::Unknown,
+            Ok(RpcResult::Unknown { result: None })
+        ))
+        .is_ok()
+    );
+    assert!(
+        encode_frame(&resp(
+            RpcMethod::HostInfo,
+            Err(WireError {
+                code: ws_proto::error_code::ErrorCode::Internal,
+                message: "m".into(),
+            })
+        ))
+        .is_ok()
+    );
+}

@@ -1724,3 +1724,71 @@ async fn malformed_frame_structure_closes_connection() {
     }
     server.shutdown().await;
 }
+
+// #5: 成功结果变体与方法不匹配必须转 internal，而不是发出畸形响应。
+struct MismatchHandler {
+    inner: TestHandler,
+}
+impl ws_core::server::ServiceHandler for MismatchHandler {
+    async fn handle(
+        &self,
+        peer: &ws_core::server::PeerInfo,
+        call: RpcCall,
+    ) -> Result<ws_proto::wire::rpc::RpcResult, ws_proto::wire::rpc::WireError> {
+        if matches!(call, RpcCall::HostInfo(_)) {
+            return Ok(ws_proto::wire::rpc::RpcResult::SessionPing(
+                ws_proto::wire::rpc::SessionPingResult {},
+            ));
+        }
+        self.inner.handle(peer, call).await
+    }
+    async fn state_snapshot(&self, peer: &ws_core::server::PeerInfo) -> ws_proto::RawCbor {
+        self.inner.state_snapshot(peer).await
+    }
+}
+
+#[tokio::test]
+async fn mismatched_result_variant_becomes_internal_error() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let handler = Arc::new(MismatchHandler {
+        inner: TestHandler::default(),
+    });
+    let server = serve(cfg(sid.clone(), cid.clone()), handler).await.unwrap();
+    let addr = server.local_addrs()[0];
+    let c = connect(addr, cid.clone(), sid.host_id(), None).await;
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        c.call(RpcCall::HostInfo(HostInfoParams {}), Delivery::AtLeastOnce),
+    )
+    .await
+    .expect("call within 3s");
+    match out {
+        Err(ws_core::client::CallError::Remote(e)) => {
+            assert_eq!(
+                e.code,
+                ErrorCode::Internal,
+                "mismatch must become internal: {e:?}"
+            );
+        }
+        other => panic!("expected remote internal error, got {other:?}"),
+    }
+    // 同一连接仍可用。
+    let second = tokio::time::timeout(
+        Duration::from_secs(3),
+        c.call(
+            RpcCall::DisplaySetVcp(ws_proto::wire::rpc::SetVcpParams {
+                edid_hash: "x".into(),
+                code: 0x10,
+                value: 50,
+                expected_owner: "owner".into(),
+                switch_cooldown_s: None,
+            }),
+            Delivery::AtLeastOnce,
+        ),
+    )
+    .await
+    .expect("second call within 3s");
+    assert!(second.is_ok(), "connection must stay usable: {second:?}");
+    server.shutdown().await;
+}
