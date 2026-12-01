@@ -77,6 +77,7 @@
 | 3 | 信任库格式与路径（04 § 1 第 5 步只说「`0600` 信任库」） | **先在 02 § 3.4 补上**：路径与 `daemon.toml` 同目录，TOML，条目为 `{ spki_sha256, label, added_at }`；只有一个写者（运行中的 daemon；daemon 未运行时由 CLI 子命令持锁、用「临时文件 + rename」写）；然后实现 | 二进制格式 / 交 R3 决定 | 按推荐开工，待确认；02 § 3.4 已补（`c17ffc4`），实现随网络层 |
 | 4 | Linux 的 DDC 绑定 | **在 `src/platform/linux/` 自写 libddcutil 最小 FFI**（`unsafe` 在平台层，带 `// SAFETY:`；libddcutil 为 GPL-2.0-or-later，可与 GPL-3.0-or-later 组合） | 引第三方 `ddcutil-sys` 类 crate（需逐个查许可证与维护状态） | 按推荐开工，待确认 |
 | 5 | Linux 显示电源 | **zbus 调 `org.gnome.Mutter.DisplayConfig` 的 `PowerSaveMode`** | `xset` / `wlr-randr`（Arch 是 GNOME Wayland，不适用） | 按推荐开工，待确认 |
+| 6 | 验收 14 在 Mac 上达不到：只要跑 `NSApplication` 运行循环，`ps -o rss` 就不会低于约 59.8 MB（AppKit 初始化约 53 MB，`ws-daemon` 自身约 2.6 MB）；只建 `NSApplication`、不跑运行循环也有 33.6 MB，且收不到重配置回调。在现有机制内降不到 30 MB，归因见「本轮实测 · 第四批」（2026-12-01 发现） | **无推荐**，需所有者三选一 | ① 把虚拟屏连同重配置回调拆到独立的 AppKit 辅助进程，主 daemon 不加载 AppKit（改架构，需改 01 / research/03）；② 去掉重配置回调，改为 RPC 时刷新显示器清单，与 Linux 相同（`event.display_changed` 不再即时推送，与卡上「回调注册在 AppKit 运行循环」冲突）；③ 改 macOS 上的口径，例如改用 physical footprint（实测 8.6 MB），或给 Mac 另定预算（改规则 12） | **待所有者裁定**。裁定前验收 14 Mac 记为「未通过」，不放宽、不做第 2 次整改；R2 不能收口，PR 保持草稿；其余工作照常推进 |
 
 ## 交付物
 
