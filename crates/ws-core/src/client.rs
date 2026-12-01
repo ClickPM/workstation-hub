@@ -753,7 +753,27 @@ impl ControlClient {
         let lease = PresenceLease {
             ttl_ms: ttl.as_millis() as u32,
         };
-        write_frame(stream, &ControlMessage::PresenceLease(lease)).await
+        // 写半帧即被取消会让 Stream 2 帧序永久错位（服务端不接受第二条
+        // uni 流，无法换新流）：写出 await 期间被取消必须关闭整条连接。
+        // 等 stream2 锁或 open_uni 阶段尚未写字节，取消无需关连接。
+        struct WriteGuard {
+            conn: quinn::Connection,
+            done: bool,
+        }
+        impl Drop for WriteGuard {
+            fn drop(&mut self) {
+                if !self.done {
+                    self.conn.close(0u32.into(), b"stream2 write cancelled");
+                }
+            }
+        }
+        let mut guard = WriteGuard {
+            conn: self.conn.clone(),
+            done: false,
+        };
+        let out = write_frame(stream, &ControlMessage::PresenceLease(lease)).await;
+        guard.done = true;
+        out
     }
 
     /// 关闭连接。

@@ -1606,3 +1606,36 @@ async fn duplicate_inflight_request_id_is_rejected() {
         .expect("first request must get a response");
     server.shutdown().await;
 }
+
+// S1: 租约写半帧后被取消必须关闭连接（否则下次租约帧错位）。
+#[tokio::test]
+async fn cancelled_lease_write_closes_connection() {
+    use support::FakeServer;
+    use ws_proto::wire::ids::SessionId;
+
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    // 每流初始窗口 16 字节：租约帧（约 35 字节）写不全；
+    // Stream 0 的 Hello 因 fake 持续读取仍有窗口更新。
+    let mut fake = FakeServer::start(&server_id, client_id.host_id(), Some(16)).await;
+    let opts = ConnectOptions::new(fake.addr, client_id.clone(), server_id.host_id());
+    let connect = tokio::spawn(async move { ws_core::client::connect_control(opts).await });
+    let mut fc = fake.next(Duration::from_secs(5)).await.expect("hello");
+    fc.reply_hello(SessionId::from(rand::random::<[u8; 16]>()))
+        .await;
+    let client = connect.await.unwrap().unwrap();
+    // fake 从不 accept uni 流：写租约会在部分字节后卡住。
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(300),
+        client.send_lease(Duration::from_secs(10)),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "lease write must block mid-frame: {blocked:?}"
+    );
+    // 取消后的写守卫必须关闭连接。
+    tokio::time::timeout(Duration::from_secs(1), client.closed())
+        .await
+        .expect("connection must close within 1s after cancelled lease write");
+}
