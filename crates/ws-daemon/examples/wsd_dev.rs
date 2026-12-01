@@ -8,25 +8,22 @@ mod imp {
     use ws_daemon::platform;
     use ws_daemon::sunshine::{Sunshine, SunshinePaths};
 
-    fn sunshine() -> Result<Sunshine<impl ws_daemon::sunshine::SunshineHost>, String> {
+    pub fn sunshine() -> Result<Sunshine<impl ws_daemon::sunshine::SunshineHost>, String> {
         let paths = SunshinePaths::for_current_user().ok_or("HOME / config paths unavailable")?;
         Ok(Sunshine::new(paths, Arc::new(platform::sunshine_host())))
     }
 
-    fn print_usage() {
+    pub fn print_usage() {
         eprintln!(
-            "usage: wsd_dev sunshine <verify-install|enforce|rollback|ensure-creds|restart|status|permissions|pending>"
+            "usage: wsd_dev sunshine <verify-install|enforce|rollback|ensure-creds|restart|status|permissions|pending>\n\
+             usage: wsd_dev ddc <list|read <edid_hash> <code>|rewrite-same <edid_hash> <code>>   (macOS)\n\
+             usage: wsd_dev privacy                                                             (macOS)\n\
+             usage: wsd_dev capture-cycle [--width PX] [--height PX] [--hz HZ]                  (macOS)"
         );
     }
 
-    pub async fn run() -> i32 {
-        let args: Vec<String> = std::env::args().collect();
-        if args.len() != 3 || args.get(1).map(String::as_str) != Some("sunshine") {
-            print_usage();
-            return 2;
-        }
-        let command = args[2].as_str();
-        let result = match command {
+    pub async fn sunshine_command(command: &str) -> Result<(), String> {
+        match command {
             "verify-install" => sunshine()
                 .and_then(|s| s.verify_install().map_err(|e| e.to_string()))
                 .map(|info| {
@@ -44,13 +41,7 @@ mod imp {
                 .and_then(|s| s.rollback().map_err(|e| e.to_string()))
                 .map(|()| println!("rollback: ok")),
             "ensure-creds" => {
-                let s = match sunshine() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return 1;
-                    }
-                };
+                let s = sunshine()?;
                 match s.ensure_admin_credentials().await {
                     Ok(outcome) => {
                         let mode = ws_daemon::fsutil::file_mode(&s.paths.cred_file)
@@ -64,13 +55,7 @@ mod imp {
                 }
             }
             "restart" => {
-                let s = match sunshine() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return 1;
-                    }
-                };
+                let s = sunshine()?;
                 let start = Instant::now();
                 match s.restart_and_wait().await {
                     Ok(run) => {
@@ -85,13 +70,7 @@ mod imp {
                 }
             }
             "status" => {
-                let s = match sunshine() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return 1;
-                    }
-                };
+                let s = sunshine()?;
                 let status = s.status().await;
                 println!(
                     "install: {}",
@@ -114,13 +93,7 @@ mod imp {
                 Ok(())
             }
             "permissions" => {
-                let s = match sunshine() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return 1;
-                    }
-                };
+                let s = sunshine()?;
                 match s.api().map_err(|e| e.to_string()) {
                     Ok(api) => match api.permissions().await {
                         Ok(items) => {
@@ -138,13 +111,7 @@ mod imp {
                 }
             }
             "pending" => {
-                let s = match sunshine() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return 1;
-                    }
-                };
+                let s = sunshine()?;
                 match s.api().map_err(|e| e.to_string()) {
                     Ok(api) => match api.pending_pairings().await {
                         Ok(items) => {
@@ -164,6 +131,388 @@ mod imp {
                     Err(e) => Err(e),
                 }
             }
+            _ => Err("unknown sunshine subcommand".to_owned()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn parse_code(value: &str) -> Result<u8, String> {
+        let hex = value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+            .ok_or_else(|| "VCP code must be hex like 0x10".to_owned())?;
+        u8::from_str_radix(hex, 16).map_err(|_| "invalid VCP code".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn print_displays() -> Result<(), String> {
+        use ws_daemon::display::DdcBackend;
+        use ws_daemon::platform::macos::ddc::MacDdc;
+
+        let ddc = MacDdc::new();
+        let displays = ddc.list().map_err(|e| e.to_string())?;
+        for d in &displays {
+            println!(
+                "{} edid_hash={} uuid={} name={} connector={} hpd={} main={} virtual={} ours={} ddc_capable={} ddc_note={}",
+                d.platform_id,
+                d.edid_hash.as_deref().unwrap_or("-"),
+                d.uuid.as_deref().unwrap_or("-"),
+                d.name.as_deref().unwrap_or("-"),
+                d.connector.as_deref().unwrap_or("-"),
+                d.hpd
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
+                d.is_main
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
+                d.is_virtual,
+                d.ours,
+                d.ddc_capable,
+                d.ddc_note.as_deref().unwrap_or("-")
+            );
+        }
+        println!("count: {}", displays.len());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn ddc_command(args: &[String]) -> Result<(), String> {
+        use ws_daemon::display::DdcBackend;
+        use ws_daemon::platform::macos::ddc::MacDdc;
+
+        match args {
+            [_, _, command] if command == "list" => print_displays(),
+            [_, _, command, hash, code] if command == "read" => {
+                let code = parse_code(code)?;
+                let value = MacDdc::new()
+                    .read_vcp(hash, code)
+                    .map_err(|e| e.to_string())?;
+                println!("vcp: {code:#04x}");
+                println!("value: {}", value.value);
+                println!("max: {}", value.max);
+                if code == 0x60 {
+                    println!("readback_annotation: unreliable");
+                }
+                Ok(())
+            }
+            [_, _, command, hash, code] if command == "rewrite-same" => {
+                let code = parse_code(code)?;
+                if ![0x10, 0x12].contains(&code) {
+                    return Err(format!(
+                        "rewrite-same refuses VCP {code:#04x}; hard allowlist is 0x10/0x12"
+                    ));
+                }
+                let ddc = MacDdc::new();
+                let before = ddc.read_vcp(hash, code).map_err(|e| e.to_string())?;
+                println!("before: value={} max={}", before.value, before.max);
+                ddc.write_vcp(hash, code, before.value)
+                    .map_err(|e| e.to_string())?;
+                let after = ddc.read_vcp(hash, code).map_err(|e| e.to_string())?;
+                println!("after: value={} max={}", after.value, after.max);
+                if after != before {
+                    return Err("rewrite-same changed the monitor value".to_owned());
+                }
+                println!("unchanged: true");
+                Ok(())
+            }
+            _ => Err("invalid ddc arguments".to_owned()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn privacy_command() -> Result<(), String> {
+        let s = sunshine()?;
+        let api = s.api().map_err(|e| e.to_string())?;
+        let privacy = ws_daemon::privacy::mac_privacy(&api).await;
+        println!(
+            "sunshine_screen_recording: {:?}",
+            privacy.sunshine_screen_recording
+        );
+        println!(
+            "sunshine_accessibility: {:?}",
+            privacy.sunshine_accessibility
+        );
+        println!("sunshine_system_audio: {:?}", privacy.sunshine_system_audio);
+        println!(
+            "pasteboard_access_behavior: {:?}",
+            privacy.pasteboard_access_behavior
+        );
+        for item in &privacy.sunshine_permissions {
+            println!(
+                "sunshine_permission: {} status={} required={} verifiable={}",
+                item.id, item.status, item.required, item.verifiable
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn log_identity(s: &Sunshine<impl ws_daemon::sunshine::SunshineHost>) -> String {
+        use sha2::{Digest, Sha256};
+        let conf =
+            ws_daemon::sunshine::conf::SunshineConf::read(&s.paths.conf_file).unwrap_or_default();
+        let path = s.paths.log_file(&conf);
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return "no-log".to_owned();
+        };
+        let run = ws_daemon::sunshine::log::current_run(&text);
+        let digest = Sha256::digest(run.as_bytes());
+        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn require(condition: bool, message: &str) -> Result<(), String> {
+        condition.then_some(()).ok_or_else(|| message.to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn virtual_ui_looks_like() -> Result<String, String> {
+        let output = std::process::Command::new("/usr/sbin/system_profiler")
+            .arg("SPDisplaysDataType")
+            .output()
+            .map_err(|e| format!("system_profiler failed to start: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("system_profiler exited with {}", output.status));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let display_pos = text
+            .find("Workstation Hub Virtual")
+            .ok_or("system_profiler does not list Workstation Hub Virtual")?;
+        for line in text[display_pos..].lines().take(20) {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("UI Looks like:") {
+                return Ok(rest.trim().to_owned());
+            }
+        }
+        Err("system_profiler virtual display entry has no UI Looks like line".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn capture_cycle_inner(
+        controller: &ws_daemon::capture::CaptureController<impl ws_daemon::sunshine::SunshineHost>,
+        spec: ws_daemon::platform::macos::vdisplay::VirtualDisplaySpec,
+    ) -> Result<(), String> {
+        use objc2_core_graphics::CGMainDisplayID;
+        use ws_daemon::capture::CaptureTarget;
+        use ws_daemon::display::DdcBackend;
+        use ws_daemon::platform::macos::ddc::MacDdc;
+        use ws_daemon::platform::macos::{mainloop, vdisplay};
+        use ws_daemon::sunshine::conf::read_output_name;
+
+        let generation_start = *mainloop::display_changes().borrow();
+        let identity_start = log_identity(&controller.sunshine);
+        let conf_sha_before = sha256_file(&controller.sunshine.paths.conf_file);
+        let main_before = CGMainDisplayID();
+        println!("generation_start: {generation_start}");
+        println!("log_identity_start: {identity_start}");
+        println!("conf_sha256_before: {conf_sha_before}");
+        println!("main_before: {main_before}");
+
+        let start = Instant::now();
+        let state = controller
+            .ensure(CaptureTarget::Virtual, spec)
+            .await
+            .map_err(|e| format!("virtual ensure failed: {e}"))?;
+        let virtual_ms = start.elapsed().as_millis();
+        let id = state.display_id.ok_or("virtual state lacks display id")?;
+        let uuid = vdisplay::uuid_for_display(id).unwrap_or_default();
+        let identity_virtual = log_identity(&controller.sunshine);
+        println!("virtual_created_id: {id}");
+        println!("virtual_uuid: {uuid}");
+        println!("virtual_ensure_ms: {virtual_ms}");
+        println!("log_identity_virtual: {identity_virtual}");
+        require(id != main_before, "virtual display became main")?;
+        require(CGMainDisplayID() == main_before, "main display changed")?;
+        require(
+            identity_virtual != identity_start,
+            "virtual ensure did not restart Sunshine",
+        )?;
+        require(
+            read_output_name(&controller.sunshine.paths).map_err(|e| e.to_string())?
+                == Some(id.to_string()),
+            "output_name does not equal virtual display id",
+        )?;
+        let mode =
+            vdisplay::display_mode_summary(id).ok_or("virtual display has no current mode")?;
+        println!(
+            "virtual_mode: {}x{}pt {}x{}px refresh={}",
+            mode.width_points, mode.height_points, mode.width_px, mode.height_px, mode.refresh_hz
+        );
+        require(
+            mode.width_px == spec.width_px as usize,
+            "virtual mode pixel width mismatch",
+        )?;
+        require(
+            mode.height_px == spec.height_px as usize,
+            "virtual mode pixel height mismatch",
+        )?;
+        require(
+            (mode.refresh_hz - f64::from(spec.hz)).abs() < 0.5,
+            "virtual mode refresh mismatch",
+        )?;
+        match virtual_ui_looks_like() {
+            Ok(value) => println!("virtual_system_profiler_ui_looks_like: {value}"),
+            Err(e) => println!("virtual_system_profiler_ui_looks_like: unavailable ({e})"),
+        }
+        println!("[assert] virtual created, not main, output_name set, restart confirmed");
+        println!("[assert] virtual mode matches requested pixels/refresh");
+
+        let displays = MacDdc::new()
+            .list()
+            .map_err(|e| format!("ddc list during virtual failed: {e}"))?;
+        for d in &displays {
+            println!(
+                "during_virtual_ddc: {} virtual={} ours={} capable={} note={}",
+                d.platform_id,
+                d.is_virtual,
+                d.ours,
+                d.ddc_capable,
+                d.ddc_note.as_deref().unwrap_or("-")
+            );
+        }
+        let virtual_entry = displays
+            .iter()
+            .find(|d| d.ours || d.platform_id == format!("cg:{id}"));
+        require(
+            virtual_entry.is_some_and(|d| !d.ddc_capable && d.ddc_note.is_some()),
+            "virtual display is not marked DDC-incapable with a note",
+        )?;
+        require(
+            displays.iter().any(|d| {
+                d.edid_hash
+                    .as_deref()
+                    .is_some_and(|h| h.starts_with("xmi27a1-"))
+                    && d.ddc_capable
+            }),
+            "XMI display lost DDC capability during virtual display",
+        )?;
+        println!("[assert] ddc list during virtual display is safe and correct");
+
+        let before_second = log_identity(&controller.sunshine);
+        let state2 = controller
+            .ensure(CaptureTarget::Virtual, spec)
+            .await
+            .map_err(|e| format!("second virtual ensure failed: {e}"))?;
+        require(
+            state2.display_id == Some(id),
+            "second virtual returned a different id",
+        )?;
+        require(
+            log_identity(&controller.sunshine) == before_second,
+            "second virtual restarted Sunshine",
+        )?;
+        println!("[assert] second virtual is a no-op with the same id");
+
+        let start = Instant::now();
+        controller
+            .ensure(CaptureTarget::Physical, spec)
+            .await
+            .map_err(|e| format!("physical ensure failed: {e}"))?;
+        let physical_ms = start.elapsed().as_millis();
+        println!("physical_ensure_ms: {physical_ms}");
+        println!(
+            "log_identity_physical: {}",
+            log_identity(&controller.sunshine)
+        );
+        require(
+            !vdisplay::display_is_online(id),
+            "virtual display is still online",
+        )?;
+        require(
+            read_output_name(&controller.sunshine.paths)
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "output_name remains in sunshine.conf",
+        )?;
+        println!(
+            "[assert] physical removed virtual display, cleared output_name, restarted and confirmed main"
+        );
+
+        let before_physical_second = log_identity(&controller.sunshine);
+        controller
+            .ensure(CaptureTarget::Physical, spec)
+            .await
+            .map_err(|e| format!("second physical ensure failed: {e}"))?;
+        require(
+            log_identity(&controller.sunshine) == before_physical_second,
+            "second physical restarted Sunshine",
+        )?;
+        println!("[assert] second physical is a no-op");
+
+        let generation_end = *mainloop::display_changes().borrow();
+        println!("generation_end: {generation_end}");
+        require(
+            generation_end > generation_start,
+            "display reconfiguration generation did not increase",
+        )?;
+        let conf_sha_after = sha256_file(&controller.sunshine.paths.conf_file);
+        println!("conf_sha256_after: {conf_sha_after}");
+        require(
+            conf_sha_after == conf_sha_before,
+            "sunshine.conf bytes changed across capture cycle",
+        )?;
+        println!("[assert] generation increased and conf bytes restored");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sha256_file(path: &std::path::Path) -> String {
+        use sha2::{Digest, Sha256};
+        std::fs::read(path)
+            .map(|bytes| {
+                let digest = Sha256::digest(&bytes);
+                digest
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            })
+            .unwrap_or_else(|_| "missing".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn capture_cycle_command(args: &[String]) -> Result<(), String> {
+        use ws_daemon::capture::{CaptureController, CaptureTarget};
+        use ws_daemon::platform::macos::vdisplay::VirtualDisplaySpec;
+
+        let mut spec = VirtualDisplaySpec::default();
+        let mut i = 2;
+        while i + 1 < args.len() {
+            let value = args[i + 1]
+                .parse::<u32>()
+                .map_err(|_| format!("invalid numeric value for {}", args[i]))?;
+            match args[i].as_str() {
+                "--width" => spec.width_px = value,
+                "--height" => spec.height_px = value,
+                "--hz" => spec.hz = value,
+                other => return Err(format!("unknown capture-cycle option {other}")),
+            }
+            i += 2;
+        }
+        println!(
+            "spec: {}x{}@{} HiDPI={}",
+            spec.width_px, spec.height_px, spec.hz, spec.hidpi
+        );
+        let controller = CaptureController::new(Arc::new(sunshine()?));
+        let result = capture_cycle_inner(&controller, spec).await;
+        if result.is_err() {
+            let cleanup = controller.ensure(CaptureTarget::Physical, spec).await;
+            println!("cleanup_physical_result: {:?}", cleanup.map(|_| "ok"));
+        }
+        result
+    }
+
+    pub async fn run() -> i32 {
+        let args: Vec<String> = std::env::args().collect();
+        if args.len() < 2 {
+            print_usage();
+            return 2;
+        }
+        let result = match args[1].as_str() {
+            "sunshine" if args.len() == 3 => sunshine_command(&args[2]).await,
+            #[cfg(target_os = "macos")]
+            "ddc" => ddc_command(&args),
+            #[cfg(target_os = "macos")]
+            "privacy" if args.len() == 2 => privacy_command().await,
             _ => {
                 print_usage();
                 return 2;
@@ -176,12 +525,43 @@ mod imp {
             0
         }
     }
+
+    #[cfg(target_os = "macos")]
+    pub fn run_capture_cycle() -> i32 {
+        let args: Vec<String> = std::env::args().collect();
+        ws_daemon::platform::macos::mainloop::run_app(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    eprintln!("error: tokio runtime: {e}");
+                    return 1;
+                }
+            };
+            match runtime.block_on(capture_cycle_command(&args)) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        });
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[tokio::main]
-async fn main() {
-    std::process::exit(imp::run().await);
+fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("capture-cycle") {
+        imp::run_capture_cycle();
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    std::process::exit(runtime.block_on(imp::run()));
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

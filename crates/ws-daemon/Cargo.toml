@@ -32,6 +32,14 @@ thiserror = "2.0.21"
 tracing = "0.1.44"
 libc = "0.2.191"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString", "NSArray"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSPasteboard", "NSRunningApplication", "NSResponder"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes", "objc2"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGDirectDisplay", "CGDisplayConfiguration", "CGError", "libc"] }
+dispatch2 = "0.3.1"
+
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
 tokio = { version = "1.54.1", features = ["test-util"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }

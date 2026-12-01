@@ -150,16 +150,22 @@ impl SunshineHost for MacSunshineHost {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        let status = Command::new("/usr/bin/open")
-            .arg("-g")
-            .arg("-a")
-            .arg(&self.app)
-            .status()
-            .map_err(|e| HostError::Command(format!("open spawn failed: {e}")))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(HostError::Command(format!("open exited with {status}")))
+        let mut last = String::new();
+        for attempt in 0..5 {
+            let output = Command::new("/usr/bin/open")
+                .arg("-g")
+                .arg(&self.app)
+                .output()
+                .map_err(|e| HostError::Command(format!("open spawn failed: {e}")))?;
+            if output.status.success() {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            last = format!("open exited with {}: {stderr}", output.status);
+            if attempt + 1 < 5 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
+        Err(HostError::Command(last))
     }
 }

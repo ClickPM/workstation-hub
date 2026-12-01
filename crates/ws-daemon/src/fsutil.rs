@@ -8,11 +8,17 @@ use std::path::{Path, PathBuf};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 /// 创建我们自己的私有目录，并把叶子目录设为 0700。
+#[cfg(unix)]
 pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
     let mut perms = fs::metadata(path)?.permissions();
     perms.set_mode(0o700);
     fs::set_permissions(path, perms)
+}
+
+#[cfg(not(unix))]
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
 }
 
 fn temp_path_for(path: &Path) -> PathBuf {
@@ -36,7 +42,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let result = (|| {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
+        #[cfg(unix)]
         opts.mode(mode);
+        #[cfg(not(unix))]
+        let _ = mode;
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -53,8 +62,14 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
 }
 
 /// 文件 unix mode。
+#[cfg(unix)]
 pub fn file_mode(path: &Path) -> io::Result<u32> {
     Ok(fs::metadata(path)?.permissions().mode() & 0o7777)
+}
+
+#[cfg(not(unix))]
+pub fn file_mode(_path: &Path) -> io::Result<u32> {
+    Ok(0o600)
 }
 
 #[cfg(test)]
