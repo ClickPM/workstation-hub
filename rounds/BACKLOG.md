@@ -4,7 +4,7 @@
 
 **本文只留未关闭条目。** 已处理的连同结论压成一行移到 [`BACKLOG-CLOSED.md`](BACKLOG-CLOSED.md)；
 实现与画板不一致的地方收在 [`design/DIVERGENCE.md`](../design/DIVERGENCE.md)，本文不重备一份（AGENTS.md 规则 3）。
-当前 **15 条未关闭项**。
+当前 **16 条未关闭项**。
 
 ## 怎么读这份表
 
@@ -21,8 +21,8 @@
 | **P2 功能缺口** | 0 | 该有没有的能力。**全部需所有者裁定**，界面类还要先补画板（规则 3）。 |
 | **P3 设计稿欠账** | — | 不用：实现与画板的偏离记 `design/DIVERGENCE.md`。 |
 | **P4 平台与分发** | 4 | 安装、签名、打包、三平台构建链、现场清单。 |
-| **P5 内部工程与验收** | 9 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
-| | **15** | |
+| **P5 内部工程与验收** | 10 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
+| | **16** | |
 
 **新增条目**：挑一档追在该档末尾，照同样的三行格式写；不新开档位，一条只进一档。
 **只收本项目自己的问题**：出在上游（Sunshine、moonlight-qt、Dear ImGui、OS）的不进本表；实现因此与画板对不上的，记 `design/DIVERGENCE.md`。
@@ -57,7 +57,7 @@
   - **产品**：无感。R3 开始在 Windows 上开发 `ws-agent` 时，按 AGENTS.md 本地门禁跑 `--all-targets` 会先撞上这里。
   - **技术**：`crates/ws-core/tests/unit.rs` 第 101、116、125 行的三个身份测试直接调用只在 Unix 上编译的 `Identity::load_or_create`，没加 `#[cfg(unix)]`。CI 的 Windows job 只跑 `cargo build --workspace`，所以没暴露。最小修法是给这三个测试加 `#[cfg(unix)]`，并在 CI 的 Windows job 补一步 `--all-targets` 的 check。R1 起就存在，审查第 3 轮整改时开发者发现。（R1，2026-12-01）
 
-## P5 · 内部工程与验收（9）
+## P5 · 内部工程与验收（10）
 
 - **标题**：Sunshine 长时间压测
   - **产品**：长时间 4K60 串流是否稳定（掉帧、编码器异常、内存）还没有数据。
@@ -86,3 +86,6 @@
 - **标题**：信道存活判定会被未认证的数据报续命
   - **产品**：局域网里有人伪造对端地址、往客户端端口持续发包时，Active 链路实际失效后不会在 3 s 内降档，而要等 QUIC 空闲超时。
   - **技术**：`ws-core` 的 `TimestampedSocket::poll_recv` 只要 socket 收到数据报就刷新时间，包括没通过 QUIC 认证的包，这是 02 § 2.2 定下的数据源。改为按已认证的包计时（例如 quinn 每连接的收包统计）要同步改 02 § 2.2。来自 PR #1 的 Devin Review 自动评论。（R1，2026-12-01）
+- **标题**：三端点 `via_host` 双失效回归测试可能借已排定的重试通过
+  - **产品**：无感。测试强度不足，将来如果回归，可能抓不到。
+  - **技术**：`failover_via_host_down_both_to_third_endpoint_within_3s` 的前置等待只看服务端的 `connections_accepted == 3 && live_connections == 2`。C 若因 `session baseline pending` 先进入 1 s 退避，同样满足这个条件，撤回整改后也能在 3 s 内接任。最小修法：等待条件里加上 `TestHandler::on_connected` 的三次回调计数，并在注入故障前断言 C 没有建连错误。R1 审查第 6 轮第 1 条。（R1，2026-12-01）
