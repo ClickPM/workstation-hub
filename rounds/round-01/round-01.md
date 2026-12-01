@@ -1,6 +1,6 @@
 # Round 01 — 工程骨架 + `ws-proto` / `ws-core`
 
-> 状态：未开始　里程碑：M1-①　分支：`round-01`（独立 worktree，由 T3 建立，路径开工时填）　基线：`main` = <开工时填>
+> 状态：进行中　里程碑：M1-①　分支：`round-01`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-dfb68cd0-45bc55f4e4bcb8ce`）　基线：`main` = `df6bcfb`
 
 ## 角色（由所有者指定；空着就先问，不自选）
 
@@ -140,3 +140,55 @@
 ## 本轮实测
 
 <!-- 完成后回填：实际数字（含资源预算，规则 12）、踩的坑、与设计 / 计划的偏离及原因；平台相关改动附目标机命令与输出（规则 10）。 -->
+
+### 交付物 A（骨架提交，`82f40f5`）
+
+- 环境：
+  - Mac：macOS `27.2.1`；`rustc 1.98.1 (48a229cea 2026-09-01)`；`cargo-deny 0.22.2`。
+  - Arch：kernel `7.3.6-arch1-2`；`rustc 1.98.1 (48a229cea 2026-09-01)`；`cargo-deny 0.22.2`；`grep (GNU grep) 3.12-modified`。
+- 验收 1（本地门禁）：
+  - Mac `scripts/validate.sh`：7 步全过（fmt / clippy / test / deny / unsafe 位置门 / forbid 门 / 画板索引）；`--quick` 4 步全过。
+  - Arch `scripts/validate.sh`：7 步全过；`--quick` 4 步全过。完整模式摘要：
+
+    ```text
+    ==> [1/7] cargo fmt --check
+    ==> [2/7] cargo clippy
+    ==> [3/7] cargo test
+    ==> [4/7] cargo deny check
+    ==> [5/7] unsafe 位置门
+    ==> [6/7] forbid(unsafe_code) 门
+    ==> [7/7] 画板索引一致性
+    validate: 全部 7 步通过
+    ```
+
+  - `cargo deny check` 在两机均有 `warning[license-exception-not-encountered]`：ring 尚未进依赖图，exit 0；B/C 引入 rustls + ring 后该 warning 应消失。输出尾部均为 `advisories ok, bans ok, licenses ok, sources ok`。
+- 验收 3（`unsafe` 门，Mac）：
+  - `crates/ws-core/src/lib.rs` 临时加 unsafe block 后，`scripts/validate.sh`：`rc=1`，clippy 步失败，关键行 ``error: usage of an `unsafe` block``、`validate: 第 2 步「cargo clippy」失败`。
+  - 同一改动下 `scripts/validate.sh --quick`：`rc=1`，关键行 `crates/ws-core/src/lib.rs:5:     unsafe {}`、`validate: 第 2 步「unsafe 位置门」失败`。
+  - `crates/ws-daemon/src/main.rs` 的 `main` 临时加 unsafe block 后，`scripts/validate.sh --quick`：`rc=1`，关键行 `crates/ws-daemon/src/main.rs:4:     unsafe {}`、`validate: 第 2 步「unsafe 位置门」失败`。
+  - 两处均用 `git checkout -- <file>` 撤回；撤回后 `scripts/validate.sh --quick` `rc=0`，4 步全过。
+- 门禁补充自测：
+  - 误判检查：`// unsafe { x }` 与 `pub const S: &str = "unsafe fn";` 不触发位置门，`--quick` 通过。
+  - 删除 `ws-cli` 的 `#![forbid(unsafe_code)]`：`--quick` `rc=1`，输出 `crates/ws-cli/src/main.rs 缺少 #![forbid(unsafe_code)]`。
+  - 移走 `design/ws-ui-v2.1/Switcher.png`：`--quick` `rc=1`，输出缺少同名 PNG / README 链接的 PNG 不存在；移回后通过。
+  - 移走 `design/README.md`：`--quick` `rc=1`，输出 `缺少 design/README.md`、`validate: 第 4 步「画板索引一致性」失败`；移回后通过。
+- 验收 10（拉取 imgui，Mac）：
+
+  ```text
+  odin-imgui @ 5402a803e04966bbaf1c3a4632ed44e1a59f9af8 → client-odin/vendor/imgui
+  git -C client-odin/vendor/imgui rev-parse HEAD
+  5402a803e04966bbaf1c3a4632ed44e1a59f9af8
+  git status --porcelain --ignored client-odin
+  !! client-odin/
+  ```
+
+  普通 `git status --porcelain` 不含 `client-odin`。
+- 验收 2：待 PR 上 CI。
+- CI 钉版：`actions/checkout` `v7.0.1` @ `3d3c42e5aac5ba805825da76410c181273ba90b1`；`actions/cache` `v6.1.0` @ `55cc8345863c7cc4c66a329aec7e433d2d1c52a9`；`cargo-deny 0.22.2`。
+- 与 brief / 任务卡的偏离和补充：
+  - workspace clippy lint `undocumented_unsafe_blocks = "deny"`（落实规则 6 的 SAFETY 注释要求）。
+  - `deny.toml [bans]` 禁 `aws-lc-rs` / `aws-lc-sys` / `openssl` / `openssl-sys`（裁定门 #2）。
+  - clippy / test 命令带 `--locked`。
+  - `cargo-deny 0.22.2` 的 `cargo deny init` 不接受路径参数；模板是在临时 Cargo 目录中生成查看的。
+  - `allow-wildcard-paths` 暂未设置：骨架零依赖，尚没有 workspace 内 path 依赖触发 wildcard 误报。
+
