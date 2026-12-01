@@ -113,48 +113,68 @@ impl Identity {
     #[cfg(unix)]
     pub fn load_or_create(path: &Path) -> Result<Self, IdentityError> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-        if let Some(parent) = path.parent()
-            && !parent.exists()
-        {
-            std::fs::create_dir_all(parent)?;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if !meta.file_type().is_file()
-                    || meta.file_type().is_symlink()
-                    || meta.mode() & 0o077 != 0
-                {
-                    return Err(IdentityError::InsecureFile(
-                        "must be a regular non-symlink file with mode 0600".into(),
-                    ));
-                }
-                let text = std::fs::read_to_string(path)?;
-                let key = rcgen::KeyPair::from_pem(&text).map_err(|_| IdentityError::InvalidPem)?;
-                return Self::from_pkcs8_der(&key.serialize_der());
+        loop {
+            if let Some(parent) = path.parent()
+                && !parent.exists()
+            {
+                std::fs::create_dir_all(parent)?;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    if !meta.file_type().is_file()
+                        || meta.file_type().is_symlink()
+                        || meta.mode() & 0o077 != 0
+                    {
+                        return Err(IdentityError::InsecureFile(
+                            "must be a regular non-symlink file with mode 0600".into(),
+                        ));
+                    }
+                    let text = std::fs::read_to_string(path)?;
+                    let key =
+                        rcgen::KeyPair::from_pem(&text).map_err(|_| IdentityError::InvalidPem)?;
+                    return Self::from_pkcs8_der(&key.serialize_der());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
 
-        let identity = Self::generate()?;
-        let pem = identity.key.serialize_pem();
-        let tmp = path.with_extension("tmp");
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            use std::io::Write;
-            file.write_all(pem.as_bytes())?;
-            file.sync_all()?;
+            let identity = Self::generate()?;
+            let pem = identity.key.serialize_pem();
+            let tmp = path.with_extension(format!(
+                "tmp.{}.{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                use std::io::Write;
+                file.write_all(pem.as_bytes())?;
+                file.sync_all()?;
+            }
+            // hard_link 不覆盖已存在的目标：另一调用先落盘时清理临时文件并回环加载。
+            match std::fs::hard_link(&tmp, path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&tmp);
+                    continue;
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err.into());
+                }
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            return Ok(identity);
         }
-        std::fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
-        }
-        Ok(identity)
     }
 
     /// 用同一把私钥按指定有效期重新签证书。
