@@ -13,7 +13,7 @@ use ws_proto::wire::event::{EventBody, HealthChanged, HealthStatus};
 use ws_proto::wire::hello::{Resume, ResumeResult};
 use ws_proto::wire::ids::RequestId;
 use ws_proto::wire::rpc::{
-    Delivery, ExecActionParams, HostInfoParams, PowerAction, Request, RpcCall,
+    Delivery, ExecActionParams, HostInfoParams, PowerAction, Request, Response, RpcCall,
 };
 
 fn loopback() -> SocketAddr {
@@ -1872,9 +1872,10 @@ async fn closed_conn_waiting_for_inflight_permit_detaches() {
     closed_conn_detaches_case(64, 1).await;
 }
 
-// #8: 重复 request_id 必须在等在途许可之前拒绝。
-#[tokio::test]
-async fn duplicate_id_rejected_before_waiting_for_permit() {
+// #8 / review-4 #2: 许可占满时同 id 调用立即返回；连接已关闭时优先返回 Closed。
+async fn duplicate_id_full_permits_case(
+    close_first: bool,
+) -> Result<Result<Response, ws_core::client::CallError>, tokio::time::error::Elapsed> {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let sid = Identity::generate().unwrap();
     let cid = Identity::generate().unwrap();
@@ -1919,7 +1920,11 @@ async fn duplicate_id_rejected_before_waiting_for_permit() {
             == 32
     })
     .await;
-    // 32 个许可占满：重复 id 也必须立即拒绝而不是等许可。
+    if close_first {
+        client.close();
+    }
+    // 32 个许可占满：重复 id 必须立即拒绝而不是等许可；
+    // 已关闭的连接优先报 Closed（current_thread：读任务无暇清表）。
     let dup = tokio::time::timeout(
         Duration::from_millis(500),
         client.send_request(Request {
@@ -1935,13 +1940,28 @@ async fn duplicate_id_rejected_before_waiting_for_permit() {
         }),
     )
     .await;
-    match dup {
-        Ok(Err(ws_core::client::CallError::DuplicateRequestId)) => {}
-        other => panic!("duplicate id must be rejected before permit wait: {other:?}"),
-    }
     gate.add_permits(64);
     for t in tasks {
         let _ = t.await;
     }
     server.shutdown().await;
+    dup
+}
+
+// #8: 许可占满时重复 request_id 必须立即拒绝。
+#[tokio::test]
+async fn duplicate_id_rejected_before_waiting_for_permit() {
+    match duplicate_id_full_permits_case(false).await {
+        Ok(Err(ws_core::client::CallError::DuplicateRequestId)) => {}
+        other => panic!("duplicate id must be rejected before permit wait: {other:?}"),
+    }
+}
+
+// review-4 #2: 已关闭的连接优先报 Closed，而不是 DuplicateRequestId。
+#[tokio::test]
+async fn closed_client_duplicate_id_returns_closed() {
+    match duplicate_id_full_permits_case(true).await {
+        Ok(Err(ws_core::client::CallError::Closed)) => {}
+        other => panic!("closed connection must return Closed, not DuplicateRequestId: {other:?}"),
+    }
 }
