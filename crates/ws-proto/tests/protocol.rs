@@ -677,6 +677,21 @@ fn local_messages_roundtrip() {
     }
 }
 
+#[test]
+fn local_response_unknown_method_roundtrips() {
+    let response = LocalResponse {
+        request_id: RequestId::from([7; 16]),
+        method: LocalMethod::Unknown,
+        outcome: Err(ws_proto::wire::rpc::WireError {
+            code: ws_proto::error_code::ErrorCode::UnknownMethod,
+            message: "no such method".to_owned(),
+        }),
+    };
+    let frame = encode_frame(&LocalMessage::Response(response.clone())).unwrap();
+    let decoded: LocalMessage = decode_payload(&frame[4..]).unwrap();
+    assert_eq!(decoded, LocalMessage::Response(response));
+}
+
 fn spec_toml_blocks() -> Vec<String> {
     let spec = include_str!("../../../docs/architecture/02-protocol-and-ffi-spec.md");
     let mut blocks = Vec::new();

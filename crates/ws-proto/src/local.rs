@@ -306,7 +306,11 @@ impl LocalResponse {
         e.str("request_id")?;
         self.request_id.encode(e, ctx)?;
         e.str("method")?;
-        self.method.encode(e, ctx)?;
+        if self.method == LocalMethod::Unknown {
+            e.str("unknown")?;
+        } else {
+            self.method.encode(e, ctx)?;
+        }
         match &self.outcome {
             Ok(result) => {
                 e.str("result")?;

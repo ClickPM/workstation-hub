@@ -129,20 +129,19 @@ fn route() -> Result<TrustRoute, String> {
 
 async fn uds_call(
     path: &std::path::Path,
-    method: &str,
+    method: ws_proto::local::LocalMethod,
     params: Option<ws_proto::RawCbor>,
 ) -> Result<ws_proto::RawCbor, String> {
-    let request = crate::local::UdsRequest {
-        request_id: rand::random::<[u8; 16]>(),
-        method: method.to_owned(),
+    let request = ws_proto::local::LocalRequest {
+        request_id: ws_proto::wire::ids::RequestId::from(rand::random::<[u8; 16]>()),
+        delivery: ws_proto::wire::rpc::Delivery::AtLeastOnce,
+        method,
         params,
     };
     let response = crate::local::call_once(path, &request).await?;
-    match response.body {
-        crate::local::UdsResponseBody::Result(raw) => Ok(raw),
-        crate::local::UdsResponseBody::Error { code, message } => {
-            Err(format!("{}: {message}", code.as_str()))
-        }
+    match response.outcome {
+        Ok(raw) => Ok(raw),
+        Err(e) => Err(format!("{}: {}", e.code.as_str(), e.message)),
     }
 }
 
@@ -215,7 +214,7 @@ pub fn trust_add_client(label: &str) -> i32 {
         TrustRoute::Uds(path) => run_uds(|| async move {
             match uds_call(
                 &path,
-                "trust.add_client",
+                ws_proto::local::LocalMethod::TrustAddClient,
                 Some(encode_spki_label(&spki, label)),
             )
             .await
@@ -258,7 +257,7 @@ pub fn trust_list() -> i32 {
             }
         }
         TrustRoute::Uds(path) => run_uds(|| async move {
-            match uds_call(&path, "trust.list", None).await {
+            match uds_call(&path, ws_proto::local::LocalMethod::TrustList, None).await {
                 Ok(raw) => {
                     print_client_list(&raw);
                     0
@@ -348,7 +347,13 @@ pub fn trust_remove(spki: &str) -> i32 {
             }
         }
         TrustRoute::Uds(path) => run_uds(|| async move {
-            match uds_call(&path, "trust.remove", Some(encode_spki(&spki))).await {
+            match uds_call(
+                &path,
+                ws_proto::local::LocalMethod::TrustRemove,
+                Some(encode_spki(&spki)),
+            )
+            .await
+            {
                 Ok(raw) => {
                     let removed = decode_removed(&raw);
                     if removed {
