@@ -382,7 +382,7 @@ impl<H: SunshineHost> DaemonService<H> {
     }
 
     fn handle_pair_cancel(&self, peer: &PeerInfo) -> RpcResult {
-        // params 里的 pairing_id 传输但忽略；取消范围是同一已认证 host_id。
+        // 取消范围是同一已认证 host_id（02 § 1.3）。
         self.pairing.pair_cancel(&peer.host_id);
         RpcResult::SunshinePairCancel(rpc::PairCancelResult {})
     }

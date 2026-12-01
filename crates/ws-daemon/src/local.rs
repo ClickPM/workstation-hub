@@ -342,11 +342,12 @@ async fn dispatch(
                 Err(e) => err_response(req, ErrorCode::Internal, e.to_string()),
             }
         }
-        LocalMethod::Unknown => err_response(
+        LocalMethod::TrustPairOpen => err_response(
             req,
-            ErrorCode::UnknownMethod,
-            format!("unknown method: {}", req.method.as_str()),
+            ErrorCode::NotSupported,
+            "trust.pair_open is not supported before R6",
         ),
+        LocalMethod::Unknown => err_response(req, ErrorCode::UnknownMethod, "unknown method"),
         _ => err_response(
             req,
             ErrorCode::NotSupported,
