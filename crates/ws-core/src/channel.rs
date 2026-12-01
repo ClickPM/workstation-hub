@@ -290,6 +290,8 @@ pub struct SwitchRecord {
     pub reason: SwitchReason,
     /// 单调时钟时刻。
     pub at: Instant,
+    /// 触发升档的连续探测成功次数；非 Promote 原因填 0。
+    pub probe_streak: u32,
 }
 
 /// 信道状态快照。
@@ -717,8 +719,6 @@ struct Actor {
     gate: PromotionGate,
     next_probe: Option<Instant>,
     probe_streak: u32,
-    /// 门禁通过后延迟执行的升档时刻：让 probe_streak 证据对外可见。
-    promote_at: Option<Instant>,
     next_conn_id: u64,
     active_tasks: HashMap<usize, Vec<tokio::task::JoinHandle<()>>>,
     /// 按优先级排序的端点下标。
@@ -905,6 +905,7 @@ impl Actor {
                 to: sb,
                 reason,
                 at: now,
+                probe_streak: 0,
             });
             self.gate.reset();
             self.probe_streak = 0;
@@ -929,6 +930,7 @@ impl Actor {
             return;
         };
         let from = self.active;
+        let streak = self.probe_streak;
         self.stop_active_tasks(ai);
         self.active = Some(sb);
         self.standby = Some(ai);
@@ -939,11 +941,11 @@ impl Actor {
             to: sb,
             reason: SwitchReason::Promote,
             at: now,
+            probe_streak: streak,
         });
         self.gate.reset();
         self.probe_streak = 0;
         self.next_probe = None;
-        self.promote_at = None;
         self.spawn_active_tasks(sb);
         // 原 Active 上的在途请求继续等，不重发。
         self.publish();
@@ -991,6 +993,7 @@ impl Actor {
                         to: index,
                         reason: SwitchReason::Initial,
                         at: now,
+                        probe_streak: 0,
                     });
                     self.set_has_active(true);
                     self.spawn_active_tasks(index);
@@ -1064,18 +1067,19 @@ impl Actor {
         } else {
             self.probe_streak = 0;
         }
-        // 先发布最新 streak（含达到 K 的这次）；升档延迟到下一截止时刻执行，证据对外可见。
+        // 探测串行：上一次完成（成功或超时）后再隔 probe_interval 发下一次，
+        // 同一时刻至多一个在途探测；K 次连续成功因此需要至少 (K-1) x interval 的连续可达。
         if self.gate.probe(ok, now, self.last_switch_at)
             && self
                 .active
                 .is_some_and(|ai| self.cfg.endpoints[sb].priority < self.cfg.endpoints[ai].priority)
         {
-            self.promote_at = Some(now + Duration::from_millis(100));
-            self.next_probe = None;
+            self.publish();
+            self.promote(now);
         } else {
             self.next_probe = Some(now + self.cfg.params.probe_interval);
+            self.publish();
         }
-        self.publish();
     }
 
     fn on_call_done(&mut self, id: RequestId, conn_id: u64, result: Result<RpcResult, CallError>) {
@@ -1268,27 +1272,7 @@ impl Actor {
             };
             self.start_connect(index, Duration::ZERO, keep);
         }
-        // 延迟升档。
-        if self.promote_at.is_some_and(|t| t <= now) {
-            self.promote_at = None;
-            self.promote(now);
-        }
-        // Standby 连接静默即重置升档门禁：QUIC 重传会让下行窗口的探测在恢复后"成功"，
-        // 只有持续有入站流量的连接才允许累计连续成功。阈值 1.2x probe_interval：
-        // 健康探测节奏间隙约 1x，抖动下行窗口造成静默必然超过它。
-        if let (Some(ai), Some(sb)) = (self.active, self.standby)
-            && self.cfg.endpoints[sb].priority < self.cfg.endpoints[ai].priority
-            && let Some(client) = self.slots[sb].client.as_ref()
-        {
-            let silence = now.duration_since(client.last_rx());
-            let threshold = self.cfg.params.probe_interval + self.cfg.params.probe_interval / 5;
-            if silence >= threshold && self.probe_streak > 0 {
-                self.probe_streak = 0;
-                self.gate.reset();
-                self.publish();
-            }
-        }
-        // 升档探测。
+        // 升档探测：发出后不设 next_probe，由 on_probe_result 在完成时排下一次。
         if self.next_probe.is_some_and(|t| t <= now) {
             self.next_probe = None;
             if let (Some(ai), Some(sb)) = (self.active, self.standby)
@@ -1302,7 +1286,6 @@ impl Actor {
                     self.cfg.params.probe_interval,
                     self.internal.clone(),
                 );
-                self.next_probe = Some(now + self.cfg.params.probe_interval);
             }
         }
         self.refresh_state();
@@ -1355,9 +1338,6 @@ impl Actor {
             }
         }
         if let Some(t) = self.next_probe {
-            consider(t);
-        }
-        if let Some(t) = self.promote_at {
             consider(t);
         }
         if let (Some(ai), Some(sb)) = (self.active, self.standby)
@@ -1424,7 +1404,6 @@ pub fn spawn_channel(cfg: ChannelConfig) -> (ChannelHandle, mpsc::Receiver<Chann
             gate: PromotionGate::new(cfg.params.promote_k, cfg.params.promote_cooldown),
             next_probe: None,
             probe_streak: 0,
-            promote_at: None,
             next_conn_id: 1,
             active_tasks: HashMap::new(),
             order,

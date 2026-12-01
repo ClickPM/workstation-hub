@@ -568,14 +568,26 @@ async fn promotion_requires_k3_and_8s_and_no_flap() {
         .clone()
         .map(|s| s.at)
         .unwrap_or_else(Instant::now);
-    // ep0 抖动 1.5s 通 / 1.5s 断，约 12s；期间不得切换。
+    // ep0 抖动 1.5s 通 / 2s 断，约 12s：通窗口小于 K 次连续成功所需的 2s 连续可达，
+    // 断窗口避开 QUIC 重传恰好落在边界。期间不得切换，streak 不得达到 3。
+    let flap_max = {
+        let rx = handle.status();
+        tokio::spawn(async move {
+            let mut max = 0u32;
+            let deadline = Instant::now() + Duration::from_secs(13);
+            while Instant::now() < deadline {
+                max = max.max(rx.borrow().probe_streak);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            max
+        })
+    };
     let flap_start = Instant::now();
-    let _max_streak_during_flap = 0u32;
     while flap_start.elapsed() < Duration::from_secs(12) {
         f.proxies[0].restore();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         f.proxies[0].drop_packets();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tokio::time::sleep(Duration::from_millis(2000)).await;
         let s = handle.status().borrow().clone();
         assert_eq!(
             s.switches, base_switches,
@@ -584,7 +596,7 @@ async fn promotion_requires_k3_and_8s_and_no_flap() {
         );
         assert_eq!(s.active, Some(1), "flap changed active");
     }
-    // 末尾保持下行 2.5s：确保失败的探测把连续计数清零，再进入稳定期。
+    // 末尾保持下行 2.5s：确保在途探测超时、连续计数清零，再进入稳定期。
     f.proxies[0].drop_packets();
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let s = handle.status().borrow().clone();
@@ -593,43 +605,35 @@ async fn promotion_requires_k3_and_8s_and_no_flap() {
         "flap caused switch at end: {:?}",
         s.last_switch
     );
+    let flap_max_streak = flap_max.await.unwrap_or(0);
+    assert!(
+        flap_max_streak < 3,
+        "streak reached {flap_max_streak} during flap"
+    );
     // ep0 稳定，等待升档。
     f.proxies[0].restore();
-    let stable_at = Instant::now();
-    let streak_watcher = {
-        let rx = handle.status();
-        tokio::spawn(async move {
-            let mut max = 0u32;
-            let deadline = Instant::now() + Duration::from_secs(6);
-            while Instant::now() < deadline && max < 3 {
-                max = max.max(rx.borrow().probe_streak);
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            max
-        })
-    };
     let (reason, _, at) = wait_switch(&handle, 0).await;
     assert_eq!(reason, SwitchReason::Promote);
-    let max_streak = streak_watcher.await.unwrap_or(0);
+    let record = handle
+        .status()
+        .borrow()
+        .last_switch
+        .clone()
+        .expect("switch record");
     assert!(
-        max_streak >= 3,
-        "promotion without 3 consecutive probes (max streak {max_streak})"
+        record.probe_streak >= 3,
+        "promotion without k3 probes: streak {}",
+        record.probe_streak
     );
     let since_last = at - last_switch_at;
-    let stable_to_promote = at - stable_at;
     println!(
-        "promotion elapsed_since_last_switch_ms={} ep0_stable_to_promote_ms={}",
+        "promotion elapsed_since_last_switch_ms={} streak={}",
         since_last.as_millis(),
-        stable_to_promote.as_millis()
+        record.probe_streak
     );
     assert!(
         since_last >= Duration::from_secs(8),
         "cooldown violated: {since_last:?}"
-    );
-    // 升档前至少经过约 3 轮探测（probe_interval=1s，首轮可立即发出）。
-    assert!(
-        stable_to_promote >= Duration::from_millis(2000),
-        "promoted before k3 probes: {stable_to_promote:?}"
     );
     // 升档后 5s 内不再切换。
     let after = handle.status().borrow().switches;

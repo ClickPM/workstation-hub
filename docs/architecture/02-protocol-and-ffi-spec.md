@@ -142,7 +142,7 @@ stateDiagram-v2
 
 - **Active**：优先级最高的健康端点，承载全部 RPC 与事件。
 - **Standby**：次优健康端点上的一条预先建好的连接，每 5s 保活，不承载流量。降档就是把它直接升为 Active（只是切换一个指针，无需握手），随后在后台为下一个端点补建 Standby。
-- **存活判定**：看该连接 UDP socket 最后一次收到数据报的时刻（任何包，包括 ACK）；`now − last_rx ≥ liveness_timeout_ms` 即降档。连接建立时记下出口网卡；之后出口变为 `not_reachable_from_here`，或出口网卡变化，都按「出口网卡下线」立即降档。Standby 槽位 = 已连接的、优先级最高的非 Active 端点；更高优先级端点恢复后接替低优先级 Standby，后者关闭。只有 Standby 优先级高于 Active 时才每 `probe_interval_ms` 发 `session.ping` 探测，单次超时同为 `probe_interval_ms`；连续 K 次成功且距上次切换（含首次进入 Active）≥ `promote_cooldown_s` 才升档，任一次失败计数清零。失效降档不受 K / 冷却限制。
+- **存活判定**：看该连接 UDP socket 最后一次收到数据报的时刻（任何包，包括 ACK）；`now − last_rx ≥ liveness_timeout_ms` 即降档。连接建立时记下出口网卡；之后出口变为 `not_reachable_from_here`，或出口网卡变化，都按「出口网卡下线」立即降档。Standby 槽位 = 已连接的、优先级最高的非 Active 端点；更高优先级端点恢复后接替低优先级 Standby，后者关闭。只有 Standby 优先级高于 Active 时才每 `probe_interval_ms` 发 `session.ping` 探测，单次超时同为 `probe_interval_ms`；连续 K 次成功且距上次切换（含首次进入 Active）≥ `promote_cooldown_s` 才升档，任一次失败计数清零。探测串行：上一次探测完成（成功或超时）后再隔 `probe_interval` 发下一次，同一时刻至多一个在途探测。失效降档不受 K / 冷却限制。
 
 ### 2.3 默认参数
 
