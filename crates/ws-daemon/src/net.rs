@@ -60,16 +60,16 @@ pub fn build_network_interfaces(
                 .any(|(ip, _)| listen.iter().any(|l| l.ip() == *ip));
             let mut bridge_members = iface.bridge_members.clone();
             bridge_members.sort();
-            let mut addresses: Vec<String> = iface
+            let mut addrs: Vec<String> = iface
                 .addrs
                 .iter()
                 .map(|(ip, prefix)| format!("{ip}/{prefix}"))
                 .collect();
-            addresses.sort();
+            addrs.sort();
             NetworkInterfaceInfo {
                 name: iface.name.clone(),
                 kind: iface.kind.to_owned(),
-                addresses,
+                addrs,
                 bridge_members,
                 listening: Some(listening),
             }
@@ -154,7 +154,7 @@ mod tests {
             bridge.bridge_members,
             vec!["en0", "en2", "en3", "en4", "en7"]
         );
-        assert!(bridge.addresses.contains(&"10.0.0.2/24".to_owned()));
+        assert!(bridge.addrs.contains(&"10.0.0.2/24".to_owned()));
         assert!(by_name.contains_key("en7"));
         assert_eq!(by_name["en7"].listening, Some(false));
         assert_eq!(by_name["en1"].listening, Some(false));
