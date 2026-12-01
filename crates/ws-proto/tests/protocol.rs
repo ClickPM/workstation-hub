@@ -1278,3 +1278,56 @@ fn link_kind_accepts_other() {
             .contains("kind_hint = \"other\"")
     );
 }
+
+#[test]
+fn request_envelope_rejects_duplicate_unknown_keys() {
+    use ws_proto::frame::decode_payload;
+    use ws_proto::wire::message::ControlMessage;
+    use ws_proto::wire::rpc::{Request, RpcMethod};
+
+    // 手工 CBOR：map 信封 + 可控未知键个数。
+    fn envelope(host_info: bool, x_count: usize, bad_params: bool) -> Vec<u8> {
+        let entries = 5 + x_count;
+        let mut buf = Vec::new();
+        let mut e = Encoder::new(&mut buf);
+        e.map(entries as u64).unwrap();
+        e.str("type").unwrap().str("request").unwrap();
+        e.str("request_id").unwrap().bytes(&[9u8; 16]).unwrap();
+        e.str("delivery").unwrap().str("at_least_once").unwrap();
+        let method = if host_info {
+            "host.info"
+        } else {
+            "display.set_vcp"
+        };
+        e.str("method").unwrap().str(method).unwrap();
+        e.str("params").unwrap();
+        if bad_params {
+            e.map(0).unwrap(); // display.set_vcp 的空 params（类型化非法但信封合法）
+        } else {
+            e.map(0).unwrap();
+        }
+        for _ in 0..x_count {
+            e.str("x").unwrap().u64(1).unwrap();
+        }
+        buf
+    }
+    // (a) 有效 host.info + 一个未知键 → 解码成功。
+    let ok = decode_payload::<ControlMessage>(&envelope(true, 1, false));
+    assert!(
+        matches!(ok, Ok(ControlMessage::Request(_))),
+        "single unknown key must be skipped: {ok:?}"
+    );
+    // (b) 同一未知键两次 → Err。
+    let dup = decode_payload::<ControlMessage>(&envelope(true, 2, false));
+    assert!(
+        dup.is_err(),
+        "duplicate unknown key must be rejected: {dup:?}"
+    );
+    // (c) 无效 params 信封 + 未知键两次 → peek_head None。
+    assert!(Request::peek_head(&envelope(false, 2, true)).is_none());
+    // (d) 对照：未知键一次 → Some(DisplaySetVcp)。
+    assert_eq!(
+        Request::peek_head(&envelope(false, 1, true)).map(|(_, m)| m),
+        Some(RpcMethod::DisplaySetVcp)
+    );
+}

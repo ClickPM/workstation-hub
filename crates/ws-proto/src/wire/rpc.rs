@@ -956,31 +956,24 @@ fn decode_request_envelope<'b, C>(
     let mut delivery = None;
     let mut method = None;
     let mut params = None;
+    // 不用对端声明的 len 预分配（02 禁止按声明长度预分配）。
+    let mut seen = std::collections::HashSet::new();
     for _ in 0..len {
         let key = d.str()?;
+        if !seen.insert(key) {
+            return Err(decode::Error::message(format!("duplicate key {key}")));
+        }
         match key {
             "request_id" => {
-                if request_id.is_some() {
-                    return Err(decode::Error::message("duplicate key request_id"));
-                }
                 request_id = Some(RequestId::decode(d, ctx)?);
             }
             "delivery" => {
-                if delivery.is_some() {
-                    return Err(decode::Error::message("duplicate key delivery"));
-                }
                 delivery = Some(Delivery::decode(d, ctx)?);
             }
             "method" => {
-                if method.is_some() {
-                    return Err(decode::Error::message("duplicate key method"));
-                }
                 method = Some(d.str()?.to_owned());
             }
             "params" => {
-                if params.is_some() {
-                    return Err(decode::Error::message("duplicate key params"));
-                }
                 params = Some(RawCbor::decode(d, ctx)?);
             }
             _ => d.skip()?,
