@@ -224,7 +224,7 @@ impl Identity {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static FAIL_TMP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -252,7 +252,7 @@ pub fn host_id_from_cert(cert: &CertificateDer<'_>) -> Result<HostId, IdentityEr
     Ok(HostId::from_bytes(out))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
