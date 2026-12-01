@@ -1,0 +1,13 @@
+[Unit]
+Description=Workstation Hub daemon (ws-daemon)
+
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/workstation-hub/current/ws-daemon run
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

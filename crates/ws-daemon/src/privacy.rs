@@ -76,6 +76,34 @@ pub async fn mac_privacy(api: &crate::sunshine::api::SunshineApi) -> MacPrivacy 
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use crate::platform::linux::privacy::{GdmAutologin, GsdPower, I2cStatus, SetcapStatus};
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinuxPrivacy {
+    pub i2c: I2cStatus,
+    pub gsd_power_user: GsdPower,
+    pub gsd_power_gdm: GsdPower,
+    pub gdm_autologin: GdmAutologin,
+    pub sunshine_setcap: SetcapStatus,
+    pub sunshine_permissions: Vec<SunshinePermission>,
+}
+
+/// Arch/Linux 只读权限与配置状态聚合。
+#[cfg(target_os = "linux")]
+pub async fn linux_privacy(api: &crate::sunshine::api::SunshineApi) -> LinuxPrivacy {
+    let sunshine_permissions = api.permissions().await.unwrap_or_default();
+    LinuxPrivacy {
+        i2c: crate::platform::linux::privacy::i2c_status(),
+        gsd_power_user: crate::platform::linux::privacy::gsd_power_user(),
+        gsd_power_gdm: crate::platform::linux::privacy::gsd_power_gdm(),
+        gdm_autologin: crate::platform::linux::privacy::gdm_autologin(),
+        sunshine_setcap: crate::platform::linux::privacy::sunshine_setcap(),
+        sunshine_permissions,
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;

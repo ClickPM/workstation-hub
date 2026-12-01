@@ -3,7 +3,9 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod imp {
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    #[cfg(target_os = "macos")]
+    use std::time::Duration;
+    use std::time::Instant;
 
     use ws_daemon::platform;
     use ws_daemon::sunshine::{Sunshine, SunshinePaths};
@@ -16,8 +18,9 @@ mod imp {
     pub fn print_usage() {
         eprintln!(
             "usage: wsd_dev sunshine <verify-install|enforce|rollback|ensure-creds|restart|status|permissions|pending>\n\
-             usage: wsd_dev ddc <list|read <edid_hash> <code>|rewrite-same <edid_hash> <code>>   (macOS)\n\
-             usage: wsd_dev privacy                                                             (macOS)\n\
+             usage: wsd_dev ddc <list|probe-lib|read <edid_hash> <code>|rewrite-same <edid_hash> <code>>\n\
+             usage: wsd_dev privacy\n\
+             usage: wsd_dev power state                                                        (Linux, read-only)\n\
              usage: wsd_dev capture-cycle [--width PX] [--height PX] [--hz HZ]                  (macOS)"
         );
     }
@@ -135,7 +138,7 @@ mod imp {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn parse_code(value: &str) -> Result<u8, String> {
         let hex = value
             .strip_prefix("0x")
@@ -144,12 +147,21 @@ mod imp {
         u8::from_str_radix(hex, 16).map_err(|_| "invalid VCP code".to_owned())
     }
 
-    #[cfg(target_os = "macos")]
-    pub fn print_displays() -> Result<(), String> {
-        use ws_daemon::display::DdcBackend;
-        use ws_daemon::platform::macos::ddc::MacDdc;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn ddc_backend() -> Box<dyn ws_daemon::display::DdcBackend> {
+        #[cfg(target_os = "macos")]
+        {
+            Box::new(ws_daemon::platform::macos::ddc::MacDdc::new())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Box::new(ws_daemon::platform::linux::ddc::LinuxDdc::new())
+        }
+    }
 
-        let ddc = MacDdc::new();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn print_displays() -> Result<(), String> {
+        let ddc = ddc_backend();
         let displays = ddc.list().map_err(|e| e.to_string())?;
         for d in &displays {
             println!(
@@ -172,19 +184,30 @@ mod imp {
             );
         }
         println!("count: {}", displays.len());
+        #[cfg(target_os = "linux")]
+        println!(
+            "libddcutil_probe_attempted: {}",
+            ws_daemon::platform::linux::ddc::LinuxDdc::library_probe_attempted()
+        );
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn ddc_command(args: &[String]) -> Result<(), String> {
-        use ws_daemon::display::DdcBackend;
-        use ws_daemon::platform::macos::ddc::MacDdc;
+        #[cfg(target_os = "linux")]
+        if matches!(args, [_, _, command] if command == "probe-lib") {
+            let probe = ws_daemon::platform::linux::ddc::LinuxDdc::probe_library()
+                .map_err(|e| e.to_string())?;
+            println!("version: {}", probe.version);
+            println!("valid_displays: {}", probe.valid_displays);
+            return Ok(());
+        }
 
         match args {
             [_, _, command] if command == "list" => print_displays(),
             [_, _, command, hash, code] if command == "read" => {
                 let code = parse_code(code)?;
-                let value = MacDdc::new()
+                let value = ddc_backend()
                     .read_vcp(hash, code)
                     .map_err(|e| e.to_string())?;
                 println!("vcp: {code:#04x}");
@@ -202,7 +225,7 @@ mod imp {
                         "rewrite-same refuses VCP {code:#04x}; hard allowlist is 0x10/0x12"
                     ));
                 }
-                let ddc = MacDdc::new();
+                let ddc = ddc_backend();
                 let before = ddc.read_vcp(hash, code).map_err(|e| e.to_string())?;
                 println!("before: value={} max={}", before.value, before.max);
                 ddc.write_vcp(hash, code, before.value)
@@ -219,31 +242,119 @@ mod imp {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub async fn privacy_command() -> Result<(), String> {
         let s = sunshine()?;
         let api = s.api().map_err(|e| e.to_string())?;
-        let privacy = ws_daemon::privacy::mac_privacy(&api).await;
-        println!(
-            "sunshine_screen_recording: {:?}",
-            privacy.sunshine_screen_recording
-        );
-        println!(
-            "sunshine_accessibility: {:?}",
-            privacy.sunshine_accessibility
-        );
-        println!("sunshine_system_audio: {:?}", privacy.sunshine_system_audio);
-        println!(
-            "pasteboard_access_behavior: {:?}",
-            privacy.pasteboard_access_behavior
-        );
-        for item in &privacy.sunshine_permissions {
+        #[cfg(target_os = "macos")]
+        {
+            let privacy = ws_daemon::privacy::mac_privacy(&api).await;
             println!(
-                "sunshine_permission: {} status={} required={} verifiable={}",
-                item.id, item.status, item.required, item.verifiable
+                "sunshine_screen_recording: {:?}",
+                privacy.sunshine_screen_recording
             );
+            println!(
+                "sunshine_accessibility: {:?}",
+                privacy.sunshine_accessibility
+            );
+            println!("sunshine_system_audio: {:?}", privacy.sunshine_system_audio);
+            println!(
+                "pasteboard_access_behavior: {:?}",
+                privacy.pasteboard_access_behavior
+            );
+            for item in &privacy.sunshine_permissions {
+                println!(
+                    "sunshine_permission: {} status={} required={} verifiable={}",
+                    item.id, item.status, item.required, item.verifiable
+                );
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let privacy = ws_daemon::privacy::linux_privacy(&api).await;
+            println!("i2c_dev_nodes: {}", privacy.i2c.dev_nodes.join(","));
+            println!("i2c_accessible: {}", privacy.i2c.accessible.join(","));
+            println!("i2c_group_exists: {}", privacy.i2c.group_exists);
+            println!("i2c_user_in_group_db: {}", privacy.i2c.user_in_group_db);
+            println!("i2c_process_in_group: {}", privacy.i2c.process_in_group);
+            println!(
+                "gsd_power_user_ac: {}",
+                privacy.gsd_power_user.ac.as_deref().unwrap_or("-")
+            );
+            println!(
+                "gsd_power_user_battery: {}",
+                privacy.gsd_power_user.battery.as_deref().unwrap_or("-")
+            );
+            println!("gsd_power_user_source: {}", privacy.gsd_power_user.source);
+            println!(
+                "gsd_power_user_note: {}",
+                privacy.gsd_power_user.note.as_deref().unwrap_or("-")
+            );
+            println!(
+                "gsd_power_gdm_ac: {}",
+                privacy.gsd_power_gdm.ac.as_deref().unwrap_or("-")
+            );
+            println!(
+                "gsd_power_gdm_battery: {}",
+                privacy.gsd_power_gdm.battery.as_deref().unwrap_or("-")
+            );
+            println!("gsd_power_gdm_source: {}", privacy.gsd_power_gdm.source);
+            println!(
+                "gsd_power_gdm_note: {}",
+                privacy.gsd_power_gdm.note.as_deref().unwrap_or("-")
+            );
+            println!("gdm_autologin_enabled: {}", privacy.gdm_autologin.enabled);
+            println!(
+                "gdm_autologin_user: {}",
+                privacy.gdm_autologin.user.as_deref().unwrap_or("-")
+            );
+            println!(
+                "gdm_autologin_is_current_user: {}",
+                privacy.gdm_autologin.is_current_user
+            );
+            println!(
+                "sunshine_setcap_present: {}",
+                privacy.sunshine_setcap.present
+            );
+            println!(
+                "sunshine_setcap_permitted: {}",
+                privacy.sunshine_setcap.permitted.join(",")
+            );
+            println!(
+                "sunshine_setcap_inheritable: {}",
+                privacy.sunshine_setcap.inheritable.join(",")
+            );
+            println!(
+                "sunshine_setcap_effective: {}",
+                privacy.sunshine_setcap.effective
+            );
+            println!(
+                "sunshine_setcap_has_cap_sys_admin: {}",
+                privacy.sunshine_setcap.has_cap_sys_admin
+            );
+            for item in &privacy.sunshine_permissions {
+                println!(
+                    "sunshine_permission: {} status={} required={} verifiable={}",
+                    item.id, item.status, item.required, item.verifiable
+                );
+            }
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn power_command(args: &[String]) -> Result<(), String> {
+        match args {
+            [_, _, command] if command == "state" => {
+                let power = ws_daemon::platform::linux::power::MutterPower::session()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mode = power.power_save_mode().await.map_err(|e| e.to_string())?;
+                println!("power_save_mode: {:?}({})", mode, mode.raw());
+                Ok(())
+            }
+            _ => Err("invalid power arguments".to_owned()),
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -524,10 +635,12 @@ mod imp {
         }
         let result = match args[1].as_str() {
             "sunshine" if args.len() == 3 => sunshine_command(&args[2]).await,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             "ddc" => ddc_command(&args),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             "privacy" if args.len() == 2 => privacy_command().await,
+            #[cfg(target_os = "linux")]
+            "power" => power_command(&args).await,
             _ => {
                 print_usage();
                 return 2;
