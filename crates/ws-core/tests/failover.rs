@@ -478,6 +478,7 @@ async fn at_most_once_lost_response_yields_unknown_outcome_without_retry() {
     handle.shutdown().await;
     f.server.shutdown().await;
 }
+
 #[tokio::test]
 async fn events_in_order_across_failover() {
     use ws_proto::wire::event::{EventBody, HealthChanged};
@@ -1179,12 +1180,41 @@ async fn stream1_failure_reconnects_and_resyncs() {
 }
 
 // #5: 接任 Active 的 Standby 不得按旧 last_rx 立即判死。
+// 场景针对「Active 存续期间后建的 Standby」：on_timer 以 standby_keep_alive（5s）
+// 建连，其 last_rx 在接任时可能已陈旧超过 liveness_timeout（3s）。
 #[tokio::test]
 async fn promoted_standby_not_killed_by_stale_last_rx() {
     let f = fixture(Duration::ZERO).await;
-    let (handle, _events) = channel(&f);
+    let eps = vec![
+        EndpointSpec {
+            id: "ep0".into(),
+            priority: 0,
+            addr: f.proxies[0].addr,
+            via_host: None,
+            bind: None,
+        },
+        EndpointSpec {
+            id: "ep1".into(),
+            priority: 1,
+            addr: f.proxies[1].addr,
+            via_host: None,
+            bind: None,
+        },
+    ];
+    // ep1 先不可达：只有 ep0 建连；ep1 之后作为 Standby 以 5s keep-alive 后建。
+    f.env
+        .set_egress(eps[1].addr, ws_core::channel::Egress::NotReachableFromHere);
+    let (handle, _events) = channel_params(&f, ChannelParams::default(), eps);
+    wait_active(&handle, 0).await;
+    f.env.set_egress(
+        f.proxies[1].addr,
+        ws_core::channel::Egress::Interface {
+            name: "manual".into(),
+            kind: ws_proto::config::hosts::LinkKind::Wired,
+        },
+    );
     wait_active_standby(&handle, 0, 1).await;
-    // Standby keep-alive 5s：睡 3.5s 后其 last_rx 约 3.5s 前。
+    // Standby keep-alive 5s：睡 3.5s 后其 last_rx 约 3.5s 前，超过 3s 存活窗口。
     tokio::time::sleep(Duration::from_millis(3500)).await;
     f.env.set_egress(
         f.proxies[0].addr,
@@ -1222,6 +1252,7 @@ async fn egress_interface_change_reconnects_single_endpoint() {
     }];
     let (handle, _events) = channel_params(&f, ChannelParams::default(), eps);
     wait_active(&handle, 0).await;
+    let before = handle.status().borrow().switches;
     f.env.set_egress(
         f.proxies[0].addr,
         ws_core::channel::Egress::Interface {
@@ -1229,7 +1260,25 @@ async fn egress_interface_change_reconnects_single_endpoint() {
             kind: ws_proto::config::hosts::LinkKind::Wired,
         },
     );
-    wait_active(&handle, 0).await;
+    // 必须发生一次新的切换（断开重连以 Initial 计入）才算真的重连。
+    let mut rx = handle.status();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        {
+            let st = rx.borrow();
+            if st.switches > before && st.active == Some(0) {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no reconnect switch happened: {:?}",
+            rx.borrow()
+        );
+        tokio::time::timeout(Duration::from_millis(100), rx.changed())
+            .await
+            .ok();
+    }
     let out = tokio::time::timeout(
         Duration::from_secs(5),
         handle.call(
