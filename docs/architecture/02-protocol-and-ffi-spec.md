@@ -147,10 +147,10 @@
 ```mermaid
 stateDiagram-v2
     [*] --> Connecting
-    Connecting --> Active: 按优先级错峰 250ms 并发握手，首个成功者
+    Connecting --> Active: 首个成功者（初次建连按优先级错峰 250ms 并发握手）
     Active --> Active: 更高优先级端点连续 K=3 次探测通过且距上次切换 ≥8s（升档，原 Active 降为 Standby 或排空关闭）
     Active --> Active: 本机出口网卡下线 / 3s 未收到任何包 / via_host 下线 → 切换到 Standby（降档）
-    Active --> Connecting: 全部端点失效且无 Standby
+    Active --> Connecting: Active 失效，且没有可接任的 Standby
     Connecting --> Disconnected: 所有端点 not_reachable_from_here 或均失败
     Disconnected --> Connecting: 网卡变更通知 / 定时重试（指数退避，上限 30s）
 ```
