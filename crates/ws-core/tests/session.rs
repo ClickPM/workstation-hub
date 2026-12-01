@@ -1871,3 +1871,77 @@ async fn closed_conn_waiting_for_send_slot_detaches() {
 async fn closed_conn_waiting_for_inflight_permit_detaches() {
     closed_conn_detaches_case(64, 1).await;
 }
+
+// #8: 重复 request_id 必须在等在途许可之前拒绝。
+#[tokio::test]
+async fn duplicate_id_rejected_before_waiting_for_permit() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let handler = Arc::new(TestHandler {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.limits.max_inflight_per_session = 64;
+    let server = serve(config, handler.clone()).await.unwrap();
+    let addr = server.local_addrs()[0];
+    let client = Arc::new(connect(addr, cid.clone(), sid.host_id(), None).await);
+    // 客户端在途上限 32：占满后 send_request 会先卡在许可上。
+    let first_id = RequestId::from(rand::random::<[u8; 16]>());
+    let mut tasks = Vec::new();
+    for i in 0..32 {
+        let c = client.clone();
+        let id = if i == 0 {
+            first_id
+        } else {
+            RequestId::from(rand::random::<[u8; 16]>())
+        };
+        tasks.push(tokio::spawn(async move {
+            c.send_request(Request {
+                request_id: id,
+                delivery: Delivery::AtLeastOnce,
+                call: RpcCall::DisplaySetVcp(ws_proto::wire::rpc::SetVcpParams {
+                    edid_hash: "x".into(),
+                    code: 0x10,
+                    value: 50,
+                    expected_owner: "owner".into(),
+                    switch_cooldown_s: None,
+                }),
+            })
+            .await
+        }));
+    }
+    wait_until(|| {
+        handler
+            .executions
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 32
+    })
+    .await;
+    // 32 个许可占满：重复 id 也必须立即拒绝而不是等许可。
+    let dup = tokio::time::timeout(
+        Duration::from_millis(500),
+        client.send_request(Request {
+            request_id: first_id,
+            delivery: Delivery::AtLeastOnce,
+            call: RpcCall::DisplaySetVcp(ws_proto::wire::rpc::SetVcpParams {
+                edid_hash: "x".into(),
+                code: 0x10,
+                value: 50,
+                expected_owner: "owner".into(),
+                switch_cooldown_s: None,
+            }),
+        }),
+    )
+    .await;
+    match dup {
+        Ok(Err(ws_core::client::CallError::DuplicateRequestId)) => {}
+        other => panic!("duplicate id must be rejected before permit wait: {other:?}"),
+    }
+    gate.add_permits(64);
+    for t in tasks {
+        let _ = t.await;
+    }
+    server.shutdown().await;
+}

@@ -642,6 +642,17 @@ impl ControlClient {
     /// 响应，条目与许可保留到响应到达或连接读侧清理（服务器仍可能正在执行）。
     /// 不内置超时：超时与重发策略由调用方（channel）控制；连接关闭时立即返回 `Closed`。
     pub async fn send_request(&self, req: Request) -> Result<Response, CallError> {
+        // 重复 id 在等许可之前拒绝：许可占满时调用方不应为一个
+        // 注定失败的请求阻塞。
+        if self
+            .pending
+            .lock()
+            .expect("pending")
+            .map
+            .contains_key(&req.request_id)
+        {
+            return Err(CallError::DuplicateRequestId);
+        }
         let permit = self
             .inflight
             .clone()
