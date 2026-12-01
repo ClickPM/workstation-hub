@@ -1639,3 +1639,88 @@ async fn cancelled_lease_write_closes_connection() {
         .await
         .expect("connection must close within 1s after cancelled lease write");
 }
+
+// #6: 结构畸形帧必须关闭连接，而非回 invalid_params。
+#[tokio::test]
+async fn malformed_frame_structure_closes_connection() {
+    use ws_proto::frame::encode_frame;
+    use ws_proto::version::{API_MIN_REVISION, API_REVISION};
+    use ws_proto::wire::hello::ClientHello;
+    use ws_proto::wire::message::ControlMessage;
+
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let (server, _h) = start_with(cfg(server_id.clone(), client_id.clone())).await;
+    let addr = server.local_addrs()[0];
+
+    let mut deep = vec![0x81u8; 40];
+    deep.push(0x00);
+    let cases: Vec<Vec<u8>> = vec![deep, vec![0x9f, 0xff], vec![0xa1]];
+    for bad_params in &cases {
+        let verifier = Arc::new(ws_core::tls::PinnedServerVerifier::new(
+            server_id.host_id(),
+            ws_core::tls::ring_provider(),
+        ));
+        let tls =
+            ws_core::tls::client_tls_config(&client_id, verifier, ws_core::ALPN_CONTROL).unwrap();
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let cc = quinn::ClientConfig::new(Arc::new(crypto));
+        let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(cc);
+        let conn = ep.connect(addr, "workstation-hub").unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let hello = ClientHello {
+            api_revision: API_REVISION,
+            api_min_revision: API_MIN_REVISION,
+            capabilities: vec![],
+            resume: None,
+        };
+        send.write_all(&encode_frame(&ControlMessage::ClientHello(hello)).unwrap())
+            .await
+            .unwrap();
+        // 读 ServerHello。
+        let mut head = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), recv.read_exact(&mut head))
+            .await
+            .unwrap()
+            .unwrap();
+        let len = ws_proto::frame::parse_frame_header(head, ws_proto::frame::MAX_CONTROL_FRAME_LEN)
+            .unwrap();
+        let mut body = vec![0u8; len];
+        recv.read_exact(&mut body).await.unwrap();
+        // 手工构造畸形请求信封帧：map(5) + 坏 params（短串直写 CBOR 头）。
+        fn text(out: &mut Vec<u8>, s: &str) {
+            out.push(0x60 + s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut payload = vec![0xa5];
+        text(&mut payload, "type");
+        text(&mut payload, "request");
+        text(&mut payload, "request_id");
+        payload.push(0x50);
+        payload.extend_from_slice(&[9u8; 16]);
+        text(&mut payload, "delivery");
+        text(&mut payload, "at_least_once");
+        text(&mut payload, "method");
+        text(&mut payload, "host.info");
+        text(&mut payload, "params");
+        payload.extend_from_slice(bad_params);
+        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&payload);
+        send.write_all(&frame).await.unwrap();
+        // 不得回 invalid_params：读下一帧必须失败，连接必须关闭。
+        let read_next = async {
+            let mut h = [0u8; 4];
+            recv.read_exact(&mut h).await
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(3), read_next).await;
+        match outcome {
+            Ok(Err(_)) | Err(_) => {}
+            Ok(Ok(_)) => panic!("server must not respond to malformed frame structure"),
+        }
+        tokio::time::timeout(Duration::from_secs(3), conn.closed())
+            .await
+            .expect("connection must close within 3s");
+    }
+    server.shutdown().await;
+}

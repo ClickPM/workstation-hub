@@ -872,13 +872,15 @@ impl Request {
     /// 类型化解码失败时，从完整 Stream 0 payload 取出 `type = "request"` 信封的
     /// request_id 与已知 method；信封不合法或方法未知返回 None（02 § 1.5）。
     pub fn peek_head(payload: &[u8]) -> Option<(RequestId, RpcMethod)> {
-        // 与类型化解码共用同一信封校验：不合法的信封（重复键、坏 delivery）一律 None。
-        if crate::wire::message::scan_type(payload).ok()? != "request" {
-            return None;
-        }
+        // decode_payload 先做良好性 / 深度 / 顶层表校验，之后 decode 才运行：
+        // scan_type 与信封解析因此永远作用在已校验字节上。
         struct EnvelopeHead(RequestId, RpcMethod);
         impl<'b, C> Decode<'b, C> for EnvelopeHead {
             fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
+                // 与类型化解码共用同一信封校验：不合法的信封（重复键、坏 delivery）一律 None。
+                if crate::wire::message::scan_type(d.input())? != "request" {
+                    return Err(decode::Error::message("not a request"));
+                }
                 let (request_id, _delivery, method, _params) = decode_request_envelope(d, ctx)?;
                 let mut buf = Vec::new();
                 let mut e = Encoder::new(&mut buf);
@@ -1218,5 +1220,50 @@ impl<'b, C> Decode<'b, C> for Response {
             method,
             outcome,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use minicbor::Encoder;
+
+    // 构造 map(5) 请求信封，params 值用原始字节拼接（可为畸形 CBOR）。
+    fn envelope_with_raw_params(params: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut e = Encoder::new(&mut buf);
+            e.map(5).unwrap();
+            e.str("type").unwrap().str("request").unwrap();
+            e.str("request_id").unwrap().bytes(&[9u8; 16]).unwrap();
+            e.str("delivery").unwrap().str("at_least_once").unwrap();
+            e.str("method").unwrap().str("host.info").unwrap();
+            e.str("params").unwrap();
+        }
+        buf.extend_from_slice(params);
+        buf
+    }
+
+    #[test]
+    fn peek_head_checks_frame_structure_before_scanning() {
+        // (a) 超深嵌套；(b) 不定长数组；(c) 截断。
+        let mut deep = vec![0x81u8; 40];
+        deep.push(0x00);
+        let cases: Vec<Vec<u8>> = vec![deep, vec![0x9f, 0xff], vec![0xa1]];
+        for bad in &cases {
+            let payload = envelope_with_raw_params(bad);
+            crate::wire::message::SCAN_TYPE_CALLS.with(|c| c.set(0));
+            assert!(Request::peek_head(&payload).is_none());
+            let calls = crate::wire::message::SCAN_TYPE_CALLS.with(|c| c.get());
+            assert_eq!(calls, 0, "scan_type must not run on unvalidated bytes");
+        }
+        // 正向对照：合法信封 params 空表 → Some 且 scan_type 被调用。
+        let good = envelope_with_raw_params(&[0xa0]);
+        crate::wire::message::SCAN_TYPE_CALLS.with(|c| c.set(0));
+        assert_eq!(
+            Request::peek_head(&good).map(|(_, m)| m),
+            Some(RpcMethod::HostInfo)
+        );
+        assert!(crate::wire::message::SCAN_TYPE_CALLS.with(|c| c.get()) >= 1);
     }
 }
