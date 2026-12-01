@@ -538,3 +538,27 @@
 | 8 升档 streak / 距上次切换 | 3 / 18801 ms | 3 / 18790 ms | 3 / 18787–18806 ms | 持平 |
 
 8. **失败项**：无。**待现场**：无。
+
+### 审查第 4 轮整改（R1-H，采纳 2 条：#2 #3；#1 不采纳未做；本批不做同类自查）
+
+1. **提交**（未 push）：`4a24a12` #2 → `b2ae366` #3。两个提交逐个检出，跑 `cargo fmt --all -- --check` 和 `cargo clippy --workspace --all-targets --locked -- -D warnings`，2/2 通过（`/tmp/ws-r1h-evidence/per-commit.txt`）。不涉及 02 措辞。
+2. **逐条**（修复前后的输出在 Mac `/tmp/ws-r1h-evidence/`）：
+
+| # | 改法 | 测试 | 修复前 |
+|---|---|---|---|
+| 2 | `send_request` 开头先查 `conn.close_reason()`，连接已关闭就返回 `Closed`，之后才做重复 id 的提前检查；插入前锁内的复核（`alive` / `contains_key`）不动 | 新增 `closed_client_duplicate_id_returns_closed`：32 个在途请求占满许可后 `close()`，紧接着用其中一个在途 id 调用，必须在 500 ms 内得到 `Closed`。和 `duplicate_id_rejected_before_waiting_for_permit` 共用 helper `duplicate_id_full_permits_case(close_first)`。两者都跑在 current_thread 运行时上，`close()` 和提前检查之间读任务没有机会清表，所以修复前的失败是确定性的 | 失败（`Ok(Err(DuplicateRequestId))`，`pre-r4-02.txt`）；修复后通过，连跑 10/10 |
+| 3 | `closed_conn_detaches_case` 里固定等 300 ms 的地方改为 `wait_until(server.stats().requests_received == 2)`。服务端读到请求后先计数，再进入发送位 / 执行许可的 `select!`，所以计数到 2 时，第二个请求已经停在等待上。第一个处理器的闸门保持关闭，直到重连断言之后才放开 | `closed_conn_waiting_for_send_slot_detaches`、`closed_conn_waiting_for_inflight_permit_detaches`（只改测试） | **回退验证**：临时回退第 3 轮 #1 在 server.rs 里的修复（`git show 3cf1cb8 -- crates/ws-core/src/server.rs \| git apply -R`），两个测试都失败，报 `resume reconnect must succeed within 3s`（`revert-r3-01.txt`）。`git checkout` 还原后，`git diff --stat` 为空。还原后两个测试通过，连跑 10/10 |
+
+3. **对外 API 变化**：`ControlClient::send_request` 在连接已关闭时总是立即返回 `Closed`，不论 id 是否还留在在途表里。和文档注释「连接关闭时立即返回 `Closed`」一致，没有新增公开项。
+4. **验收 1（最终态 `b2ae366`，两机都加了锁，都没等锁）**：Mac 和 Arch 的 `scripts/validate.sh` 都是 7 步全过，计数一致：ws-core lib 3、failover 28、session 44（43 + 新增 1）、tls 25、unit 12、identity_cwd 1、ws-proto lib 1 + protocol 63。`crates/` 下全部 `.rs` 的 sha256 两机一致。failover 连跑 Mac 5/5、Arch 3/3，每次 28/28，没有偶发失败。日志：Mac `/tmp/ws-r1h-evidence/Z-mac-{validate,failover-<i>}.txt`；Arch 的拷回 Mac `/tmp/ws-r1h-evidence/arch/`。
+5. **验收 7–8 实测**：每台机器另跑了一次带 `--nocapture` 的 failover（都是 28/28），取的是单点值。
+
+| 项 | Mac | Arch | 第 3 轮整改 | 变化 |
+|---|---|---|---|---|
+| 7 静默丢包 `Liveness` | 2750 ms | 2745 ms | 2750 / 2745 ms | 持平 |
+| 7 端点关闭 `ConnectionLost` | 1 ms | 0 ms | 0 / 0 ms | 无 |
+| 7 `via_host` 下线 / 出口下线 | 0 ms | 0 ms | 0 ms | 无 |
+| 8 升档 streak / 距上次切换 | 3 / 18798 ms | 3 / 18800 ms | 3 / 18801、18790 ms | 持平 |
+
+6. 7443 端口和 R2 已安装的服务（Mac `dev.workstationhub.daemon`、Arch `ws-daemon`）本批都没有动过。两机都没有遗留锁和测试进程。
+7. **失败项**：无。**待现场**：无。
