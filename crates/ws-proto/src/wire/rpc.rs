@@ -51,8 +51,9 @@ wire_enum! {
         SunshinePairCancel = "sunshine.pair_cancel",
         /// 显式结束串流会话。
         SunshineEndSession = "sunshine.end_session",
-        /// 提交剪贴板元数据 offer。
+        /// 会话保活与升档探测；由 ws-core 框架直接应答。
         SessionPing = "session.ping",
+        /// 提交剪贴板元数据 offer。
         ClipboardOffer = "clipboard.offer",
         /// 申请拉取剪贴板内容的一次性 ticket。
         ClipboardPull = "clipboard.pull",
@@ -111,45 +112,6 @@ impl<'b, C> Decode<'b, C> for PairPin {
     }
 }
 
-/// Sunshine 待配对会话标识；`Debug` 打码。
-#[derive(Clone, PartialEq, Eq)]
-pub struct PairingId(String);
-
-impl PairingId {
-    /// 从字符串构造配对会话标识。
-    pub fn new(id: impl Into<String>) -> Self {
-        Self(id.into())
-    }
-
-    /// 读取标识明文；调用方不得写入日志。
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl core::fmt::Debug for PairingId {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("PairingId(***)")
-    }
-}
-
-impl<C> Encode<C> for PairingId {
-    fn encode<W: encode::Write>(
-        &self,
-        e: &mut Encoder<W>,
-        _ctx: &mut C,
-    ) -> Result<(), encode::Error<W::Error>> {
-        e.str(&self.0)?;
-        Ok(())
-    }
-}
-
-impl<'b, C> Decode<'b, C> for PairingId {
-    fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, decode::Error> {
-        Ok(Self(d.str()?.to_owned()))
-    }
-}
-
 wire_struct! {
     /// `host.info` 的空参数对象。
     pub struct HostInfoParams {
@@ -186,17 +148,31 @@ wire_struct! {
     }
 }
 
+wire_enum! {
+    /// Sunshine `/api/permissions` 的权限状态。
+    pub enum PermissionStatus {
+        /// 已授权。
+        Granted = "granted",
+        /// 已拒绝。
+        Denied = "denied",
+        /// 未决定。
+        NotDetermined = "not_determined",
+        /// 首次使用时才由系统询问。
+        OnUse = "on_use",
+    }
+}
+
 wire_struct! {
     /// macOS 权限与隐私状态；`None` 表示查不到。
     pub struct MacPrivacyStatus {
         req {}
         opt {
             /// Sunshine 屏幕录制权限。
-            sunshine_screen_recording: Option<bool> = "sunshine_screen_recording",
+            sunshine_screen_recording: Option<PermissionStatus> = "sunshine_screen_recording",
             /// Sunshine 辅助功能权限。
-            sunshine_accessibility: Option<bool> = "sunshine_accessibility",
+            sunshine_accessibility: Option<PermissionStatus> = "sunshine_accessibility",
             /// Sunshine 系统录音权限。
-            sunshine_system_audio: Option<bool> = "sunshine_system_audio",
+            sunshine_system_audio: Option<PermissionStatus> = "sunshine_system_audio",
             /// `NSPasteboard.accessBehavior` 状态文本。
             clipboard_access_policy: Option<String> = "clipboard_access_policy",
         }
@@ -204,14 +180,16 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// Arch Linux 权限与电源状态；`None` 表示查不到。
-    pub struct ArchPrivacyStatus {
+    /// Linux 权限与电源状态；`None` 表示查不到。
+    pub struct LinuxPrivacyStatus {
         req {}
         opt {
             /// 是否具备 i2c 设备访问权限。
             i2c_permission: Option<bool> = "i2c_permission",
-            /// `gsd-power` 挂起设置状态。
-            gsd_power_suspend_enabled: Option<bool> = "gsd_power_suspend_enabled",
+            /// `gsd-power` 用户会话挂起设置状态。
+            gsd_power_suspend_user: Option<bool> = "gsd_power_suspend_user",
+            /// `gsd-power` GDM 登录界面挂起设置状态。
+            gsd_power_suspend_gdm: Option<bool> = "gsd_power_suspend_gdm",
             /// GDM 自动登录状态。
             gdm_autologin_enabled: Option<bool> = "gdm_autologin_enabled",
             /// Sunshine 是否具备所需 setcap。
@@ -227,8 +205,8 @@ wire_struct! {
         opt {
             /// macOS 专项检查。
             mac: Option<MacPrivacyStatus> = "mac",
-            /// Arch Linux 专项检查。
-            linux: Option<ArchPrivacyStatus> = "linux",
+            /// Linux 专项检查。
+            linux: Option<LinuxPrivacyStatus> = "linux",
         }
     }
 }
@@ -241,6 +219,26 @@ wire_struct! {
     }
 }
 
+wire_enum! {
+    /// 网络接口类型。
+    pub enum InterfaceKind {
+        /// 网桥。
+        Bridge = "bridge",
+        /// 有线。
+        Wired = "wired",
+        /// 无线。
+        Wifi = "wifi",
+        /// USB 以太网。
+        UsbEthernet = "usb_ethernet",
+        /// 雷电。
+        Thunderbolt = "thunderbolt",
+        /// 虚拟。
+        Virtual = "virtual",
+        /// 其他。
+        Other = "other",
+    }
+}
+
 wire_struct! {
     /// 一个远端网络接口的提示信息。
     pub struct NetworkInterfaceInfo {
@@ -248,7 +246,7 @@ wire_struct! {
             /// 接口名。
             name: String = "name",
             /// 接口类型提示。
-            kind: String = "kind",
+            kind: InterfaceKind = "kind",
             /// 接口地址（CIDR 文本）。
             addrs: Vec<String> = "addrs",
             /// 网桥成员接口名；非网桥为空数组。
@@ -284,20 +282,21 @@ wire_struct! {
     /// 远端显示器描述。
     pub struct DisplayInfo {
         req {
-            /// EDID 标识。
-            edid_hash: EdidHash = "edid_hash",
-            /// 平台显示器 UUID 文本。
-            uuid: String = "uuid",
-            /// 物理连接器名。
-            connector: String = "connector",
             /// 当前是否检测到 HPD。
             hpd: bool = "hpd",
             /// 是否具备 DDC/CI 控制能力。
             ddc_capable: bool = "ddc_capable",
-            /// 是否为本项目创建的虚拟屏。
+            /// 是否为本项目创建的虚拟屏；其他虚拟屏不列出。
             is_virtual: bool = "is_virtual",
         }
-        opt {}
+        opt {
+            /// EDID 标识；没有 EDID 的显示器省略。
+            edid_hash: Option<EdidHash> = "edid_hash",
+            /// 平台显示器 UUID 文本。
+            uuid: Option<String> = "uuid",
+            /// 物理连接器名。
+            connector: Option<String> = "connector",
+        }
     }
 }
 
@@ -348,10 +347,23 @@ wire_struct! {
             code: u8 = "code",
             /// 要写入的值。
             value: u16 = "value",
-            /// CAS 预期的当前 owner host id。
+            /// 客户端推导出的当前视频源主机的 host_id（64 位小写十六进制）；服务端只在它等于本机 host_id 时写入。
             expected_owner: String = "expected_owner",
         }
-        opt {}
+        opt {
+            /// 切换冷却秒数；缺省 4。
+            switch_cooldown_s: Option<u32> = "switch_cooldown_s",
+        }
+    }
+}
+
+/// `switch_cooldown_s` 缺省值。
+pub const DEFAULT_SWITCH_COOLDOWN_S: u32 = 4;
+
+impl SetVcpParams {
+    /// 生效的切换冷却秒数：参数值或缺省 4。
+    pub fn effective_switch_cooldown_s(&self) -> u32 {
+        self.switch_cooldown_s.unwrap_or(DEFAULT_SWITCH_COOLDOWN_S)
     }
 }
 
@@ -481,6 +493,12 @@ wire_enum! {
         Sck = "sck",
         /// Linux KMS。
         Kms = "kms",
+        /// Linux NvFBC。
+        NvFbc = "nvfbc",
+        /// Linux wlroots。
+        Wlr = "wlr",
+        /// Linux X11。
+        X11 = "x11",
     }
 }
 
@@ -488,18 +506,19 @@ wire_struct! {
     /// Sunshine 状态摘要。
     pub struct SunshineStatus {
         req {
-            /// Sunshine 版本文本。
-            version: String = "version",
-            /// 是否正在运行。
+            /// 管理 API 是否可达。
             running: bool = "running",
             /// 当前串流会话数。
             sessions: u32 = "sessions",
-            /// 编码器名称。
-            encoder: String = "encoder",
-            /// 采集后端。
-            capture_backend: CaptureBackend = "capture_backend",
         }
-        opt {}
+        opt {
+            /// Sunshine 版本文本。
+            version: Option<String> = "version",
+            /// 当前一次启动日志探测到的编码器，多个以 ", " 连接。
+            encoder: Option<String> = "encoder",
+            /// 采集后端。
+            capture_backend: Option<CaptureBackend> = "capture_backend",
+        }
     }
 }
 
@@ -537,12 +556,9 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// `sunshine.pair_cancel` 参数。
+    /// `sunshine.pair_cancel` 参数：取消发起方主控端当前在途的 pair_begin。
     pub struct PairCancelParams {
-        req {
-            /// 要取消的 Sunshine 待配对会话。
-            pairing_id: PairingId = "pairing_id",
-        }
+        req {}
         opt {}
     }
 }

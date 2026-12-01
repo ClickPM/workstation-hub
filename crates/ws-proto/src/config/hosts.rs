@@ -77,22 +77,7 @@ impl Serialize for SpkiSha256 {
 impl<'de> Deserialize<'de> for SpkiSha256 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        if text.len() != 64
-            || !text
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            return Err(de::Error::custom(
-                "pinned_spki_sha256 must be 64 lowercase hex characters",
-            ));
-        }
-        let mut out = [0u8; 32];
-        let (chunks, _) = text.as_bytes().as_chunks::<2>();
-        for (i, chunk) in chunks.iter().enumerate() {
-            let hex = core::str::from_utf8(chunk).expect("ascii hex");
-            out[i] = u8::from_str_radix(hex, 16).map_err(de::Error::custom)?;
-        }
-        Ok(Self(out))
+        text.parse::<SpkiSha256>().map_err(de::Error::custom)
     }
 }
 

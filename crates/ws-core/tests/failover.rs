@@ -192,6 +192,7 @@ async fn failover_endpoint_closed_within_3s() {
                     code: 0x10,
                     value: 50,
                     expected_owner: "owner".into(),
+                    switch_cooldown_s: None,
                 }),
                 Delivery::AtLeastOnce,
             )
@@ -306,6 +307,7 @@ async fn failover_inflight_at_least_once_executes_once() {
         code: 0x10,
         value: 1,
         expected_owner: "owner".into(),
+        switch_cooldown_s: None,
     });
     let pending = tokio::spawn({
         let handle = handle.clone();
@@ -347,6 +349,7 @@ async fn slow_rpc_does_not_trigger_failover() {
                 code: 0x10,
                 value: 50,
                 expected_owner: "owner".into(),
+                switch_cooldown_s: None,
             }),
             Delivery::AtLeastOnce,
         )
@@ -376,6 +379,7 @@ async fn concurrent_calls_on_one_connection() {
                     code: 0x10,
                     value: 50,
                     expected_owner: "owner".into(),
+                    switch_cooldown_s: None,
                 }),
                 Delivery::AtLeastOnce,
             )
@@ -470,6 +474,7 @@ async fn at_most_once_lost_response_yields_unknown_outcome_without_retry() {
                 code: 0x10,
                 value: 50,
                 expected_owner: "owner".into(),
+                switch_cooldown_s: None,
             }),
             Delivery::AtMostOnce,
         )
@@ -686,6 +691,7 @@ fn set_vcp_call() -> RpcCall {
         code: 0x10,
         value: 50,
         expected_owner: "owner".into(),
+        switch_cooldown_s: None,
     })
 }
 

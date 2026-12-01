@@ -35,13 +35,28 @@ fn empty_raw() -> RawCbor {
 
 fn sample_display() -> DisplayInfo {
     DisplayInfo {
-        edid_hash: EdidHash::from("xmi27a1-example"),
-        uuid: "display-uuid".into(),
-        connector: "HDMI-1".into(),
+        edid_hash: Some(EdidHash::from("xmi27a1-example")),
+        uuid: Some("display-uuid".into()),
+        connector: Some("HDMI-1".into()),
         hpd: true,
         ddc_capable: true,
         is_virtual: false,
     }
+}
+
+/// 编码后的 CBOR 中精确匹配文本 key（长度前缀 + 字节）。
+fn cbor_has_key(bytes: &[u8], key: &str) -> bool {
+    let len = key.len();
+    assert!(len < 256, "test keys are short");
+    let mut needle = if len < 24 {
+        vec![0x60u8 + len as u8]
+    } else {
+        vec![0x78u8, len as u8]
+    };
+    needle.extend_from_slice(key.as_bytes());
+    bytes
+        .windows(needle.len())
+        .any(|window| window == needle.as_slice())
 }
 
 fn sample_clip_offer() -> ClipOffer {
@@ -357,6 +372,7 @@ fn request_cases() -> Vec<Request> {
                 code: 0x60,
                 value: 16,
                 expected_owner: "master".into(),
+                switch_cooldown_s: None,
             }),
         },
         Request {
@@ -398,9 +414,7 @@ fn request_cases() -> Vec<Request> {
         Request {
             request_id: id,
             delivery: Delivery::AtLeastOnce,
-            call: RpcCall::SunshinePairCancel(PairCancelParams {
-                pairing_id: PairingId::new("pairing"),
-            }),
+            call: RpcCall::SunshinePairCancel(PairCancelParams {}),
         },
         Request {
             request_id: id,
@@ -606,6 +620,7 @@ fn local_method_catalog_complete() {
         "policy.list",
         "policy.reload",
         "trust.list",
+        "trust.add_client",
         "trust.remove",
         "trust.pair_open",
         "state.subscribe",
@@ -676,7 +691,9 @@ fn spec_toml_blocks() -> Vec<String> {
 
 fn spec_block(index: usize) -> String {
     // 02 用 “…” 作为 SPKI 占位符；测试中替换为固定合法 hex。
-    spec_toml_blocks()[index].replace("\"…\"", &format!("\"{}\"", "ab".repeat(32)))
+    spec_toml_blocks()[index]
+        .replace("\"…\"", &format!("\"{}\"", "ab".repeat(32)))
+        .replace("\"3f1c…\"", &format!("\"{}\"", "cd".repeat(32)))
 }
 
 #[test]
@@ -709,5 +726,340 @@ fn spec_example_policies_parses() {
 
 #[test]
 fn spec_example_daemon_parses() {
-    DaemonConfig::from_toml_str(&spec_block(3)).unwrap();
+    let daemon = DaemonConfig::from_toml_str(&spec_block(3)).unwrap();
+    assert_eq!(
+        daemon.display.virtual_display.as_ref().map(|v| v.hidpi),
+        Some(true)
+    );
+}
+
+#[test]
+fn spec_example_trust_parses() {
+    ws_proto::config::trust::TrustFile::from_toml_str(&spec_block(4)).unwrap();
+}
+
+#[test]
+fn host_info_result_roundtrip() {
+    let result = HostInfoResult {
+        os: "macos".into(),
+        os_version: "15.1".into(),
+        arch: "aarch64".into(),
+        hostname: "studio".into(),
+        sunshine: Some(SunshineStatus {
+            running: true,
+            sessions: 0,
+            version: None,
+            encoder: None,
+            capture_backend: None,
+        }),
+    };
+    let decoded: HostInfoResult = decode_cbor(&cbor(&result));
+    assert_eq!(decoded, result);
+    // 缺 os 必须解码失败。
+    let mut partial = Vec::new();
+    let mut e = Encoder::new(&mut partial);
+    e.map(3).unwrap();
+    for (k, v) in [
+        ("os_version", "15.1"),
+        ("arch", "aarch64"),
+        ("hostname", "studio"),
+    ] {
+        e.str(k).unwrap();
+        e.str(v).unwrap();
+    }
+    let mut d = minicbor::Decoder::new(&partial);
+    assert!(HostInfoResult::decode(&mut d, &mut ()).is_err());
+}
+
+#[test]
+fn host_privacy_status_roundtrip() {
+    let result = HostPrivacyStatusResult {
+        mac: Some(MacPrivacyStatus {
+            sunshine_screen_recording: Some(PermissionStatus::Granted),
+            sunshine_accessibility: Some(PermissionStatus::Denied),
+            sunshine_system_audio: Some(PermissionStatus::NotDetermined),
+            clipboard_access_policy: Some("always_allow".into()),
+        }),
+        linux: Some(LinuxPrivacyStatus {
+            i2c_permission: Some(true),
+            gsd_power_suspend_user: Some(false),
+            gsd_power_suspend_gdm: Some(true),
+            gdm_autologin_enabled: Some(false),
+            sunshine_setcap: Some(true),
+        }),
+    };
+    let bytes = cbor(&result);
+    let decoded: HostPrivacyStatusResult = decode_cbor(&bytes);
+    assert_eq!(decoded, result);
+    assert!(cbor_has_key(&bytes, "mac"));
+    assert!(cbor_has_key(&bytes, "linux"));
+    assert!(cbor_has_key(&bytes, "gsd_power_suspend_user"));
+    assert!(cbor_has_key(&bytes, "gsd_power_suspend_gdm"));
+    assert!(!cbor_has_key(&bytes, "gsd_power_suspend_enabled"));
+    // OnUse 也走一遍；未知文本映射 Unknown。
+    let mac2 = MacPrivacyStatus {
+        sunshine_screen_recording: Some(PermissionStatus::OnUse),
+        sunshine_accessibility: None,
+        sunshine_system_audio: None,
+        clipboard_access_policy: None,
+    };
+    assert_eq!(decode_cbor::<MacPrivacyStatus>(&cbor(&mac2)), mac2);
+    let decoded: PermissionStatus = decode_cbor(&cbor(&"restricted"));
+    assert_eq!(decoded, PermissionStatus::Unknown);
+}
+
+#[test]
+fn network_interfaces_kind_roundtrip() {
+    for kind in [
+        InterfaceKind::Bridge,
+        InterfaceKind::Wired,
+        InterfaceKind::Wifi,
+        InterfaceKind::UsbEthernet,
+        InterfaceKind::Thunderbolt,
+        InterfaceKind::Virtual,
+        InterfaceKind::Other,
+    ] {
+        let info = NetworkInterfaceInfo {
+            name: "en0".into(),
+            kind,
+            addrs: vec!["10.0.0.2/24".into()],
+            bridge_members: vec![],
+            listening: Some(true),
+        };
+        let bytes = cbor(&info);
+        let decoded: NetworkInterfaceInfo = decode_cbor(&bytes);
+        assert_eq!(decoded, info);
+        assert!(cbor_has_key(&bytes, "addrs"));
+    }
+    let decoded: InterfaceKind = decode_cbor(&cbor(&"loopback"));
+    assert_eq!(decoded, InterfaceKind::Unknown);
+}
+
+#[test]
+fn display_info_optional_fields_roundtrip() {
+    let full = sample_display();
+    assert_eq!(decode_cbor::<DisplayInfo>(&cbor(&full)), full);
+    let bare = DisplayInfo {
+        edid_hash: None,
+        uuid: None,
+        connector: None,
+        hpd: false,
+        ddc_capable: false,
+        is_virtual: true,
+    };
+    assert_eq!(decode_cbor::<DisplayInfo>(&cbor(&bare)), bare);
+}
+
+#[test]
+fn display_info_without_optional_fields_decodes() {
+    let mut bytes = Vec::new();
+    let mut e = Encoder::new(&mut bytes);
+    e.map(3).unwrap();
+    e.str("hpd").unwrap();
+    e.bool(true).unwrap();
+    e.str("ddc_capable").unwrap();
+    e.bool(true).unwrap();
+    e.str("is_virtual").unwrap();
+    e.bool(false).unwrap();
+    let decoded: DisplayInfo = decode_cbor(&bytes);
+    assert_eq!(decoded.edid_hash, None);
+    assert_eq!(decoded.uuid, None);
+    assert_eq!(decoded.connector, None);
+    assert!(decoded.hpd);
+    // 包进 DisplayChanged 事件走 roundtrip。
+    let event = Event {
+        seq: 7,
+        body: EventBody::DisplayChanged(DisplayChanged {
+            displays: vec![decoded],
+        }),
+    };
+    let decoded_msg = roundtrip_message(&ControlMessage::Event(event.clone()));
+    assert_eq!(decoded_msg, ControlMessage::Event(event));
+}
+
+#[test]
+fn set_vcp_switch_cooldown_roundtrip() {
+    let params = SetVcpParams {
+        edid_hash: EdidHash::from("xmi27a1-example"),
+        code: 0x60,
+        value: 16,
+        expected_owner: "ab".repeat(32),
+        switch_cooldown_s: Some(9),
+    };
+    let bytes = cbor(&params);
+    let decoded: SetVcpParams = decode_cbor(&bytes);
+    assert_eq!(decoded, params);
+    assert_eq!(decoded.effective_switch_cooldown_s(), 9);
+    assert!(cbor_has_key(&bytes, "switch_cooldown_s"));
+}
+
+#[test]
+fn set_vcp_without_cooldown_decodes_default() {
+    let params = SetVcpParams {
+        edid_hash: EdidHash::from("xmi27a1-example"),
+        code: 0x60,
+        value: 16,
+        expected_owner: "ab".repeat(32),
+        switch_cooldown_s: None,
+    };
+    let bytes = cbor(&params);
+    assert!(!cbor_has_key(&bytes, "switch_cooldown_s"));
+    let decoded: SetVcpParams = decode_cbor(&bytes);
+    assert_eq!(decoded.switch_cooldown_s, None);
+    assert_eq!(decoded.effective_switch_cooldown_s(), 4);
+}
+
+#[test]
+fn sunshine_status_optional_fields() {
+    for backend in [
+        CaptureBackend::NvFbc,
+        CaptureBackend::Wlr,
+        CaptureBackend::X11,
+        CaptureBackend::Kms,
+        CaptureBackend::Sck,
+        CaptureBackend::AvFoundation,
+    ] {
+        let status = SunshineStatus {
+            running: true,
+            sessions: 2,
+            version: Some("0.24.0".into()),
+            encoder: Some("h264, hevc".into()),
+            capture_backend: Some(backend),
+        };
+        assert_eq!(decode_cbor::<SunshineStatus>(&cbor(&status)), status);
+    }
+    // 旧形态：只有 running + sessions。
+    let mut bytes = Vec::new();
+    let mut e = Encoder::new(&mut bytes);
+    e.map(2).unwrap();
+    e.str("running").unwrap();
+    e.bool(true).unwrap();
+    e.str("sessions").unwrap();
+    e.u32(1).unwrap();
+    let decoded: SunshineStatus = decode_cbor(&bytes);
+    assert!(decoded.running);
+    assert_eq!(decoded.sessions, 1);
+    assert_eq!(decoded.version, None);
+    assert_eq!(decoded.encoder, None);
+    assert_eq!(decoded.capture_backend, None);
+}
+
+#[test]
+fn pair_cancel_has_empty_params() {
+    let bytes = cbor(&PairCancelParams {});
+    assert_eq!(bytes, vec![0xa0], "params must encode as empty map");
+    // 旧形态带 pairing_id：未知 key 忽略。
+    let mut legacy = Vec::new();
+    let mut e = Encoder::new(&mut legacy);
+    e.map(1).unwrap();
+    e.str("pairing_id").unwrap();
+    e.str("x").unwrap();
+    let decoded: PairCancelParams = decode_cbor(&legacy);
+    assert_eq!(decoded, PairCancelParams {});
+}
+
+#[test]
+fn error_codes_pair_cancelled_busy_roundtrip() {
+    for code in [ErrorCode::PairCancelled, ErrorCode::PairBusy] {
+        assert_eq!(decode_cbor::<ErrorCode>(&cbor(&code)), code);
+    }
+}
+
+#[test]
+fn clipboard_pull_result_uses_expires_in_s() {
+    let result = ClipboardPullResult {
+        ticket: "t".into(),
+        expires_in_s: 30,
+    };
+    let bytes = cbor(&result);
+    assert!(cbor_has_key(&bytes, "expires_in_s"));
+    assert_eq!(decode_cbor::<ClipboardPullResult>(&bytes), result);
+}
+
+#[test]
+fn daemon_virtual_hidpi_defaults_true() {
+    let input = daemon_with_listen("\"127.0.0.1:7443\"")
+        + "\n[display]\nvirtual = { width = 2880, height = 1800, hz = 120 }\n";
+    let cfg = DaemonConfig::from_toml_str(&input).unwrap();
+    assert_eq!(
+        cfg.display.virtual_display.as_ref().map(|v| v.hidpi),
+        Some(true)
+    );
+}
+
+#[test]
+fn daemon_virtual_hidpi_requires_even_size() {
+    let odd = daemon_with_listen("\"127.0.0.1:7443\"")
+        + "\n[display]\nvirtual = { width = 2881, height = 1800, hz = 120 }\n";
+    assert!(DaemonConfig::from_toml_str(&odd).is_err());
+    let odd_no_hidpi = daemon_with_listen("\"127.0.0.1:7443\"")
+        + "\n[display]\nvirtual = { width = 2881, height = 1800, hz = 120, hidpi = false }\n";
+    assert!(DaemonConfig::from_toml_str(&odd_no_hidpi).is_ok());
+}
+
+#[test]
+fn displays_switch_cooldown_defaults_to_4() {
+    let input = "[[monitors]]\nid = \"m\"\nlabel = \"x\"\nmode = \"master_attached\"\nedid_hash = \"x\"\n[[monitors.inputs]]\nhost_id = \"h\"\nport_label = \"hdmi1\"\nvcp_code = 96\nvcp_value = 15\nvcp_readback = \"active_only\"\nhpd_on_switch_away = \"kept\"\n";
+    let file = DisplaysFile::from_toml_str(input).unwrap();
+    assert_eq!(file.monitors[0].switch_cooldown_s, 4);
+}
+
+fn spki_hex() -> String {
+    "ab".repeat(32)
+}
+
+fn valid_trust_toml() -> String {
+    format!(
+        "[[clients]]\nspki_sha256 = \"{}\"\nlabel = \"ROG\"\nadded_at = 2026-12-01T12:00:00Z\n",
+        spki_hex()
+    )
+}
+
+#[test]
+fn trust_toml_roundtrip() {
+    use ws_proto::config::trust::TrustFile;
+    let file = TrustFile::from_toml_str(&valid_trust_toml()).unwrap();
+    let written = file.to_toml_string().unwrap();
+    let reread = TrustFile::from_toml_str(&written).unwrap();
+    assert_eq!(file, reread);
+}
+
+#[test]
+fn trust_toml_empty_is_empty() {
+    use ws_proto::config::trust::TrustFile;
+    let file = TrustFile::from_toml_str("").unwrap();
+    assert!(file.clients.is_empty());
+}
+
+#[test]
+fn trust_toml_rejects_unknown_fields() {
+    use ws_proto::config::trust::TrustFile;
+    assert!(TrustFile::from_toml_str("bogus = 1\n").is_err());
+    let inner = valid_trust_toml().replace("label = \"ROG\"", "label = \"ROG\"\nextra = 1");
+    assert!(TrustFile::from_toml_str(&inner).is_err());
+}
+
+#[test]
+fn trust_toml_rejects_bad_spki() {
+    use ws_proto::config::trust::TrustFile;
+    let upper = valid_trust_toml().replace(&spki_hex(), &"AB".repeat(32));
+    assert!(TrustFile::from_toml_str(&upper).is_err());
+    let short = valid_trust_toml().replace(&spki_hex(), &format!("{}a", "ab".repeat(31)));
+    assert!(TrustFile::from_toml_str(&short).is_err());
+}
+
+#[test]
+fn trust_toml_rejects_duplicate_spki() {
+    use ws_proto::config::trust::TrustFile;
+    let input = valid_trust_toml() + &valid_trust_toml();
+    assert!(TrustFile::from_toml_str(&input).is_err());
+}
+
+#[test]
+fn trust_toml_requires_offset_datetime() {
+    use ws_proto::config::trust::TrustFile;
+    let no_offset = valid_trust_toml().replace("2026-12-01T12:00:00Z", "2026-12-01T12:00:00");
+    assert!(TrustFile::from_toml_str(&no_offset).is_err());
+    let date_only = valid_trust_toml().replace("2026-12-01T12:00:00Z", "2026-12-01");
+    assert!(TrustFile::from_toml_str(&date_only).is_err());
 }

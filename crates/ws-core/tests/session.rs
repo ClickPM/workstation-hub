@@ -477,6 +477,7 @@ async fn handler_panic_does_not_hang_duplicates() {
             code: 0x10,
             value: 1,
             expected_owner: "o".into(),
+            switch_cooldown_s: None,
         }),
     };
     let resp = tokio::time::timeout(Duration::from_secs(3), client.send_request(req.clone()))

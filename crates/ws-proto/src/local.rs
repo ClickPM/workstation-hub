@@ -62,6 +62,8 @@ wire_enum! {
         PolicyReload = "policy.reload",
         /// 列出信任库。
         TrustList = "trust.list",
+        /// 添加受信客户端。
+        TrustAddClient = "trust.add_client",
         /// 删除信任项。
         TrustRemove = "trust.remove",
         /// 打开本地配对窗口。

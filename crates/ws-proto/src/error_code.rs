@@ -37,6 +37,10 @@ wire_enum! {
         PairAmbiguous = "pair_ambiguous",
         /// Sunshine 拒绝提交的 PIN。
         PinRejected = "pin_rejected",
+        /// `pair_begin` 被 `sunshine.pair_cancel` 取消。
+        PairCancelled = "pair_cancelled",
+        /// 已有另一个在途的 `pair_begin`。
+        PairBusy = "pair_busy",
         /// 一次性传输 ticket 已过期或无效。
         TicketExpired = "ticket_expired",
         /// 操作超时。

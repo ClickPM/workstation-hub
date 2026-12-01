@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod displays;
 pub mod hosts;
 pub mod policies;
+pub mod trust;
 
 /// 配置解析或语义校验错误。
 #[derive(Debug, Error)]

@@ -9,6 +9,10 @@ fn default_false() -> bool {
     false
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_auto_fetch_max() -> u64 {
     8_388_608
 }
@@ -108,6 +112,9 @@ pub struct VirtualDisplay {
     pub height: u32,
     /// 刷新率。
     pub hz: u32,
+    /// HiDPI：width / height 为像素、点数取一半；缺省 true。
+    #[serde(default = "default_true")]
+    pub hidpi: bool,
 }
 
 /// 显示配置。
@@ -249,6 +256,15 @@ impl DaemonConfig {
             errors.push(invalid(
                 "sunshine.admin_url",
                 "must be https:// with a loopback host",
+            ));
+        }
+        if let Some(v) = &self.display.virtual_display
+            && v.hidpi
+            && (v.width % 2 != 0 || v.height % 2 != 0)
+        {
+            errors.push(invalid(
+                "display.virtual",
+                "width and height must be even when hidpi = true",
             ));
         }
         if self.clipboard.auto_fetch_max_bytes > 8_388_608 {
