@@ -4,6 +4,8 @@
 #[cfg(target_os = "macos")]
 pub mod capture;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod config;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod display;
 pub mod fsutil;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
