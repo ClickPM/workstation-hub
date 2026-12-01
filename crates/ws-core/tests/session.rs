@@ -1833,8 +1833,8 @@ async fn closed_conn_detaches_case(response_queue: usize, max_inflight: usize) {
             == 1
     })
     .await;
+    wait_until(|| server.stats().requests_received == 2).await;
     // 第二个请求此刻停在读循环的许可 / 发送位等待上。
-    tokio::time::sleep(Duration::from_millis(300)).await;
     c1.close();
     // 带 resume 重连：旧连接必须已脱附，否则 "too many session connections"。
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
