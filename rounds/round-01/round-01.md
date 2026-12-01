@@ -192,3 +192,61 @@
   - `cargo-deny 0.22.2` 的 `cargo deny init` 不接受路径参数；模板是在临时 Cargo 目录中生成查看的。
   - `allow-wildcard-paths` 暂未设置：骨架零依赖，尚没有 workspace 内 path 依赖触发 wildcard 误报。
 
+### 交付物 B（`fff2e50`）
+
+- 依赖（全部放入 workspace dependencies 并锁定；均为发布满 7 天的最新可用版本）：
+  - `minicbor =2.3.1`，发布 `2026-10-18T13:18:53Z`，许可证 `BlueOak-1.0.0`。
+  - `serde =1.0.229`，发布 `2026-07-18T23:05:13Z`，许可证 `MIT OR Apache-2.0`。
+  - `toml =1.2.2`，锁定 `1.2.2+spec-1.1.0`，发布 `2026-11-21T04:25:29Z`，许可证 `MIT OR Apache-2.0`。
+  - `thiserror =2.0.21`，发布 `2026-09-23T20:24:07Z`，许可证 `MIT OR Apache-2.0`。
+  - `minicbor` 的 `BlueOak-1.0.0` 已加入 `deny.toml` allow，并注明「宽松许可证（含专利授权，OSI 认可），与 GPL-3.0-or-later 兼容；规则 1 已裁定 minicbor」。无其他传递依赖触发白名单扩展。
+- 验收 1 / 4（本地门禁与帧 Schema）：Mac 与 Arch 的完整 `scripts/validate.sh` 均 7 步全过；两台运行时测试锁都立即获得，未等待。`cargo deny check` 仍只有 ring exception 尚未进入依赖图的 warning，exit 0，尾部均为 `advisories ok, bans ok, licenses ok, sources ok`。
+  - Mac：`rustc 1.98.1 (48a229cea 2026-09-01)`；`cargo-deny 0.22.2`。
+  - Arch：kernel `7.3.6-arch1-2`；`rustc 1.98.1 (48a229cea 2026-09-01)`；`cargo-deny 0.22.2`。
+- 验收 4 测试（Mac / Arch 均 `27 passed; 0 failed`）：
+
+  ```text
+  config_rejects_unknown_fields
+  custom_hook_requires_at_most_once
+  daemon_enforce_values_are_mandatory
+  daemon_listen_rejects_mapped_unspecified
+  daemon_listen_rejects_unspecified_ipv4
+  daemon_listen_rejects_unspecified_ipv6
+  duplicate_key_is_error
+  event_roundtrip_all_events
+  frame_at_limit_ok
+  frame_encode_rejects_oversize
+  frame_over_limit_rejected_at_header
+  hostile_array_length_does_not_preallocate
+  hosts_ssh_target_rejects_leading_dash
+  hosts_toml_roundtrip
+  hosts_via_host_must_exist
+  local_messages_roundtrip
+  local_method_catalog_complete
+  missing_required_key_is_error
+  rpc_roundtrip_all_methods
+  spec_example_daemon_parses
+  spec_example_displays_parses
+  spec_example_hosts_parses
+  spec_example_policies_parses
+  unknown_enum_value_maps_to_unknown
+  unknown_keys_are_ignored
+  version_incompatible_reports_upgrade_hint
+  version_negotiates_min_revision
+  ```
+
+- 02 契约改动（规则 4，与代码同一提交 `fff2e50`）：
+  - § 1.1：补充文本 key / 文本枚举、Option 省略、id/hash byte string、禁止按声明长度预分配、1 MiB 上限读头即拒、顶层 `type` 取值。
+  - § 1.2：补充版本区间协商规则与 `hello_reject`。
+  - § 1.3：澄清 `request_id` / `delivery` 是信封字段，不重复出现在 params。
+  - 新增 § 1.5：列 RPC params/result、事件 payload 与 `presence_lease`。
+  - 新增 § 1.6：列错误码目录。
+  - § 三开头：补充配置拒绝未知字段、缺省值与校验规则清单。
+  - § 4.1：补充 ws-local 信封、`type` 取值、snapshot 节暂为不透明 CBOR、delta op 形状。
+- 偏离 / 最小补充：
+  - `clipboard.pull` 的 result 在 02 原文只有“申请 ticket”的语义；最小补为 `{ ticket, expires_in_s }`。
+  - `host.info`、`host.network_interfaces`、`health_changed` 的细字段在 02 原文不完整；按已有语义补最小结构。
+  - `PresenceLease` 线上最小字段为 `{ ttl_ms }`；续租间隔仍由信道参数表控制。
+  - ws-local 的 `display.*` 在实现中展开为 `display.list/read_vcp/set_vcp/ensure_capture_target`。
+  - `displays.toml` 的 `edid_hash` 仍按 02 示例作为人类可读字符串；线协议中的 `EdidHash` 是 32 字节 byte string。
+  - `Trigger` 只列 02/03 出现的 `master_usb_arrived`、`master_display_off`、`master_session_unlocked`、`master_session_locked`；`master_lost/returned` 目前只在 01/research 概念描述中出现，未加入配置枚举。
