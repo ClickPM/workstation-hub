@@ -3,7 +3,7 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod imp {
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use ws_daemon::platform;
     use ws_daemon::sunshine::{Sunshine, SunshinePaths};
@@ -332,12 +332,24 @@ mod imp {
                 == Some(id.to_string()),
             "output_name does not equal virtual display id",
         )?;
-        let mode =
+        let mode_deadline = Instant::now() + Duration::from_secs(2);
+        let mut mode =
             vdisplay::display_mode_summary(id).ok_or("virtual display has no current mode")?;
+        while (mode.width_px != spec.width_px as usize || mode.height_px != spec.height_px as usize)
+            && Instant::now() < mode_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            mode =
+                vdisplay::display_mode_summary(id).ok_or("virtual display has no current mode")?;
+        }
         println!(
             "virtual_mode: {}x{}pt {}x{}px refresh={}",
             mode.width_points, mode.height_points, mode.width_px, mode.height_px, mode.refresh_hz
         );
+        match virtual_ui_looks_like() {
+            Ok(value) => println!("virtual_system_profiler_ui_looks_like: {value}"),
+            Err(e) => println!("virtual_system_profiler_ui_looks_like: unavailable ({e})"),
+        }
         require(
             mode.width_px == spec.width_px as usize,
             "virtual mode pixel width mismatch",
@@ -350,9 +362,12 @@ mod imp {
             (mode.refresh_hz - f64::from(spec.hz)).abs() < 0.5,
             "virtual mode refresh mismatch",
         )?;
-        match virtual_ui_looks_like() {
-            Ok(value) => println!("virtual_system_profiler_ui_looks_like: {value}"),
-            Err(e) => println!("virtual_system_profiler_ui_looks_like: unavailable ({e})"),
+        if spec.hidpi {
+            require(
+                mode.width_points == spec.width_px as usize / 2
+                    && mode.height_points == spec.height_px as usize / 2,
+                "virtual HiDPI mode is not half-point Retina",
+            )?;
         }
         println!("[assert] virtual created, not main, output_name set, restart confirmed");
         println!("[assert] virtual mode matches requested pixels/refresh");

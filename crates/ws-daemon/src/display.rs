@@ -50,8 +50,9 @@ pub trait DdcBackend: Send + Sync {
 
 /// EDID 身份散列：PNP 三字母 + 产品码 + 身份字段 SHA-256 前 16 个 hex。
 ///
-/// 故意不散列完整 EDID：XMI27A1 不同输入口的完整 EDID 不同，但 bytes 8..18
-/// （manufacturer / product / serial / week / year）跨主机与输入稳定。
+/// 故意不散列完整 EDID：已观察到 XMI27A1 不同输入口的完整 EDID 不同；这里假设
+/// bytes 8..18（manufacturer / product / serial / week / year）跨主机与输入稳定。
+/// 该假设目前只在 Mac/HDMI 侧验证过，Windows/USB-C 身份字段尚未对比。
 pub fn edid_hash(edid: &[u8]) -> Option<String> {
     const HEADER: &[u8; 8] = b"\x00\xff\xff\xff\xff\xff\xff\x00";
     if edid.len() < 128 || &edid[..8] != HEADER {

@@ -208,9 +208,10 @@ fn create_on_main(spec: VirtualDisplaySpec) -> Result<DisplayState, VirtualDispl
         let _: () = msg_send![&desc, setName: &*name];
         let _: () = msg_send![&desc, setMaxPixelsWide: spec.width_px];
         let _: () = msg_send![&desc, setMaxPixelsHigh: spec.height_px];
+        let ppi = if spec.hidpi { 220.0 } else { 110.0 };
         let mm = CGSize::new(
-            597.0,
-            597.0 * f64::from(spec.height_px) / f64::from(spec.width_px),
+            f64::from(spec.width_px) * 25.4 / ppi,
+            f64::from(spec.height_px) * 25.4 / ppi,
         );
         let _: () = msg_send![&desc, setSizeInMillimeters: mm];
         let _: () = msg_send![&desc, setSerialNum: VIRTUAL_SERIAL];
@@ -229,7 +230,20 @@ fn create_on_main(spec: VirtualDisplaySpec) -> Result<DisplayState, VirtualDispl
             refreshRate: f64::from(spec.hz)
         ];
         let mode = Retained::from_raw(mode_raw).ok_or(VirtualDisplayError::InitFailed)?;
-        let modes = NSArray::from_retained_slice(&[mode]);
+        let mut mode_objects = vec![mode];
+        if spec.hidpi {
+            // macOS 只在同时提供半分辨率模式时把主模式作为 Retina backing；单模式会实际降到半分辨率。
+            let half_alloc: *mut AnyObject = msg_send![mode_cls, alloc];
+            let half_raw: *mut AnyObject = msg_send![
+                half_alloc,
+                initWithWidth: spec.width_px / 2,
+                height: spec.height_px / 2,
+                refreshRate: f64::from(spec.hz)
+            ];
+            let half = Retained::from_raw(half_raw).ok_or(VirtualDisplayError::InitFailed)?;
+            mode_objects.push(half);
+        }
+        let modes = NSArray::from_retained_slice(&mode_objects);
         let settings: Retained<AnyObject> = msg_send![settings_cls, new];
         let _: () = msg_send![&settings, setHiDPI: u32::from(spec.hidpi)];
         let _: () = msg_send![&settings, setModes: &*modes];

@@ -162,11 +162,12 @@ impl SunshineApi {
         tokio::pin!(request_half);
         tokio::pin!(conn);
         tokio::select! {
+            biased;
             result = &mut request_half => result,
-            result = &mut conn => Err(ApiError::Transport(format!(
-                "connection ended before response: {}",
-                result.map(|_| "closed cleanly".to_owned()).unwrap_or_else(|e| e.to_string())
-            ))),
+            result = &mut conn => match result {
+                Ok(()) => request_half.await,
+                Err(e) => Err(ApiError::Transport(e.to_string())),
+            },
         }
     }
 
@@ -516,6 +517,46 @@ mod tests {
                 .is_ok(),
             "server did not observe connection close"
         );
+    }
+
+    #[tokio::test]
+    async fn clean_connection_close_after_complete_response_still_succeeds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let key_pair = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .self_signed(&key_pair)
+            .unwrap();
+        let pinned = cert.der().clone();
+        let key = PrivateKeyDer::from_pem_slice(key_pair.serialize_pem().as_bytes()).unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = tls.read(&mut buf).await;
+            let body = br#"{"version":"2026.1128.53041","platform":"macos"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            tls.write_all(response.as_bytes()).await.unwrap();
+            tls.write_all(body).await.unwrap();
+            tls.shutdown().await.unwrap();
+        });
+
+        let api = client(addr, pinned);
+        let config = api.get_config().await.unwrap();
+        assert_eq!(config.get("version").unwrap(), "2026.1128.53041");
     }
 
     #[test]

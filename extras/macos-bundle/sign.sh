@@ -12,6 +12,20 @@ fail() {
     exit 1
 }
 
+resolve_path() {
+    /usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+reject_repo_signing_dir() {
+    signing_resolved=$(resolve_path "$SIGNING_DIR")
+    repo_resolved=$(resolve_path "$REPO_ROOT")
+    case "$signing_resolved" in
+        "$repo_resolved"|"$repo_resolved"/*)
+            fail "WS_SIGNING_DIR resolves inside the repository: $signing_resolved"
+            ;;
+    esac
+}
+
 mode_of() {
     /usr/bin/stat -f %Lp "$1"
 }
@@ -87,8 +101,7 @@ sign_bundle() {
     reqtext="$outdir/ws-dev-requirement.txt"
     reqbin="$outdir/ws-dev-requirement.bin"
     rm -f "$reqtext" "$reqbin"
-    printf '%s
-' "$requirement" > "$reqtext"
+    printf '%s\n' "$requirement" > "$reqtext"
     /usr/bin/csreq -r "$reqtext" -b "$reqbin"
     rm -f "$reqtext"
 
@@ -108,6 +121,8 @@ sign_bundle() {
     /usr/bin/codesign -d -r- "$app" 2>&1 || true
     echo "bundle: $app"
 }
+
+reject_repo_signing_dir
 
 if [ $# -ge 1 ] && [ "$1" = "init" ]; then
     init_identity

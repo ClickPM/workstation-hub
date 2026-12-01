@@ -127,9 +127,6 @@ impl SunshineConf {
                 lines.push(Line::Raw(raw.to_owned()));
             }
         }
-        if !input.is_empty() && !input.ends_with('\n') {
-            // split_inclusive 已经把最后无换行片段包含进来，这里无需补行。
-        }
         Self { lines }
     }
 
