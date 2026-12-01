@@ -1,0 +1,64 @@
+# cargo-deny 门禁。许可证白名单只放与 GPL-3.0-or-later 兼容的许可证。
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# 兼容 GPL-3.0-or-later：强 copyleft（GPL/LGPL）、宽松许可证、公有领域式许可证。
+# OpenSSL 许可证与 GPL 不兼容，不在白名单 = 拒绝。
+# Apache-1.1 与 GPL-2.0-only 同样不在白名单。
+allow = [
+    # GNU copyleft；本仓许可证与动态链接边界需要的弱 copyleft。
+    "GPL-3.0-or-later",
+    "GPL-3.0-only",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0-or-later",
+    # 常见宽松许可证；均可与 GPL-3.0-or-later 组合。
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    # 宽松许可证（含专利授权，OSI 认可），与 GPL-3.0-or-later 兼容；规则 1 已裁定 minicbor。
+    "BlueOak-1.0.0",
+    # 公有领域式 / 弱 copyleft / 字体与数据用许可证。
+    "CC0-1.0",
+    "Unlicense",
+    "BSL-1.0",
+    "MPL-2.0",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+# 骨架阶段依赖很少；允许白名单条目暂时没有使用，避免满屏 warning。
+unused-allowed-license = "allow"
+exceptions = [
+    # 裁定门 #2：rustls 后端选 ring，许可证 `Apache-2.0 AND ISC` 显式放行。
+    { crate = "ring", allow = ["Apache-2.0", "ISC"] },
+]
+
+[licenses.private]
+# 本仓 crate 自己也必须过 GPL 白名单。
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    # 裁定门 #2 选 ring；aws-lc-sys 含 OpenSSL 许可证成分。
+    # rustls 必须 `default-features = false` 并显式启用 `ring`。
+    { crate = "aws-lc-rs", reason = "裁定门 #2 选 ring；rustls 必须 default-features = false + ring" },
+    { crate = "aws-lc-sys", reason = "aws-lc-sys 含 OpenSSL 许可证成分" },
+    # OpenSSL 许可证与 GPL 不兼容。
+    { crate = "openssl", reason = "OpenSSL 许可证与 GPL 不兼容" },
+    { crate = "openssl-sys", reason = "OpenSSL 许可证与 GPL 不兼容" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

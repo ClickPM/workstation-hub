@@ -1,0 +1,38 @@
+{
+  "$comment": "上游版本的唯一事实来源（AGENTS.md 规则 5）。改版本：先改本文件，再改 docs/research/ 对应段，再拉取。Rust 工具链另由 rust-toolchain.toml 落实，两处必须一致。",
+  "rust": {
+    "version": "1.98.1",
+    "enforced_by": "rust-toolchain.toml"
+  },
+  "odin": {
+    "version": "dev-2026-11a",
+    "build": "dev-2026-11-nightly:9a69916",
+    "source": "https://github.com/odin-lang/Odin/releases/tag/dev-2026-11a"
+  },
+  "odin-imgui": {
+    "repo": "https://github.com/Capati/odin-imgui",
+    "commit": "5402a803e04966bbaf1c3a4632ed44e1a59f9af8",
+    "dear_imgui": "1.92.9b-docking",
+    "dest": "client-odin/vendor/imgui",
+    "fetch": "scripts/fetch-imgui.sh"
+  },
+  "sunshine": {
+    "version": "v2026.1128.53041",
+    "channel": "prerelease",
+    "source": "https://github.com/LizardByte/Sunshine/releases/tag/v2026.1128.53041",
+    "macos_team_id": "F8XQ7XCN2R",
+    "macos_resign": false
+  },
+  "moonlight-qt": {
+    "version": "v6.2.0",
+    "source": "https://github.com/moonlight-stream/moonlight-qt/releases/tag/v6.2.0"
+  },
+  "moonlight-common-c": {
+    "commit": null,
+    "note": "V1 立项时补"
+  },
+  "ffmpeg": {
+    "version": null,
+    "note": "V1 立项时补"
+  }
+}

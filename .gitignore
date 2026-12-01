@@ -7,6 +7,9 @@ __pycache__/
 /target/
 **/target/
 
+# odin-imgui 按 pins/upstream.json 拉取，不入库（规则 5）
+client-odin/vendor/imgui/
+
 # Odin / C / C++ / MSVC build artifacts
 *.obj
 *.o
