@@ -183,8 +183,14 @@ pub enum PairError {
     Api(#[from] ApiError),
 }
 
+/// 在途 pairing：owner 是发起 host 的 host_id（取消范围 = 同一已认证 host）。
+struct Inflight {
+    owner: ws_core::HostId,
+    cancel: watch::Sender<bool>,
+}
+
 struct InflightGuard<'a> {
-    inflight: &'a Mutex<Option<watch::Sender<bool>>>,
+    inflight: &'a Mutex<Option<Inflight>>,
 }
 
 impl Drop for InflightGuard<'_> {
@@ -198,7 +204,7 @@ impl Drop for InflightGuard<'_> {
 
 /// 单实例 pairing 协调器。
 pub struct PairingCoordinator {
-    inflight: Mutex<Option<watch::Sender<bool>>>,
+    inflight: Mutex<Option<Inflight>>,
     poll_interval: Duration,
     post_grace: Duration,
 }
@@ -222,18 +228,19 @@ impl PairingCoordinator {
         Duration::from_millis(ms) + Duration::from_secs(2)
     }
 
-    /// 请求取消当前 pairing；返回是否有在途操作。
-    pub fn pair_cancel(&self) -> bool {
+    /// 请求取消当前 pairing；只有在途 owner 等于 caller 时才取消。
+    pub fn pair_cancel(&self, owner: &ws_core::HostId) -> bool {
         let guard = self
             .inflight
             .lock()
             .expect("pairing inflight mutex poisoned");
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(true);
-            true
-        } else {
-            false
+        if let Some(inflight) = guard.as_ref()
+            && &inflight.owner == owner
+        {
+            let _ = inflight.cancel.send(true);
+            return true;
         }
+        false
     }
 
     /// 执行 pairing。错误路径的 DELETE 清理结果放入 `PairFailure.cleanup`。
@@ -243,6 +250,7 @@ impl PairingCoordinator {
     /// 但不再保证 Sunshine 侧会话已被 DELETE。
     pub async fn pair_begin<A: PinApi>(
         &self,
+        owner: ws_core::HostId,
         api: &A,
         req: PairRequest,
     ) -> Result<PairSuccess, PairFailure> {
@@ -264,7 +272,10 @@ impl PairingCoordinator {
                     cleanup: Cleanup::NotNeeded,
                 });
             }
-            *guard = Some(cancel_tx);
+            *guard = Some(Inflight {
+                owner,
+                cancel: cancel_tx,
+            });
         }
         let _slot = InflightGuard {
             inflight: &self.inflight,
@@ -512,6 +523,18 @@ mod tests {
         PairingCoordinator::new(Duration::from_secs(12))
     }
 
+    fn owner_a() -> ws_core::HostId {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .parse()
+            .unwrap()
+    }
+
+    fn owner_b() -> ws_core::HostId {
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            .parse()
+            .unwrap()
+    }
+
     fn peer_left(api: &MockPinApi) -> bool {
         api.pending
             .lock()
@@ -526,7 +549,7 @@ mod tests {
         api.add(&id(1), "192.0.2.10");
         *api.submit_result.lock().unwrap() = VecDeque::from([Ok(true)]);
         let c = coordinator();
-        let r = c.pair_begin(&api, req()).await.unwrap();
+        let r = c.pair_begin(owner_a(), &api, req()).await.unwrap();
         assert_eq!(r.pairing_tag, id(1).parse::<PairingId>().unwrap().tag());
         assert!(!api.calls.lock().unwrap().contains(&"delete"));
         assert!(peer_left(&api));
@@ -540,7 +563,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(600)).await;
             api2.add(&id(1), "192.0.2.10");
         });
-        let result = coordinator().pair_begin(&api, req()).await;
+        let result = coordinator().pair_begin(owner_a(), &api, req()).await;
         assert!(result.is_ok());
         assert!(
             api.calls
@@ -559,7 +582,10 @@ mod tests {
         api.add(&id(1), "192.0.2.10");
         *api.submit_result.lock().unwrap() = VecDeque::from([Ok(false)]);
         let start = Instant::now();
-        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        let err = coordinator()
+            .pair_begin(owner_a(), &api, req())
+            .await
+            .unwrap_err();
         assert_eq!(start.elapsed(), Duration::from_secs(10));
         assert!(matches!(err.error, PairError::PinRejected));
         assert!(matches!(err.cleanup, Cleanup::Deleted(1)));
@@ -569,7 +595,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn no_session_times_out_without_post_or_delete() {
         let api = MockPinApi::default();
-        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        let err = coordinator()
+            .pair_begin(owner_a(), &api, req())
+            .await
+            .unwrap_err();
         assert!(matches!(
             err.error,
             PairError::NoMatchingSession { other_pending: 0 }
@@ -585,7 +614,10 @@ mod tests {
         api.add(&id(1), "192.0.2.10");
         *api.submit_delay.lock().unwrap() = Some(Duration::from_secs(60));
         let start = Instant::now();
-        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        let err = coordinator()
+            .pair_begin(owner_a(), &api, req())
+            .await
+            .unwrap_err();
         assert!(matches!(err.error, PairError::Timeout));
         assert!(matches!(err.cleanup, Cleanup::Deleted(1)));
         assert_eq!(start.elapsed(), Duration::from_secs(12));
@@ -597,7 +629,10 @@ mod tests {
         let api = MockPinApi::default();
         api.add(&id(1), "192.0.2.10");
         api.add(&id(2), "::ffff:192.0.2.10");
-        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        let err = coordinator()
+            .pair_begin(owner_a(), &api, req())
+            .await
+            .unwrap_err();
         assert!(matches!(err.error, PairError::Ambiguous { count: 2 }));
         assert!(matches!(err.cleanup, Cleanup::Deleted(2)));
         let calls = api.calls.lock().unwrap();
@@ -609,7 +644,10 @@ mod tests {
     async fn other_address_is_untouched() {
         let api = MockPinApi::default();
         api.add(&id(1), "192.0.2.99");
-        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        let err = coordinator()
+            .pair_begin(owner_a(), &api, req())
+            .await
+            .unwrap_err();
         assert!(matches!(
             err.error,
             PairError::NoMatchingSession { other_pending: 1 }
@@ -622,9 +660,9 @@ mod tests {
         let api = MockPinApi::default();
         let c = Arc::new(coordinator());
         let c2 = Arc::clone(&c);
-        let task = tokio::spawn(async move { c2.pair_begin(&api, req()).await });
+        let task = tokio::spawn(async move { c2.pair_begin(owner_a(), &api, req()).await });
         tokio::task::yield_now().await;
-        assert!(c.pair_cancel());
+        assert!(c.pair_cancel(&owner_a()));
         let err = task.await.unwrap().unwrap_err();
         assert!(matches!(err.error, PairError::Cancelled));
         assert!(matches!(err.cleanup, Cleanup::NotNeeded));
@@ -638,11 +676,11 @@ mod tests {
         let c = Arc::new(coordinator());
         let c2 = Arc::clone(&c);
         let api2 = Arc::clone(&api);
-        let task = tokio::spawn(async move { c2.pair_begin(&api2, req()).await });
+        let task = tokio::spawn(async move { c2.pair_begin(owner_a(), &api2, req()).await });
         while !api.calls.lock().unwrap().contains(&"submit") {
             tokio::task::yield_now().await;
         }
-        assert!(c.pair_cancel());
+        assert!(c.pair_cancel(&owner_a()));
         let err = task.await.unwrap().unwrap_err();
         assert!(matches!(err.error, PairError::Cancelled));
         assert!(matches!(err.cleanup, Cleanup::Deleted(1)));
@@ -655,7 +693,7 @@ mod tests {
         api.add(&id(1), "192.0.2.10");
         let mut r = req();
         r.peers = vec!["::ffff:192.0.2.10".parse().unwrap()];
-        assert!(coordinator().pair_begin(&api, r).await.is_ok());
+        assert!(coordinator().pair_begin(owner_a(), &api, r).await.is_ok());
     }
 
     #[tokio::test(start_paused = true)]
@@ -664,13 +702,21 @@ mod tests {
         let mut r = req();
         r.client_name = String::new();
         assert!(matches!(
-            coordinator().pair_begin(&api, r).await.unwrap_err().error,
+            coordinator()
+                .pair_begin(owner_a(), &api, r)
+                .await
+                .unwrap_err()
+                .error,
             PairError::InvalidArgument(_)
         ));
         let mut r = req();
         r.timeout = Duration::from_secs(31);
         assert!(matches!(
-            coordinator().pair_begin(&api, r).await.unwrap_err().error,
+            coordinator()
+                .pair_begin(owner_a(), &api, r)
+                .await
+                .unwrap_err()
+                .error,
             PairError::InvalidArgument(_)
         ));
 
@@ -679,15 +725,18 @@ mod tests {
         let c = Arc::new(coordinator());
         let c2 = Arc::clone(&c);
         let api2 = Arc::clone(&api);
-        let first = tokio::spawn(async move { c2.pair_begin(&api2, req()).await });
+        let first = tokio::spawn(async move { c2.pair_begin(owner_a(), &api2, req()).await });
         while !api.calls.lock().unwrap().contains(&"submit") {
             tokio::task::yield_now().await;
         }
         assert!(matches!(
-            c.pair_begin(&api, req()).await.unwrap_err().error,
+            c.pair_begin(owner_a(), &api, req())
+                .await
+                .unwrap_err()
+                .error,
             PairError::Busy
         ));
-        assert!(c.pair_cancel());
+        assert!(c.pair_cancel(&owner_a()));
         let _ = first.await.unwrap();
     }
 
@@ -696,7 +745,10 @@ mod tests {
         let api = MockPinApi::default();
         api.add(&id(1), "192.0.2.10");
         *api.submit_result.lock().unwrap() = VecDeque::from([Err(ApiError::Status(500))]);
-        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        let err = coordinator()
+            .pair_begin(owner_a(), &api, req())
+            .await
+            .unwrap_err();
         assert!(matches!(err.error, PairError::Api(ApiError::Status(500))));
         assert!(matches!(err.cleanup, Cleanup::Deleted(1)));
         assert!(!peer_left(&api));
@@ -708,7 +760,10 @@ mod tests {
         api.add(&id(1), "192.0.2.10");
         *api.submit_result.lock().unwrap() = VecDeque::from([Ok(false)]);
         *api.delete_fails.lock().unwrap() = true;
-        let err = coordinator().pair_begin(&api, req()).await.unwrap_err();
+        let err = coordinator()
+            .pair_begin(owner_a(), &api, req())
+            .await
+            .unwrap_err();
         assert!(matches!(err.error, PairError::PinRejected));
         assert!(matches!(err.cleanup, Cleanup::Failed(_)));
         assert!(peer_left(&api));
@@ -719,14 +774,14 @@ mod tests {
         let api = MockPinApi::default();
         let c = coordinator();
         {
-            let mut first = Box::pin(c.pair_begin(&api, req()));
+            let mut first = Box::pin(c.pair_begin(owner_a(), &api, req()));
             tokio::select! {
                 result = &mut first => panic!("first pairing unexpectedly completed: {result:?}"),
                 _ = tokio::time::sleep(Duration::from_millis(20)) => {}
             }
             drop(first);
         }
-        let err = c.pair_begin(&api, req()).await.unwrap_err();
+        let err = c.pair_begin(owner_a(), &api, req()).await.unwrap_err();
         assert!(!matches!(err.error, PairError::Busy));
     }
 
@@ -737,12 +792,12 @@ mod tests {
         let c = Arc::new(coordinator());
         let c2 = Arc::clone(&c);
         let api2 = Arc::clone(&api);
-        let task = tokio::spawn(async move { c2.pair_begin(&api2, req()).await });
+        let task = tokio::spawn(async move { c2.pair_begin(owner_a(), &api2, req()).await });
         while !api.calls.lock().unwrap().contains(&"pending") {
             tokio::task::yield_now().await;
         }
         let start = std::time::Instant::now();
-        assert!(c.pair_cancel());
+        assert!(c.pair_cancel(&owner_a()));
         let err = task.await.unwrap().unwrap_err();
         assert!(matches!(err.error, PairError::Cancelled));
         assert!(matches!(err.cleanup, Cleanup::NotNeeded));
@@ -764,6 +819,63 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn cancel_from_other_owner_returns_false_and_inflight_continues() {
+        let api = Arc::new(MockPinApi::default());
+        api.add(&id(1), "192.0.2.10");
+        *api.submit_delay.lock().unwrap() = Some(Duration::from_secs(30));
+        let c = Arc::new(coordinator());
+        let c2 = Arc::clone(&c);
+        let api2 = Arc::clone(&api);
+        let task = tokio::spawn(async move { c2.pair_begin(owner_a(), &api2, req()).await });
+        while !api.calls.lock().unwrap().contains(&"submit") {
+            tokio::task::yield_now().await;
+        }
+        assert!(!c.pair_cancel(&owner_b()));
+        // A 仍在途：另一个 owner 的 begin 撞 Busy。
+        assert!(matches!(
+            c.pair_begin(owner_b(), &api, req())
+                .await
+                .unwrap_err()
+                .error,
+            PairError::Busy
+        ));
+        // 正确的 owner 取消后 A 以 Cancelled 结束。
+        assert!(c.pair_cancel(&owner_a()));
+        let err = task.await.unwrap().unwrap_err();
+        assert!(matches!(err.error, PairError::Cancelled));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn second_begin_busy_from_same_or_other_host() {
+        let api = Arc::new(MockPinApi::default());
+        api.add(&id(1), "192.0.2.10");
+        *api.submit_delay.lock().unwrap() = Some(Duration::from_secs(30));
+        let c = Arc::new(coordinator());
+        let c2 = Arc::clone(&c);
+        let api2 = Arc::clone(&api);
+        let first = tokio::spawn(async move { c2.pair_begin(owner_a(), &api2, req()).await });
+        while !api.calls.lock().unwrap().contains(&"submit") {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            c.pair_begin(owner_a(), &api, req())
+                .await
+                .unwrap_err()
+                .error,
+            PairError::Busy
+        ));
+        assert!(matches!(
+            c.pair_begin(owner_b(), &api, req())
+                .await
+                .unwrap_err()
+                .error,
+            PairError::Busy
+        ));
+        assert!(c.pair_cancel(&owner_a()));
+        let _ = first.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn multi_peer_matching() {
         let api = MockPinApi::default();
         api.add(&id(1), "192.0.2.99");
@@ -771,7 +883,7 @@ mod tests {
         let c = coordinator();
         let mut r = req();
         r.peers = vec!["192.0.2.10".parse().unwrap(), "192.0.2.99".parse().unwrap()];
-        let result = c.pair_begin(&api, r).await;
+        let result = c.pair_begin(owner_a(), &api, r).await;
         assert!(result.is_ok());
     }
 }

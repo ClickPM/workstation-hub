@@ -7,10 +7,10 @@ use crate::privacy::{MacPrivacy, PermissionState};
 use crate::sunshine::{Sunshine, SunshineHost};
 
 #[cfg(target_os = "linux")]
-use super::types::LinuxPrivacyOut;
-use super::types::{HostInfoOut, PrivacyStatusOut, SunshineStatusOut};
+use ws_proto::wire::rpc::LinuxPrivacyStatus;
+use ws_proto::wire::rpc::{HostInfoResult, HostPrivacyStatusResult, SunshineStatus};
 #[cfg(target_os = "macos")]
-use super::types::{MacPrivacyOut, PermissionStatus};
+use ws_proto::wire::rpc::{MacPrivacyStatus, PermissionStatus};
 
 #[cfg(target_os = "macos")]
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
@@ -67,8 +67,8 @@ fn os_version() -> Option<String> {
 }
 
 /// host.info 处理器；sunshine 摘要由调用方先取（可能为 None）。
-pub fn host_info(sunshine: Option<SunshineStatusOut>) -> HostInfoOut {
-    HostInfoOut {
+pub fn host_info(sunshine: Option<SunshineStatus>) -> HostInfoResult {
+    HostInfoResult {
         os: std::env::consts::OS.to_owned(),
         os_version: os_version().unwrap_or_else(|| "unknown".to_owned()),
         arch: std::env::consts::ARCH.to_owned(),
@@ -90,7 +90,7 @@ fn permission_out(state: &PermissionState) -> Option<PermissionStatus> {
 
 /// macOS 隐私状态纯映射。
 #[cfg(target_os = "macos")]
-pub fn mac_privacy_out(privacy: &MacPrivacy) -> MacPrivacyOut {
+pub fn mac_privacy_out(privacy: &MacPrivacy) -> MacPrivacyStatus {
     use crate::privacy::PasteboardAccess;
     let clipboard_access_policy = match privacy.pasteboard_access_behavior {
         PasteboardAccess::Default => Some("default".to_owned()),
@@ -99,7 +99,7 @@ pub fn mac_privacy_out(privacy: &MacPrivacy) -> MacPrivacyOut {
         PasteboardAccess::AlwaysDeny => Some("always_deny".to_owned()),
         PasteboardAccess::Unavailable | PasteboardAccess::Unknown(_) => None,
     };
-    MacPrivacyOut {
+    MacPrivacyStatus {
         sunshine_screen_recording: permission_out(&privacy.sunshine_screen_recording),
         sunshine_accessibility: permission_out(&privacy.sunshine_accessibility),
         sunshine_system_audio: permission_out(&privacy.sunshine_system_audio),
@@ -122,8 +122,8 @@ fn gsd_suspend_enabled(gsd: &crate::platform::linux::privacy::GsdPower) -> Optio
 
 /// Linux 隐私状态纯映射。
 #[cfg(target_os = "linux")]
-pub fn linux_privacy_out(privacy: &LinuxPrivacy) -> LinuxPrivacyOut {
-    LinuxPrivacyOut {
+pub fn linux_privacy_out(privacy: &LinuxPrivacy) -> LinuxPrivacyStatus {
+    LinuxPrivacyStatus {
         i2c_permission: Some(!privacy.i2c.accessible.is_empty()),
         gsd_power_suspend_user: gsd_suspend_enabled(&privacy.gsd_power_user),
         gsd_power_suspend_gdm: gsd_suspend_enabled(&privacy.gsd_power_gdm),
@@ -136,7 +136,7 @@ pub fn linux_privacy_out(privacy: &LinuxPrivacy) -> LinuxPrivacyOut {
 }
 
 /// host.privacy_status 处理器；绝不失败：API 不可用只让 Sunshine TCC 字段变 None。
-pub async fn privacy_status<H: SunshineHost>(s: &Sunshine<H>) -> PrivacyStatusOut {
+pub async fn privacy_status<H: SunshineHost>(s: &Sunshine<H>) -> HostPrivacyStatusResult {
     #[cfg(target_os = "macos")]
     {
         let pasteboard = crate::platform::macos::privacy::pasteboard_access_behavior();
@@ -150,7 +150,7 @@ pub async fn privacy_status<H: SunshineHost>(s: &Sunshine<H>) -> PrivacyStatusOu
                 sunshine_permissions: Vec::new(),
             },
         };
-        PrivacyStatusOut {
+        HostPrivacyStatusResult {
             mac: Some(mac_privacy_out(&inner)),
             linux: None,
         }
@@ -167,7 +167,7 @@ pub async fn privacy_status<H: SunshineHost>(s: &Sunshine<H>) -> PrivacyStatusOu
             sunshine_setcap: crate::platform::linux::privacy::sunshine_setcap(),
             sunshine_permissions: Vec::new(),
         };
-        PrivacyStatusOut {
+        HostPrivacyStatusResult {
             mac: None,
             linux: Some(linux_privacy_out(&inner)),
         }

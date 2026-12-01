@@ -61,16 +61,17 @@ fn bridge_members(name: &str) -> Vec<String> {
     }
 }
 
-fn kind_for(name: &str, ports: &HashMap<String, String>) -> &'static str {
+fn kind_for(name: &str, ports: &HashMap<String, String>) -> ws_proto::wire::rpc::InterfaceKind {
+    use ws_proto::wire::rpc::InterfaceKind;
     if name.starts_with("bridge") {
-        return "bridge";
+        return InterfaceKind::Bridge;
     }
     match ports.get(name).map(String::as_str) {
-        Some("Wi-Fi") => "wifi",
-        Some(port) if port.starts_with("Thunderbolt") => "thunderbolt",
-        Some(port) if port.contains("USB") => "usb_ethernet",
-        Some(port) if port.contains("Ethernet") => "wired",
-        _ => "virtual",
+        Some("Wi-Fi") => InterfaceKind::Wifi,
+        Some(port) if port.starts_with("Thunderbolt") => InterfaceKind::Thunderbolt,
+        Some(port) if port.contains("USB") => InterfaceKind::UsbEthernet,
+        Some(port) if port.contains("Ethernet") => InterfaceKind::Wired,
+        _ => InterfaceKind::Virtual,
     }
 }
 
@@ -85,7 +86,7 @@ pub fn raw_interfaces() -> Result<Vec<RawInterface>, String> {
             order.push(entry.name.clone());
             RawInterface {
                 name: entry.name.clone(),
-                kind: "other",
+                kind: ws_proto::wire::rpc::InterfaceKind::Other,
                 addrs: Vec::new(),
                 bridge_members: Vec::new(),
                 loopback: entry.loopback,
@@ -154,11 +155,29 @@ mod tests {
             "Hardware Port: Wi-Fi\nDevice: en1\n\nHardware Port: USB 10/100/1000 LAN\nDevice: en7\n\
              \nHardware Port: Thunderbolt 1\nDevice: en2\n\nHardware Port: Ethernet\nDevice: en0\n",
         );
-        assert_eq!(kind_for("bridge0", &ports), "bridge");
-        assert_eq!(kind_for("en1", &ports), "wifi");
-        assert_eq!(kind_for("en7", &ports), "usb_ethernet");
-        assert_eq!(kind_for("en2", &ports), "thunderbolt");
-        assert_eq!(kind_for("en0", &ports), "wired");
-        assert_eq!(kind_for("utun0", &ports), "virtual");
+        assert_eq!(
+            kind_for("bridge0", &ports),
+            ws_proto::wire::rpc::InterfaceKind::Bridge
+        );
+        assert_eq!(
+            kind_for("en1", &ports),
+            ws_proto::wire::rpc::InterfaceKind::Wifi
+        );
+        assert_eq!(
+            kind_for("en7", &ports),
+            ws_proto::wire::rpc::InterfaceKind::UsbEthernet
+        );
+        assert_eq!(
+            kind_for("en2", &ports),
+            ws_proto::wire::rpc::InterfaceKind::Thunderbolt
+        );
+        assert_eq!(
+            kind_for("en0", &ports),
+            ws_proto::wire::rpc::InterfaceKind::Wired
+        );
+        assert_eq!(
+            kind_for("utun0", &ports),
+            ws_proto::wire::rpc::InterfaceKind::Virtual
+        );
     }
 }

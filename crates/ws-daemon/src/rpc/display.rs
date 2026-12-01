@@ -12,10 +12,7 @@ use ws_proto::wire::rpc::{ReadVcpParams, SetVcpParams, SetVcpResult};
 use crate::display::{DdcBackend, DdcError, is_valid_edid_hash};
 
 use super::RpcError;
-use super::types::{DisplayEntry, DisplayListOut};
-
-/// 切换冷却默认值（02 §3.2 示例 / research 04 §1.3）；事实来源是 ws-proto 缺口。
-pub const DEFAULT_SWITCH_COOLDOWN: Duration = Duration::from_secs(4);
+use ws_proto::wire::rpc::{DisplayInfo, DisplayListResult};
 
 /// 可注入时钟（测试用假钟）。
 pub trait Clock: Send + Sync {
@@ -56,30 +53,23 @@ pub struct SetVcpOutcome {
 pub struct DisplayService {
     backend: Arc<dyn DdcBackend>,
     self_host_id: String,
-    cooldown: Duration,
     clock: Arc<dyn Clock>,
     last_switch: Mutex<HashMap<String, Instant>>,
 }
 
 impl DisplayService {
-    pub fn new(
-        backend: Arc<dyn DdcBackend>,
-        self_host_id: impl Into<String>,
-        cooldown: Duration,
-    ) -> Self {
-        Self::with_clock(backend, self_host_id, cooldown, Arc::new(SystemClock))
+    pub fn new(backend: Arc<dyn DdcBackend>, self_host_id: impl Into<String>) -> Self {
+        Self::with_clock(backend, self_host_id, Arc::new(SystemClock))
     }
 
     pub fn with_clock(
         backend: Arc<dyn DdcBackend>,
         self_host_id: impl Into<String>,
-        cooldown: Duration,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             backend,
             self_host_id: self_host_id.into(),
-            cooldown,
             clock,
             last_switch: Mutex::new(HashMap::new()),
         }
@@ -92,20 +82,20 @@ impl DisplayService {
         )
     }
 
-    /// display.list：丢弃非本项目的虚拟屏（AirPlay/Sidecar）。
-    pub fn list(&self) -> Result<DisplayListOut, RpcError> {
+    /// display.list：丢弃非本项目的虚拟屏（AirPlay/Sidecar）；无 edid_hash 的项保留。
+    pub fn list(&self) -> Result<DisplayListResult, RpcError> {
         let displays = self.backend.list().map_err(RpcError::from)?;
-        Ok(DisplayListOut {
+        Ok(DisplayListResult {
             displays: displays
                 .into_iter()
                 .filter(|d| !(d.is_virtual && !d.ours))
-                .map(|d| DisplayEntry {
+                .map(|d| DisplayInfo {
                     edid_hash: d.edid_hash.map(EdidHash::new),
                     uuid: d.uuid,
                     connector: d.connector,
                     hpd: d.hpd.unwrap_or(false),
                     ddc_capable: d.ddc_capable,
-                    is_virtual: d.ours,
+                    is_virtual: d.is_virtual,
                 })
                 .collect(),
         })
@@ -144,11 +134,12 @@ impl DisplayService {
                 "expected_owner does not match the current switch owner",
             ));
         }
+        let cooldown = Duration::from_secs(u64::from(p.effective_switch_cooldown_s()));
         if let Some(last) = last_switch.get(hash) {
             let now = self.clock.now();
             let elapsed = now.checked_duration_since(*last).unwrap_or(Duration::ZERO);
-            if elapsed < self.cooldown {
-                let remaining_ms = (self.cooldown - elapsed).as_millis();
+            if elapsed < cooldown {
+                let remaining_ms = (cooldown - elapsed).as_millis();
                 return Err(err(
                     ErrorCode::CooldownActive,
                     format!("display switch cooldown active, {remaining_ms}ms remaining"),
@@ -296,6 +287,20 @@ mod tests {
             code,
             value,
             expected_owner: owner.to_owned(),
+            switch_cooldown_s: None,
+        }
+    }
+
+    fn params_cooldown(
+        hash: &str,
+        code: u8,
+        value: u16,
+        owner: &str,
+        cooldown: u32,
+    ) -> SetVcpParams {
+        SetVcpParams {
+            switch_cooldown_s: Some(cooldown),
+            ..params(hash, code, value, owner)
         }
     }
 
@@ -309,12 +314,7 @@ mod tests {
     fn fixture() -> (Arc<FakeDdc>, Arc<FakeClock>, DisplayService) {
         let ddc = Arc::new(FakeDdc::new());
         let clock = FakeClock::new();
-        let service = DisplayService::with_clock(
-            ddc.clone(),
-            "host-a",
-            DEFAULT_SWITCH_COOLDOWN,
-            clock.clone(),
-        );
+        let service = DisplayService::with_clock(ddc.clone(), "host-a", clock.clone());
         (ddc, clock, service)
     }
 
@@ -356,8 +356,8 @@ mod tests {
         // 当前值 17，写 15 → 第一次切换成功。
         service.set_vcp(&params(HASH, 0x60, 15, "host-a")).unwrap();
         assert_eq!(ddc.write_count(), 1);
-        // 3.9 秒后再次切换被拒绝，无额外总线写。
-        clock.advance(Duration::from_millis(3900));
+        // 3 秒时缺省冷却（4 秒）仍拒绝，无额外总线写。
+        clock.advance(Duration::from_secs(3));
         let e = service
             .set_vcp(&params(HASH, 0x60, 17, "host-a"))
             .unwrap_err();
@@ -365,9 +365,27 @@ mod tests {
         assert!(e.message.contains("ms remaining"), "{}", e.message);
         assert_eq!(ddc.write_count(), 1);
         // 4 秒整允许。
-        clock.advance(Duration::from_millis(100));
+        clock.advance(Duration::from_secs(1));
         service.set_vcp(&params(HASH, 0x60, 17, "host-a")).unwrap();
         assert_eq!(ddc.write_count(), 2);
+    }
+
+    #[test]
+    fn cooldown_from_current_request() {
+        let (ddc, clock, service) = fixture();
+        service.set_vcp(&params(HASH, 0x60, 15, "host-a")).unwrap();
+        assert_eq!(ddc.write_count(), 1);
+        // Some(1)：1 秒即允许。
+        clock.advance(Duration::from_secs(1));
+        service
+            .set_vcp(&params_cooldown(HASH, 0x60, 17, "host-a", 1))
+            .unwrap();
+        assert_eq!(ddc.write_count(), 2);
+        // Some(0)：无冷却，立即再写。
+        service
+            .set_vcp(&params_cooldown(HASH, 0x60, 15, "host-a", 0))
+            .unwrap();
+        assert_eq!(ddc.write_count(), 3);
     }
 
     #[test]
@@ -437,20 +455,26 @@ mod tests {
             is_virtual: true,
             ours: true,
             hpd: None,
+            edid_hash: None,
+            uuid: None,
+            connector: None,
             ..physical.clone()
         };
         let ddc = Arc::new(FakeDdc {
             displays: vec![physical, airplay, ours_virtual],
             ..FakeDdc::new()
         });
-        let service = DisplayService::new(ddc, "host-a", DEFAULT_SWITCH_COOLDOWN);
+        let service = DisplayService::new(ddc, "host-a");
         let out = service.list().unwrap();
         assert_eq!(out.displays.len(), 2);
         assert!(!out.displays[0].is_virtual);
         assert_eq!(out.displays[0].edid_hash.as_ref().unwrap().as_str(), HASH);
         assert!(out.displays[0].hpd);
         assert!(out.displays[1].is_virtual);
-        // hpd 缺省为 false。
+        // hpd 缺省为 false；无 edid_hash/uuid/connector 的虚拟屏条目保留、字段省略。
         assert!(!out.displays[1].hpd);
+        assert_eq!(out.displays[1].edid_hash, None);
+        assert_eq!(out.displays[1].uuid, None);
+        assert_eq!(out.displays[1].connector, None);
     }
 }

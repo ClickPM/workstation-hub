@@ -3,17 +3,20 @@
 use crate::sunshine::log::CaptureBackend as LogBackend;
 use crate::sunshine::{Sunshine, SunshineHost, SunshineStatus};
 
-use super::types::SunshineStatusOut;
+use ws_proto::wire::rpc::CaptureBackend as WireBackend;
 
-/// 纯映射：Sunshine 汇总状态 → RPC 输出。
-pub fn status_out(status: &SunshineStatus) -> SunshineStatusOut {
+/// 纯映射：Sunshine 汇总状态 → 线协议状态；未知字段省略。
+pub fn status_out(status: &SunshineStatus) -> ws_proto::wire::rpc::SunshineStatus {
     let capture_backend = match status.capture_backend {
-        LogBackend::Sck => Some(ws_proto::wire::rpc::CaptureBackend::Sck),
-        LogBackend::AvFoundation => Some(ws_proto::wire::rpc::CaptureBackend::AvFoundation),
-        LogBackend::Kms => Some(ws_proto::wire::rpc::CaptureBackend::Kms),
+        LogBackend::Sck => Some(WireBackend::Sck),
+        LogBackend::AvFoundation => Some(WireBackend::AvFoundation),
+        LogBackend::Kms => Some(WireBackend::Kms),
+        LogBackend::NvFbc => Some(WireBackend::NvFbc),
+        LogBackend::Wayland => Some(WireBackend::Wlr),
+        LogBackend::X11 => Some(WireBackend::X11),
         _ => None,
     };
-    SunshineStatusOut {
+    ws_proto::wire::rpc::SunshineStatus {
         version: status.version.clone(),
         running: status.api_ok,
         sessions: status.sessions.unwrap_or(0),
@@ -23,7 +26,9 @@ pub fn status_out(status: &SunshineStatus) -> SunshineStatusOut {
 }
 
 /// sunshine.status 处理器；尽力而为，不失败。
-pub async fn sunshine_status<H: SunshineHost>(s: &Sunshine<H>) -> SunshineStatusOut {
+pub async fn sunshine_status<H: SunshineHost>(
+    s: &Sunshine<H>,
+) -> ws_proto::wire::rpc::SunshineStatus {
     status_out(&s.status().await)
 }
 
@@ -75,16 +80,17 @@ mod tests {
 
     #[test]
     fn mapping_unknown_backend_empty_encoders_no_sessions() {
-        for backend in [
-            CaptureBackend::NvFbc,
-            CaptureBackend::Wayland,
-            CaptureBackend::X11,
-            CaptureBackend::Unknown,
+        let unknown = status_out(&status(CaptureBackend::Unknown, vec![], None));
+        assert_eq!(unknown.capture_backend, None);
+        assert_eq!(unknown.encoder, None);
+        assert_eq!(unknown.sessions, 0);
+        for (backend, expected) in [
+            (CaptureBackend::NvFbc, WireBackend::NvFbc),
+            (CaptureBackend::Wayland, WireBackend::Wlr),
+            (CaptureBackend::X11, WireBackend::X11),
         ] {
             let out = status_out(&status(backend, vec![], None));
-            assert_eq!(out.capture_backend, None, "{backend:?}");
-            assert_eq!(out.encoder, None);
-            assert_eq!(out.sessions, 0);
+            assert_eq!(out.capture_backend, Some(expected), "{backend:?}");
         }
         let kms = status_out(&status(CaptureBackend::Kms, vec!["x"], Some(0)));
         assert_eq!(

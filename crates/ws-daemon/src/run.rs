@@ -145,11 +145,7 @@ async fn run_inner() -> i32 {
     #[cfg(target_os = "linux")]
     let ddc: Arc<dyn crate::display::DdcBackend> =
         Arc::new(crate::platform::linux::ddc::LinuxDdc::new());
-    let displays = Arc::new(DisplayService::new(
-        ddc,
-        own_host.to_string(),
-        Duration::from_secs(4),
-    ));
+    let displays = Arc::new(DisplayService::new(ddc, own_host.to_string()));
 
     #[cfg(target_os = "macos")]
     let power: Arc<dyn crate::service::PowerControl> = Arc::new(crate::service::MacPower);

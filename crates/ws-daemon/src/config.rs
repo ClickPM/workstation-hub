@@ -116,19 +116,13 @@ pub fn check_daemon_rules(cfg: &DaemonConfig) -> Result<(), DaemonConfigError> {
         ));
     }
     #[cfg(target_os = "macos")]
-    if let Some(v) = &cfg.display.virtual_display {
-        if v.width == 0 || v.height == 0 || v.hz == 0 {
-            return Err(unsupported(
-                "display.virtual",
-                "width, height and hz must be greater than zero",
-            ));
-        }
-        if v.width % 2 != 0 || v.height % 2 != 0 {
-            return Err(unsupported(
-                "display.virtual",
-                "width and height must be even (HiDPI half-resolution mode)",
-            ));
-        }
+    if let Some(v) = &cfg.display.virtual_display
+        && (v.width == 0 || v.height == 0 || v.hz == 0)
+    {
+        return Err(unsupported(
+            "display.virtual",
+            "width, height and hz must be greater than zero",
+        ));
     }
     #[cfg(target_os = "linux")]
     if cfg.clipboard.enabled {
@@ -140,7 +134,7 @@ pub fn check_daemon_rules(cfg: &DaemonConfig) -> Result<(), DaemonConfigError> {
     Ok(())
 }
 
-/// 虚拟采集屏参数；`daemon.toml` 还没有 `hidpi` 字段（任务卡「需要 R1 改动」第 11 条），固定按 HiDPI。
+/// 虚拟采集屏参数；`hidpi` 直接取自 `daemon.toml`。
 #[cfg(target_os = "macos")]
 pub fn virtual_display_spec(
     cfg: &DaemonConfig,
@@ -150,7 +144,7 @@ pub fn virtual_display_spec(
             width_px: v.width,
             height_px: v.height,
             hz: v.hz,
-            hidpi: true,
+            hidpi: v.hidpi,
         }
     })
 }
@@ -302,10 +296,11 @@ max_image_pixels = 100000000
     #[cfg(target_os = "macos")]
     #[test]
     fn rejects_odd_virtual_dimensions() {
+        // 奇数尺寸由 ws-proto 在 hidpi = true（缺省）时拒绝。
         let text = "[network]\nlisten = [\"10.0.0.2:7443\"]\n\n[display]\nvirtual = { width = 2881, height = 1800, hz = 60 }\n";
         assert!(matches!(
             parse_daemon_config(text).unwrap_err(),
-            DaemonConfigError::Unsupported { .. }
+            DaemonConfigError::Invalid(_)
         ));
     }
 

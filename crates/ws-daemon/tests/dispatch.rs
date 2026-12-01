@@ -127,6 +127,7 @@ struct Fixture {
     addr: SocketAddr,
     server_identity: Identity,
     service: Arc<DaemonService<DummyHost>>,
+    cooldown: Duration,
     _tmp: tempfile::TempDir,
 }
 
@@ -141,11 +142,7 @@ async fn fixture(cooldown: Duration, allow_sleep: bool) -> Fixture {
     let trust_manager = Arc::new(TrustManager::new(store, tls, handle_slot.clone()));
     let ddc = Arc::new(FakeDdc::new());
     let power = Arc::new(FakePower::default());
-    let displays = Arc::new(DisplayService::new(
-        ddc.clone(),
-        own_host.to_string(),
-        cooldown,
-    ));
+    let displays = Arc::new(DisplayService::new(ddc.clone(), own_host.to_string()));
     let sunshine = Arc::new(Sunshine::new(
         SunshinePaths::with_dirs(tmp.path().join("sc"), tmp.path().join("ss")),
         Arc::new(DummyHost),
@@ -195,6 +192,7 @@ async fn fixture(cooldown: Duration, allow_sleep: bool) -> Fixture {
         addr,
         server_identity,
         service,
+        cooldown,
         _tmp: tmp,
     }
 }
@@ -240,6 +238,7 @@ fn set_vcp_call(fx: &Fixture, hash: &str, value: u16) -> RpcCall {
         code: 0x60,
         value,
         expected_owner: fx.server_identity.host_id().to_string(),
+        switch_cooldown_s: Some(fx.cooldown.as_secs() as u32),
     })
 }
 
@@ -255,6 +254,7 @@ async fn cas_mismatch_no_bus_io() {
         code: 0x60,
         value: 17,
         expected_owner: "other-host".into(),
+        switch_cooldown_s: None,
     });
     let err = conn.call(call, Delivery::AtLeastOnce).await.unwrap_err();
     let ws_core::client::CallError::Remote(w) = err else {
@@ -268,7 +268,7 @@ async fn cas_mismatch_no_bus_io() {
 // (2) 不同值写入 ⇒ 1 write；立刻第二次不同值 ⇒ cooldown_active。
 #[tokio::test]
 async fn write_then_cooldown() {
-    let fx = fixture(Duration::from_millis(600), false).await;
+    let fx = fixture(Duration::from_secs(1), false).await;
     let client = new_client().await;
     trust(&fx, &client).await;
     let conn = connect(&fx, &client).await;
@@ -284,7 +284,7 @@ async fn write_then_cooldown() {
         panic!("expected remote error");
     };
     assert_eq!(w.code, ws_proto::error_code::ErrorCode::CooldownActive);
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     conn.call(set_vcp_call(&fx, HASH, 18), Delivery::AtLeastOnce)
         .await
         .unwrap();

@@ -677,7 +677,6 @@ mod imp {
         ws_daemon::rpc::display::DisplayService::new(
             std::sync::Arc::from(ddc_backend()),
             "dev-self",
-            ws_daemon::rpc::display::DEFAULT_SWITCH_COOLDOWN,
         )
     }
 

@@ -1,9 +1,6 @@
 //! trust.toml 信任库：加载、校验、原子写入与单实例锁。
-//!
-//! 内部类型，R1 落地 `ws_proto::config::trust` 后迁移（R1 gap）。
 //! 未知键一律拒绝（所有者裁定，覆盖 02 §3.4 的「忽略」）。
 
-use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -40,20 +37,7 @@ fn invalid(path: &Path, reason: impl Into<String>) -> TrustError {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TrustFile {
-    #[serde(default)]
-    pub clients: Vec<TrustedClient>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TrustedClient {
-    pub spki_sha256: String,
-    pub label: String,
-    pub added_at: toml::value::Datetime,
-}
+pub use ws_proto::config::trust::{TrustFile, TrustedClient};
 
 /// 校验后的内存信任库。
 #[derive(Debug, Clone)]
@@ -62,66 +46,34 @@ pub struct TrustStore {
     file: TrustFile,
 }
 
-fn validate_client(path: &Path, index: usize, c: &TrustedClient) -> Result<HostId, TrustError> {
-    let id: HostId = c.spki_sha256.parse().map_err(|_| {
-        invalid(
-            path,
-            format!("clients[{index}].spki_sha256 must be 64 lowercase hex chars"),
-        )
-    })?;
-    if c.spki_sha256.len() != 64
-        || !c
-            .spki_sha256
-            .chars()
-            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
-    {
-        return Err(invalid(
-            path,
-            format!("clients[{index}].spki_sha256 must be 64 lowercase hex chars"),
-        ));
-    }
-    let trimmed = c.label.trim();
+fn validate_label(path: &Path, index: usize, label: &str) -> Result<(), TrustError> {
+    let trimmed = label.trim();
     if trimmed.is_empty() {
         return Err(invalid(
             path,
             format!("clients[{index}].label must be non-empty after trim"),
         ));
     }
-    if c.label.len() > 128 {
+    if label.len() > 128 {
         return Err(invalid(
             path,
             format!("clients[{index}].label must be at most 128 bytes"),
         ));
     }
-    if c.label.chars().any(|ch| ch.is_control()) {
+    if label.chars().any(|ch| ch.is_control()) {
         return Err(invalid(
             path,
             format!("clients[{index}].label must not contain control characters"),
         ));
     }
-    let dt = &c.added_at;
-    if dt.date.is_none() || dt.time.is_none() || dt.offset.is_none() {
-        return Err(invalid(
-            path,
-            format!("clients[{index}].added_at must have date, time and offset"),
-        ));
-    }
-    Ok(id)
+    Ok(())
 }
 
-fn validate_file(path: &Path, file: &TrustFile) -> Result<Vec<HostId>, TrustError> {
-    let mut ids = Vec::with_capacity(file.clients.len());
+fn validate_labels(path: &Path, file: &TrustFile) -> Result<(), TrustError> {
     for (i, c) in file.clients.iter().enumerate() {
-        let id = validate_client(path, i, c)?;
-        if ids.contains(&id) {
-            return Err(invalid(
-                path,
-                format!("clients[{i}].spki_sha256 duplicates an earlier entry"),
-            ));
-        }
-        ids.push(id);
+        validate_label(path, i, &c.label)?;
     }
-    Ok(ids)
+    Ok(())
 }
 
 /// 简化 civil-from-days（Howard Hinnant 算法）转 UTC 日期时间文本，秒精度，偏移 Z。
@@ -152,6 +104,13 @@ fn now_utc_string() -> String {
     utc_datetime_string(secs)
 }
 
+fn file_index_hint(file: &TrustFile, spki: &ws_proto::config::hosts::SpkiSha256) -> usize {
+    file.clients
+        .iter()
+        .position(|c| &c.spki_sha256 == spki)
+        .unwrap_or(file.clients.len())
+}
+
 /// CLI/UDS 输入归一化：trim、小写化。
 pub fn normalize_spki(input: &str) -> String {
     input.trim().to_ascii_lowercase()
@@ -175,11 +134,11 @@ impl TrustStore {
                 });
             }
         };
-        let file: TrustFile = toml::from_str(&text).map_err(|e| TrustError::Parse {
+        let file = TrustFile::from_toml_str(&text).map_err(|e| TrustError::Parse {
             path: path.to_path_buf(),
             message: e.to_string(),
         })?;
-        validate_file(path, &file)?;
+        validate_labels(path, &file)?;
         Ok(Self {
             path: path.to_path_buf(),
             file,
@@ -199,21 +158,19 @@ impl TrustStore {
         self.file
             .clients
             .iter()
-            .filter_map(|c| c.spki_sha256.parse().ok())
+            .filter_map(|c| c.spki_sha256.to_string().parse().ok())
             .collect()
     }
 
     /// 新增或更新；返回 created。已存在只更新 label，保留 added_at。
     pub fn add_client(&mut self, spki: &str, label: &str) -> Result<bool, TrustError> {
-        let spki = normalize_spki(spki);
+        let normalized = normalize_spki(spki);
         // 输入先校验；然后 clone → 改 → 校验 → 落盘，全过才替换内存值，
         // 任何失败路径内存与磁盘保持一致。
-        if spki.parse::<HostId>().is_err() {
-            return Err(invalid(
-                &self.path,
-                "spki_sha256 must be 64 lowercase hex chars",
-            ));
-        }
+        let spki: ws_proto::config::hosts::SpkiSha256 = normalized
+            .parse()
+            .map_err(|_| invalid(&self.path, "spki_sha256 must be 64 lowercase hex chars"))?;
+        validate_label(&self.path, file_index_hint(&self.file, &spki), label)?;
         let mut file = self.file.clone();
         let created =
             if let Some(existing) = file.clients.iter_mut().find(|c| c.spki_sha256 == spki) {
@@ -230,14 +187,16 @@ impl TrustStore {
                 });
                 true
             };
-        validate_file(&self.path, &file)?;
         self.write_file(&file)?;
         self.file = file;
         Ok(created)
     }
 
     pub fn remove(&mut self, spki: &str) -> Result<bool, TrustError> {
-        let spki = normalize_spki(spki);
+        let normalized = normalize_spki(spki);
+        let spki: ws_proto::config::hosts::SpkiSha256 = normalized
+            .parse()
+            .map_err(|_| invalid(&self.path, "spki_sha256 must be 64 lowercase hex chars"))?;
         let mut file = self.file.clone();
         let before = file.clients.len();
         file.clients.retain(|c| c.spki_sha256 != spki);
@@ -250,7 +209,7 @@ impl TrustStore {
     }
 
     fn write_file(&self, file: &TrustFile) -> Result<(), TrustError> {
-        let text = toml::to_string_pretty(file).map_err(|e| TrustError::Parse {
+        let text = file.to_toml_string().map_err(|e| TrustError::Parse {
             path: self.path.clone(),
             message: e.to_string(),
         })?;
@@ -380,7 +339,7 @@ mod tests {
         );
         assert!(matches!(
             TrustStore::load(&p),
-            Err(TrustError::Invalid { .. })
+            Err(TrustError::Parse { .. })
         ));
     }
 
@@ -393,7 +352,7 @@ mod tests {
         );
         assert!(matches!(
             TrustStore::load(&p),
-            Err(TrustError::Invalid { .. })
+            Err(TrustError::Parse { .. })
         ));
     }
 
@@ -406,7 +365,7 @@ mod tests {
         );
         assert!(matches!(
             TrustStore::load(&p),
-            Err(TrustError::Invalid { .. })
+            Err(TrustError::Parse { .. })
         ));
     }
 
@@ -459,7 +418,7 @@ mod tests {
         );
         assert!(matches!(
             TrustStore::load(&p),
-            Err(TrustError::Invalid { .. })
+            Err(TrustError::Parse { .. })
         ));
     }
 

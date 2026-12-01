@@ -1,8 +1,7 @@
 //! ws-local UDS 服务：只提供 trust.* 方法。
 //!
-//! 信封说明（R1 gap #12）：`ws_proto::local::LocalMethod` 目录还没有 trust.*，
-//! 未知文本只能解码为 Unknown 且无法再编码，因此这里使用与 LocalRequest/LocalResponse
-//! 相同线形的内部信封；R1 落地 TrustAddClient 后换回 ws_proto 类型。
+//! 信封说明：`LocalMethod` 的 Unknown 无法再编码（R2 收口前），因此这里使用与
+//! LocalRequest/LocalResponse 相同线形的内部信封。
 
 use minicbor::Decode as _;
 use std::io;
@@ -472,7 +471,7 @@ async fn dispatch(req: &UdsRequest, trust: &Arc<crate::service::TrustManager>) -
             for c in &clients {
                 let _ = enc.map(3);
                 let _ = enc.str("spki_sha256");
-                let _ = enc.str(&c.spki_sha256);
+                let _ = enc.str(&c.spki_sha256.to_string());
                 let _ = enc.str("label");
                 let _ = enc.str(&c.label);
                 let _ = enc.str("added_at");

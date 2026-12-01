@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use ws_proto::wire::rpc::{HostNetworkInterfacesResult, NetworkInterfaceInfo};
+use ws_proto::wire::rpc::{HostNetworkInterfacesResult, InterfaceKind, NetworkInterfaceInfo};
 
 use crate::rpc::RpcError;
 
@@ -10,8 +10,7 @@ use crate::rpc::RpcError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawInterface {
     pub name: String,
-    /// 类型词表固定：bridge / wired / wifi / usb_ethernet / thunderbolt / virtual / other。
-    pub kind: &'static str,
+    pub kind: InterfaceKind,
     pub addrs: Vec<(IpAddr, u8)>,
     pub bridge_members: Vec<String>,
     pub loopback: bool,
@@ -40,7 +39,7 @@ pub fn build_network_interfaces(
     // 被包含网桥的成员即使自己没有地址也输出自己的条目。
     let members: Vec<&str> = included
         .iter()
-        .filter(|iface| iface.kind == "bridge")
+        .filter(|iface| iface.kind == InterfaceKind::Bridge)
         .flat_map(|iface| iface.bridge_members.iter().map(String::as_str))
         .collect();
     for iface in &raw {
@@ -68,7 +67,7 @@ pub fn build_network_interfaces(
             addrs.sort();
             NetworkInterfaceInfo {
                 name: iface.name.clone(),
-                kind: iface.kind.to_owned(),
+                kind: iface.kind,
                 addrs,
                 bridge_members,
                 listening: Some(listening),
@@ -99,7 +98,7 @@ mod tests {
 
     fn iface(
         name: &str,
-        kind: &'static str,
+        kind: InterfaceKind,
         addrs: Vec<(IpAddr, u8)>,
         members: Vec<&str>,
         loopback: bool,
@@ -126,7 +125,7 @@ mod tests {
         let raw = vec![
             iface(
                 "bridge0",
-                "bridge",
+                InterfaceKind::Bridge,
                 vec![
                     v4(10, 0, 0, 2, 24),
                     v4(192, 168, 100, 169, 24),
@@ -135,10 +134,28 @@ mod tests {
                 vec!["en7", "en0", "en2", "en3", "en4"],
                 false,
             ),
-            iface("en1", "wifi", vec![v4(192, 168, 1, 5, 24)], vec![], false),
-            iface("en7", "usb_ethernet", vec![], vec![], false),
-            iface("utun0", "virtual", vec![v6_link_local()], vec![], false),
-            iface("lo0", "other", vec![v4(127, 0, 0, 1, 8)], vec![], true),
+            iface(
+                "en1",
+                InterfaceKind::Wifi,
+                vec![v4(192, 168, 1, 5, 24)],
+                vec![],
+                false,
+            ),
+            iface("en7", InterfaceKind::UsbEthernet, vec![], vec![], false),
+            iface(
+                "utun0",
+                InterfaceKind::Virtual,
+                vec![v6_link_local()],
+                vec![],
+                false,
+            ),
+            iface(
+                "lo0",
+                InterfaceKind::Other,
+                vec![v4(127, 0, 0, 1, 8)],
+                vec![],
+                true,
+            ),
         ];
         let listen = vec!["10.0.0.2:7443".parse().unwrap()];
         let result = build_network_interfaces(raw, &listen);
@@ -172,21 +189,33 @@ mod tests {
         let raw = vec![
             iface(
                 "enp0s20f0u1",
-                "usb_ethernet",
+                InterfaceKind::UsbEthernet,
                 vec![v4(10, 0, 0, 3, 24), v6_link_local()],
                 vec![],
                 false,
             ),
-            iface("wlp3s0", "wifi", vec![], vec![], false),
+            iface("wlp3s0", InterfaceKind::Wifi, vec![], vec![], false),
             iface(
                 "docker0",
-                "bridge",
+                InterfaceKind::Bridge,
                 vec![v4(172, 17, 0, 1, 16)],
                 vec!["vethabc"],
                 false,
             ),
-            iface("vethabc", "virtual", vec![v6_link_local()], vec![], false),
-            iface("lo", "other", vec![v4(127, 0, 0, 1, 8)], vec![], true),
+            iface(
+                "vethabc",
+                InterfaceKind::Virtual,
+                vec![v6_link_local()],
+                vec![],
+                false,
+            ),
+            iface(
+                "lo",
+                InterfaceKind::Other,
+                vec![v4(127, 0, 0, 1, 8)],
+                vec![],
+                true,
+            ),
         ];
         let listen = vec!["10.0.0.3:7443".parse().unwrap()];
         let result = build_network_interfaces(raw, &listen);
@@ -208,7 +237,7 @@ mod tests {
     fn missing_bridge_member_is_only_named() {
         let raw = vec![iface(
             "bridge0",
-            "bridge",
+            InterfaceKind::Bridge,
             vec![v4(10, 0, 0, 2, 24)],
             vec!["en0", "en9"],
             false,

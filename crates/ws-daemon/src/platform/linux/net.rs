@@ -19,32 +19,39 @@ fn sorted_dir_names(dir: &Path) -> Vec<String> {
 }
 
 /// sysfs 单接口分类与网桥成员；可注入 root 便于测试。
-pub(crate) fn sysfs_kind(iface_dir: &Path) -> (&'static str, Vec<String>, bool) {
+pub(crate) fn sysfs_kind(
+    iface_dir: &Path,
+) -> (ws_proto::wire::rpc::InterfaceKind, Vec<String>, bool) {
+    use ws_proto::wire::rpc::InterfaceKind;
     if iface_dir.join("bridge").is_dir() {
-        return ("bridge", sorted_dir_names(&iface_dir.join("brif")), false);
+        return (
+            InterfaceKind::Bridge,
+            sorted_dir_names(&iface_dir.join("brif")),
+            false,
+        );
     }
     if iface_dir.join("wireless").exists() || iface_dir.join("phy80211").exists() {
-        return ("wifi", Vec::new(), false);
+        return (InterfaceKind::Wifi, Vec::new(), false);
     }
     let iftype = std::fs::read_to_string(iface_dir.join("type"))
         .map(|s| s.trim().to_owned())
         .unwrap_or_default();
     if iftype == "772" {
         // loopback：getifaddrs 的 IFF_LOOPBACK 之外的第二标志来源。
-        return ("other", Vec::new(), true);
+        return (InterfaceKind::Other, Vec::new(), true);
     }
     let device = iface_dir.join("device");
     if !device.exists() {
-        return ("virtual", Vec::new(), false);
+        return (InterfaceKind::Virtual, Vec::new(), false);
     }
     let canonical = std::fs::canonicalize(&device).unwrap_or(device);
     let text = canonical.to_string_lossy().replace('\\', "/");
     if text.contains("/usb") {
-        ("usb_ethernet", Vec::new(), false)
+        (InterfaceKind::UsbEthernet, Vec::new(), false)
     } else if text.contains("thunderbolt") {
-        ("thunderbolt", Vec::new(), false)
+        (InterfaceKind::Thunderbolt, Vec::new(), false)
     } else {
-        ("wired", Vec::new(), false)
+        (InterfaceKind::Wired, Vec::new(), false)
     }
 }
 
@@ -58,7 +65,7 @@ pub fn raw_interfaces_with_root(sysfs_root: &Path) -> Result<Vec<RawInterface>, 
             order.push(entry.name.clone());
             RawInterface {
                 name: entry.name.clone(),
-                kind: "other",
+                kind: ws_proto::wire::rpc::InterfaceKind::Other,
                 addrs: Vec::new(),
                 bridge_members: Vec::new(),
                 loopback: entry.loopback,
@@ -110,7 +117,7 @@ mod tests {
         let lo = iface_dir(sys, "lo");
         std::fs::write(lo.join("type"), "772\n").unwrap();
         let (kind, _, loopback) = sysfs_kind(&lo);
-        assert_eq!(kind, "other");
+        assert_eq!(kind, ws_proto::wire::rpc::InterfaceKind::Other);
         assert!(loopback);
 
         // wlp3s0：wireless 目录。
@@ -118,7 +125,10 @@ mod tests {
         std::fs::write(wlan.join("type"), "1\n").unwrap();
         std::fs::create_dir(wlan.join("wireless")).unwrap();
         std::fs::create_dir_all(wlan.join("device")).unwrap();
-        assert_eq!(sysfs_kind(&wlan).0, "wifi");
+        assert_eq!(
+            sysfs_kind(&wlan).0,
+            ws_proto::wire::rpc::InterfaceKind::Wifi
+        );
 
         // enp0s20f0u1：canonical device 路径含 /usb。
         let usbnet = iface_dir(sys, "enp0s20f0u1");
@@ -126,21 +136,30 @@ mod tests {
         let usb_target = sys.join("devices/pci0000:00/usb1/1-2/net/enp0s20f0u1");
         std::fs::create_dir_all(&usb_target).unwrap();
         std::os::unix::fs::symlink(&usb_target, usbnet.join("device")).unwrap();
-        assert_eq!(sysfs_kind(&usbnet).0, "usb_ethernet");
+        assert_eq!(
+            sysfs_kind(&usbnet).0,
+            ws_proto::wire::rpc::InterfaceKind::UsbEthernet
+        );
 
         // thunderbolt device 路径。
         let tb = iface_dir(sys, "tb0");
         let tb_target = sys.join("devices/pci0000:00/thunderbolt0/net/tb0");
         std::fs::create_dir_all(&tb_target).unwrap();
         std::os::unix::fs::symlink(&tb_target, tb.join("device")).unwrap();
-        assert_eq!(sysfs_kind(&tb).0, "thunderbolt");
+        assert_eq!(
+            sysfs_kind(&tb).0,
+            ws_proto::wire::rpc::InterfaceKind::Thunderbolt
+        );
 
         // 普通有线。
         let eth = iface_dir(sys, "eno1");
         let eth_target = sys.join("devices/pci0000:00/0000:00:1f.6/net/eno1");
         std::fs::create_dir_all(&eth_target).unwrap();
         std::os::unix::fs::symlink(&eth_target, eth.join("device")).unwrap();
-        assert_eq!(sysfs_kind(&eth).0, "wired");
+        assert_eq!(
+            sysfs_kind(&eth).0,
+            ws_proto::wire::rpc::InterfaceKind::Wired
+        );
 
         // docker0：bridge + brif 成员。
         let br = iface_dir(sys, "docker0");
@@ -150,12 +169,15 @@ mod tests {
         std::fs::create_dir(brif.join("vethabc")).unwrap();
         std::fs::create_dir(brif.join("vethdef")).unwrap();
         let (kind, members, _) = sysfs_kind(&br);
-        assert_eq!(kind, "bridge");
+        assert_eq!(kind, ws_proto::wire::rpc::InterfaceKind::Bridge);
         assert_eq!(members, vec!["vethabc", "vethdef"]);
 
         // veth / 无 device → virtual。
         let veth = iface_dir(sys, "vethabc");
         std::fs::write(veth.join("type"), "1\n").unwrap();
-        assert_eq!(sysfs_kind(&veth).0, "virtual");
+        assert_eq!(
+            sysfs_kind(&veth).0,
+            ws_proto::wire::rpc::InterfaceKind::Virtual
+        );
     }
 }

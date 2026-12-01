@@ -64,6 +64,7 @@ fn call_for_step(step: &str, peer: &HostId) -> Option<(RpcCall, Delivery)> {
                     "self" => peer.to_string(),
                     other => other.to_owned(),
                 },
+                switch_cooldown_s: parts.get(5).and_then(|v| v.parse().ok()),
             }),
             Delivery::AtLeastOnce,
         ),
@@ -124,9 +125,7 @@ fn call_for_step(step: &str, peer: &HostId) -> Option<(RpcCall, Delivery)> {
             )
         }
         "pair-cancel" => (
-            RpcCall::SunshinePairCancel(PairCancelParams {
-                pairing_id: PairingId::new("00000000000000000000000000000000"),
-            }),
+            RpcCall::SunshinePairCancel(PairCancelParams {}),
             Delivery::AtLeastOnce,
         ),
         "end-session" => (
@@ -410,9 +409,7 @@ async fn main() {
                 tokio::time::sleep(Duration::from_millis(cancel_after)).await;
                 let cancel = client
                     .call(
-                        RpcCall::SunshinePairCancel(PairCancelParams {
-                            pairing_id: PairingId::new("00000000000000000000000000000000"),
-                        }),
+                        RpcCall::SunshinePairCancel(PairCancelParams {}),
                         Delivery::AtLeastOnce,
                     )
                     .await;

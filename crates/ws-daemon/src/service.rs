@@ -1,8 +1,6 @@
 //! ws-core ServiceHandler 实现：RPC 分发、事件、租约与快照。
 
 use crate::rpc::display::{DisplayService, SetVcpWrite};
-use crate::rpc::types::DisplayEntry;
-use crate::rpc::wire as wiremap;
 use crate::sunshine::pairing::Pin;
 use crate::sunshine::pairing::{PairError, PairRequest, PairingCoordinator};
 use crate::sunshine::{Sunshine, SunshineHost};
@@ -19,7 +17,8 @@ use ws_proto::RawCbor;
 use ws_proto::error_code::ErrorCode;
 use ws_proto::wire::event::{DisplayChanged, EventBody, HealthChanged, HealthStatus, OwnerChanged};
 use ws_proto::wire::rpc::{
-    self, ExecActionResult, HostNetworkInterfacesResult, PowerAction, RpcCall, RpcResult, WireError,
+    self, DisplayInfo, ExecActionResult, HostNetworkInterfacesResult, PowerAction, RpcCall,
+    RpcResult, WireError,
 };
 
 /// 可替换的电源后端；mac 是同步 IOKit 调用，Linux 每次调用新建 MutterPower 会话。
@@ -87,6 +86,7 @@ fn wire_err(code: ErrorCode, message: impl Into<String>) -> WireError {
 }
 
 struct HostLease {
+    session: ws_proto::wire::ids::SessionId,
     expired: bool,
     touched: Instant,
 }
@@ -188,8 +188,7 @@ pub struct DaemonService<H: SunshineHost> {
     pub handle: Arc<HandleSlot>,
     pub trust: Arc<TrustManager>,
     pub pairing: PairingCoordinator,
-    pairing_owner: StdMutex<Option<ws_proto::wire::ids::SessionId>>,
-    display_cache: StdMutex<Vec<DisplayEntry>>,
+    display_cache: StdMutex<Vec<DisplayInfo>>,
     refresh_lock: TokioMutex<()>,
     leases: StdMutex<HashMap<HostId, HostLease>>,
     master_states: StdMutex<HashMap<HostId, rpc::MasterState>>,
@@ -221,7 +220,6 @@ impl<H: SunshineHost> DaemonService<H> {
             handle,
             trust,
             pairing,
-            pairing_owner: StdMutex::new(None),
             display_cache: StdMutex::new(Vec::new()),
             refresh_lock: TokioMutex::new(()),
             leases: StdMutex::new(HashMap::new()),
@@ -244,7 +242,7 @@ impl<H: SunshineHost> DaemonService<H> {
     }
 
     /// 序列化的显示器刷新：list（spawn_blocking）→ 对比缓存 → 变更时发布事件。
-    pub async fn refresh_displays(&self) -> Vec<DisplayEntry> {
+    pub async fn refresh_displays(&self) -> Vec<DisplayInfo> {
         let _guard = self.refresh_lock.lock().await;
         let displays = self.displays.clone();
         let fresh = match tokio::task::spawn_blocking(move || displays.list()).await {
@@ -271,7 +269,7 @@ impl<H: SunshineHost> DaemonService<H> {
         );
         if old != fresh {
             self.publish(EventBody::DisplayChanged(DisplayChanged {
-                displays: wiremap::display_list_wire(&fresh),
+                displays: fresh.clone(),
             }));
             // presence 或 hpd 变化的 hash 各发一条 owner_changed（owner 未知 → None，由主控端重推导）。
             for entry in &fresh {
@@ -311,48 +309,29 @@ impl<H: SunshineHost> DaemonService<H> {
         fresh
     }
 
-    fn lease_transition(&self, host: HostId, expired: bool) {
-        let mut publish_status = None;
-        {
-            let mut leases = self.leases.lock().expect("leases poisoned");
-            // 上限 64：淘汰最老的未过期项。
-            if !leases.contains_key(&host) && leases.len() >= 64 {
-                let victim = leases
-                    .iter()
-                    .filter(|(_, v)| !v.expired)
-                    .min_by_key(|(_, v)| v.touched)
-                    .map(|(k, _)| *k);
-                if let Some(victim) = victim {
-                    leases.remove(&victim);
-                }
-            }
-            let entry = leases.entry(host).or_insert(HostLease {
-                expired: false,
-                touched: Instant::now(),
-            });
-            entry.touched = Instant::now();
-            if entry.expired != expired {
-                entry.expired = expired;
-                // 只在全局状态翻转时发布：任一 host 过期即 Degraded。
-                if expired {
-                    let others_expired = leases.iter().any(|(h, v)| *h != host && v.expired);
-                    if !others_expired {
-                        publish_status = Some((HealthStatus::Degraded, "presence lease expired"));
-                    }
-                } else {
-                    let any_expired = leases.values().any(|v| v.expired);
-                    if !any_expired {
-                        publish_status = Some((HealthStatus::Healthy, "presence lease renewed"));
-                    }
-                }
-            }
-        }
+    fn publish_health(&self, publish_status: Option<(HealthStatus, &str)>) {
         if let Some((status, message)) = publish_status {
             self.publish(EventBody::HealthChanged(HealthChanged {
                 status,
                 message: Some(message.to_owned()),
             }));
         }
+    }
+
+    /// 续租：写入（或覆盖）该 host 的会话条目并标记未过期。
+    fn lease_renew(&self, host: HostId, session: ws_proto::wire::ids::SessionId) {
+        let mut leases = self.leases.lock().expect("leases poisoned");
+        let publish_status = lease_renew_locked(&mut leases, host, session);
+        drop(leases);
+        self.publish_health(publish_status);
+    }
+
+    /// 租约到期：只有条目会话匹配才生效；旧会话的到期不离线已在新会话续租的 host。
+    fn lease_expire(&self, host: HostId, session: ws_proto::wire::ids::SessionId) {
+        let mut leases = self.leases.lock().expect("leases poisoned");
+        let publish_status = lease_expire_locked(&mut leases, host, session);
+        drop(leases);
+        self.publish_health(publish_status);
     }
 
     async fn handle_pair_begin(
@@ -377,40 +356,13 @@ impl<H: SunshineHost> DaemonService<H> {
                 format!("sunshine api unavailable: {e}"),
             )
         })?;
-        // 只有真正拿到 owner 的调用才装守卫：否则并发撞 Busy 的第二个 pair_begin 返回时，
-        // 会把第一个仍在途的 pairing 的 owner 清掉，pair_cancel 就再也够不到它。
-        let installed_owner = {
-            let mut owner = self.pairing_owner.lock().expect("pairing owner poisoned");
-            if owner.is_none() {
-                *owner = Some(peer.session_id);
-                true
-            } else {
-                false
-            }
-        };
-        struct OwnerGuard<'a> {
-            slot: &'a StdMutex<Option<ws_proto::wire::ids::SessionId>>,
-            session: ws_proto::wire::ids::SessionId,
-        }
-        impl Drop for OwnerGuard<'_> {
-            fn drop(&mut self) {
-                let mut slot = self.slot.lock().expect("pairing owner poisoned");
-                if *slot == Some(self.session) {
-                    *slot = None;
-                }
-            }
-        }
-        let _guard = installed_owner.then(|| OwnerGuard {
-            slot: &self.pairing_owner,
-            session: peer.session_id,
-        });
         let req = PairRequest {
             pin,
             client_name: params.client_name,
             peers: set,
             timeout: Duration::from_secs(u64::from(params.timeout_s)),
         };
-        match self.pairing.pair_begin(&api, req).await {
+        match self.pairing.pair_begin(peer.host_id, &api, req).await {
             Ok(_) => Ok(RpcResult::SunshinePairBegin(rpc::PairBeginResult {})),
             Err(failure) => {
                 use crate::sunshine::pairing::Cleanup;
@@ -423,49 +375,15 @@ impl<H: SunshineHost> DaemonService<H> {
                 } else {
                     ""
                 };
-                let (code, message) = match failure.error {
-                    PairError::InvalidArgument(reason) => {
-                        (ErrorCode::InvalidParams, format!("{reason}{suffix}"))
-                    }
-                    PairError::NoMatchingSession { .. } => (
-                        ErrorCode::PairNoPendingSession,
-                        format!("no matching pairing session{suffix}"),
-                    ),
-                    PairError::Ambiguous { .. } => (
-                        ErrorCode::PairAmbiguous,
-                        format!("ambiguous pairing sessions{suffix}"),
-                    ),
-                    PairError::PinRejected => {
-                        (ErrorCode::PinRejected, format!("PIN rejected{suffix}"))
-                    }
-                    PairError::Timeout => {
-                        (ErrorCode::Timeout, format!("pairing timed out{suffix}"))
-                    }
-                    // R1 gap #10：Busy/Cancelled 没有专属错误码。
-                    PairError::Busy => (
-                        ErrorCode::Internal,
-                        format!("another pairing is in flight{suffix}"),
-                    ),
-                    PairError::Cancelled => {
-                        (ErrorCode::Internal, format!("pairing cancelled{suffix}"))
-                    }
-                    PairError::Api(e) => (
-                        ErrorCode::Internal,
-                        format!("sunshine api error: {e}{suffix}"),
-                    ),
-                };
-                Err(wire_err(code, message))
+                let (code, message) = pair_error_mapping(&failure.error);
+                Err(wire_err(code, format!("{message}{suffix}")))
             }
         }
     }
 
     fn handle_pair_cancel(&self, peer: &PeerInfo) -> RpcResult {
-        // R1 gap #9：params 里的 pairing_id 按当前 ws-proto 仍传输但忽略。
-        let owner = *self.pairing_owner.lock().expect("pairing owner poisoned");
-        if owner == Some(peer.session_id) {
-            self.pairing.pair_cancel();
-        }
-        // 无在途或属于别人：按 no-op 成功。
+        // params 里的 pairing_id 传输但忽略；取消范围是同一已认证 host_id。
+        self.pairing.pair_cancel(&peer.host_id);
         RpcResult::SunshinePairCancel(rpc::PairCancelResult {})
     }
 
@@ -501,8 +419,7 @@ impl<H: SunshineHost> DaemonService<H> {
 
     fn encode_snapshot(&self, peer: &PeerInfo) -> RawCbor {
         use minicbor::Encoder;
-        let displays =
-            wiremap::display_list_wire(&self.display_cache.lock().expect("cache poisoned"));
+        let displays = self.display_cache.lock().expect("cache poisoned").clone();
         let leases = self.leases.lock().expect("leases poisoned");
         let any_expired = leases.values().any(|v| v.expired);
         let lease_state = match leases.get(&peer.host_id) {
@@ -580,6 +497,86 @@ impl<H: SunshineHost> DaemonService<H> {
     }
 }
 
+/// 续租状态机（锁内）：返回需要发布的 health 翻转。
+fn lease_renew_locked(
+    leases: &mut HashMap<HostId, HostLease>,
+    host: HostId,
+    session: ws_proto::wire::ids::SessionId,
+) -> Option<(HealthStatus, &'static str)> {
+    // 上限 64：淘汰最老的未过期项。
+    if !leases.contains_key(&host) && leases.len() >= 64 {
+        let victim = leases
+            .iter()
+            .filter(|(_, v)| !v.expired)
+            .min_by_key(|(_, v)| v.touched)
+            .map(|(k, _)| *k);
+        if let Some(victim) = victim {
+            leases.remove(&victim);
+        }
+    }
+    let entry = leases.entry(host).or_insert(HostLease {
+        session,
+        expired: false,
+        touched: Instant::now(),
+    });
+    entry.session = session;
+    entry.touched = Instant::now();
+    if entry.expired {
+        entry.expired = false;
+        // 只在全局状态翻转时发布：任一 host 过期即 Degraded。
+        let any_expired = leases.values().any(|v| v.expired);
+        if !any_expired {
+            return Some((HealthStatus::Healthy, "presence lease renewed"));
+        }
+    }
+    None
+}
+
+/// 到期状态机（锁内）：会话不匹配或无条目时忽略。
+fn lease_expire_locked(
+    leases: &mut HashMap<HostId, HostLease>,
+    host: HostId,
+    session: ws_proto::wire::ids::SessionId,
+) -> Option<(HealthStatus, &'static str)> {
+    let entry = leases.get_mut(&host)?;
+    if entry.session != session {
+        return None;
+    }
+    entry.touched = Instant::now();
+    if entry.expired {
+        return None;
+    }
+    entry.expired = true;
+    let others_expired = leases.iter().any(|(h, v)| *h != host && v.expired);
+    if !others_expired {
+        return Some((HealthStatus::Degraded, "presence lease expired"));
+    }
+    None
+}
+
+/// PairError → 线协议错误码与消息（不含 cleanup 后缀）。
+fn pair_error_mapping(error: &PairError) -> (ErrorCode, String) {
+    match error {
+        PairError::InvalidArgument(reason) => (ErrorCode::InvalidParams, reason.to_string()),
+        PairError::NoMatchingSession { .. } => (
+            ErrorCode::PairNoPendingSession,
+            "no matching pairing session".to_owned(),
+        ),
+        PairError::Ambiguous { .. } => (
+            ErrorCode::PairAmbiguous,
+            "ambiguous pairing sessions".to_owned(),
+        ),
+        PairError::PinRejected => (ErrorCode::PinRejected, "PIN rejected".to_owned()),
+        PairError::Timeout => (ErrorCode::Timeout, "pairing timed out".to_owned()),
+        PairError::Busy => (
+            ErrorCode::PairBusy,
+            "another pairing is in flight".to_owned(),
+        ),
+        PairError::Cancelled => (ErrorCode::PairCancelled, "pairing cancelled".to_owned()),
+        PairError::Api(e) => (ErrorCode::Internal, format!("sunshine api error: {e}")),
+    }
+}
+
 fn peer8(host: &HostId) -> String {
     host.to_string().chars().take(8).collect()
 }
@@ -590,13 +587,11 @@ impl<H: SunshineHost> DaemonService<H> {
             RpcCall::HostInfo(_) => {
                 let status = crate::rpc::sunshine::sunshine_status(&self.sunshine).await;
                 let out = crate::rpc::host::host_info(Some(status));
-                Ok(RpcResult::HostInfo(wiremap::host_info_wire(out)))
+                Ok(RpcResult::HostInfo(out))
             }
             RpcCall::HostPrivacyStatus(_) => {
                 let out = crate::rpc::host::privacy_status(&self.sunshine).await;
-                Ok(RpcResult::HostPrivacyStatus(wiremap::privacy_status_wire(
-                    out,
-                )))
+                Ok(RpcResult::HostPrivacyStatus(out))
             }
             RpcCall::HostNetworkInterfaces(_) => {
                 let result = tokio::task::spawn_blocking({
@@ -615,7 +610,7 @@ impl<H: SunshineHost> DaemonService<H> {
             RpcCall::DisplayList(_) => {
                 let fresh = self.refresh_displays().await;
                 Ok(RpcResult::DisplayList(rpc::DisplayListResult {
-                    displays: wiremap::display_list_wire(&fresh),
+                    displays: fresh,
                 }))
             }
             RpcCall::DisplayReadVcp(params) => {
@@ -710,14 +705,7 @@ impl<H: SunshineHost> DaemonService<H> {
             RpcCall::PolicyExecAction(params) => self.handle_exec_action(params).await,
             RpcCall::SunshineStatus(_) => {
                 let out = crate::rpc::sunshine::sunshine_status(&self.sunshine).await;
-                // R1 gap #8：字段未知时整调用报错 internal。
-                match wiremap::sunshine_status_wire(out) {
-                    Some(status) => Ok(RpcResult::SunshineStatus(status)),
-                    None => Err(wire_err(
-                        ErrorCode::Internal,
-                        "sunshine status incomplete: version/encoder/capture_backend unknown",
-                    )),
-                }
+                Ok(RpcResult::SunshineStatus(out))
             }
             RpcCall::SunshinePairBegin(params) => self.handle_pair_begin(peer, params).await,
             RpcCall::SunshinePairCancel(_) => Ok(self.handle_pair_cancel(peer)),
@@ -798,14 +786,67 @@ impl<H: SunshineHost> ServiceHandler for DaemonService<H> {
     }
 
     fn on_lease(&self, peer: &PeerInfo, _ttl: Duration) {
-        self.lease_transition(peer.host_id, false);
+        self.lease_renew(peer.host_id, peer.session_id);
     }
 
     fn on_lease_expired(&self, peer: &PeerInfo) {
-        self.lease_transition(peer.host_id, true);
+        self.lease_expire(peer.host_id, peer.session_id);
     }
 }
 
 fn hex8(bytes: &[u8]) -> String {
     bytes.iter().take(4).map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ws_proto::wire::ids::SessionId;
+
+    fn host() -> HostId {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn lease_expire_only_applies_to_current_session() {
+        let mut leases = HashMap::new();
+        let s1 = SessionId::from([1u8; 16]);
+        let s2 = SessionId::from([2u8; 16]);
+        let h = host();
+        assert!(lease_renew_locked(&mut leases, h, s1).is_none());
+        assert!(lease_renew_locked(&mut leases, h, s2).is_none());
+        // 旧会话到期被忽略：无 degraded 发布，条目不标过期（快照 lease 保持 active）。
+        assert!(lease_expire_locked(&mut leases, h, s1).is_none());
+        assert!(!leases.get(&h).unwrap().expired);
+        // 当前会话到期 ⇒ degraded。
+        let flipped = lease_expire_locked(&mut leases, h, s2);
+        assert_eq!(
+            flipped.map(|(s, _)| s),
+            Some(HealthStatus::Degraded),
+            "current-session expiry must degrade"
+        );
+        assert!(leases.get(&h).unwrap().expired);
+    }
+
+    #[test]
+    fn lease_renew_on_new_session_recovers() {
+        let mut leases = HashMap::new();
+        let s1 = SessionId::from([1u8; 16]);
+        let s2 = SessionId::from([2u8; 16]);
+        let h = host();
+        lease_renew_locked(&mut leases, h, s1);
+        assert!(lease_expire_locked(&mut leases, h, s1).is_some());
+        let flipped = lease_renew_locked(&mut leases, h, s2);
+        assert_eq!(flipped.map(|(s, _)| s), Some(HealthStatus::Healthy));
+    }
+
+    #[test]
+    fn pair_error_busy_and_cancelled_codes() {
+        let (code, _) = pair_error_mapping(&PairError::Busy);
+        assert_eq!(code, ErrorCode::PairBusy);
+        let (code, _) = pair_error_mapping(&PairError::Cancelled);
+        assert_eq!(code, ErrorCode::PairCancelled);
+    }
 }
