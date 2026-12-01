@@ -32,6 +32,20 @@ workstation-hub/
 ├── CLAUDE.md                      Claude Code 的指针（只指向本文，不存内容）
 ├── README.md                      愿景、核心架构决策、文档导航、修订记录
 ├── ROUNDS.md                      轮次总览与 roadmap：里程碑 → 轮次、画板 → 轮次、裁定门、进度表
+├── Cargo.toml / Cargo.lock        Rust workspace 与锁定依赖图
+├── rust-toolchain.toml            Rust 工具链、组件与目标平台（与 pins 一致）
+├── deny.toml                      cargo-deny 许可证 / 依赖 / 来源门禁
+├── .cargo/config.toml             Cargo 目标配置（Windows MSVC +crt-static）
+├── .github/workflows/ci.yml       GitHub Actions：Linux 验证 + macOS / Windows 构建
+├── pins/upstream.json             上游钉版本唯一事实来源（规则 5）
+├── crates/
+│   ├── ws-proto/                  线协议 / 本地协议 / 配置 Schema / 错误码
+│   ├── ws-core/                   mTLS、SPKI 校验、信道管理与会话
+│   ├── ws-daemon/                 macOS / Linux 协作服务端；`src/platform/` 是规则 6 允许 unsafe 的位置
+│   ├── ws-agent/                  Windows 后台进程；`src/win32/` 是规则 6 允许 unsafe 的位置
+│   └── ws-cli/                    命令行入口 `ws`
+├── client-odin/
+│   └── vendor/imgui/              Capati/odin-imgui，按 pins 拉取、目录 gitignored
 ├── docs/
 │   ├── research/                  调研 01–04（旧仓库审计、技术栈、串流、核心子系统）
 │   ├── architecture/              架构规范 01–04（契约正本，规则 4）
@@ -43,11 +57,11 @@ workstation-hub/
 ├── rounds/                        README / TEMPLATE / BACKLOG / BACKLOG-CLOSED + round-NN/（任务卡、实验记录、BLOCKED）
 ├── iterations/                    README（迭代流程正本 + 清单）/ TEMPLATE / iteration-NN.md
 ├── .review/                       review-prompt.md（审查任务书，入库）+ runs/（审查产物，gitignored）
-└── scripts/                       render-design.sh（画板 → PNG）、review.sh（实例化任务书并发起审查）
+└── scripts/                       render-design.sh（画板 → PNG）、review.sh（实例化任务书并发起审查）、validate.sh（本地门禁）、fetch-imgui.sh（按 pins 拉取 odin-imgui）
 ```
 
 **规划中**（按 [`01-system-architecture`](docs/architecture/01-system-architecture.md) § 3.1，随轮次落地，落地时同步改上图）：
-`Cargo.toml` + `deny.toml`（Rust workspace 与许可证门禁）、`crates/{ws-proto,ws-core,ws-daemon,ws-agent,ws-cli}`、`client-odin/`（`ws-ui`）、`stream-engine/`（V1 `libwsstream`）、`extras/{macos-bundle,linux}/`、`pins/upstream.json`（规则 5）、`scripts/validate.sh`（首个编码轮落地）。
+`client-odin/` 的 `ws-ui` 源码、`stream-engine/`（V1 `libwsstream`）、`extras/{macos-bundle,linux}/`。
 已裁定的落地方式（所有者 2026-11-30，按推荐）：`client-odin/vendor/imgui/` 按 pins 拉取、目录 gitignored，premake 构建脚本自写入库；CI 用 GitHub Actions——Linux runner 跑 fmt / clippy / test / `cargo deny`，Windows / macOS runner 跑构建。
 
 ## 开发模式：轮次与迭代
@@ -130,6 +144,8 @@ workstation-hub/
 - **当前可用的命令**：
   - `scripts/render-design.sh [设计稿目录]`：`.dc.html` → 同名 PNG（headless Edge / Chrome；改画板源后必跑）。
   - `scripts/review.sh [--scope branch|since|worktree] [--base <ref>] [--kind review|adversarial] [--note "<要点>"] [--exec "<执行器命令>"] [--wait]`：实例化审查任务书并发起审查，详见 [`docs/review-workflow.md`](docs/review-workflow.md)。
-- **首个编码轮落地**（落地后改写本段）：`rust-toolchain.toml`、`pins/upstream.json`、`deny.toml`、`scripts/validate.sh`（`cargo fmt --check` + `cargo clippy --all-targets -D warnings` + `cargo test` + `cargo deny check` + 规则 6 的 `unsafe` 位置门 + 画板索引一致性；`--quick` 只跑静态检查）。
-- **前置**（按平台）：Rust stable（三平台）；Windows 另需 Odin、MSVC C++ 工具链（Dear ImGui 是 C++，MVP 就需要）、premake；macOS 构建 `aarch64-apple-darwin` 需在 Mac 本机，签名用 `rcodesign`（**不在目标机 SSH 会话里调用 `codesign`**，login keychain 锁定会报 `errSecInternalComponent`）；Linux 可用 `cargo-zigbuild` 交叉编译。
-- **Windows 构建**：`ws-agent.exe` / `ws.exe` 用 `x86_64-pc-windows-msvc` + `-C target-feature=+crt-static` + `panic = "abort"`；`ws-ui.exe` 的 ImGui 统一 `/MT`；发布版本归档 PDB（`/DEBUG:FULL`）。
+  - `scripts/validate.sh [--quick]`：本地门禁。完整模式依次跑 ① `cargo fmt --all -- --check` ② `cargo clippy --workspace --all-targets --locked -- -D warnings` ③ `cargo test --workspace --locked` ④ `cargo deny check` ⑤ 规则 6 `unsafe` 位置门 ⑥ `forbid(unsafe_code)` 门 ⑦ 画板索引一致性；`--quick` 只跑 ①⑤⑥⑦。
+  - `scripts/fetch-imgui.sh`：按 `pins/upstream.json` 把 `Capati/odin-imgui` 拉到 `client-odin/vendor/imgui/` 并校验提交号。
+- **前置**（按平台）：Rust 按 `rust-toolchain.toml`（rustup 自动安装；三平台）；cargo-deny 用 `cargo install --locked cargo-deny@0.22.2` 安装；Windows 另需 Odin、MSVC C++ 工具链（Dear ImGui 是 C++，MVP 就需要）、premake；macOS 构建 `aarch64-apple-darwin` 需在 Mac 本机，签名用 `rcodesign`（**不在目标机 SSH 会话里调用 `codesign`**，login keychain 锁定会报 `errSecInternalComponent`）；Linux 可用 `cargo-zigbuild` 交叉编译。
+- **Windows 构建**：`ws-agent.exe` / `ws.exe` 用 `x86_64-pc-windows-msvc`；`+crt-static` 已在 `.cargo/config.toml`，`panic = "abort"` 已在 workspace `[profile.release]`；`ws-ui.exe` 的 ImGui 统一 `/MT`；发布版本归档 PDB（`/DEBUG:FULL`）。
+- **CI**：push 到 `main` / `round-*` 与 PR 触发；Linux 跑 `scripts/validate.sh`，macOS / Windows 跑 `cargo build --workspace`。
