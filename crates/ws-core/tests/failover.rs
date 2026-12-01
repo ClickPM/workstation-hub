@@ -12,29 +12,6 @@ use ws_core::server::{ServerConfig, serve};
 use ws_core::tls::TrustStore;
 use ws_proto::wire::rpc::{Delivery, RpcCall, SetVcpParams};
 
-/// 取 ephemeral 范围外的空闲端口，避免重启重绑时被并发临时 socket 抢占。
-fn high_free_ports(n: usize) -> Vec<SocketAddr> {
-    use std::net::UdpSocket;
-    for base_attempt in 0..200 {
-        let base = 21000 + (base_attempt * 7 + (std::process::id() as usize) % 500) % 3000;
-        let mut socks = Vec::new();
-        let mut ok = true;
-        for i in 0..n {
-            match UdpSocket::bind((Ipv4Addr::LOCALHOST, (base + i * 13) as u16)) {
-                Ok(s) => socks.push(s),
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            return socks.iter().map(|s| s.local_addr().unwrap()).collect();
-        }
-    }
-    panic!("no free high ports");
-}
-
 fn loopback() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
 }
@@ -805,10 +782,12 @@ async fn expect_snapshot_then_event(
 
 #[tokio::test]
 async fn reconnects_after_server_restart() {
-    // 初次监听即用 ephemeral 范围外的端口：重启重绑时端口不会被并发临时 socket 抢占。
+    // 同端口重绑即证据：shutdown 确实释放了监听 socket（真实 daemon 重启仍绑 7443）。
+    // 残余风险：释放出的端口在 ephemeral 范围内，本测试二进制里并发的 port-0 bind
+    // 可能在 ≤5ms 的探测-重绑窗口内抢占它，此时测试失败，但不是产品缺陷。
     let server_id = Identity::generate().unwrap();
     let client_id = Identity::generate().unwrap();
-    let listen = high_free_ports(3);
+    let listen = vec![loopback(), loopback(), loopback()];
     let cfg0 = ServerConfig {
         listen: listen.clone(),
         identity: server_id.clone(),
@@ -874,7 +853,7 @@ async fn reconnects_after_server_restart() {
             Instant::now() < bind_deadline,
             "old server ports still bound after 20s"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let server2 = serve(cfg.clone(), Arc::new(TestHandler::default()))
         .await

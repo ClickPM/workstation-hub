@@ -500,3 +500,59 @@ async fn handler_panic_does_not_hang_duplicates() {
     );
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn server_handle_usable_from_non_runtime_thread() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let trust = TrustStore::new([cid.host_id()]);
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.trust = trust.clone();
+    let (server, _) = start_with(config).await;
+    let addr = server.local_addrs()[0];
+    let mut client = connect(addr, cid.clone(), sid.host_id(), None).await;
+    // 等连接挂接完成。
+    wait_until(|| server.stats().live_connections == 1).await;
+    // 从无 tokio 上下文的裸线程调用 ServerHandle 与 TrustStore（R2：AppKit 跑在主线程）。
+    // 句柄装入 Arc：Send + Sync、全部方法 &self 才能在裸线程使用。
+    let server = Arc::new(server);
+    let server2 = server.clone();
+    let trust2 = trust.clone();
+    let client_host = cid.host_id();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                server2.publish(EventBody::HealthChanged(HealthChanged {
+                    status: HealthStatus::Healthy,
+                    message: None,
+                }));
+                assert!(!server2.peer_addrs(&client_host).is_empty());
+                let stats = server2.stats();
+                assert!(stats.live_connections >= 1);
+                trust2.remove(&client_host);
+                trust2.insert(client_host);
+            })
+            .join()
+            .expect("scoped thread");
+    });
+    // 客户端在 Stream 1 收到该事件。
+    let ev = tokio::time::timeout(Duration::from_secs(3), next_event(&mut client))
+        .await
+        .expect("event within 3s");
+    assert!(matches!(ev.body, EventBody::HealthChanged(_)));
+    // 裸线程 disconnect_peer：客户端连接 2s 内关闭。
+    let server3 = server.clone();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                server3.disconnect_peer(&client_host);
+            })
+            .join()
+            .expect("scoped thread");
+    });
+    tokio::time::timeout(Duration::from_secs(2), client.closed())
+        .await
+        .expect("client connection closed within 2s");
+}

@@ -110,6 +110,14 @@ async fn main() {
             let server = serve(cfg, Arc::new(ExampleHandler)).await.expect("serve");
             println!("listening {:?}", server.local_addrs());
             tokio::time::sleep(Duration::from_secs(hold(&args).max(1))).await;
+            let stats = server.stats();
+            println!(
+                "stats connections_accepted={} handshakes_rejected={} live_connections={} sessions={}",
+                stats.connections_accepted,
+                stats.handshakes_rejected,
+                stats.live_connections,
+                stats.sessions
+            );
             server.shutdown().await;
         }
         "connect" => {
