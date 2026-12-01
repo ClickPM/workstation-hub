@@ -137,6 +137,31 @@
 - 发起方式：`scripts/review.sh --exec 'codex exec -s read-only -m gpt-6.2-sol -c model_reasoning_effort=xhigh --skip-git-repo-check "$(cat "$REVIEW_PROMPT")"'`
 - 审查范围与基准提交：前两轮 `--scope branch`（`main...HEAD`）；第 3 轮起 `--scope since --base <上一轮已审提交>`
 - 第 N 轮 findings：
+  - **第 1 轮**（2026-12-01，`--scope branch`，`main...e1f81f9`，55 个文件 / +13712 行；产物 `.review/runs/20261201-092919-42301-review.out.md`；审查前后 `git status --porcelain` 一致）：`findings: 24（high 21 / P2 3 / P3 0）`。判定：采纳 23，不采纳 1。
+    1. [high] 并发重复 RPC 时 `watch::Sender::send()` 无接收者丢结果，重复请求永久等待（`server.rs:932`）→ 采纳（tokio `send` 在无接收者时不写入值，前提成立）→ 改 `send_replace`，补并发复现测试。
+    2. [high] `CallDone(Closed)` 先于 `ConnClosed` 到达时跳过重发与 `unknown_outcome`（`channel.rs:1085`）→ 采纳 → 连接类失败统一处理该连接的在途请求。
+    3. [high] Standby 事件可先于首份快照交付，迟到快照被丢（`channel.rs:639`）→ 采纳 → 基线快照建立前不交付增量、不推进游标。
+    4. [high] Stream 1 异常结束后信道仍报 Active，状态同步静默停止（`client.rs:497`）→ 采纳 → 视为控制连接失效，走现有切换 / 恢复。
+    5. [high] 补建的 Standby 接任 Active 后被立即判超时（`channel.rs:1193`）→ 采纳 → 存活窗口从接任时刻起算，并立即发一次 Active 保活。
+    6. [high] 出口切换后端点被标 `SkippedUnreachable`，无后续通知时永不重连（`channel.rs:1175`）→ 采纳 → 区分「出口变化」与「不可达」，仍可达的端点置回 `Idle` 立即重连。
+    7. [high] 已到期但无人处理的截止时间让主循环空转（`channel.rs:1335`）→ 采纳（违反规则 12「空闲无高频轮询」）→ 移除无消费者的截止时间，`next_attempt` 只对可重试的 `Idle` 生效；补「空闲时定时器不空转」的测试。
+    8. [high] RPC 超时 / 取消后发送任务与 `pending` 项残留累积（`channel.rs:1208`）→ 采纳 → 请求结束时取消对应发送任务，`send_request` 被取消时清理自己的等待项。
+    9. [high] 连接总上限先查后加，并发握手可同时越过；数据连接 / 版本拒绝路径提前归还（`server.rs:1075`）→ 采纳 → 握手前原子预留名额，实际关闭时归还；控制与数据 ALPN 共用总上限。
+    10. [high] 空闲控制流读帧前就占会话在途许可，响应写完前也不释放（`server.rs:719`）→ 采纳，按 P2 处理（缺省上限 32、每会话挂接连接数个位数，缺省参数下不会锁死；但许可语义错误，修法是挪动申请位置）→ 读完整帧后再申请执行许可，响应进入发送阶段即释放。
+    11. [high] 重放环与去重缓存只按条数限，不按字节限，单会话可达约 88 MiB（`server.rs:349`）→ **审查越界，不采纳**：前提是单条事件约 900 KiB。R1–R4 的事件只有 `display_changed` / `owner_changed` / `health_changed`，全由本机 daemon 产生，单条 ≤ 约 4 KiB（几台显示器 × 每台 < 0.5 KiB），1024 条 × 4 KiB ≈ 4 MiB / 会话；去重缓存里最大的响应是 `host.network_interfaces`（Arch 含 docker veth 也只有几 KiB），4096 × 8 KiB ≈ 32 MiB 是上限而非常态，且条目 10 min 过期。字节预算是新机制，不在本轮做。唯一可能变大的是 R5 的 `clip_offer`（`entries[]` 随文件数增长）→ 记 BACKLOG P5，R5 时重估。
+    12. [high] 多地址监听部分失败后残留已启动的 accept 任务（`server.rs:1064`）→ 采纳 → 先全部绑定成功再启动任务。
+    13. [high] 握手通过但未挂接的连接可漏过 `trust remove` 的断开（`server.rs:580`）→ 采纳 → 挂接前在会话锁内复核信任，撤销与断开在同一锁序下进行。
+    14. [high] 续租与到期回调竞态，误报已续租的主控离线（`server.rs:835`）→ 采纳 → 续租与到期在会话内串行，发到期通知前复核 deadline。
+    15. [high] 并发 `load_or_create` 可覆盖刚落盘的私钥（`identity.rs:153`）→ 采纳（规则 9 不覆盖用户数据）→ 用不覆盖的原子发布（如 `hard_link` 失败即加载已有文件）。
+    16. [high] `admin_url` 校验把 userinfo 里的回环地址当主机（`config/daemon.rs:203`）→ 采纳 → 按 URL 语法取实际 host / port，拒绝 userinfo。
+    17. [high] `policies.toml` 的 `Action` 静默接受未知字段（`config/policies.rs:33`）→ 采纳（违反 02 § 3「配置拒绝未知字段」）→ `Action` 也拒绝未知字段，补测试。
+    18. [high] `LocalRequest` 缺 `delivery`，`at_most_once` 被丢（`local.rs:190`）→ 采纳（02 § 4.1 要求与控制请求同信封）→ 补字段，复用线协议枚举与缺省规则。
+    19. [high] 出帧不校验 `RawCbor`，可发出对端必拒的不定长 / 超深 CBOR（`frame.rs:143`）→ 采纳 → 出帧前复用入站的顶层 map、定长与深度校验。
+    20. [high] 参数缺失 / 类型错误终止整条 RPC 流，调用方收不到 `invalid_params`（`server.rs:729`）→ 采纳（02 § 1.6）→ 保留已解析的 `request_id` 与方法，回 `invalid_params` 后继续读下一帧。
+    21. [high] TLS 换钥负例未覆盖「锚定证书匹配但握手签名错误」（`tests/tls.rs:228`）→ 采纳（生产校验器已调用 `verify_tls13_signature`，缺的是能抓回归的测试）→ 客户端、服务端各补一个签名失败负例。
+    22. [P2] 「响应丢失」测试在请求发出前就断链，允许假通过（`tests/failover.rs:445`）→ 采纳 → 确认进入 handler 后只断返回方向，断言 `UnknownOutcome` 且执行次数恰好 +1。
+    23. [P2] `response_queue_per_connection` 配置未生效（`server.rs:73`）→ 采纳 → 删除该配置项并写明实际约束。
+    24. [P2] Windows 上 `--all-targets` 会编译仅 Unix 可用的 `handshake` 示例（`examples/handshake.rs:73`）→ 采纳 → 示例按平台条件编译，非 Unix 给可编译入口。
 - 结论：
 
 ## 失败处理
