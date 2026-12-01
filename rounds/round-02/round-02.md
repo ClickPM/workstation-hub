@@ -1,6 +1,6 @@
 # Round 02 — `ws-daemon`（macOS / Linux）
 
-> 状态：进行中（2026-12-01 开工：第一批平台层 + Sunshine 托管；第二批合入 R1 `ws-proto`、`daemon.toml`、与传输无关的 RPC 业务逻辑；第三批合入 R1 `ws-core`，接网络层、RPC 分发、事件与 `identity` / `trust` 子命令；第四批验收 14 Mac RSS 归因，待所有者裁定（裁定门第 6 行）；第五批验收 13 服务安装，两台保留运行；第六批合入 `main`（`cc0b18c`，R1 收口）、适配 R1 接口、完成缺口清单第 15–22 条；剩验收 9 的真机熄屏、R2 收尾重装服务、代码审查）　里程碑：M1-②　分支：`round-02`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-ca76dcd3-acc091e8214e0e87`）　基线：`round-01` 骨架提交 = `82f40f5`；2026-12-01 已合入 `main` `cc0b18c`（合入提交 `ace818d`），审查范围 `main...HEAD`
+> 状态：进行中（2026-12-01 开工：第一批平台层 + Sunshine 托管；第二批合入 R1 `ws-proto`、`daemon.toml`、与传输无关的 RPC 业务逻辑；第三批合入 R1 `ws-core`，接网络层、RPC 分发、事件与 `identity` / `trust` 子命令；第四批验收 14 Mac RSS 归因，所有者已裁定按 macOS ≤ 80 MB 重判为通过（裁定门第 6 行）；第五批验收 13 服务安装，两台保留运行；第六批合入 `main`（`cc0b18c`，R1 收口）、适配 R1 接口、完成缺口清单第 15–22 条；剩验收 9 的真机熄屏、R2 收尾重装服务、代码审查）　里程碑：M1-②　分支：`round-02`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-ca76dcd3-acc091e8214e0e87`）　基线：`round-01` 骨架提交 = `82f40f5`；2026-12-01 已合入 `main` `cc0b18c`（合入提交 `ace818d`），审查范围 `main...HEAD`
 
 ## 角色（由所有者指定；空着就先问，不自选）
 
@@ -16,7 +16,7 @@
 - 按 E5 的「地址唯一匹配」完成 `pairing_id` 配对；
 - Mac 用进程内 IOAVService 做 DDC，Linux 用 libddcutil；
 - 采集目标默认物理屏，虚拟屏按需（D1 改裁）；
-- 两台机器空闲 RSS ≤ 30 MB。
+- 两台机器空闲 RSS ≤ 30 MB（macOS ≤ 80 MB，见裁定门 #6）。
 
 ## 前置
 
@@ -77,7 +77,7 @@
 | 3 | 信任库格式与路径（04 § 1 第 5 步只说「`0600` 信任库」） | **先在 02 § 3.4 补上**：路径与 `daemon.toml` 同目录，TOML，条目为 `{ spki_sha256, label, added_at }`；只有一个写者（运行中的 daemon；daemon 未运行时由 CLI 子命令持锁、用「临时文件 + rename」写）；然后实现 | 二进制格式 / 交 R3 决定 | 按推荐开工，待确认；02 § 3.4 已补（`c17ffc4`），实现随网络层 |
 | 4 | Linux 的 DDC 绑定 | **在 `src/platform/linux/` 自写 libddcutil 最小 FFI**（`unsafe` 在平台层，带 `// SAFETY:`；libddcutil 为 GPL-2.0-or-later，可与 GPL-3.0-or-later 组合） | 引第三方 `ddcutil-sys` 类 crate（需逐个查许可证与维护状态） | 按推荐开工，待确认 |
 | 5 | Linux 显示电源 | **zbus 调 `org.gnome.Mutter.DisplayConfig` 的 `PowerSaveMode`** | `xset` / `wlr-randr`（Arch 是 GNOME Wayland，不适用） | 按推荐开工，待确认 |
-| 6 | 验收 14 在 Mac 上达不到：只要跑 `NSApplication` 运行循环，`ps -o rss` 就不会低于约 59.8 MB（AppKit 初始化约 53 MB，`ws-daemon` 自身约 2.6 MB）；只建 `NSApplication`、不跑运行循环也有 33.6 MB，且收不到重配置回调。在现有机制内降不到 30 MB，归因见「本轮实测 · 第四批」（2026-12-01 发现） | **无推荐**，需所有者三选一 | ① 把虚拟屏连同重配置回调拆到独立的 AppKit 辅助进程，主 daemon 不加载 AppKit（改架构，需改 01 / research/03）；② 去掉重配置回调，改为 RPC 时刷新显示器清单，与 Linux 相同（`event.display_changed` 不再即时推送，与卡上「回调注册在 AppKit 运行循环」冲突）；③ 改 macOS 上的口径，例如改用 physical footprint（实测 8.6 MB），或给 Mac 另定预算（改规则 12） | **待所有者裁定**。裁定前验收 14 Mac 记为「未通过」，不放宽、不做第 2 次整改；R2 不能收口，PR 保持草稿；其余工作照常推进 |
+| 6 | 验收 14 在 Mac 上达不到：只要跑 `NSApplication` 运行循环，`ps -o rss` 就不会低于约 59.8 MB（AppKit 初始化约 53 MB，`ws-daemon` 自身约 2.6 MB）；只建 `NSApplication`、不跑运行循环也有 33.6 MB，且收不到重配置回调。在现有机制内降不到 30 MB，归因见「本轮实测 · 第四批」（2026-12-01 发现） | **无推荐**，需所有者三选一 | ① 把虚拟屏连同重配置回调拆到独立的 AppKit 辅助进程，主 daemon 不加载 AppKit（改架构，需改 01 / research/03）；② 去掉重配置回调，改为 RPC 时刷新显示器清单，与 Linux 相同（`event.display_changed` 不再即时推送，与卡上「回调注册在 AppKit 运行循环」冲突）；③ 改 macOS 上的口径，例如改用 physical footprint（实测 8.6 MB），或给 Mac 另定预算（改规则 12） | 已裁定（所有者 2026-12-01）：选 ③，macOS `ws-daemon` 空闲 RSS 预算改为 ≤ 80 MB，仍以 `ps -o rss` 计；AGENTS.md 规则 12 与 01 § 4.4 已同步 |
 
 ## 交付物
 
@@ -162,7 +162,7 @@
 | 11 | Arch 自检 | `host.privacy_status` 的 i2c、`gsd-power`、GDM 自动登录、`setcap` 四项与 `getcap` / `gsettings` / GDM 配置的实际值一致；`display.list` 在当前拓扑下正常返回（Arch 未接外接显示器时为空列表，不报错） | Arch |
 | 12 | 规则 2 自查 | `rg '/api/apps/close' crates/` 只命中 `end_session`；`rg -i 'lock' crates/ws-daemon` 里没有锁屏实现 | — |
 | 13 | 服务形态 | Mac：`rcodesign` 签名的 `WorkStationDaemon.app` 作为 Aqua LaunchAgent 运行，`launchctl print gui/$UID/dev.workstationhub.daemon` 显示运行中。Arch：`systemctl --user status ws-daemon` 为 active | Mac、Arch |
-| 14 | 资源预算（规则 12） | 带一条控制连接空闲 10 min 后 RSS ≤ 30 MB（`ps -o rss`），两台都测；空闲时没有高频轮询（用 `sample` 或 `perf top` 抽查） | Mac、Arch |
+| 14 | 资源预算（规则 12） | 带一条控制连接空闲 10 min 后 RSS ≤ 30 MB（macOS ≤ 80 MB，见裁定门 #6）（`ps -o rss`），两台都测；空闲时没有高频轮询（用 `sample` 或 `perf top` 抽查） | Mac、Arch |
 
 ## 禁止
 
@@ -744,6 +744,7 @@ f133374 round-02: B/C platform - review fixes
 
 **结论与剩余来源**
 - 验收 14 第 1 次针对性整改：**Mac 未通过，Arch 通过。**
+- **按裁定门 #6 重判（所有者 2026-12-01；不重测）**：macOS `ws-daemon` 的预算改为 ≤ 80 MB（81,920 KB），仍以 `ps -o rss` 计。本批 t+10 min 实测 63,008 KB（约 61.5 MiB），不超过 81,920 KB，验收 14 Mac 判为**通过**。Arch 仍按 30 MB，10,416 KB，通过。
 - Mac 启动完成时 62.4 MB（t+10 min 为 63.0 MB），按阶段：dyld 框架闭包 6.9、日志初始化 0.4、`sharedApplication` 23.3、`finishLaunching` 等 0.5、`NSTextInputContext` 初始化（Writing Tools / ViewBridge）24.7、HIToolbox 首次取事件 3.4、进入运行循环 0.6、`ws-daemon` 自身 2.6（单位 MB）。除 `ws-daemon` 自身外基本是系统框架的只读页；进程自己写过的内存（Writable regions resident）只有 6.3 MB。
 - **现有机制内没有找到改法**：只要跑 `NSApplication.run`，RSS 下限约 59.8 MB；把 Rust 侧全部去掉也不到 30 MB 的一半。要降到 30 MB 以下，只能让 `ws-daemon` 进程不建 `NSApplication`，那是机制改动，需要裁定（例如：把重配置回调连同虚拟屏放进独立的 AppKit 辅助进程；或去掉回调，像 Linux 一样在 RPC 时刷新；或由所有者裁定 macOS 的 RSS 口径）。按「失败处理」，第 2 次整改仍不过就写 `BLOCKED.md`。
 

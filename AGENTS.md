@@ -135,7 +135,7 @@ workstation-hub/
 10. **平台改动在目标机实测。** 涉及 Win32 / macOS / Linux 平台 API、DDC、Sunshine / moonlight-qt 编排、SSH 引导、防火墙 / pf / nftables 的改动，必须在**该平台的实际机器**上实测，并把命令与输出记进任务卡；不得在别的平台上「推断通过」。
     实测拓扑：Windows 主控 = ROG 幻14 Air（`CKROG14AIR`）；macOS 服务端 = Mac mini M4（即本仓库所在的开发机，见 `docs/agent-notes/machines.md`）；Linux 服务端 = Arch Linux 130。
 11. **Phase 0′ 门禁先于产品代码。** 依赖某项 Phase 0′ 实验（[`03`](docs/architecture/03-phase0-validation-and-roadmap.md) § 一的 E1–E15）的功能，在该实验结论（通过，或启用退路）记入 `rounds/round-00/` 之前**不写产品代码**；实验用的 spike 代码只放 `rounds/round-00/` 下，不进 `crates/` / `client-odin/`。实验结论推翻架构文档时，先改文档再继续。
-12. **资源预算是验收项。** `ws-agent` / `ws-daemon` 空闲 RSS ≤ 30 MB、传输峰值 ≤ 80 MB；通道一律有界；空闲时零高频轮询（唯一例外是 macOS 剪贴板 `changeCount` 200 ms 轮询，闲置 / 熄屏退避到 500 ms）；`ws-ui` 隐藏到托盘时停止渲染。新增后台任务、轮询、缓冲时在任务卡写明对预算的影响，里程碑验收实测。
+12. **资源预算是验收项。** `ws-agent` / `ws-daemon` 空闲 RSS ≤ 30 MB（macOS 上的 `ws-daemon` 为 ≤ 80 MB：AppKit `NSApplication` 运行循环本身约占 60 MB，所有者 2026-12-01 裁定）、传输峰值 ≤ 80 MB；通道一律有界；空闲时零高频轮询（唯一例外是 macOS 剪贴板 `changeCount` 200 ms 轮询，闲置 / 熄屏退避到 500 ms）；`ws-ui` 隐藏到托盘时停止渲染。新增后台任务、轮询、缓冲时在任务卡写明对预算的影响，里程碑验收实测。
 
 ## 本地开发
 

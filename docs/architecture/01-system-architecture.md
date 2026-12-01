@@ -137,7 +137,7 @@ workstation-hub/                       # LICENSE: GPL-3.0-or-later
    - E2 实测（XMI27A1，[E2](../../rounds/round-00/E2-virtual-display.md)）：切输入时 HDMI HPD 不掉，物理屏保持在线，窗口不被重排；串流期间 Sunshine 持有防熄屏断言，Mac 熄屏导致采集中断时 Sunshine 会立刻把屏幕重新点亮；不串流时 Mac 熄屏，显示器约 5s 后自动扫描到其他输入。
 
 ### 4.4 资源预算
-- `ws-daemon` / `ws-agent` 空闲 RSS ≤ 30MB，传输峰值 ≤ 80MB：有界通道（`mpsc::channel(32)`，单片 256KB）、限制 `stream_receive_window`、图片解码前检查尺寸（≤ 1 亿像素）。
+- `ws-daemon` / `ws-agent` 空闲 RSS ≤ 30MB（macOS 上的 `ws-daemon` 为 ≤ 80MB：AppKit `NSApplication` 运行循环本身约占 60MB，所有者 2026-12-01 裁定，见 R2 裁定门 #6），传输峰值 ≤ 80MB：有界通道（`mpsc::channel(32)`，单片 256KB）、限制 `stream_receive_window`、图片解码前检查尺寸（≤ 1 亿像素）。
 - 空闲时零高频轮询：唯一例外是 macOS 剪贴板 `changeCount` 轮询（200ms，系统闲置或熄屏时退避到 500ms）。`ws-ui` 隐藏到托盘时停止渲染，只阻塞在 `MsgWaitForMultipleObjectsEx` 上等待管道与窗口消息。
 
 ---
