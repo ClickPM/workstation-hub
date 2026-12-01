@@ -872,48 +872,28 @@ impl Request {
     /// 类型化解码失败时，从完整 Stream 0 payload 取出 `type = "request"` 信封的
     /// request_id 与已知 method；信封不合法或方法未知返回 None（02 § 1.5）。
     pub fn peek_head(payload: &[u8]) -> Option<(RequestId, RpcMethod)> {
-        struct Head {
-            request_id: RequestId,
-            method: RpcMethod,
-        }
-        impl<'b, C> Decode<'b, C> for Head {
-            fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
-                let len = d
-                    .map()?
-                    .ok_or_else(|| decode::Error::message("indefinite maps are not supported"))?;
-                let mut type_ok = false;
-                let mut request_id = None;
-                let mut method = None;
-                for _ in 0..len {
-                    let key = d.str()?;
-                    match key {
-                        "type" => {
-                            if d.str()? != "request" {
-                                return Err(decode::Error::message("type is not request"));
-                            }
-                            type_ok = true;
-                        }
-                        "request_id" => request_id = Some(RequestId::decode(d, ctx)?),
-                        "method" => method = Some(RpcMethod::decode(d, ctx)?),
-                        _ => d.skip()?,
-                    }
-                }
-                if !type_ok {
-                    return Err(decode::Error::message("missing required key type"));
-                }
-                Ok(Self {
-                    request_id: request_id
-                        .ok_or_else(|| decode::Error::message("missing required key request_id"))?,
-                    method: method
-                        .ok_or_else(|| decode::Error::message("missing required key method"))?,
-                })
-            }
-        }
-        let head = crate::frame::decode_payload::<Head>(payload).ok()?;
-        if head.method == RpcMethod::Unknown {
+        // 与类型化解码共用同一信封校验：不合法的信封（重复键、坏 delivery）一律 None。
+        if crate::wire::message::scan_type(payload).ok()? != "request" {
             return None;
         }
-        Some((head.request_id, head.method))
+        struct EnvelopeHead(RequestId, RpcMethod);
+        impl<'b, C> Decode<'b, C> for EnvelopeHead {
+            fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
+                let (request_id, _delivery, method, _params) = decode_request_envelope(d, ctx)?;
+                let mut buf = Vec::new();
+                let mut e = Encoder::new(&mut buf);
+                e.str(&method)
+                    .map_err(|_| decode::Error::message("method encode"))?;
+                let mut dec = Decoder::new(&buf);
+                let method = RpcMethod::decode(&mut dec, ctx)?;
+                Ok(Self(request_id, method))
+            }
+        }
+        let head = crate::frame::decode_payload::<EnvelopeHead>(payload).ok()?;
+        if head.1 == RpcMethod::Unknown {
+            return None;
+        }
+        Some((head.0, head.1))
     }
 
     /// 校验与方法相关的投递约束。
@@ -961,52 +941,62 @@ impl<C> Encode<C> for Request {
     }
 }
 
+/// 请求信封解码：重复键报错，request_id / method 必填，delivery 缺省 at_least_once。
+/// `type` 键由上游 scan_type 校验，这里跳过。
+fn decode_request_envelope<'b, C>(
+    d: &mut Decoder<'b>,
+    ctx: &mut C,
+) -> Result<(RequestId, Delivery, String, Option<RawCbor>), decode::Error> {
+    let len = d
+        .map()?
+        .ok_or_else(|| decode::Error::message("indefinite maps are not supported"))?;
+    let mut request_id = None;
+    let mut delivery = None;
+    let mut method = None;
+    let mut params = None;
+    for _ in 0..len {
+        let key = d.str()?;
+        match key {
+            "request_id" => {
+                if request_id.is_some() {
+                    return Err(decode::Error::message("duplicate key request_id"));
+                }
+                request_id = Some(RequestId::decode(d, ctx)?);
+            }
+            "delivery" => {
+                if delivery.is_some() {
+                    return Err(decode::Error::message("duplicate key delivery"));
+                }
+                delivery = Some(Delivery::decode(d, ctx)?);
+            }
+            "method" => {
+                if method.is_some() {
+                    return Err(decode::Error::message("duplicate key method"));
+                }
+                method = Some(d.str()?.to_owned());
+            }
+            "params" => {
+                if params.is_some() {
+                    return Err(decode::Error::message("duplicate key params"));
+                }
+                params = Some(RawCbor::decode(d, ctx)?);
+            }
+            _ => d.skip()?,
+        }
+    }
+    let request_id =
+        request_id.ok_or_else(|| decode::Error::message("missing required key request_id"))?;
+    let method = method.ok_or_else(|| decode::Error::message("missing required key method"))?;
+    Ok((request_id, delivery.unwrap_or_default(), method, params))
+}
+
 impl<'b, C> Decode<'b, C> for Request {
     fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
-        let len = d
-            .map()?
-            .ok_or_else(|| decode::Error::message("indefinite maps are not supported"))?;
-        let mut request_id = None;
-        let mut delivery = None;
-        let mut method = None;
-        let mut params = None;
-        for _ in 0..len {
-            let key = d.str()?;
-            match key {
-                "request_id" => {
-                    if request_id.is_some() {
-                        return Err(decode::Error::message("duplicate key request_id"));
-                    }
-                    request_id = Some(RequestId::decode(d, ctx)?);
-                }
-                "delivery" => {
-                    if delivery.is_some() {
-                        return Err(decode::Error::message("duplicate key delivery"));
-                    }
-                    delivery = Some(Delivery::decode(d, ctx)?);
-                }
-                "method" => {
-                    if method.is_some() {
-                        return Err(decode::Error::message("duplicate key method"));
-                    }
-                    method = Some(d.str()?.to_owned());
-                }
-                "params" => {
-                    if params.is_some() {
-                        return Err(decode::Error::message("duplicate key params"));
-                    }
-                    params = Some(RawCbor::decode(d, ctx)?);
-                }
-                _ => d.skip()?,
-            }
-        }
-        let request_id =
-            request_id.ok_or_else(|| decode::Error::message("missing required key request_id"))?;
-        let method = method.ok_or_else(|| decode::Error::message("missing required key method"))?;
+        let (request_id, delivery, method, params) = decode_request_envelope(d, ctx)?;
         let call = RpcCall::decode_parts(&method, params)?;
         Ok(Self {
             request_id,
-            delivery: delivery.unwrap_or_default(),
+            delivery,
             call,
         })
     }

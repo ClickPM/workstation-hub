@@ -1193,3 +1193,67 @@ fn encode_frame_rejects_illformed_raw_cbor() {
     });
     assert!(encode_frame(&snap).is_err());
 }
+
+#[test]
+fn peek_head_rejects_invalid_envelope() {
+    use ws_proto::wire::rpc::{Request, RpcMethod};
+    // 手工构造信封 CBOR（map 键值对逐个编码）。
+    fn envelope(entries: &[(&str, EnvelopeVal)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut e = Encoder::new(&mut buf);
+        e.map(entries.len() as u64).unwrap();
+        for (k, v) in entries {
+            e.str(k).unwrap();
+            match v {
+                EnvelopeVal::Str(s) => {
+                    e.str(s).unwrap();
+                }
+                EnvelopeVal::Bytes(b) => {
+                    e.bytes(b).unwrap();
+                }
+                EnvelopeVal::Int(i) => {
+                    e.u64(*i).unwrap();
+                }
+                EnvelopeVal::EmptyMap => {
+                    e.map(0).unwrap();
+                }
+            }
+        }
+        buf
+    }
+    #[derive(Clone)]
+    enum EnvelopeVal<'a> {
+        Str(&'a str),
+        Bytes(&'a [u8]),
+        Int(u64),
+        EmptyMap,
+    }
+    let id = [9u8; 16];
+    let base: Vec<(&str, EnvelopeVal)> = vec![
+        ("type", EnvelopeVal::Str("request")),
+        ("request_id", EnvelopeVal::Bytes(&id)),
+        ("delivery", EnvelopeVal::Str("at_least_once")),
+        ("method", EnvelopeVal::Str("display.set_vcp")),
+        ("params", EnvelopeVal::EmptyMap),
+    ];
+    // (a) 有效信封 + 无效 params：peek 只看信封 → Some。
+    let payload = envelope(&base);
+    let got = Request::peek_head(&payload);
+    assert_eq!(got.map(|(_, m)| m), Some(RpcMethod::DisplaySetVcp));
+    // (b) delivery 为整数：信封不合法 → None。
+    let mut bad = base.clone();
+    bad[2] = ("delivery", EnvelopeVal::Int(5));
+    assert!(Request::peek_head(&envelope(&bad)).is_none());
+    // (c) 重复 request_id → None。
+    let mut dup = base.clone();
+    dup.push(("request_id", EnvelopeVal::Bytes(&id)));
+    assert!(Request::peek_head(&envelope(&dup)).is_none());
+    // (d) 重复 method → None。
+    let mut dup = base.clone();
+    dup.push(("method", EnvelopeVal::Str("host.info")));
+    assert!(Request::peek_head(&envelope(&dup)).is_none());
+    // (e) 重复 type → None。
+    let mut dup = base.clone();
+    dup.push(("type", EnvelopeVal::Str("request")));
+    assert!(Request::peek_head(&envelope(&dup)).is_none());
+}
