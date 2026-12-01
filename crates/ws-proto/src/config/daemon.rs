@@ -185,7 +185,8 @@ fn is_mapped_unspecified(ip: &Ipv6Addr) -> bool {
         && octets[12..] == [0, 0, 0, 0]
 }
 
-fn unspecified(ip: IpAddr) -> bool {
+/// 判断 IP 是否为未指定地址（含 IPv4-mapped `::ffff:0.0.0.0`）。
+pub fn is_unspecified_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_unspecified(),
         IpAddr::V6(v6) => v6.is_unspecified() || is_mapped_unspecified(&v6),
@@ -227,7 +228,7 @@ impl DaemonConfig {
             if addr.port() == 0 {
                 errors.push(invalid(path.clone(), "port must not be zero"));
             }
-            if unspecified(addr.ip()) {
+            if is_unspecified_ip(addr.ip()) {
                 errors.push(invalid(path, "unspecified address is not allowed"));
             }
         }

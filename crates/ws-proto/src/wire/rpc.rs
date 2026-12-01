@@ -52,6 +52,7 @@ wire_enum! {
         /// 显式结束串流会话。
         SunshineEndSession = "sunshine.end_session",
         /// 提交剪贴板元数据 offer。
+        SessionPing = "session.ping",
         ClipboardOffer = "clipboard.offer",
         /// 申请拉取剪贴板内容的一次性 ticket。
         ClipboardPull = "clipboard.pull",
@@ -161,8 +162,14 @@ wire_struct! {
     /// `host.info` 的返回结果。
     pub struct HostInfoResult {
         req {
+            /// 远端操作系统。
+            os: String = "os",
             /// 远端操作系统版本描述。
             os_version: String = "os_version",
+            /// CPU 架构。
+            arch: String = "arch",
+            /// 主机名。
+            hostname: String = "hostname",
         }
         opt {
             /// 可获取时的 Sunshine 状态摘要。
@@ -219,9 +226,9 @@ wire_struct! {
         req {}
         opt {
             /// macOS 专项检查。
-            macos: Option<MacPrivacyStatus> = "macos",
+            mac: Option<MacPrivacyStatus> = "mac",
             /// Arch Linux 专项检查。
-            arch: Option<ArchPrivacyStatus> = "arch",
+            linux: Option<ArchPrivacyStatus> = "linux",
         }
     }
 }
@@ -243,7 +250,7 @@ wire_struct! {
             /// 接口类型提示。
             kind: String = "kind",
             /// 接口地址（CIDR 文本）。
-            addresses: Vec<String> = "addresses",
+            addrs: Vec<String> = "addrs",
             /// 网桥成员接口名；非网桥为空数组。
             bridge_members: Vec<String> = "bridge_members",
         }
@@ -587,6 +594,22 @@ wire_enum! {
 }
 
 wire_struct! {
+    /// `session.ping` 的空参数对象。
+    pub struct SessionPingParams {
+        req {}
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `session.ping` 的空结果。
+    pub struct SessionPingResult {
+        req {}
+        opt {}
+    }
+}
+
+wire_struct! {
     /// 文件剪贴板条目元数据。
     pub struct ClipEntry {
         req {
@@ -666,7 +689,7 @@ wire_struct! {
             /// 一次性数据连接 ticket。
             ticket: String = "ticket",
             /// ticket 存活秒数。
-            ttl_s: u32 = "ttl_s",
+            expires_in_s: u32 = "expires_in_s",
         }
         opt {}
     }
@@ -701,6 +724,8 @@ pub enum RpcCall {
     SunshinePairCancel(PairCancelParams),
     /// `sunshine.end_session`。
     SunshineEndSession(EndSessionParams),
+    /// `session.ping`。
+    SessionPing(SessionPingParams),
     /// `clipboard.offer`。
     ClipboardOffer(ClipOffer),
     /// `clipboard.pull`。
@@ -731,6 +756,7 @@ impl RpcCall {
             Self::SunshinePairBegin(_) => RpcMethod::SunshinePairBegin,
             Self::SunshinePairCancel(_) => RpcMethod::SunshinePairCancel,
             Self::SunshineEndSession(_) => RpcMethod::SunshineEndSession,
+            Self::SessionPing(_) => RpcMethod::SessionPing,
             Self::ClipboardOffer(_) => RpcMethod::ClipboardOffer,
             Self::ClipboardPull(_) => RpcMethod::ClipboardPull,
             Self::Unknown { .. } => RpcMethod::Unknown,
@@ -763,6 +789,7 @@ impl RpcCall {
             Self::SunshinePairBegin(v) => v.encode(e, ctx),
             Self::SunshinePairCancel(v) => v.encode(e, ctx),
             Self::SunshineEndSession(v) => v.encode(e, ctx),
+            Self::SessionPing(v) => v.encode(e, ctx),
             Self::ClipboardOffer(v) => v.encode(e, ctx),
             Self::ClipboardPull(v) => v.encode(e, ctx),
             Self::Unknown { params, .. } => match params {
@@ -803,6 +830,7 @@ impl RpcCall {
             "sunshine.pair_begin" => Self::SunshinePairBegin(required(params, method)?),
             "sunshine.pair_cancel" => Self::SunshinePairCancel(required(params, method)?),
             "sunshine.end_session" => Self::SunshineEndSession(required(params, method)?),
+            "session.ping" => Self::SessionPing(required(params, method)?),
             "clipboard.offer" => Self::ClipboardOffer(required(params, method)?),
             "clipboard.pull" => Self::ClipboardPull(required(params, method)?),
             _ => Self::Unknown {
@@ -950,6 +978,8 @@ pub enum RpcResult {
     SunshinePairCancel(PairCancelResult),
     /// `sunshine.end_session` 结果。
     SunshineEndSession(EndSessionResult),
+    /// `session.ping` 结果。
+    SessionPing(SessionPingResult),
     /// `clipboard.offer` 结果。
     ClipboardOffer(ClipboardOfferResult),
     /// `clipboard.pull` 结果。
@@ -981,6 +1011,7 @@ impl RpcResult {
             Self::SunshinePairBegin(v) => v.encode(e, ctx),
             Self::SunshinePairCancel(v) => v.encode(e, ctx),
             Self::SunshineEndSession(v) => v.encode(e, ctx),
+            Self::SessionPing(v) => v.encode(e, ctx),
             Self::ClipboardOffer(v) => v.encode(e, ctx),
             Self::ClipboardPull(v) => v.encode(e, ctx),
             Self::Unknown { result } => match result {
@@ -1015,6 +1046,7 @@ impl RpcResult {
             RpcMethod::SunshinePairBegin => Self::SunshinePairBegin(required(raw)?),
             RpcMethod::SunshinePairCancel => Self::SunshinePairCancel(required(raw)?),
             RpcMethod::SunshineEndSession => Self::SunshineEndSession(required(raw)?),
+            RpcMethod::SessionPing => Self::SessionPing(required(raw)?),
             RpcMethod::ClipboardOffer => Self::ClipboardOffer(required(raw)?),
             RpcMethod::ClipboardPull => Self::ClipboardPull(required(raw)?),
             RpcMethod::Unknown => Self::Unknown { result: raw },
@@ -1046,7 +1078,11 @@ impl Response {
         e.str("request_id")?;
         self.request_id.encode(e, ctx)?;
         e.str("method")?;
-        self.method.encode(e, ctx)?;
+        if self.method == RpcMethod::Unknown {
+            e.str("unknown")?;
+        } else {
+            self.method.encode(e, ctx)?;
+        }
         match &self.outcome {
             Ok(result) => {
                 e.str("result")?;

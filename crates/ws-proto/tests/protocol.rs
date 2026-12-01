@@ -329,6 +329,7 @@ fn request_cases() -> Vec<Request> {
         RpcCall::HostInfo(HostInfoParams {}),
         RpcCall::HostPrivacyStatus(HostPrivacyStatusParams {}),
         RpcCall::HostNetworkInterfaces(HostNetworkInterfacesParams {}),
+        RpcCall::SessionPing(SessionPingParams {}),
         RpcCall::DisplayList(DisplayListParams {}),
     ];
     let mut requests: Vec<Request> = empty
@@ -425,7 +426,7 @@ fn request_cases() -> Vec<Request> {
 #[test]
 fn rpc_roundtrip_all_methods() {
     let requests = request_cases();
-    assert_eq!(requests.len(), 15);
+    assert_eq!(requests.len(), 16);
     for request in requests {
         request.validate().unwrap();
         let decoded = roundtrip_message(&ControlMessage::Request(request.clone()));

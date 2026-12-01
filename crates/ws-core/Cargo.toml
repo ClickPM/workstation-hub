@@ -8,5 +8,21 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[dependencies]
+ws-proto = { path = "../ws-proto", version = "0.1.0" }
+tokio.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+x509-parser.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+rustls = { workspace = true, features = ["tls12"] }
+tracing-subscriber.workspace = true
+
 [lints]
 workspace = true

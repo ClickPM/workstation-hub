@@ -10,9 +10,46 @@ use std::net::SocketAddr;
 pub struct SpkiSha256([u8; 32]);
 
 impl SpkiSha256 {
+    /// 从 32 字节指纹创建。
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// 返回指纹字节。
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+}
+
+impl From<[u8; 32]> for SpkiSha256 {
+    fn from(value: [u8; 32]) -> Self {
+        Self(value)
+    }
+}
+
+/// SPKI hex 解析错误。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("SPKI fingerprint must be 64 lowercase hex characters")]
+pub struct SpkiHexError;
+
+impl core::str::FromStr for SpkiSha256 {
+    type Err = SpkiHexError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text.len() != 64
+            || !text
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(SpkiHexError);
+        }
+        let mut out = [0u8; 32];
+        let (chunks, _) = text.as_bytes().as_chunks::<2>();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let hex = core::str::from_utf8(chunk).expect("ascii hex");
+            out[i] = u8::from_str_radix(hex, 16).map_err(|_| SpkiHexError)?;
+        }
+        Ok(Self(out))
     }
 }
 
