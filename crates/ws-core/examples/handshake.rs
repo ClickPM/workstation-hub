@@ -4,12 +4,27 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use ws_core::HostId;
+use ws_core::client::CallError;
 use ws_core::client::{ConnectOptions, connect_control};
 use ws_core::identity::Identity;
 use ws_core::server::{PeerInfo, ServiceHandler, serve};
 use ws_core::tls::TrustStore;
 use ws_proto::RawCbor;
-use ws_proto::wire::rpc::{HostInfoParams, HostInfoResult, RpcCall, RpcResult, WireError};
+use ws_proto::wire::rpc::{
+    DisplayListParams, HostInfoParams, HostInfoResult, HostNetworkInterfacesParams,
+    HostPrivacyStatusParams, RpcCall, RpcResult, SunshineStatusParams, WireError,
+};
+
+fn rpc_call(name: &str) -> Option<RpcCall> {
+    Some(match name {
+        "host.info" => RpcCall::HostInfo(HostInfoParams {}),
+        "host.privacy_status" => RpcCall::HostPrivacyStatus(HostPrivacyStatusParams {}),
+        "host.network_interfaces" => RpcCall::HostNetworkInterfaces(HostNetworkInterfacesParams {}),
+        "display.list" => RpcCall::DisplayList(DisplayListParams {}),
+        "sunshine.status" => RpcCall::SunshineStatus(SunshineStatusParams {}),
+        _ => return None,
+    })
+}
 
 struct ExampleHandler;
 impl ServiceHandler for ExampleHandler {
@@ -104,6 +119,14 @@ async fn main() {
                 .parse()
                 .expect("addr");
             let pin = parse_host(&opt_value(&args, "--pin").expect("--pin"));
+            let call = opt_value(&args, "--call").map(|name| {
+                rpc_call(&name).unwrap_or_else(|| {
+                    eprintln!(
+                        "unknown method {name}; usage: --call host.info|host.privacy_status|host.network_interfaces|display.list|sunshine.status"
+                    );
+                    std::process::exit(2);
+                })
+            });
             let mut opts = ConnectOptions::new(addr, load(&file), pin);
             if let Some(bind) = opt_value(&args, "--bind") {
                 opts.bind = Some(bind.parse::<IpAddr>().expect("bind"));
@@ -124,19 +147,21 @@ async fn main() {
                         hello.resume_result,
                         &session[..8]
                     );
-                    if opt_value(&args, "--call").as_deref() == Some("host.info") {
-                        match client
-                            .call(RpcCall::HostInfo(HostInfoParams {}), Default::default())
-                            .await
-                        {
+                    if let Some(call) = call {
+                        match client.call(call, Default::default()).await {
                             Ok(result) => println!("call result {result:?}"),
                             Err(err) => {
-                                eprintln!("call error code={:?} {err}", err.code());
+                                let msg = match &err {
+                                    CallError::Remote(w) => w.message.clone(),
+                                    other => other.to_string(),
+                                };
+                                eprintln!("call error code={:?} message={msg}", err.code());
                                 std::process::exit(1);
                             }
                         }
                     }
                     tokio::time::sleep(Duration::from_secs(hold(&args))).await;
+                    client.close();
                 }
                 Err(err) => {
                     eprintln!("connect error code={:?} {err}", err.code());
