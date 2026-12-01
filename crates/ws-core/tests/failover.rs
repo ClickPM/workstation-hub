@@ -435,45 +435,49 @@ async fn channel_uses_single_session() {
 
 #[tokio::test]
 async fn at_most_once_lost_response_yields_unknown_outcome_without_retry() {
-    let f = fixture(Duration::ZERO).await;
+    let handler = Arc::new(TestHandler {
+        delay: Duration::from_millis(1500),
+        ..Default::default()
+    });
+    let f = fixture_with(handler.clone()).await;
     let (handle, _e) = channel(&f);
     wait_active_standby(&handle, 0, 1).await;
     let before = f
         .handler
         .executions
         .load(std::sync::atomic::Ordering::Relaxed);
-    // 静默 active 后立刻发 at_most_once：请求在失效连接上发出后丢失。
-    f.proxies[0].drop_packets();
-    let out = handle
-        .call(
-            RpcCall::DisplaySetVcp(SetVcpParams {
-                edid_hash: "x".into(),
-                code: 0x10,
-                value: 50,
-                expected_owner: "owner".into(),
-                switch_cooldown_s: None,
-            }),
-            Delivery::AtMostOnce,
-        )
-        .await;
+    let h2 = handle.clone();
+    let call = tokio::spawn(async move { h2.call(set_vcp(), Delivery::AtMostOnce).await });
+    // 等请求到达 handler，再只丢回包方向：请求已执行，仅响应丢失。
+    wait_until(|| {
+        f.handler
+            .executions
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == before + 1
+    })
+    .await;
+    f.proxies[0].drop_inbound();
+    let out = tokio::time::timeout(Duration::from_secs(8), call)
+        .await
+        .expect("call within 8s")
+        .expect("call task");
     assert!(
         matches!(out, Err(ws_core::client::CallError::UnknownOutcome)),
         "expected UnknownOutcome, got {out:?}"
     );
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let after = f
         .handler
         .executions
         .load(std::sync::atomic::Ordering::Relaxed);
-    assert!(
-        after - before <= 1,
-        "at_most_once executed more than once: {} -> {}",
-        before,
-        after
+    assert_eq!(
+        after,
+        before + 1,
+        "at_most_once must not be retried: {before} -> {after}"
     );
     handle.shutdown().await;
     f.server.shutdown().await;
 }
-
 #[tokio::test]
 async fn events_in_order_across_failover() {
     use ws_proto::wire::event::{EventBody, HealthChanged};
