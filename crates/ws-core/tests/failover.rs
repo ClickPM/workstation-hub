@@ -1648,3 +1648,82 @@ async fn closed_env_watch_does_not_spin() {
     }
     f.server.shutdown().await;
 }
+
+// #3: 被放弃的迟到 Hello 不得让其他端点撞进 "session baseline pending" 退避。
+#[tokio::test]
+async fn stale_hello_does_not_back_off_other_endpoint() {
+    use support::FakeServer;
+    use ws_core::channel::Egress;
+    use ws_proto::wire::ids::SessionId;
+
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let mut fake_a = FakeServer::start(&server_id, client_id.host_id(), None).await;
+    let mut fake_b = FakeServer::start(&server_id, client_id.host_id(), None).await;
+    let env = Arc::new(ManualEnvironment::new());
+    // B 先不可达。
+    env.set_egress(fake_b.addr, Egress::NotReachableFromHere);
+    let endpoints = vec![
+        EndpointSpec {
+            id: "ep0".into(),
+            priority: 0,
+            addr: fake_a.addr,
+            via_host: None,
+            bind: None,
+        },
+        EndpointSpec {
+            id: "ep1".into(),
+            priority: 1,
+            addr: fake_b.addr,
+            via_host: None,
+            bind: None,
+        },
+    ];
+    let (handle, mut events) = spawn_channel(ChannelConfig {
+        identity: client_id.clone(),
+        peer: server_id.host_id(),
+        endpoints,
+        capabilities: vec![],
+        params: ChannelParams::default(),
+        env: env.clone(),
+    });
+    // A 的 Hello 到达但不回复。
+    let mut c1 = fake_a
+        .next(Duration::from_secs(5))
+        .await
+        .expect("first hello on A");
+    // A 出口断开：actor 跳过该槽位。
+    env.set_egress(fake_a.addr, Egress::NotReachableFromHere);
+    wait_until(|| handle.status().borrow().endpoints[0].not_reachable_from_here).await;
+    // B 恢复：QUIC 建连完成后停在 Hello 锁上。
+    env.set_egress(
+        fake_b.addr,
+        Egress::Interface {
+            name: "manual".into(),
+            kind: ws_proto::config::hosts::LinkKind::Wired,
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // 此刻 A 的迟到 Hello 才成功。
+    c1.reply_hello(SessionId::from(rand::random::<[u8; 16]>()))
+        .await;
+    // B 必须在 700ms 内发出全新 Hello（无 resume、无退避）。
+    let c2 = fake_b.next(Duration::from_millis(700)).await;
+    let mut c2 = c2.expect("B hello must arrive within 700ms without backoff");
+    assert!(c2.hello.resume.is_none(), "B hello must not carry resume");
+    c2.reply_hello(SessionId::from(rand::random::<[u8; 16]>()))
+        .await;
+    wait_active(&handle, 1).await;
+    let snap = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match events.recv().await {
+                Some(ws_core::channel::ChannelEvent::Snapshot(s)) => break s,
+                Some(_) => continue,
+                None => panic!("event channel closed"),
+            }
+        }
+    })
+    .await;
+    assert!(snap.is_ok(), "snapshot must be delivered within 3s");
+    handle.shutdown().await;
+}

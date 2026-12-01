@@ -331,6 +331,8 @@ enum Internal {
         index: usize,
         conn_id: u64,
         result: Result<ControlClient, ConnectError>,
+        // 成功 Hello 的串行锁 guard：actor 处理完该消息（采纳或关闭）才释放。
+        hello_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     },
     ConnClosed {
         conn_id: u64,
@@ -477,10 +479,14 @@ fn spawn_connect(
         opts.keep_alive = keep_alive;
         opts.connect_timeout = cfg.params.connect_timeout;
         opts.max_idle_timeout = cfg.params.max_idle_timeout;
-        let result = async {
-            let quic = connect_quic(&opts, ALPN_CONTROL).await?;
-            // Hello 串行化：首个成功者写会话，其余带 resume。
-            let _guard = hello_lock.lock().await;
+        // Hello 串行化：成功者的 guard 随消息带回 actor，actor 采纳会话前
+        // 下一个 Hello 拿不到锁——会话状态只在 actor 接受该尝试后才发布。
+        let (result, hello_guard) = async {
+            let quic = match connect_quic(&opts, ALPN_CONTROL).await {
+                Ok(quic) => quic,
+                Err(e) => return (Err(e), None),
+            };
+            let guard = hello_lock.clone().lock_owned().await;
             let resume = {
                 let state = shared_session.lock().expect("session");
                 match (state.session, state.baseline) {
@@ -493,34 +499,18 @@ fn spawn_connect(
                     (Some(_), false) => {
                         quic.connection()
                             .close(0u32.into(), b"session baseline pending");
-                        return Err(ConnectError::Protocol("session baseline pending".into()));
+                        return (
+                            Err(ConnectError::Protocol("session baseline pending".into())),
+                            None,
+                        );
                     }
                     (None, _) => None,
                 }
             };
-            let client = quic.hello(&opts, resume).await?;
-            let hello_session = client.server_hello().session_id;
-            let mut shared = shared_session.lock().expect("session");
-            match shared.session {
-                None => {
-                    shared.session = Some(hello_session);
-                    shared.last_seq = 0;
-                    shared.baseline = false;
-                }
-                Some(current) if current != hello_session => {
-                    if shared.has_active {
-                        client.close();
-                        return Err(ConnectError::Protocol("session mismatch".into()));
-                    }
-                    // 无 Active：服务端重启或会话过期，采用新会话，排序器由随后的快照重新开始。
-                    shared.session = Some(hello_session);
-                    shared.last_seq = 0;
-                    shared.baseline = false;
-                }
-                _ => {}
+            match quic.hello(&opts, resume).await {
+                Ok(client) => (Ok(client), Some(guard)),
+                Err(e) => (Err(e), None),
             }
-            drop(shared);
-            Ok(client)
         }
         .await;
         let _ = internal
@@ -528,6 +518,7 @@ fn spawn_connect(
                 index,
                 conn_id,
                 result,
+                hello_guard,
             })
             .await;
     });
@@ -1014,13 +1005,41 @@ impl Actor {
         }
     }
 
+    /// 采纳成功 Hello 的会话（actor 是唯一发布者）：None → 采用；
+    /// 不同会话 + 有 Active → 拒绝；不同 + 无 Active → 采用；相同 → 无操作。
+    fn adopt_session(&self, client: &ControlClient) -> bool {
+        let hello_session = client.server_hello().session_id;
+        let mut shared = self.shared_session.lock().expect("session");
+        match shared.session {
+            None => {
+                shared.session = Some(hello_session);
+                shared.last_seq = 0;
+                shared.baseline = false;
+            }
+            Some(current) if current != hello_session => {
+                if shared.has_active {
+                    return false;
+                }
+                // 无 Active：服务端重启或会话过期，采用新会话，排序器由随后的快照重新开始。
+                shared.session = Some(hello_session);
+                shared.last_seq = 0;
+                shared.baseline = false;
+            }
+            _ => {}
+        }
+        true
+    }
+
     fn on_connected(
         &mut self,
         index: usize,
         conn_id: u64,
         result: Result<ControlClient, ConnectError>,
+        hello_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
         now: Instant,
     ) {
+        // guard 存活到本函数返回：下一个 Hello 在 actor 处理完之后才开始。
+        let _hello_guard = hello_guard;
         if self.slots[index].conn_id != Some(conn_id)
             || self.slots[index].kind != SlotKind::Connecting
         {
@@ -1030,6 +1049,14 @@ impl Actor {
             }
             return;
         }
+        // 先采纳会话：与 Active 冲突的按 session mismatch 走既有 Err 分支。
+        let result = match result {
+            Ok(client) if !self.adopt_session(&client) => {
+                client.close();
+                Err(ConnectError::Protocol("session mismatch".into()))
+            }
+            other => other,
+        };
         match result {
             Ok(client) => {
                 self.slots[index].backoff.reset();
@@ -1553,7 +1580,7 @@ pub fn spawn_channel(cfg: ChannelConfig) -> (ChannelHandle, mpsc::Receiver<Chann
                     Some(Command::Shutdown) | None => shutdown = true,
                 },
                 msg = internal_rx.recv() => match msg {
-                    Some(Internal::Connected { index, conn_id, result }) => actor.on_connected(index, conn_id, result, Instant::now()),
+                    Some(Internal::Connected { index, conn_id, result, hello_guard }) => actor.on_connected(index, conn_id, result, hello_guard, Instant::now()),
                     Some(Internal::ConnClosed { conn_id }) => actor.on_conn_closed(conn_id, Instant::now()),
                     Some(Internal::ProbeResult { conn_id, ok }) => actor.on_probe_result(conn_id, ok, Instant::now()),
                     Some(Internal::CallDone { id, conn_id, result }) => actor.on_call_done(id, conn_id, result),
