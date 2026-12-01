@@ -1271,8 +1271,10 @@ fn admin_url_rejects_bracketed_ipv4() {
 fn link_kind_accepts_other() {
     let toml = valid_hosts_toml().replace("kind_hint = \"wired\"", "kind_hint = \"other\"");
     let hosts = HostsFile::from_toml_str(&toml).unwrap();
-    assert!(hosts
-        .to_toml_string()
-        .unwrap()
-        .contains("kind_hint = \"other\""));
+    assert!(
+        hosts
+            .to_toml_string()
+            .unwrap()
+            .contains("kind_hint = \"other\"")
+    );
 }
