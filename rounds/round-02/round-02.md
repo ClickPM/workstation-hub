@@ -1,6 +1,6 @@
 # Round 02 — `ws-daemon`（macOS / Linux）
 
-> 状态：进行中（2026-12-01 开工：第一批平台层 + Sunshine 托管；第二批合入 R1 `ws-proto`、`daemon.toml`、与传输无关的 RPC 业务逻辑；第三批合入 R1 `ws-core`，接网络层、RPC 分发、事件与 `identity` / `trust` 子命令；剩验收 13 的服务安装与验收 9 的真机熄屏）　里程碑：M1-②　分支：`round-02`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-ca76dcd3-acc091e8214e0e87`）　基线：`round-01` 骨架提交 = `82f40f5`；R1 合并 `main` 后改为合入 `main`
+> 状态：进行中（2026-12-01 开工：第一批平台层 + Sunshine 托管；第二批合入 R1 `ws-proto`、`daemon.toml`、与传输无关的 RPC 业务逻辑；第三批合入 R1 `ws-core`，接网络层、RPC 分发、事件与 `identity` / `trust` 子命令；第四批验收 14 Mac RSS 归因，待所有者裁定（裁定门第 6 行）；第五批验收 13 服务安装，两台保留运行；剩验收 9 的真机熄屏、缺口清单第 15–22 条（等 R1 合并 `main`））　里程碑：M1-②　分支：`round-02`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-ca76dcd3-acc091e8214e0e87`）　基线：`round-01` 骨架提交 = `82f40f5`；R1 合并 `main` 后改为合入 `main`
 
 ## 角色（由所有者指定；空着就先问，不自选）
 
@@ -742,6 +742,138 @@ f133374 round-02: B/C platform - review fixes
 - 验收 14 第 1 次针对性整改：**Mac 未通过，Arch 通过。**
 - Mac 启动完成时 62.4 MB（t+10 min 为 63.0 MB），按阶段：dyld 框架闭包 6.9、日志初始化 0.4、`sharedApplication` 23.3、`finishLaunching` 等 0.5、`NSTextInputContext` 初始化（Writing Tools / ViewBridge）24.7、HIToolbox 首次取事件 3.4、进入运行循环 0.6、`ws-daemon` 自身 2.6（单位 MB）。除 `ws-daemon` 自身外基本是系统框架的只读页；进程自己写过的内存（Writable regions resident）只有 6.3 MB。
 - **现有机制内没有找到改法**：只要跑 `NSApplication.run`，RSS 下限约 59.8 MB；把 Rust 侧全部去掉也不到 30 MB 的一半。要降到 30 MB 以下，只能让 `ws-daemon` 进程不建 `NSApplication`，那是机制改动，需要裁定（例如：把重配置回调连同虚拟屏放进独立的 AppKit 辅助进程；或去掉回调，像 Linux 一样在 RPC 时刷新；或由所有者裁定 macOS 的 RSS 口径）。按「失败处理」，第 2 次整改仍不过就写 `BLOCKED.md`。
+
+### 2026-12-01 · 第五批：验收 13 服务形态（两台安装并保留运行）
+
+总监督对第四批的判定：归因结论接受；「E2 spike 13 MB」反证撤回（那个数量的是只有 CFRunLoop 的第一版）；验收 14 Mac 不做第 2 次整改，已在「裁定门」第 6 行等所有者三选一，裁定前记为「未通过」；E2 记录第 63 行的歧义由总监督在早报里提给所有者。
+
+**提交与所装版本**
+- `ded78db round-02: acceptance 13 - bundle Info.plist NSLocalNetworkUsageDescription`：`extras/macos-bundle/Info.plist` 加 `NSLocalNetworkUsageDescription`。理由：Apple TN3179 说明 macOS 15 起本地网络隐私对 launchd **agent** 不豁免（豁免的是 launchd daemon、root、从终端 / SSH 启动的命令行工具），而 QUIC 服务端回包是「向本地网络地址发 UDP 单播」，属于需要授权的操作；系统若弹窗，要有一句说明。前几批 daemon 都是从 shell 启动的，本地网络授权算在启动它的终端或应用头上，所以没有暴露过这个问题。
+- **两台所装二进制都对应 `ded78db`**（`ws-daemon` 代码自 `8652201` 起未变）。R2 收尾时用最终提交按下面「升级」步骤重装一次。
+- 门禁：两台在 `ded78db` 上加测试锁跑完整 `scripts/validate.sh`，都是 7 步全过（RC 0）。
+
+**Mac 安装命令**（持 `~/.ws-dev-7443.lock`；按 04 § 1 第 3、4 步，签名材料已在 `~/.config/workstation-hub-dev/signing/`）
+```sh
+cargo build -p ws-daemon --release --locked
+STAGE=$(mktemp -d "$HOME/Library/Caches/ws-install.XXXXXX")                 # 0700
+extras/macos-bundle/sign.sh target/release/ws-daemon "$STAGE"
+codesign --verify --strict --verbose=2 "$STAGE/WorkStationDaemon.app"
+mv "$STAGE/WorkStationDaemon.app" ~/Applications/WorkStationDaemon.app && rmdir "$STAGE"   # 原来没有旧版本，无 .bak
+mkdir -p -m 700 ~/Library/Logs/WorkstationHub
+sed "s|__HOME__|$HOME|g" extras/macos-bundle/dev.workstationhub.daemon.plist > ~/Library/LaunchAgents/dev.workstationhub.daemon.plist
+chmod 644 ~/Library/LaunchAgents/dev.workstationhub.daemon.plist && plutil -lint ~/Library/LaunchAgents/dev.workstationhub.daemon.plist
+launchctl bootstrap gui/$UID ~/Library/LaunchAgents/dev.workstationhub.daemon.plist
+```
+- 签名：`Identifier=dev.workstationhub.daemon`，`flags=0x10000(runtime)`，`TeamIdentifier=not set`（自签），`designated => identifier "dev.workstationhub.daemon" and certificate leaf = H"75b58a98…"`。指定要求绑定叶证书，以后用同一个 P12 重签，TCC / 本地网络等按代码签名记的授权都能保留。
+- 已装 `Contents/MacOS/ws-daemon` sha256 `83824fd7…`，与 staging 一致。
+- `launchctl print gui/$UID/dev.workstationhub.daemon` 摘录：
+  ```text
+  path = /Users/clcik/Library/LaunchAgents/dev.workstationhub.daemon.plist
+  state = running
+  program = /Users/clcik/Applications/WorkStationDaemon.app/Contents/MacOS/ws-daemon
+  domain = gui/501 [100021]
+  runs = 1
+  pid = 95538
+  last exit code = (never exited)
+  spawn type = daemon (3)
+  properties = keepalive | runatload | inferred program
+  ```
+- `ps`：ppid 1，用户 `clcik`。`lsof -iUDP`：只有 `10.0.0.2:7443`、`192.168.100.169:7443`。`ws.sock` 为 `srw-------`。日志 `~/Library/Logs/WorkstationHub/ws-daemon.log` 只有 `uds bound` 和 `listening listen=[10.0.0.2:7443, 192.168.100.169:7443]` 两行；对凭据 / PIN / password 的 grep 为 0 条。
+
+**Arch 安装命令**（持 `~/.ws-dev-7443.lock`；先设 `XDG_RUNTIME_DIR=/run/user/$(id -u)`、`DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus`；在 `~/ws-dev/round-02`，即本 worktree 的 rsync 副本）
+```sh
+cargo build -p ws-daemon --release --locked
+V=0.1.0-ded78db
+install -d -m 700 ~/.local/lib/workstation-hub ~/.local/lib/workstation-hub/$V
+install -m 755 target/release/ws-daemon ~/.local/lib/workstation-hub/$V/ws-daemon
+ln -s "$V" ~/.local/lib/workstation-hub/current.new && mv -T ~/.local/lib/workstation-hub/current.new ~/.local/lib/workstation-hub/current
+install -D -m 644 extras/linux/ws-daemon.service ~/.config/systemd/user/ws-daemon.service
+systemd-analyze --user verify ~/.config/systemd/user/ws-daemon.service
+systemctl --user daemon-reload && systemctl --user enable --now ws-daemon
+```
+- 已装二进制 sha256 `bf4262b2…`，与构建产物一致；`current -> 0.1.0-ded78db`。
+- `Linger=yes` 是原有设置，本批没有执行 `loginctl enable-linger`。
+- `systemctl --user status ws-daemon` 摘录：
+  ```text
+  ● ws-daemon.service - Workstation Hub daemon (ws-daemon)
+       Loaded: loaded (/home/chenkun/.config/systemd/user/ws-daemon.service; enabled; preset: enabled)
+       Active: active (running) since Wed 2026-12-02 03:22:48 CST
+     Main PID: 654619 (ws-daemon)
+       CGroup: /user.slice/user-1000.slice/user@1000.service/app.slice/ws-daemon.service
+               └─654619 /home/chenkun/.local/lib/workstation-hub/current/ws-daemon run
+  ```
+- `ss -ulpn`：只有 `10.0.0.3:7443`、`192.168.100.130:7443`。`$XDG_RUNTIME_DIR/workstation-hub/ws.sock` 为 `srw-------`。journal 只有启动、`uds bound`、`listening` 三行；敏感信息 grep 为 0 条。`NRestarts=0`。
+
+**冒烟测试**（对已安装的服务；测试客户端密钥在两台的 `~/.cache/ws-dev/r2b5/`）
+- 两台 `identity show` 与第三批相同：Mac `2e0961ab…`，Arch `3a88d73f…`。
+- 两个方向的 `trust add-client` 都经已安装 daemon 的 UDS 完成（`created true`）；测后 `trust remove` 都是 `removed true`，两台 `trust list` 为空。
+
+| 方向 | 地址 | `host.info` | `display.list` |
+|---|---|---|---|
+| Mac → Arch | `10.0.0.3:7443`、`192.168.100.130:7443` | 通过：`linux` / `Arch Linux (kernel 7.3.6-arch1-2)` / `x86_64`；Sunshine `2026.1128.53041` running，vaapi，Kms | 通过：空列表 |
+| Arch → Mac | `10.0.0.2:7443`、`192.168.100.169:7443` | 通过：`macos` / `macOS 27.2.1 (26B131)` / `aarch64`；Sunshine `2026.1128.53041` running，videotoolbox，Sck | 通过：`xmi27a1-9a5e19b758511d6b`，HDMI，hpd，ddc_capable，非虚拟 |
+
+- 四次连接都在约 1 s 内完成，都是 `resume=SnapshotRequired`（新会话）。
+
+**验收 13：通过（Mac、Arch）。** 冒烟测试前后服务都没有重启：Mac pid 95538、`runs = 1`；Arch pid 654619、`NRestarts=0`。
+
+**观察**
+- **本地网络隐私没有触发**：Arch → Mac 一次就通了，`log show` 里没有 `nehelper` 或 local network 相关的记录，也没有弹窗。原因未查明，TN3179 写的是 agent 不豁免；`launchctl print` 里这个 job 的 `spawn type = daemon (3)` 可能有关，未验证。所以 `ded78db` 加的说明目前没有用上，留着备用：若以后换了网卡或系统版本后弹出「本地网络」授权，按 § 4 A 记入现场批次，由所有者在 Mac 前允许。
+- **启动时 `tccd` 记了一条 AppleEvents 记录**：`Prompting policy for hardened runtime; service: kTCCServiceAppleEvents requires entitlement com.apple.security.automation.apple-events but it is missing`，触发方是 `appleeventsd`。时间点是进程启动（AppKit 初始化），没有弹窗。`ws-daemon` 不发 AppleEvents（重启 Sunshine 用 `SIGTERM` + `/usr/bin/open`），不影响功能，也没有加 entitlement。另有 `linkd` 的 `Unable to get teamId`（自签没有 Team ID），属于 App Intents 噪声。
+- **服务形态下还没有走过的路径**：`display.ensure_capture_target` 重启 Sunshine（`/usr/bin/open` 由 launchd 进程派生）只在 shell 启动的 daemon 上验收过（验收 6）。R2 收尾重装后建议在服务形态下补测一次（按下面的 7443 规定，直接对已安装的服务测，不用停服务）。
+- 两台的 Sunshine 配置没有被改动：Mac `sunshine.conf` sha256 前缀 `09ce4e90`，与第三批一致；Arch `sunshine.conf`、`sunshine_state.json` 的修改时间都早于安装。
+
+**新规定：7443 归已安装的服务所有**（总监督 2026-12-01）
+- 从本批起，两台机器的 7443 由已安装的服务占用。只是对服务发 RPC 的测试，直接连已安装的服务即可。
+- 需要在 7443 上起测试 daemon 时，按以下顺序：
+  1. 拿 `~/.ws-dev-7443.lock`；
+  2. 停服务：Mac 用 `launchctl bootout gui/$UID/dev.workstationhub.daemon`（`KeepAlive` 会把 kill 掉的进程拉起来，所以不能用 kill）；Arch 用 `systemctl --user stop ws-daemon`；
+  3. 测试。测试 daemon 与服务共用状态目录、`trust.toml.lock` 和 `ws.sock`，不能和服务同时运行；
+  4. 重新加载服务并确认在运行：Mac 用 `launchctl bootstrap gui/$UID ~/Library/LaunchAgents/dev.workstationhub.daemon.plist`，再看 `launchctl print gui/$UID/dev.workstationhub.daemon` 里有 `state = running`；Arch 用 `systemctl --user start ws-daemon`，再看 `systemctl --user is-active ws-daemon` 返回 `active`；
+  5. 释放锁。
+
+**升级（R2 收尾用最终提交重装时）**
+- Mac：
+  1. 按上面的命令构建、签名到 staging；
+  2. `launchctl bootout gui/$UID/dev.workstationhub.daemon`；
+  3. 旧版本改名为 `~/Applications/WorkStationDaemon.app.bak`；
+  4. 把新的 `.app` `mv` 到原位；
+  5. `launchctl bootstrap gui/$UID ~/Library/LaunchAgents/dev.workstationhub.daemon.plist`；
+  6. 确认 `state = running`；`.bak` 按 04 § 1 第 3 步保留。
+- Arch：
+  1. 装到新的 `~/.local/lib/workstation-hub/0.1.0-<短哈希>/`；
+  2. 用同样的 `ln -s` + `mv -T` 切换 `current`；
+  3. `systemctl --user restart ws-daemon`；
+  4. 确认 `active`；旧版本目录留作回滚，确认无误后再删。
+
+**卸载命令**
+- Mac：
+  ```sh
+  launchctl bootout gui/$UID/dev.workstationhub.daemon
+  rm ~/Library/LaunchAgents/dev.workstationhub.daemon.plist
+  rm -rf ~/Applications/WorkStationDaemon.app
+  rm -rf ~/Library/Logs/WorkstationHub          # 可选：日志
+  ```
+- Arch（先设 `XDG_RUNTIME_DIR`、`DBUS_SESSION_BUS_ADDRESS`）：
+  ```sh
+  systemctl --user disable --now ws-daemon
+  rm ~/.config/systemd/user/ws-daemon.service
+  systemctl --user daemon-reload
+  rm -rf ~/.local/lib/workstation-hub
+  ```
+  `Linger=yes` 是原有设置，卸载时不要关。
+- 状态目录不随卸载删除。要彻底清理，按第三批「留在机器上的文件与清理命令」删 `daemon.toml`、`identity.pem`、`trust.toml`、`trust.toml.lock`。`sunshine-admin.cred` 不要删；Mac 状态目录里旧仓库的 `mac-lock-*` 不要动。
+
+**状态目录文件清单**（安装并测完后）
+- Mac `~/Library/Application Support/WorkstationHub/`（0700）：`daemon.toml`、`identity.pem`、`sunshine-admin.cred`、`trust.toml`（空）、`trust.toml.lock`，均为 0600；`ws.sock` 为 `srw-------`，服务运行时才有。旧仓库的 `mac-lock-guard`、`mac-lock-helper.sh`、`mac-lock-source.sha256`、`mac-lock-state/`、`.mac-lock-build.*` 不属于本项目，未动。
+- Arch `~/.config/workstation-hub/`（0700）：`daemon.toml`、`identity.pem`、`sunshine-admin.cred`、`trust.toml`（空）、`trust.toml.lock`，均为 0600；`ws.sock` 在 `$XDG_RUNTIME_DIR/workstation-hub/`。
+- 服务安装产物：
+  - Mac：`~/Applications/WorkStationDaemon.app`（`Contents/{Info.plist,MacOS/ws-daemon,_CodeSignature}`）、`~/Library/LaunchAgents/dev.workstationhub.daemon.plist`、`~/Library/Logs/WorkstationHub/ws-daemon.log`；
+  - Arch：`~/.local/lib/workstation-hub/{0.1.0-ded78db/ws-daemon,current}`、`~/.config/systemd/user/ws-daemon.service`，以及 `default.target.wants/` 下的符号链接。
+
+**清理**：测试信任条目已删；没有残留的 `wsc_dev`；端口锁和测试锁都已释放；两台服务保留运行。测试客户端密钥在两台的 `~/.cache/ws-dev/r2b5/`，可以 `rm -rf`。证据：Mac `/tmp/ws-r2b5/`，Arch `~/ws-r2b5/`。
+
+本批没有新增现场项。
 
 ## 现场批次（待所有者就绪）
 
