@@ -1792,3 +1792,82 @@ async fn mismatched_result_variant_becomes_internal_error() {
     assert!(second.is_ok(), "connection must stay usable: {second:?}");
     server.shutdown().await;
 }
+
+// #1: 等发送位 / 执行许可的读循环必须同时观察连接关闭，及时脱附。
+async fn closed_conn_detaches_case(response_queue: usize, max_inflight: usize) {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let handler = Arc::new(TestHandler {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.limits.max_connections_per_session = 1;
+    config.limits.response_queue_per_connection = response_queue;
+    config.limits.max_inflight_per_session = max_inflight;
+    let server = serve(config, handler.clone()).await.unwrap();
+    let addr = server.local_addrs()[0];
+    let c1 = Arc::new(connect(addr, cid.clone(), sid.host_id(), None).await);
+    let session_id = c1.server_hello().session_id;
+    let set_vcp = || {
+        RpcCall::DisplaySetVcp(ws_proto::wire::rpc::SetVcpParams {
+            edid_hash: "x".into(),
+            code: 0x10,
+            value: 50,
+            expected_owner: "owner".into(),
+            switch_cooldown_s: None,
+        })
+    };
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let c = c1.clone();
+        tasks.push(tokio::spawn(async move {
+            c.call(set_vcp(), Delivery::AtLeastOnce).await
+        }));
+    }
+    wait_until(|| {
+        handler
+            .executions
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 1
+    })
+    .await;
+    // 第二个请求此刻停在读循环的许可 / 发送位等待上。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    c1.close();
+    // 带 resume 重连：旧连接必须已脱附，否则 "too many session connections"。
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut ok = false;
+    while std::time::Instant::now() < deadline {
+        let mut opts = ConnectOptions::new(addr, cid.clone(), sid.host_id());
+        opts.resume = Some(Resume {
+            session_id,
+            last_event_seq: 0,
+        });
+        opts.connect_timeout = Duration::from_millis(500);
+        if let Ok(c2) = connect_control(opts).await {
+            assert_eq!(c2.server_hello().session_id, session_id);
+            ok = true;
+            c2.close();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "resume reconnect must succeed within 3s");
+    gate.add_permits(16);
+    for t in tasks {
+        t.abort();
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn closed_conn_waiting_for_send_slot_detaches() {
+    closed_conn_detaches_case(1, 64).await;
+}
+
+#[tokio::test]
+async fn closed_conn_waiting_for_inflight_permit_detaches() {
+    closed_conn_detaches_case(64, 1).await;
+}

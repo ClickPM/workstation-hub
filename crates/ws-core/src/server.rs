@@ -885,13 +885,21 @@ async fn handle_connection<H: ServiceHandler>(
                 // 先取每连接发送位再取会话执行许可：发送位排队发生在读循环里
                 // （背压停止读取），执行许可只覆盖真正在执行的任务，
                 // 停滞连接的写出排队因此不再耗尽会话在途配额。
-                let slot = match send_slots.clone().acquire_owned().await {
-                    Ok(slot) => slot,
-                    Err(_) => break,
+                // 两处等待同时观察连接关闭：对端已走时立即退出读循环脱附，
+                // 而不是把连接槽位占到许可可用为止。
+                let slot = tokio::select! {
+                    r = send_slots.clone().acquire_owned() => match r {
+                        Ok(slot) => slot,
+                        Err(_) => break,
+                    },
+                    _ = conn.closed() => break,
                 };
-                let permit = match inflight.clone().acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => break,
+                let permit = tokio::select! {
+                    r = inflight.clone().acquire_owned() => match r {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    },
+                    _ = conn.closed() => break,
                 };
                 let shared2 = shared.clone();
                 let handler2 = handler.clone();
