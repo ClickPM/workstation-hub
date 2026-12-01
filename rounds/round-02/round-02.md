@@ -1,6 +1,6 @@
 # Round 02 — `ws-daemon`（macOS / Linux）
 
-> 状态：进行中（2026-12-01 开工：第一批平台层 + Sunshine 托管；第二批合入 R1 `ws-proto`、`daemon.toml`、与传输无关的 RPC 业务逻辑；第三批合入 R1 `ws-core`，接网络层、RPC 分发、事件与 `identity` / `trust` 子命令；第四批验收 14 Mac RSS 归因，待所有者裁定（裁定门第 6 行）；第五批验收 13 服务安装，两台保留运行；剩验收 9 的真机熄屏、缺口清单第 15–22 条（等 R1 合并 `main`））　里程碑：M1-②　分支：`round-02`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-ca76dcd3-acc091e8214e0e87`）　基线：`round-01` 骨架提交 = `82f40f5`；R1 合并 `main` 后改为合入 `main`
+> 状态：进行中（2026-12-01 开工：第一批平台层 + Sunshine 托管；第二批合入 R1 `ws-proto`、`daemon.toml`、与传输无关的 RPC 业务逻辑；第三批合入 R1 `ws-core`，接网络层、RPC 分发、事件与 `identity` / `trust` 子命令；第四批验收 14 Mac RSS 归因，待所有者裁定（裁定门第 6 行）；第五批验收 13 服务安装，两台保留运行；第六批合入 `main`（`cc0b18c`，R1 收口）、适配 R1 接口、完成缺口清单第 15–22 条；剩验收 9 的真机熄屏、R2 收尾重装服务、代码审查）　里程碑：M1-②　分支：`round-02`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-ca76dcd3-acc091e8214e0e87`）　基线：`round-01` 骨架提交 = `82f40f5`；2026-12-01 已合入 `main` `cc0b18c`（合入提交 `ace818d`），审查范围 `main...HEAD`
 
 ## 角色（由所有者指定；空着就先问，不自选）
 
@@ -25,7 +25,7 @@
   - 从 R1 的骨架提交分出，先做平台层（`src/platform/{macos,linux}/`）与 Sunshine 托管；
   - 等 `ws-core` 的服务端接口稳定（总监督通知）后，再接网络层与 RPC 分发；
   - R1 合并 `main` 后把 `main` 合进本分支（所有者已授权），本轮审查范围为 `main...HEAD`。
-- **单写者**：本轮不改 `crates/ws-proto/`、`crates/ws-core/`。需要它们的改动时报总监督，由 R1 开发者实现；R1 已合并后改动在本分支进行，并按规则 4 先改 02。
+- **单写者**：本轮不改 `crates/ws-proto/`、`crates/ws-core/`。需要它们的改动时报总监督，由 R1 开发者实现；R1 已合并后改动在本分支进行，并按规则 4 先改 02。**2026-12-01 起解除**：R1 已以 `cc0b18c` 合入 `main`，第六批起 `crates/ws-proto/`、`crates/ws-core/`、02 的改动都在本分支做，按规则 4 先改 02。
 - 机器：Mac mini M4（本机，macOS 27.2.1）、Arch 130（SSH `130`，GNOME + GDM，kernel 7.3.6）。Mac↔Arch 经 `bridge0`：Mac `10.0.0.2` / `192.168.100.169`，Arch `10.0.0.3` / `192.168.100.130`。
 - 上游：Sunshine `v2026.1128.53041`（两台都已装；Mac 的 Sunshine 所有者未在使用，可随意改配置、重置凭据）。
 - **R1-B 对 02 的契约改动**（规则 4 要求两张卡都记；R1 提交 `fff2e50`、`e8cd7ac`，经 `d11ce00` 合入本分支，以下按合入后的 02 原文核对）：
@@ -196,6 +196,8 @@
 
 总监督 2026-12-01 判定：14 条全部交给 R1 实现（02 也由 R1 改，含 § 3.4「信任库」那一句改为拒绝未知字段）；第 14 条以 02 为准改代码（`addrs` / `expires_in_s` 不变，`kind` 改为枚举）。合入 `01b4559` 后核对：第 1 条已满足；第 2 条的 key 已改为 `mac` / `linux`，`ArchPrivacyStatus` 未改名（不影响线格式）；第 14 条的 `addrs`、`expires_in_s` 已按 02 改，`kind` 枚举与 § 1.1 的指向还没改。其余各条未变。
 
+**第六批核对（合入 `cc0b18c` 后）**：第 1–14 条 R1 全部落地（R1 任务卡「交付物 D」对照表）。`ws-daemon` 在 `107719d`（类型）与 `4a247ce`（`ws-local` 信封）换用正式类型，`src/rpc/types.rs` 与 `src/rpc/wire.rs` 已删。第 15–22 条由本分支完成，见下文与「本轮实测 · 第六批」。
+
 1. **`wire::rpc::HostInfoResult` 缺 `os`、`arch`、`hostname`**：02 § 1.5 已写 `{ os, os_version, arch, hostname, sunshine }`，代码只有 `os_version` 与 `sunshine?`。
    - **期望形状**：req `os: String`、`os_version: String`、`arch: String`、`hostname: String`，opt `sunshine`。
    - **02 § 1.5 建议补一句**：「`os` 取 `macos` / `linux`，`arch` 取 Rust `std::env::consts::ARCH`（如 `aarch64` / `x86_64`）」。
@@ -246,6 +248,8 @@
 
 第三批（接 `ws-core` `01b4559`）新增。总监督 2026-12-01 判定：第 15–22 条不再交给 R1；R1 合并 `main`、单写者限制解除后，按「R1 已合并后改动在本分支进行，并按规则 4 先改 02」由 R2 在本分支实现（另行派发）；第 22 条属 E5「按地址唯一匹配」的范围，届时补进 02，不算新设计。
 
+**第六批结论**：第 15–19、22 条写进 02（`d4cadc8`）；第 16 条另把 UDS 换成 `LocalRequest` / `LocalResponse`（`4a247ce`）；第 20 条改为 `shutdown(&self)`（`71c8ffb`）；第 21 条 R1 已修，划掉。逐条见「本轮实测 · 第六批」。
+
 15. **控制连接 `state_snapshot.state` 的内容**（02 § 1.5 写「内容由 R2 定义并回填本文」；本批 02 只由 R1 改，所以由 R2 定义、R1 回填）：
     - **现用形状**（CBOR map，文本 key；`ws-daemon` 用 minicbor 手写编码，见 `src/service.rs` `encode_snapshot`）：`{ displays: [DisplayInfo …], health: { status: healthy|degraded, message? }, lease: "none"|"active"|"expired", master_state?: awake|idle|sleeping|lid_closed, capture_target?: { target: physical|virtual, display_id } }`。
     - **语义**：只读服务端缓存，不做 DDC / Sunshine I/O（快照在事件流开始前生成）；`displays` 与 `display.list` 同线格式；`lease` 与 `master_state` 指本连接对端 host；`capture_target` 只在 mac、且本进程确认过采集目标后出现。
@@ -263,7 +267,7 @@
     - **02 § 1.3 `policy.exec_action` 行建议补**：「`display_sleep` 仅当服务端 `allow_remote_display_sleep = true` 时执行，否则 `not_supported`；`display_wake` 不受该开关约束」。
 19. **服务端身份私钥的文件名**：02 § 3.4 与 01 § 五第 6 条只给了目录。`ws-daemon` 用 `identity.pem`（PKCS#8 PEM，`0600`，经 `Identity::load_or_create`）。**02 § 3.4 建议**在「信任库」段前补一句：「本机身份私钥 `identity.pem`，与 `daemon.toml` 同目录，`0600`」。
 20. **`ws-core` 的 `ServerHandle` 所有权**：`ServerHandle` 不能 `Clone`，`shutdown(self)` 要拿走所有权，而处理器运行期又要调 `publish` / `peer_addrs` / `disconnect_peer`。`ws-daemon` 只好包一层 `Arc`，退出时 `Arc::try_unwrap`：在途处理器持有临时 clone 时重试 20 × 50 ms，仍失败才退回逐个 `close_listener`。**期望**：`shutdown(&self)`，或让 `ServerHandle: Clone`。
-21. **`ws-core` 客户端在同一连接上重复 `request_id`**：`ControlClient::send_request` 的在途表以 `request_id` 为键，同一连接上并发发相同 id 时后者覆盖前者，前一个调用永远等不到响应。channel 只在新 Active 上重发，产品路径不受影响。**期望**：id 已在途时 `send_request` 直接报错。`wsc_dev dup` 因此只做顺序重发；并发去重由 `tests/dispatch.rs` 用同一会话的第二条连接覆盖。
+21. ~~**`ws-core` 客户端在同一连接上重复 `request_id`**~~（R1 已修：`CallError::DuplicateRequestId`，R1 审查第 2 轮 #5）：`ControlClient::send_request` 的在途表以 `request_id` 为键，同一连接上并发发相同 id 时后者覆盖前者，前一个调用永远等不到响应。channel 只在新 Active 上重发，产品路径不受影响。**期望**：id 已在途时 `send_request` 直接报错。`wsc_dev dup` 因此只做顺序重发；并发去重由 `tests/dispatch.rs` 用同一会话的第二条连接覆盖。
 22. **多网卡时 `sunshine.pair_begin` 的地址匹配会落空**（02 § 1.3 / E5 的设计问题，不只是类型）：
     - **现象**：moonlight-qt 6.2.0 第一次 `pair 10.0.0.2` 之后，记住了 Sunshine 自报的 `192.168.100.169`，之后的配对都走 LAN，Sunshine 待配对会话的 `address` 是 Arch 的 `192.168.100.130`。测试客户端的控制连接只走 `10.0.0.3`，所以 `pair_begin` 一直返回 `pair_no_pending_session`。同一 host 再开一条走 LAN 的控制连接后，`peer_addrs` 含两个地址，才匹配上。
     - **影响**：产品里 Windows agent 有 Active + Standby 两条连接时能覆盖两个网段，只有一条时同样会失败。
@@ -872,6 +876,189 @@ systemctl --user daemon-reload && systemctl --user enable --now ws-daemon
   - Arch：`~/.local/lib/workstation-hub/{0.1.0-ded78db/ws-daemon,current}`、`~/.config/systemd/user/ws-daemon.service`，以及 `default.target.wants/` 下的符号链接。
 
 **清理**：测试信任条目已删；没有残留的 `wsc_dev`；端口锁和测试锁都已释放；两台服务保留运行。测试客户端密钥在两台的 `~/.cache/ws-dev/r2b5/`，可以 `rm -rf`。证据：Mac `/tmp/ws-r2b5/`，Arch `~/ws-r2b5/`。
+
+本批没有新增现场项。
+
+### 2026-12-01 · 第六批：合入 `main`（`cc0b18c`）、适配 R1 接口、缺口清单第 15–22 条
+
+提交（未 push）：
+- `ace818d` round-02: merge main (cc0b18c)
+- `107719d` round-02: adapt to ws-proto / ws-core after R1 merge (gap 1-14)
+- `d4cadc8` docs(02): gap 15-22（契约先行，规则 4；12 增 / 5 删）
+- `4a247ce` round-02: gap 16 - ws-local on ws-proto LocalRequest / LocalResponse
+- `71c8ffb` round-02: gap 20 - ServerHandle::shutdown(&self)
+- `acd722c` round-02: review fixes - stale comments, pair_open / unknown_method messages
+- 本提交：任务卡
+
+**逐提交门禁**
+- `107719d`、`4a247ce`、`71c8ffb`、`acd722c` 四个代码提交两台都跑了 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --locked -- -D warnings`，全过：
+  - Mac 逐个检出后跑，证据 `/tmp/ws-r2b6/per-commit.txt`；
+  - Arch 的检出没有可用的 `.git`，改用 `git archive` 导出每个提交的树再跑，证据 `/tmp/ws-r2b6/arch/per-commit-linux.txt`。Linux 专属代码只在这一步编译。
+- `d4cadc8` 只改 02。
+- **例外**：合入提交 `ace818d` 按 git 原样提交，`ws-daemon` 在它上面编译不过（R1 的接口变化），与 `2327048` 的先例相同，适配在 `107719d`。
+
+**合入 `main`（`git merge cc0b18c`）**：冲突两处，`Cargo.lock` 没有冲突，没有跑 `cargo update`，`ROUNDS.md` 未改。
+1. **02 § 3.4「信任库」两段：取 `main`。**
+   - 未知 key：由「忽略」改为「拒绝」，顶层与 `[[clients]]` 内都适用；重复 `spki_sha256`、`added_at` 不带时区，都让整个文件校验失败。
+   - `trust remove` 断连：补上「含已完成 TLS 握手、尚未完成 Hello 的连接：挂接会话前再查一次信任库」。
+2. **`rounds/BACKLOG.md` 档位表：两边条目全部保留。**
+   - 本分支的 P2 `custom_hook` 1 条；`main` 的 P4 1 条、P5 6 条。
+   - 按实际条目重算：P0 1 / P1 1 / P2 1 / P4 4 / P5 10，共 17 条。`main` 侧写的是 16，本分支侧写的是 10。
+   - 开头「当前 N 条未关闭项」同步为 17。
+
+**R1 收口对 02 的契约改动**（R1 提交 `054a67a` … `43863e4`，经 `ace818d` 合入；规则 4 要求两张卡都记，以下按合入后的 02 核对）
+- **§ 1.1**：
+  - 发送方出帧前做与接收方相同的结构校验（顶层 map、定长、深度），不合法时在本端返回编码错误；
+  - Stream 0 / 1 异常结束（EOF、流复位、帧格式或信封解码错误）视为该控制连接失效，发现的一方关闭整条连接；
+  - `edid_hash` 改为指向 § 3.2。
+- **§ 1.2**：`hello_reject` 送达后（最长等 Hello 超时），服务端主动关闭连接。
+- **§ 1.3 / § 1.5**：
+  - 写入缺口清单第 1–14 条的字段与取值：`os` / `arch`、`PermissionStatus`、`gsd_power_suspend_user|gdm`、`InterfaceKind`、`DisplayInfo` 三项可选、`expected_owner` 语义、`switch_cooldown_s?`、`SunshineStatus` 三项可选与 `nvfbc|wlr|x11`、`pair_cancel {}` 按 `host_id` 取消、`pair_busy` / `pair_cancelled`；
+  - 信封错误（任一顶层键重复，含未知键；`delivery` 类型错）关连接，`params` 不合法只回 `invalid_params`；
+  - 响应编码不合法、成功结果的类型与 `method` 不符或超过 1 MiB 时，改回同 `request_id` 的 `internal`。
+- **§ 1.4**：
+  - 同一 Channel 的其他连接要等首份 `state_snapshot`（基线）送达后才 Hello；
+  - 客户端已放弃的连接尝试，即使随后握手成功，也不采用它拿到的 `session_id`。
+- **§ 1.6**：新增 `pair_cancelled`、`pair_busy`；`cas_mismatch` 改为「不等于本机 `host_id`」。
+- **§ 2.2**：
+  - 没有可接任的 Standby 时回到 Connecting，立即连其余端点；
+  - Standby 接任时，存活窗口从接任时刻起算，并立即发一次 `session.ping`；
+  - 只换了出口网卡的端点立即重连。
+- **§ 3 / § 3.4**：
+  - 省略字段的缺省（`switch_cooldown_s = 4`、`hidpi = true`）；
+  - `admin_url` 拒绝 userinfo；
+  - `hidpi = true` 时宽高须为偶数；
+  - `trust.toml` 的校验项；
+  - `virtual` 示例加 `hidpi`；
+  - 信任库两条见上。
+
+**接口适配**（`107719d`、`4a247ce`；对照 R1 任务卡「交付物 D」与各轮整改的「对外 API 变化」）
+
+| R1 变化 | `ws-daemon` 改法 |
+|---|---|
+| 临时类型 → 正式类型 | 删除 `src/rpc/types.rs`、`src/rpc/wire.rs`，直接用 `HostInfoResult`、`MacPrivacyStatus` + `PermissionStatus`、`LinuxPrivacyStatus`、`DisplayInfo`、`SunshineStatus`、`InterfaceKind`（平台层的接口分类直接返回枚举）。原有的有损映射全部去掉：`on_use` 上线；`gsd_power_suspend_user` / `_gdm` 分开报；`sunshine.status` 字段未知时省略，不再报 `internal`；`host.info` 总带 `sunshine`；日志里的 NvFBC / Wayland / X11 映射为 `nvfbc` / `wlr` / `x11` |
+| `DisplayInfo` 三项可选 | 没有 `edid_hash` 的项不再丢弃：本项目的虚拟屏以 `is_virtual = true`、省略 `edid_hash` 的形式出现在 `display.list`、`display_changed` 与快照里；其他虚拟屏照旧不列 |
+| `SetVcpParams.switch_cooldown_s` | 删掉固定的 4 s。冷却时长取本次请求的 `effective_switch_cooldown_s()`（省略为 4），与该显示器上次写入的时刻比较。没有按写入时的时长存「截止时刻」，所以一次请求带了超大的值，也只影响它自己 |
+| `PairCancelParams {}`、`pair_busy` / `pair_cancelled` | 在途配对的发起方 `host_id` 改由 `PairingCoordinator` 记录，与忙标记在同一把锁里：`pair_begin(owner, …)`；`pair_cancel(&owner)` 只取消同一 `host_id` 的在途配对，不要求同一连接或会话。删除 `DaemonService.pairing_owner`：它原来与协调器的忙标记分属两把锁，同一 host 的第二个 `pair_begin` 可能在前一个的守卫清除前开始，以无主状态运行，取消不了。错误码 `Busy` → `pair_busy`、`Cancelled` → `pair_cancelled` |
+| `on_lease_expired` 改为配对语义 | 租约表为每个 host 记最近续租的 `session_id`：`on_lease` 覆盖会话并置为未过期；`on_lease_expired` 只在会话一致时生效，旧会话的到期回调忽略 |
+| 撤销信任的顺序 | 保持「写文件 → `ws_core::tls::TrustStore::remove` → `disconnect_peer`」，与 R1 契约一致，没改 |
+| `config::trust::TrustFile` | `trust.toml` 读写改用 ws-proto 类型（`from_toml_str` / `to_toml_string`），`spki_sha256` 为 `SpkiSha256`。`ws-daemon` 自己的 label 规则保留（去首尾空白后非空、≤ 128 字节、无控制字符）。两台现有的空 `trust.toml` 照常加载 |
+| `VirtualDisplay.hidpi` | `virtual_display_spec` 取 `v.hidpi`。删掉 `ws-daemon` 自己的偶数检查，ws-proto 在 `hidpi = true` 时校验 |
+| `LocalMethod::TrustAddClient`、`LocalRequest.delivery` | UDS 改用 `LocalMessage` / `LocalRequest` / `LocalResponse`（`4a247ce`，第 16 条）。`delivery` 接受但忽略。内部信封删掉 |
+| `CallError::DuplicateRequestId`、`LinkKind::Other` | `ws-daemon` 里没有对它们的穷尽匹配，不需要补分支 |
+| `ServerHandle::shutdown` | 见第 20 条 |
+
+测试：`ws-daemon` 单测 118 + `tests/dispatch.rs` 12。新增的测试：
+- 冷却取本次请求的值：省略时 3 s 拒、4 s 放行；`Some(1)` 1 s 放行；`Some(0)` 不冷却。
+- 协调器：A 在途时 `pair_cancel(B)` 返回 false，A 继续；`pair_cancel(A)` 让 A 以 `Cancelled` 结束；第二个 `pair_begin` 不论来自同一 host 还是别的 host，都得到 `Busy`。
+- 租约状态机：续租 S1、续租 S2，再让 S1 到期 → 不发布、条目不标过期；S2 到期 → `degraded`。
+- 错误码映射：`Busy` / `Cancelled`。
+- ws-proto：`local_response_unknown_method_roundtrips`。
+- ws-core：`shutdown_through_arc_releases_listener`。
+
+**缺口清单第 15–22 条**（02 先行，`d4cadc8`）
+
+| # | 02 改动 | 代码 |
+|---|---|---|
+| 15 `state_snapshot.state` | § 1.5：`{ displays, health: { status, message? }, lease: none\|active\|expired, master_state?, capture_target?: { target, display_id } }`。它是服务端缓存的只读视图，生成时不做 DDC / Sunshine I/O；`displays` 与 `display.list` 同形；`lease` / `master_state` 指本连接对端主控端；`capture_target` 只在 mac、确认过采集目标后出现 | 不变：形状本来就是这样。快照只有 `ws-daemon` 一个生产者，主控端解码在 R3，所以没有在 ws-proto 里定类型 |
+| 16 ws-local `trust.*` | § 4.1 写明三个方法的 params / result，以及 `spki_sha256` / `label` 的校验。`trust.pair_open` 在 R6 前返回 `not_supported`。daemon 只实现 `trust.*`：目录内的其他方法返回 `not_supported`；目录外的方法返回 `unknown_method`，response 的 `method` 写 `unknown` | `4a247ce`：ws-proto `LocalResponse` 把 `LocalMethod::Unknown` 编码为文本 `unknown`，与控制连接的 `Response` 相同；`ws-daemon` 的 UDS 换用正式信封，按 `LocalMethod` 分发 |
+| 17 事件何时发 | § 1.3 事件行：`owner_changed` 只在某 `edid_hash` 出现、消失、HPD 变化，或本机实际写了 `0x60` 时发；`health_changed` 是整体健康，任一主控端的租约过期即 `degraded`，以该主控端最近续租的会话为准，只在整体状态翻转时发 | 不变（租约的会话区分见上表） |
+| 18 `policy.exec_action` | § 1.3：`display_sleep` 受 `allow_remote_display_sleep` 约束，否则返回 `not_supported`；`display_wake` 不受约束（待所有者确认，见「实现取舍」）。§ 1.6 `not_supported` 补为「……，或服务端不支持 / 未启用该操作（如平台不支持、显示器不支持 DDC 或该 VCP 码、`display_sleep` 被 `allow_remote_display_sleep = false` 关闭）」 | 不变 |
+| 19 `identity.pem` | § 3.4「信任库」前补一段：与 `daemon.toml` 同目录，Ed25519 PKCS#8 PEM，`0600`；首次由 `run` 或 `identity show` 生成，已存在时不覆盖 | 不变 |
+| 20 `ServerHandle` 所有权 | 不涉及 02（Rust API） | `71c8ffb`：选 `shutdown(&self)`。原函数体本来就只经 `&self` 访问（全在锁后），所以只改签名；让 `ServerHandle: Clone` 还得把任务表包进 `Arc`，改动更大。新增 ws-core 测试：另一个 `Arc` clone 存活时经 `&self` 关闭，同一地址 1 s 内能重新 `serve`。`ws-daemon` 删掉 `Arc::try_unwrap` 的 20 × 50 ms 重试和 `close_listener` 回退 |
+| 21 | — | R1 已修，划掉 |
+| 22 多网卡时的地址匹配 | § 1.3 `pair_begin` 行：匹配范围是同一 `host_id` 全部已认证控制连接（Active 与 Standby，不限于发起本次调用的那条）的对端地址；只比较 IP，IPv4 映射地址按 IPv4 比较 | 不变：`peer_addrs` 本来就覆盖该 host 全部会话里的全部已挂接连接，Standby 完成 Hello 后挂接同一会话。主控端怎样保证 moonlight 所用网段上有一条已认证连接，属 R3，并见 BACKLOG P0「moonlight-qt 不一定走 agent 选定的端点」 |
+
+第 18 条为什么不新增错误码：
+- `ws-daemon` 从第一批起就用 `not_supported` 表示「本机做不了」：DDC 不可用、Linux 没有虚拟采集目标、剪贴板未实现。
+- 主控端对这几类的处理相同：不重试，显示 message。
+- 新增一个码只是目录里多一项，没有对应的不同客户端动作。
+
+**验收重测**
+- 测试条件：
+  - HEAD `acd722c`，release 构建；
+  - 测试 daemon 用两台真实的状态目录和现有的 `daemon.toml`。
+- 7443 按第五批的规定操作：拿锁 → 停服务 → 测试 → 恢复服务并确认运行 → 释放锁；分段进行，每段 ≤ 35 min。
+- 证据：Mac `/tmp/ws-r2b6/`，Arch `~/ws-r2b6/`。`host_id` / SPKI / `session_id` 只留前 8 位。
+- **1 门禁：通过。**
+  - Mac、Arch 都加锁跑了完整 `scripts/validate.sh`，7 步全过，证据 `Z-mac-validate.txt` / `Z-arch-validate.txt`。
+  - 测试数：Mac 310、Arch 304，差额是 macOS 专有测试。ws-proto 64；ws-core 各测试二进制 3 / 29 / 1 / 45 / 25 / 12；ws-daemon 118 + 12。
+  - `cargo check -p ws-daemon --target x86_64-pc-windows-msvc --locked` 两台都通过。
+  - 逐提交门禁见上。CI 待推送后看。
+- **3 身份与信任：通过（两台）。**
+  - `identity show`：Mac `2e0961ab`、Arch `3a88d73f`，与第三批相同。权限：`identity.pem` 600、状态目录 700、`ws.sock` 600。
+  - 测试 daemon 运行时经 UDS 操作：`trust add-client` 打印 `created true`；`trust list` 格式不变（64 位十六进制 SPKI、RFC 3339 `added_at`）；`trust remove` 打印 `removed true`。
+  - 加入前连接被拒（`PinnedKeyMismatch`），加入后能连。带着 `events:N` 时 `trust remove`，连接立即断开；之后重连被拒。
+  - 经远端 QUIC 调 `trust.add_client` / `trust.remove` / `trust.list`，两个方向都返回 `unknown_method`。
+- **4 跨机 RPC：通过（两个方向、四个地址）。**
+  - `host.network_interfaces`：`kind` 按枚举解码；Mac `bridge0` 成员 `[en0, en2, en3, en4, en7]`，`listening: true`。
+  - `host.privacy_status`：
+    - Mac 的 `sunshine_system_audio` 现在以 `on_use` 上线，以前是省略；
+    - Arch 的 `gsd_power_suspend_user` / `gsd_power_suspend_gdm` 分开报，与只读 `gsettings` / dconf 的结果一致。
+  - `sunshine.status` 两台都成功：Mac 是 SCK + `h264_vt` / `hevc_vt`，Arch 是 KMS + vaapi。`host.info` 都带 `sunshine`。
+  - `display.list`：Mac XMI27A1 HDMI，hpd 与 ddc 都为 true，`uuid` / `connector` 照常给出；Arch 为 `[]`。
+  - 未信任的密钥两个方向都被拒。
+- **6（抽查，因为 `107719d` 改了虚拟屏的列出方式）：通过。**
+  - `capture:virtual` 返回 `{ virtual, "58" }`；`display.list` 与 `display_changed` 里都多了一项 `is_virtual: true`、没有 `edid_hash` 的虚拟屏，排在物理屏旁边。
+  - `capture:physical` 返回 `{ physical, "3" }`；虚拟屏移除，列表回到只有物理屏，并发了 `display_changed`。
+  - 主显示器编号前后不变；`sunshine.conf` sha256 与测前一致（`09ce4e90…`）。
+- **8 配对（Arch moonlight-qt 6.2.0 → Mac Sunshine）：通过，新错误码在真机上确认，全程没有出现 `internal`。**
+  - 正常：两边同一 PIN（`moonlight pair <host> --pin`，`QT_QPA_PLATFORM=offscreen`），`pair_begin` 成功，Sunshine 客户端 1 → 2。测试客户端随后 `wsd_dev sunshine unpair`，只剩 `ROG`。
+  - 没有待配对会话时取消：约 1 s 时 `pair_cancel`，`pair_begin` 随即返回 `pair_cancelled`。
+  - moonlight 有待配对会话、`pair_begin` 用错误 PIN，3 s 时取消：约 10 s 返回 `pair_cancelled`。Sunshine 把 DELETE 排在挂起的 POST 之后处理，与第三批相同；moonlight 报 PIN 错误。
+  - 跨连接取消：A 发起 `pair_begin`，同一密钥的另一条控制连接（另一个会话）发 `pair_cancel`，A 约 2 s 返回 `pair_cancelled`。
+  - 不同主控端：第二把密钥 K2 的 `pair_cancel` 返回成功但不影响 K1；K1 在途时 K2 发 `pair_begin` 得到 `pair_busy`；K1 由自己取消，得到 `pair_cancelled`。
+  - 每种情况结束后 `GET /api/pin` 都没有孤儿会话。
+- **9 租约部分：通过（两个方向）。真机熄屏不在本批。**
+  - `lease:15000` 停止续租后约 15 s 收到 `degraded`（"presence lease expired"）；这时新连接的快照是 `health=degraded lease=expired`；续租后收到 `healthy`（"presence lease renewed"）。
+  - 旧会话到期（新增），在新起的测试 daemon 上测：
+    - A 用 K1、会话 S1，只发一次 `lease:3000`；约 1 s 后 B 用同一密钥、会话 S2，每约 1 s 续一次 `lease:3000`，共 20 次。
+    - Mac→Arch：A 的租约在约 3 s 时到期，期间没有任何 `health_changed`；约 10 s 时第三条连接的快照为 `health=healthy lease=active`；B 停止续租后 3.00 s 才收到唯一一条 `degraded`。Arch→Mac 结果相同。
+    - 对照：同一场景跑在仍是 `ded78db` 的已安装 Mac 服务上（租约表只按 host 记）。A 到期那一刻（约 3 s）就发了 `degraded`，B 下一次续租（46 ms 后）又发 `healthy`，这正是旧缺陷的表现，说明这个测试能抓到回归。测试密钥经 UDS 加入，测后删除；服务没有停。
+  - `exec:display_sleep` 返回 `not_supported`（`allow_remote_display_sleep = false`）；`exec:display_wake` 返回 ok，只验证调用路径。两个方向相同。
+- **10 重连重放：通过（两个方向）。**
+  - 在新起的测试 daemon 上测，一把密钥，全程只有 SA、SB 两个会话。
+  - A（SA）收到 seq 1 后断开。B 产生 2 条事件后，A 带 `(SA, 1)` 重连，得到 `Replayed`，会话还是 SA，收到的恰好是 seq 2、3。
+  - A 再断开。B 立即再产生 2 条事件，之后 126 s 没有事件、也没有新连接。A 带 `(SA, 3)` 重连，得到 `SnapshotRequired`：会话仍是 SA（Arch→Mac `2e92723d`、Mac→Arch `a3669899`），`state_snapshot.seq = 5`，即当前 seq。快照的键为 `displays` / `health` / `lease`，与 § 1.5 一致。
+  - 第一次测得不对，已重做：
+    - 等待期间不停地新开同一密钥的连接，制造了约 13 个会话，超过 `max_sessions_per_peer = 4`，A 的会话被淘汰。重连拿到的是新会话、`seq = 0`，测到的是「会话未知」，不是「缺失区间超出重放环」。
+    - 等待期间如果没有新事件，缺失区间为空，结果是 `Replayed`。这符合 § 1.4「缺失区间为空 → replayed」；重放环不会在空闲时自己过期。
+- **未重测**：
+  - 2、5、7、11、12：本批代码改动不涉及它们的判定路径。冷却时长的来源改了，由单测与 `write_then_cooldown` 覆盖；11 的隐私字段已在 4 里与 `gsettings` 核对。
+  - 13：服务没有重装。
+  - 14：待裁定。
+
+**发现（本批未改，待总监督定）**
+1. **撤销某个主控端的信任后，它的租约条目不会清除。**
+   - `health` 是「任一主控端过期即 `degraded`」。被移除的主控端如果最后的状态是过期，daemon 会一直报 `degraded`，直到它再续租（已不可能）或 daemon 重启。整体状态不再翻转，所以其他主控端的到期与恢复也都不发 `health_changed`。
+   - 实测：验收 8 的第二把密钥 K2 撤销信任后，它留下的过期条目让 Mac 测试 daemon 的整体健康一直停在 `degraded`，K1 之后的续租和到期都没有发 `health_changed`；K2 续租一次后恢复。
+   - 产品里通常只有一台主控端，但换主控机、撤销旧机时就会碰上。
+   - 最小修法：`trust remove` 成功后，同时删掉该 `host_id` 的租约与 `master_state` 条目；若删除后整体恢复，发一条 `healthy`。
+2. 已由验收 10 的重做说明：重放环只按条数和事件年龄淘汰，空闲时没有新事件就不会出现 `snapshot_required`。符合 02，不是缺陷。
+
+**Sunshine 改动与回滚**
+- **Mac**：
+  - 验收 6 切换虚拟屏 / 物理屏时按设计重启了 Sunshine，`output_name` 最终清空，`sunshine.conf` 与测前一致。
+  - 验收 8 早期试探时 moonlight 留下一个待配对会话，用 `wsd_dev sunshine restart` 清掉（只是重启，没有重签）。
+  - 测试客户端已 `unpair`，客户端只剩 `ROG`。
+- **Arch Sunshine**：没有改动，`sunshine.conf` / `sunshine_state.json` 的修改时间早于本轮。
+- **Arch moonlight**：配对前备份 `Moonlight.conf`，测后已还原。
+- **脱敏**：两台证据目录里搜所用的 PIN、凭据、`salt=`、`clientchallenge=`、`serverchallengeresp=`、`clientpairingsecret=`，命中都是 0。PIN 经环境变量交给 `wsc_dev`。
+
+**结束状态**
+- 服务：
+  - Mac LaunchAgent `state = running`（pid 84605，`last exit code = (never exited)`）；
+  - Arch `active (running)`（Main PID 834633，`NRestarts=0`），只监听 `10.0.0.3:7443`、`192.168.100.130:7443`。
+- 已安装的二进制没换，仍是 `ded78db`（Mac `83824fd7…`、Arch `bf4262b2…`）。R2 收尾时用最终提交重装。
+- 两台经已安装服务的 UDS 查 `trust list` 都为空；测试密钥 K1、K2 都已删除。
+- 没有残留的测试 daemon、`wsc_dev`、`wsd_dev`、moonlight 进程，没有残留虚拟屏；端口锁与测试锁都已释放。
+- 测试客户端密钥在两台的 `~/.cache/ws-dev/r2b6/`，清理用 `rm -rf ~/.cache/ws-dev/r2b6`。证据目录：Mac `rm -rf /tmp/ws-r2b6`，Arch `rm -rf ~/ws-r2b6`。
+
+**偏离与待确认**
+- 合入提交 `ace818d` 不满足「每个提交单独过 clippy」，原因见上（先例 `2327048`）。
+- 第 18 条：`display_wake` 不受开关约束已写进 02，仍待所有者确认；`not_supported` 的语义描述做了扩写。
+- 第 15 条：没有在 ws-proto 里给快照定类型。
+- 第 16 条：ws-local 对 `LocalMethod::Unknown` 回 `method = "unknown"`，属于对 ws-proto 的小改（`4a247ce`），02 § 4.1 在 `d4cadc8` 里先写明。
 
 本批没有新增现场项。
 
