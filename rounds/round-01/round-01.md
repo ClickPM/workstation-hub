@@ -1,6 +1,6 @@
 # Round 01 — 工程骨架 + `ws-proto` / `ws-core`
 
-> 状态：未开始　里程碑：M1-①　分支：`round-01`（独立 worktree，由 T3 建立，路径开工时填）　基线：`main` = <开工时填>
+> 状态：进行中　里程碑：M1-①　分支：`round-01`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-dfb68cd0-45bc55f4e4bcb8ce`）　基线：`main` = `df6bcfb`　骨架提交（R2 分支点）= `82f40f5`（CI 三平台全绿于 `0c794d4`，2026-12-01）　PR：[#1](https://github.com/ClickPM/workstation-hub/pull/1)（draft）
 
 ## 角色（由所有者指定；空着就先问，不自选）
 
@@ -140,3 +140,117 @@
 ## 本轮实测
 
 <!-- 完成后回填：实际数字（含资源预算，规则 12）、踩的坑、与设计 / 计划的偏离及原因；平台相关改动附目标机命令与输出（规则 10）。 -->
+
+### 交付物 A（骨架提交，`82f40f5`）
+
+- 环境：
+  - Mac：macOS `27.2.1`；`rustc 1.98.1 (48a229cea 2026-09-01)`；`cargo-deny 0.22.2`。
+  - Arch：kernel `7.3.6-arch1-2`；`rustc 1.98.1 (48a229cea 2026-09-01)`；`cargo-deny 0.22.2`；`grep (GNU grep) 3.12-modified`。
+- 验收 1（本地门禁）：
+  - Mac `scripts/validate.sh`：7 步全过（fmt / clippy / test / deny / unsafe 位置门 / forbid 门 / 画板索引）；`--quick` 4 步全过。
+  - Arch `scripts/validate.sh`：7 步全过；`--quick` 4 步全过。完整模式摘要：
+
+    ```text
+    ==> [1/7] cargo fmt --check
+    ==> [2/7] cargo clippy
+    ==> [3/7] cargo test
+    ==> [4/7] cargo deny check
+    ==> [5/7] unsafe 位置门
+    ==> [6/7] forbid(unsafe_code) 门
+    ==> [7/7] 画板索引一致性
+    validate: 全部 7 步通过
+    ```
+
+  - `cargo deny check` 在两机均有 `warning[license-exception-not-encountered]`：ring 尚未进依赖图，exit 0；B/C 引入 rustls + ring 后该 warning 应消失。输出尾部均为 `advisories ok, bans ok, licenses ok, sources ok`。
+- 验收 3（`unsafe` 门，Mac）：
+  - `crates/ws-core/src/lib.rs` 临时加 unsafe block 后，`scripts/validate.sh`：`rc=1`，clippy 步失败，关键行 ``error: usage of an `unsafe` block``、`validate: 第 2 步「cargo clippy」失败`。
+  - 同一改动下 `scripts/validate.sh --quick`：`rc=1`，关键行 `crates/ws-core/src/lib.rs:5:     unsafe {}`、`validate: 第 2 步「unsafe 位置门」失败`。
+  - `crates/ws-daemon/src/main.rs` 的 `main` 临时加 unsafe block 后，`scripts/validate.sh --quick`：`rc=1`，关键行 `crates/ws-daemon/src/main.rs:4:     unsafe {}`、`validate: 第 2 步「unsafe 位置门」失败`。
+  - 两处均用 `git checkout -- <file>` 撤回；撤回后 `scripts/validate.sh --quick` `rc=0`，4 步全过。
+- 门禁补充自测：
+  - 误判检查：`// unsafe { x }` 与 `pub const S: &str = "unsafe fn";` 不触发位置门，`--quick` 通过。
+  - 删除 `ws-cli` 的 `#![forbid(unsafe_code)]`：`--quick` `rc=1`，输出 `crates/ws-cli/src/main.rs 缺少 #![forbid(unsafe_code)]`。
+  - 移走 `design/ws-ui-v2.1/Switcher.png`：`--quick` `rc=1`，输出缺少同名 PNG / README 链接的 PNG 不存在；移回后通过。
+  - 移走 `design/README.md`：`--quick` `rc=1`，输出 `缺少 design/README.md`、`validate: 第 4 步「画板索引一致性」失败`；移回后通过。
+- 验收 10（拉取 imgui，Mac）：
+
+  ```text
+  odin-imgui @ 5402a803e04966bbaf1c3a4632ed44e1a59f9af8 → client-odin/vendor/imgui
+  git -C client-odin/vendor/imgui rev-parse HEAD
+  5402a803e04966bbaf1c3a4632ed44e1a59f9af8
+  git status --porcelain --ignored client-odin
+  !! client-odin/
+  ```
+
+  普通 `git status --porcelain` 不含 `client-odin`。
+- 验收 2：待 PR 上 CI。
+- CI 钉版：`actions/checkout` `v7.0.1` @ `3d3c42e5aac5ba805825da76410c181273ba90b1`；`actions/cache` `v6.1.0` @ `55cc8345863c7cc4c66a329aec7e433d2d1c52a9`；`cargo-deny 0.22.2`。
+- 与 brief / 任务卡的偏离和补充：
+  - workspace clippy lint `undocumented_unsafe_blocks = "deny"`（落实规则 6 的 SAFETY 注释要求）。
+  - `deny.toml [bans]` 禁 `aws-lc-rs` / `aws-lc-sys` / `openssl` / `openssl-sys`（裁定门 #2）。
+  - clippy / test 命令带 `--locked`。
+  - `cargo-deny 0.22.2` 的 `cargo deny init` 不接受路径参数；模板是在临时 Cargo 目录中生成查看的。
+  - `allow-wildcard-paths` 暂未设置：骨架零依赖，尚没有 workspace 内 path 依赖触发 wildcard 误报。
+
+### 交付物 B（`fff2e50`）
+
+- 依赖（全部放入 workspace dependencies 并锁定；均为发布满 7 天的最新可用版本）：
+  - `minicbor =2.3.1`，发布 `2026-10-18T13:18:53Z`，许可证 `BlueOak-1.0.0`。
+  - `serde =1.0.229`，发布 `2026-07-18T23:05:13Z`，许可证 `MIT OR Apache-2.0`。
+  - `toml =1.2.2`，锁定 `1.2.2+spec-1.1.0`，发布 `2026-11-21T04:25:29Z`，许可证 `MIT OR Apache-2.0`。
+  - `thiserror =2.0.21`，发布 `2026-09-23T20:24:07Z`，许可证 `MIT OR Apache-2.0`。
+  - `minicbor` 的 `BlueOak-1.0.0` 已加入 `deny.toml` allow，并注明「宽松许可证（含专利授权，OSI 认可），与 GPL-3.0-or-later 兼容；规则 1 已裁定 minicbor」。无其他传递依赖触发白名单扩展。
+- 验收 1 / 4（本地门禁与帧 Schema）：Mac 与 Arch 的完整 `scripts/validate.sh` 均 7 步全过；两台运行时测试锁都立即获得，未等待。`cargo deny check` 仍只有 ring exception 尚未进入依赖图的 warning，exit 0，尾部均为 `advisories ok, bans ok, licenses ok, sources ok`。
+  - Mac：`rustc 1.98.1 (48a229cea 2026-09-01)`；`cargo-deny 0.22.2`。
+  - Arch：kernel `7.3.6-arch1-2`；`rustc 1.98.1 (48a229cea 2026-09-01)`；`cargo-deny 0.22.2`。
+- 验收 4 测试（Mac / Arch 均 `27 passed; 0 failed`）：
+
+  ```text
+  config_rejects_unknown_fields
+  custom_hook_requires_at_most_once
+  daemon_enforce_values_are_mandatory
+  daemon_listen_rejects_mapped_unspecified
+  daemon_listen_rejects_unspecified_ipv4
+  daemon_listen_rejects_unspecified_ipv6
+  duplicate_key_is_error
+  event_roundtrip_all_events
+  frame_at_limit_ok
+  frame_encode_rejects_oversize
+  frame_over_limit_rejected_at_header
+  hostile_array_length_does_not_preallocate
+  hosts_ssh_target_rejects_leading_dash
+  hosts_toml_roundtrip
+  hosts_via_host_must_exist
+  local_messages_roundtrip
+  local_method_catalog_complete
+  missing_required_key_is_error
+  rpc_roundtrip_all_methods
+  spec_example_daemon_parses
+  spec_example_displays_parses
+  spec_example_hosts_parses
+  spec_example_policies_parses
+  unknown_enum_value_maps_to_unknown
+  unknown_keys_are_ignored
+  version_incompatible_reports_upgrade_hint
+  version_negotiates_min_revision
+  ```
+
+- 02 契约改动（规则 4，与代码同一提交 `fff2e50`）：
+  - § 1.1：补充文本 key / 文本枚举、Option 省略、id/hash byte string、禁止按声明长度预分配、1 MiB 上限读头即拒、顶层 `type` 取值。
+  - § 1.2：补充版本区间协商规则与 `hello_reject`。
+  - § 1.3：澄清 `request_id` / `delivery` 是信封字段，不重复出现在 params。
+  - 新增 § 1.5：列 RPC params/result、事件 payload 与 `presence_lease`。
+  - 新增 § 1.6：列错误码目录。
+  - § 三开头：补充配置拒绝未知字段、缺省值与校验规则清单。
+  - § 4.1：补充 ws-local 信封、`type` 取值、snapshot 节暂为不透明 CBOR、delta op 形状。
+- 偏离 / 最小补充：
+  - `clipboard.pull` 的 result 在 02 原文只有“申请 ticket”的语义；最小补为 `{ ticket, expires_in_s }`。
+  - `host.info`、`host.network_interfaces`、`health_changed` 的细字段在 02 原文不完整；按已有语义补最小结构。
+  - `PresenceLease` 线上最小字段为 `{ ttl_ms }`；续租间隔仍由信道参数表控制。
+  - ws-local 的 `display.*` 在实现中展开为 `display.list/read_vcp/set_vcp/ensure_capture_target`。
+  - `Trigger` 只列 02/03 出现的 `master_usb_arrived`、`master_display_off`、`master_session_unlocked`、`master_session_locked`；`master_lost/returned` 目前只在 01/research 概念描述中出现，未加入配置枚举。
+- 审查前自查整改：
+  1. `edid_hash` 改为线上 / 配置共用的文本 newtype `EdidHash`；02 § 1.1 同步注明其格式由 R2 回填。
+  2. `display.set_vcp` 的 `expected_owner` 改为必填 CAS owner；02 § 1.5 同步去掉可选标记，并新增缺失 key 解码测试。
+  3. 控制连接新增 Stream 1 `state_snapshot { seq, state }`；02 § 1.1 / § 1.4 / § 1.5 同步，`state` 暂为 R2 定义的不透明 CBOR。
+  4. `decode_payload` 在类型化解码前增加迭代式 CBOR well-formedness 预检：深度上限 32、拒绝 indefinite / 截断项；02 § 1.1 同步。

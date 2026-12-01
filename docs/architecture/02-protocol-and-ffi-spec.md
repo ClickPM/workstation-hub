@@ -19,7 +19,9 @@
 | **数据连接** | `wsh-data/1` | 按需建立，走当前 Active 端点，空闲 30s 关闭 | 每个传输一条双向流：`[TicketHeader][Chunk…]`，支持 `offset` 断点续传 |
 
 - **把数据连接单独拆出来**，是为了让大文件使用自己的拥塞窗口，不挤压控制连接的心跳与 RPC 排队时延（审计 C3）。Wi‑Fi 档位可以配置限速。
-- **帧格式**：`[u32 长度，大端][CBOR map]`。控制连接单帧上限 1MB。使用 `minicbor`；未知 key 忽略，未知枚举值映射为 `Unknown`。**不使用 Postcard**，因为它不支持跳过未知字段。
+- **帧格式**：`[u32 长度，大端][CBOR map]`。控制连接单帧上限为 **1 MiB（1,048,576 字节）**；读到 4 字节头时若长度为 0 或超过上限，立即拒绝并关闭/丢弃该帧，**不读 body、不按声明长度分配**。CBOR 容器嵌套深度上限为 32；不支持 indefinite 长度 map / array / 字符串，截断或深度超限均在类型化解码前拒绝。使用 `minicbor`；未知 key 忽略，未知枚举值映射为 `Unknown`。**不使用 Postcard**，因为它不支持跳过未知字段。
+- **CBOR 编码约定**：map key 一律为文本，并等于本文中的字段名（snake_case）；方法名、事件名、枚举值、错误码也编码为文本。`Option` 字段为 `None` 时不写 key。128 位 id（`request_id` / `session_id` / `instance_id` / `offer_id`）编码为定长 CBOR byte string，长度不符即解码错误；`edid_hash` 是文本标识，与 `displays.toml` 同值，具体格式由 R2 `ws-daemon` 定义并回填本文。解码器不得按对端声明的数组 / 文本 / bytes 长度预分配。
+- **顶层 `type` 判别**：控制连接每个 payload 都是 map，并含文本 key `type`：`client_hello` / `server_hello` / `hello_reject` / `request` / `response`（Stream 0）、`event` / `state_snapshot`（Stream 1）、`presence_lease`（Stream 2）。未知 `type` 映射为 `Unknown`；其余字段随对应消息解码，未知 key 忽略。
 - **QUIC 参数**：保留 quinn 默认的 PMTUD；控制连接 `keep_alive_interval = 1000ms`；Windows 的 USO/URO 行为由 Phase 0 E1/E12 实测后决定是否关闭。
 
 ### 1.2 握手与身份
@@ -31,7 +33,7 @@
 3. 握手完成后交换 `Hello`：
    - **`ClientHello`**：`api_revision`、`api_min_revision`、`capabilities`、`resume: { session_id, last_event_seq }?`
    - **`ServerHello`**：`api_revision`、`api_min_revision`、`capabilities`（如 `ddc`、`power_display`、`clipboard`、`sunshine`、`virtual_display`）、`instance_id`、`session_id`、`resume_result: replayed | snapshot_required`
-4. **任何自声明的 `host_id` 字段都不参与身份判定。** 版本区间不兼容时返回清晰的升级提示。
+4. **任何自声明的 `host_id` 字段都不参与身份判定。** 版本协商规则：双方兼容当且仅当各自 `api_revision ≥ 对方 api_min_revision`；协商结果为双方 `api_revision` 的较小值。版本区间不兼容时，服务端发送 `hello_reject { code: "version_incompatible", api_revision, api_min_revision, message }` 代替 `server_hello` 并关闭连接；`message` 必须写清双方区间并指出应升级哪一侧。
 
 ### 1.3 RPC 与事件目录
 
@@ -41,12 +43,12 @@
 | 自检 | `host.network_interfaces` | C→S | 列出远端接口，**含网桥成员关系**（如 `bridge0: [en0 wired, en7 usb-ethernet, en2..en4 thunderbolt]`）与监听状态；只作为提示，客户端最终仍按本机出口网卡判定 |
 | 显示 | `display.list` | C→S | `edid_hash`、`uuid`、`connector`、`hpd`、`ddc_capable`、是否为虚拟屏 |
 | 显示 | `display.read_vcp` | C→S | `{ edid_hash, code }` → `{ value, max }`；用于推导 owner，可靠性由该输入的 `vcp_readback` 标注（`active_only`：本机是当前源时可靠，读失败即判定本机不是当前源；`unreliable`：不参与推导）。E13 实测：XMI27A1 上 Windows 为 `active_only`（非当前源时报 `ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND`），Mac 为 `unreliable`（E13 经 `m1ddc` 测得，它同样走 IOAVService；`ws-daemon` 自实现后复测） |
-| 显示 | `display.set_vcp` | C→S | `{ request_id, edid_hash, code, value, expected_owner }`；服务端先校验本机确为当前视频源（比较后再设置），并执行冷却时间（`switch_cooldown_s`）；**幂等**。**写入返回成功不代表生效**（E13：非当前源的 `SetVCPFeature` 返回成功、被显示器静默丢弃），切换结果以 `active_only` 输入的读回确认 |
-| 显示 | `display.ensure_capture_target` | C→S | mac：`{ request_id, target: physical\|virtual }`，**幂等**。`physical`（默认）：确保没有本项目创建的虚拟屏、Sunshine 不设 `output_name`；`virtual`（仅当该输入 `hpd_on_switch_away = "dropped"`）：确保虚拟屏存在（**不设为主显示器**），把它当前的 `CGDirectDisplayID` 写入 `output_name` 并重启 Sunshine，再从 Sunshine 日志确认选中的就是该编号（指向不存在的编号时 Sunshine 静默改采物理屏，E2）。返回 `{ target, display_id }` |
+| 显示 | `display.set_vcp` | C→S | `{ edid_hash, code, value, expected_owner }`；服务端先校验本机确为当前视频源（比较后再设置），并执行冷却时间（`switch_cooldown_s`）；**幂等**。**写入返回成功不代表生效**（E13：非当前源的 `SetVCPFeature` 返回成功、被显示器静默丢弃），切换结果以 `active_only` 输入的读回确认 |
+| 显示 | `display.ensure_capture_target` | C→S | mac：`{ target: physical\|virtual }`，**幂等**。`physical`（默认）：确保没有本项目创建的虚拟屏、Sunshine 不设 `output_name`；`virtual`（仅当该输入 `hpd_on_switch_away = "dropped"`）：确保虚拟屏存在（**不设为主显示器**），把它当前的 `CGDirectDisplayID` 写入 `output_name` 并重启 Sunshine，再从 Sunshine 日志确认选中的就是该编号（指向不存在的编号时 Sunshine 静默改采物理屏，E2）。返回 `{ target, display_id }` |
 | 电源 | `policy.report_master_state` | C→S | `{ state: awake\|idle\|sleeping\|lid_closed }`；只能尽力投递，以租约过期为准 |
-| 电源 | `policy.exec_action` | C→S | `{ request_id, action: display_wake\|display_sleep\|custom_hook, delivery }`；`custom_hook` 必须为 `at_most_once` |
+| 电源 | `policy.exec_action` | C→S | `{ action: display_wake\|display_sleep\|custom_hook, hook_name? }`；`custom_hook` 必须为 `at_most_once` |
 | Sunshine | `sunshine.status` | C→S | 版本、运行状态、会话数、编码器、采集后端（AVFoundation / SCK / KMS） |
-| Sunshine | `sunshine.pair_begin` | C→S | `{ request_id, pin, client_name, timeout_s ≤ 30 }`：服务端轮询 `GET /api/pin`，要求**恰好一个**待配对会话的 `address` 属于发起方主控端已认证控制连接的对端地址，再 `POST /api/pin {pairing_id, pin, name: client_name}`；没有或多于一个时失败，不做猜测。**名称不参与匹配**（E5：moonlight-qt 固定上报 `roth`）。失败、超时或取消时立即 `DELETE /api/pin` 清理该会话（moonlight 放弃后 Sunshine 仍会保留到 5 分钟过期）。PIN 错误时 `POST /api/pin` 要等约 `ping_timeout` 才返回 `false` |
+| Sunshine | `sunshine.pair_begin` | C→S | `{ pin, client_name, timeout_s ≤ 30 }`：服务端轮询 `GET /api/pin`，要求**恰好一个**待配对会话的 `address` 属于发起方主控端已认证控制连接的对端地址，再 `POST /api/pin {pairing_id, pin, name: client_name}`；没有或多于一个时失败，不做猜测。**名称不参与匹配**（E5：moonlight-qt 固定上报 `roth`）。失败、超时或取消时立即 `DELETE /api/pin` 清理该会话（moonlight 放弃后 Sunshine 仍会保留到 5 分钟过期）。PIN 错误时 `POST /api/pin` 要等约 `ping_timeout` 才返回 `false` |
 | Sunshine | `sunshine.pair_cancel` | C→S | `DELETE /api/pin {pairing_id}` |
 | Sunshine | `sunshine.end_session` | C→S | **仅用户显式“结束串流会话”时调用**（`POST /api/apps/close`）；切流路径禁止使用 |
 | 剪贴板 | `clipboard.offer` | 双向（仅 Win ↔ Mac） | 只含元数据：`{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name, size, mtime}], image?{w, h} }`；**不预先计算内容哈希** |
@@ -56,12 +58,62 @@
 
 ### 1.4 会话、顺序与幂等（审计 C1）
 - **会话**：首次连接时服务端分配一个 128 位 `session_id`；断线后保留 10 分钟，期间换任何端点重连都能恢复同一会话。
-- **事件序号**：服务端事件带会话内单调递增的 `seq`；服务端保留重放环（最近 1024 条或 120 秒）。客户端重连时携带 `last_event_seq`：在环内就补发缺失事件；超出范围就返回 `snapshot_required`，并推送全量 `state.snapshot`。
+- **事件序号**：服务端事件带会话内单调递增的 `seq`；服务端保留重放环（最近 1024 条或 120 秒）。客户端重连时携带 `last_event_seq`：在环内就补发缺失事件；超出范围就返回 `snapshot_required`，并推送全量 `state_snapshot`。
 - **RPC 幂等**：每个请求带 128 位随机 `request_id`。服务端去重缓存保存“请求 → 结果”（最多 4096 条，保留 10 分钟），重复请求直接返回缓存结果。
 - **两类投递语义**：
   - 默认 `at_least_once`：方法本身必须幂等，如 `set_vcp`（带 CAS）、`display_wake`、`display_sleep`；
   - `at_most_once`：用于 `custom_hook` 这类不可重复执行的操作。服务端执行前先落账；若响应丢失，客户端得到 `unknown_outcome`，由 UI 提示用户，**不会自动重试**。
 - **切换连接时**：旧连接上未完成的 RPC 用原 `request_id` 在新连接上重发；依赖上面的去重缓存，重发是安全的。
+
+
+### 1.5 载荷字段
+
+`request` 信封字段为 `request_id`（16 字节）、`delivery`（`at_least_once` 缺省 / `at_most_once`）、`method`、`params`；`request_id` 与 `delivery` 不重复出现在 params 中。`response` 信封字段为 `request_id`、`method`，且 `result` 与 `error` 恰有一个。`error` 形状为 `{ code, message }`。
+
+| 方法 | params | result |
+|---|---|---|
+| `host.info` | `{}` | `{ os, os_version, arch, hostname, sunshine }`；`sunshine` 可省略 |
+| `host.privacy_status` | `{}` | `{ mac?, linux? }`；mac 子项为 `sunshine_screen_recording` / `sunshine_accessibility` / `sunshine_system_audio` / `clipboard_access_policy`，Linux 子项为 `i2c_permission` / `gsd_power_suspend_enabled` / `gdm_autologin_enabled` / `sunshine_setcap`；查不到的分项省略 |
+| `host.network_interfaces` | `{}` | `{ interfaces: [{ name, addrs, kind, bridge_members, listening? }] }` |
+| `display.list` | `{}` | `{ displays: [{ edid_hash, uuid, connector, hpd, ddc_capable, is_virtual }] }` |
+| `display.read_vcp` | `{ edid_hash, code }` | `{ value, max }` |
+| `display.set_vcp` | `{ edid_hash, code, value, expected_owner }` | `{}` |
+| `display.ensure_capture_target` | `{ target: physical\|virtual }` | `{ target, display_id }` |
+| `policy.report_master_state` | `{ state: awake\|idle\|sleeping\|lid_closed }` | `{}` |
+| `policy.exec_action` | `{ action: display_wake\|display_sleep\|custom_hook, hook_name? }` | `{}` |
+| `sunshine.status` | `{}` | `{ version, running, sessions, encoder, capture_backend: avfoundation\|sck\|kms }` |
+| `sunshine.pair_begin` | `{ pin, client_name, timeout_s }`（`timeout_s ≤ 30`） | `{}` |
+| `sunshine.pair_cancel` | `{ pairing_id }` | `{}` |
+| `sunshine.end_session` | `{}` | `{}` |
+| `clipboard.offer` | `{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name,size,mtime}], image?{w,h} }` | `{}` |
+| `clipboard.pull` | `{ offer_id }` | `{ ticket, expires_in_s }` |
+
+事件 payload 编码为 `event { seq, event, data }`；`event` 文本不带 `event.` 前缀：`display_changed` 的 data 为 `{ displays }`，`owner_changed` 为 `{ edid_hash, owner? }`，`health_changed` 为 `{ status, message? }`，`clip_offer` 为 `clipboard.offer` 的 params。控制连接的 `state_snapshot` payload 为 `{ seq, state }`，其中 `state` 是不透明 CBOR，内容由 R2 定义并回填本文。`presence_lease` 的 payload 为 `{ ttl_ms }`；续租间隔由信道参数表的 `lease_renew_s` 决定。
+
+### 1.6 错误码目录
+
+| 错误码 | 语义 |
+|---|---|
+| `pinned_key_mismatch` | 对端证书 SPKI 与锚定身份不符 |
+| `snapshot_required` | 事件重放环已覆盖不到请求的断点 |
+| `unknown_outcome` | `at_most_once` 操作执行结果因连接中断而不可知 |
+| `blocked_by_dependency` | 端点依赖的 `via_host` 不可用 |
+| `not_reachable_from_here` | 本机没有能直达该端点的接口 |
+| `unknown_hook` | 请求的自定义 hook 未注册 |
+| `version_incompatible` | 双方 API revision 区间不相交 |
+| `frame_too_large` | 帧长度为零或超过 1 MiB |
+| `cas_mismatch` | `set_vcp` 的 `expected_owner` 与当前推导不符 |
+| `cooldown_active` | 显示器切换冷却期尚未结束 |
+| `unknown_method` | 方法名不在目录中 |
+| `invalid_params` | 参数缺失、类型或取值不合法 |
+| `not_supported` | 对端未声明所需能力 |
+| `local_only` | 特权方法只能从本地 `ws-local` 调用 |
+| `pair_no_pending_session` | Sunshine 没有待配对会话 |
+| `pair_ambiguous` | Sunshine 存在多个候选待配对会话 |
+| `pin_rejected` | Sunshine 拒绝 PIN |
+| `ticket_expired` | 数据传输 ticket 已过期 |
+| `timeout` | 操作超时 |
+| `internal` | 未分类内部错误 |
 
 ---
 
@@ -106,6 +158,8 @@ stateDiagram-v2
 ---
 
 ## 三、本地配置 Schema
+
+配置文件与线协议相反：**拒绝未知字段与未知枚举值**（避免拼写错误被静默忽略）。除 `daemon.toml` 的 `[network]` 外，省略的配置节取保守缺省：功能关闭、`allow_remote_display_sleep = false`、`auto_fetch_files = false`、`auto_fetch_max_bytes = 8388608`。校验规则包括：host / monitor / rule / endpoint id 与 priority 唯一；`via_host` 必须存在、指向另一台主机且无环；`ssh_bootstrap_target` 不得以 `-` 开头；socket 地址端口非 0、不得为未指定地址；`daemon.toml` 的 `listen` 非空且无重复项；Sunshine enforce 三项必须精确等于本文安全值；`admin_url` 必须是回环地址的 HTTPS URL；`custom_hook` 的 delivery 必须为 `at_most_once`。
 
 ### 3.1 `hosts.toml`（主控端，`%APPDATA%\workstation-hub\`，唯一写者为 `ws-agent`）
 手工修改由 agent 的文件监视发现，先做 Schema 校验：通过则热生效，失败则回滚并发出通知。
@@ -264,7 +318,7 @@ added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
 - **传输**：
   - Windows：命名管道 `\\.\pipe\workstation-hub.<用户SID>`。服务端设置仅当前用户 SID 的 DACL、`PIPE_REJECT_REMOTE_CLIENTS`，并以 `FILE_FLAG_FIRST_PIPE_INSTANCE` 创建首个实例，防止抢占。客户端用 `GetNamedPipeServerProcessId` 校验服务端进程映像路径是否为已安装的 agent。
   - mac/linux：`0600` UDS（`$XDG_RUNTIME_DIR/workstation-hub/ws.sock`、`~/Library/Application Support/WorkstationHub/ws.sock`）。
-- **帧与版本**：与 `ws-proto` 相同（`[u32][CBOR]`）。连接后先发 `LocalHello { api_revision, client_kind: ui|cli, pid }`。
+- **帧与版本**：与 `ws-proto` 相同（`[u32][CBOR]`，上限同为 1 MiB）。连接后先发 `LocalHello { api_revision, client_kind: ui|cli, pid }`。每个顶层消息同样由文本 key `type` 判别：`local_hello` / `request` / `response` / `state_snapshot` / `state_delta` / `resync_required`。`request` / `response` 的信封形状与控制连接相同；本地方法的 `params` / `result` 对 agent/daemon 是不透明 CBOR。
 - **方法**：
   - 主机：`hosts.list|put|remove|check|bootstrap|cancel_bootstrap`、`channel.force`
   - 显示：`display.*`
@@ -273,7 +327,7 @@ added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
   - 信任：`trust.list|add_client|remove|pair_open`（**仅本地可用**；daemon 侧的写入语义见 § 3.4「信任库」）
   - 订阅：`state.subscribe { topics }`
 - **订阅语义（保证不静默丢状态）**：
-  - 先推送 `state.snapshot { seq, hosts, channels, displays, transfers, health }`，之后推送 `state.delta { seq, ops }`；
+  - 先推送 `state_snapshot { seq, hosts, channels, displays, transfers, health }`；五个状态节在 R3 定义前均为不透明 CBOR。之后推送 `state_delta { seq, ops }`，每条 op 为 `{ topic, op: upsert|remove, key, value? }`，其中 `value` 同样是不透明 CBOR；
   - 每个订阅者有一个有界队列（256）。溢出时丢弃积压的增量，发送 `resync_required`，然后重发快照；
   - 传输进度按传输合并，最多每秒推送 10 次。
 - **UI 事件循环**：`ws-ui` 对管道发起重叠读，配合 `MsgWaitForMultipleObjectsEx` 等待，不按帧轮询。托盘状态下仍能被及时唤醒。

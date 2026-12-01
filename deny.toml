@@ -23,6 +23,8 @@ allow = [
     "ISC",
     "Zlib",
     "0BSD",
+    # 宽松许可证（含专利授权，OSI 认可），与 GPL-3.0-or-later 兼容；规则 1 已裁定 minicbor。
+    "BlueOak-1.0.0",
     # 公有领域式 / 弱 copyleft / 字体与数据用许可证。
     "CC0-1.0",
     "Unlicense",
