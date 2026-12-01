@@ -1965,3 +1965,26 @@ async fn closed_client_duplicate_id_returns_closed() {
         other => panic!("closed connection must return Closed, not DuplicateRequestId: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn shutdown_through_arc_releases_listener() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let (server, _) = start_with(cfg(sid.clone(), cid.clone())).await;
+    let addr = server.local_addrs()[0];
+    let server = Arc::new(server);
+    // 第二个 clone 保活：shutdown 只需 &self，不要求独占所有权。
+    let _keepalive = Arc::clone(&server);
+    server.shutdown().await;
+    // 同一 listen 地址须在 1 秒内可重新绑定。
+    let restart = tokio::time::timeout(Duration::from_secs(1), async move {
+        let handler = Arc::new(TestHandler::default());
+        let mut c = cfg(sid, cid);
+        c.listen = vec![addr];
+        serve(c, handler).await
+    })
+    .await
+    .expect("serve must finish within 1s")
+    .expect("serve on same address");
+    assert_eq!(restart.local_addrs()[0], addr);
+}

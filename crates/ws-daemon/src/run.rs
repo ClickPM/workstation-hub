@@ -267,23 +267,7 @@ async fn run_inner() -> i32 {
     info!("shutting down");
     let _ = stop_tx.send(true);
     if let Some(server) = handle_slot.take() {
-        // 在途处理器可能短暂持有 clone；重试最多 20 次、每次 50ms，再回退 close_listener。
-        let mut server = server;
-        for _ in 0..20 {
-            match Arc::try_unwrap(server) {
-                Ok(server) => {
-                    server.shutdown().await;
-                    return 0;
-                }
-                Err(shared) => {
-                    server = shared;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
-        for addr in server.local_addrs() {
-            server.close_listener(addr);
-        }
+        server.shutdown().await;
     }
     0
 }
