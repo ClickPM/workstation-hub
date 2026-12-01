@@ -1,0 +1,379 @@
+mod support;
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use support::*;
+use ws_core::client::{ConnectOptions, Stream1Message, connect_control};
+use ws_core::identity::Identity;
+use ws_core::server::{ServerConfig, serve};
+use ws_core::tls::TrustStore;
+use ws_proto::error_code::ErrorCode;
+use ws_proto::wire::event::{EventBody, HealthChanged, HealthStatus};
+use ws_proto::wire::hello::{Resume, ResumeResult};
+use ws_proto::wire::ids::RequestId;
+use ws_proto::wire::rpc::{
+    Delivery, ExecActionParams, HostInfoParams, PowerAction, Request, RpcCall,
+};
+
+fn loopback() -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+}
+fn event() -> EventBody {
+    EventBody::HealthChanged(HealthChanged {
+        status: HealthStatus::Healthy,
+        message: None,
+    })
+}
+
+async fn start_with(mut cfg: ServerConfig) -> (ws_core::server::ServerHandle, Arc<TestHandler>) {
+    if cfg.listen.is_empty() {
+        cfg.listen = vec![loopback()];
+    }
+    let handler = Arc::new(TestHandler::default());
+    let server = serve(cfg, handler.clone()).await.unwrap();
+    (server, handler)
+}
+
+fn cfg(server: Identity, client: Identity) -> ServerConfig {
+    ServerConfig {
+        listen: vec![loopback()],
+        identity: server,
+        trust: TrustStore::new([client.host_id()]),
+        capabilities: vec![],
+        session: Default::default(),
+        limits: Default::default(),
+    }
+}
+
+async fn connect(
+    addr: SocketAddr,
+    client: Identity,
+    peer: ws_core::HostId,
+    resume: Option<Resume>,
+) -> ws_core::client::ControlClient {
+    let mut opts = ConnectOptions::new(addr, client, peer);
+    opts.resume = resume;
+    connect_control(opts).await.unwrap()
+}
+
+async fn next_event(client: &mut ws_core::client::ControlClient) -> ws_proto::wire::event::Event {
+    loop {
+        if let Some(Stream1Message::Event(e)) = client.next_stream1().await {
+            return e;
+        }
+    }
+}
+
+#[tokio::test]
+async fn resume_replays_missing_events_in_ring() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let (server, _) = start_with(cfg(sid.clone(), cid.clone())).await;
+    let addr = server.local_addrs()[0];
+    let mut c = connect(addr, cid.clone(), sid.host_id(), None).await;
+    assert!(matches!(
+        c.next_stream1().await,
+        Some(Stream1Message::Snapshot(_))
+    ));
+    server.publish(event());
+    let e1 = next_event(&mut c).await;
+    assert_eq!(e1.seq, 1);
+    let session = c.server_hello().session_id;
+    c.close();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server.publish(event());
+    server.publish(event());
+    let mut c2 = connect(
+        addr,
+        cid,
+        sid.host_id(),
+        Some(Resume {
+            session_id: session,
+            last_event_seq: e1.seq,
+        }),
+    )
+    .await;
+    assert_eq!(c2.server_hello().session_id, session);
+    assert_eq!(c2.server_hello().resume_result, ResumeResult::Replayed);
+    assert_eq!(next_event(&mut c2).await.seq, 2);
+    assert_eq!(next_event(&mut c2).await.seq, 3);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn resume_beyond_ring_returns_snapshot_required() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.session.replay_len = 1;
+    config.session.replay_age = Duration::from_secs(60);
+    let (server, _) = start_with(config).await;
+    let addr = server.local_addrs()[0];
+    let c = connect(addr, cid.clone(), sid.host_id(), None).await;
+    let session = c.server_hello().session_id;
+    c.close();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server.publish(event());
+    server.publish(event());
+    let mut c2 = connect(
+        addr,
+        cid,
+        sid.host_id(),
+        Some(Resume {
+            session_id: session,
+            last_event_seq: 0,
+        }),
+    )
+    .await;
+    assert_eq!(
+        c2.server_hello().resume_result,
+        ResumeResult::SnapshotRequired
+    );
+    match c2.next_stream1().await {
+        Some(Stream1Message::Snapshot(s)) => {
+            assert_eq!(s.seq, 2);
+            assert_eq!(s.state.as_bytes(), &[0xf6]);
+        }
+        other => panic!("expected snapshot, got {other:?}"),
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn resume_after_ring_age_returns_snapshot_required() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.session.replay_age = Duration::from_millis(50);
+    let (server, _) = start_with(config).await;
+    let addr = server.local_addrs()[0];
+    let c = connect(addr, cid.clone(), sid.host_id(), None).await;
+    let session = c.server_hello().session_id;
+    c.close();
+    server.publish(event());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let c2 = connect(
+        addr,
+        cid,
+        sid.host_id(),
+        Some(Resume {
+            session_id: session,
+            last_event_seq: 0,
+        }),
+    )
+    .await;
+    assert_eq!(
+        c2.server_hello().resume_result,
+        ResumeResult::SnapshotRequired
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn resume_foreign_or_unknown_session_gets_new_session() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let (server, _) = start_with(cfg(sid.clone(), cid.clone())).await;
+    let addr = server.local_addrs()[0];
+    let bogus = ws_proto::wire::ids::SessionId::from([7u8; 16]);
+    let c = connect(
+        addr,
+        cid,
+        sid.host_id(),
+        Some(Resume {
+            session_id: bogus,
+            last_event_seq: 0,
+        }),
+    )
+    .await;
+    assert_ne!(c.server_hello().session_id, bogus);
+    assert_eq!(
+        c.server_hello().resume_result,
+        ResumeResult::SnapshotRequired
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_expires_after_retention() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.session.retention = Duration::from_millis(100);
+    let (server, _) = start_with(config).await;
+    let addr = server.local_addrs()[0];
+    let c = connect(addr, cid.clone(), sid.host_id(), None).await;
+    let session = c.server_hello().session_id;
+    c.close();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let c2 = connect(
+        addr,
+        cid,
+        sid.host_id(),
+        Some(Resume {
+            session_id: session,
+            last_event_seq: 0,
+        }),
+    )
+    .await;
+    assert_ne!(c2.server_hello().session_id, session);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplicate_request_id_executes_once() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let (server, _) = start_with(cfg(sid.clone(), cid.clone())).await;
+    let addr = server.local_addrs()[0];
+    let c = connect(addr, cid, sid.host_id(), None).await;
+    let req = Request {
+        request_id: RequestId::from([9u8; 16]),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::HostInfo(HostInfoParams {}),
+    };
+    let r1 = c.send_request(req.clone()).await.unwrap();
+    let r2 = c.send_request(req).await.unwrap();
+    assert_eq!(r1.outcome, r2.outcome);
+    assert_eq!(server.stats().handler_executions, 1);
+    assert!(server.stats().dedup_hits >= 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplicate_request_id_executes_once_concurrently() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let config = cfg(sid.clone(), cid.clone());
+    let handler = Arc::new(TestHandler {
+        delay: Duration::from_millis(200),
+        ..Default::default()
+    });
+    let server = serve(config, handler).await.unwrap();
+    let addr = server.local_addrs()[0];
+    let c1 = connect(addr, cid.clone(), sid.host_id(), None).await;
+    let session = c1.server_hello().session_id;
+    let c2 = connect(
+        addr,
+        cid,
+        sid.host_id(),
+        Some(Resume {
+            session_id: session,
+            last_event_seq: 0,
+        }),
+    )
+    .await;
+    let req = Request {
+        request_id: RequestId::from([8u8; 16]),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::HostInfo(HostInfoParams {}),
+    };
+    let (r1, r2) = tokio::join!(c1.send_request(req.clone()), c2.send_request(req));
+    assert!(r1.unwrap().outcome.is_ok());
+    assert!(r2.unwrap().outcome.is_ok());
+    assert_eq!(server.stats().handler_executions, 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn request_id_reuse_with_different_method_is_invalid_params() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let (server, _) = start_with(cfg(sid.clone(), cid.clone())).await;
+    let c = connect(server.local_addrs()[0], cid, sid.host_id(), None).await;
+    let id = RequestId::from([3u8; 16]);
+    let req1 = Request {
+        request_id: id,
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::HostInfo(HostInfoParams {}),
+    };
+    assert!(c.send_request(req1).await.unwrap().outcome.is_ok());
+    let req2 = Request {
+        request_id: id,
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::DisplayList(ws_proto::wire::rpc::DisplayListParams {}),
+    };
+    let err = c.send_request(req2).await.unwrap().outcome.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn custom_hook_requires_at_most_once_on_server() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let (server, _) = start_with(cfg(sid.clone(), cid.clone())).await;
+    let c = connect(server.local_addrs()[0], cid, sid.host_id(), None).await;
+    let req = Request {
+        request_id: RequestId::from([4u8; 16]),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::PolicyExecAction(ExecActionParams {
+            action: PowerAction::CustomHook,
+            hook_name: Some("x".into()),
+        }),
+    };
+    let err = c.send_request(req).await.unwrap().outcome.unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_method_returns_unknown_method() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let (server, _) = start_with(cfg(sid.clone(), cid.clone())).await;
+    let c = connect(server.local_addrs()[0], cid, sid.host_id(), None).await;
+    let req = Request {
+        request_id: RequestId::from([5u8; 16]),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::Unknown {
+            method: "no.such".into(),
+            params: None,
+        },
+    };
+    let err = c.send_request(req).await.unwrap().outcome.unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnknownMethod);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn lease_expiry_reports_callback() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.session.max_lease_ttl = Duration::from_millis(100);
+    let (server, handler) = start_with(config).await;
+    let c = connect(server.local_addrs()[0], cid, sid.host_id(), None).await;
+    c.send_lease(Duration::from_millis(100)).await.unwrap();
+    wait_until(|| {
+        handler
+            .lease_expired
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 1
+    })
+    .await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn lease_renewal_keeps_session_alive() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.session.max_lease_ttl = Duration::from_millis(120);
+    let (server, handler) = start_with(config).await;
+    let c = connect(server.local_addrs()[0], cid, sid.host_id(), None).await;
+    for _ in 0..3 {
+        c.send_lease(Duration::from_millis(120)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(70)).await;
+    }
+    assert_eq!(
+        handler
+            .lease_expired
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(handler.leases.load(std::sync::atomic::Ordering::Relaxed) >= 3);
+    server.shutdown().await;
+}

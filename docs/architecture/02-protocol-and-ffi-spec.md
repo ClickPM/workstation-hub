@@ -21,6 +21,7 @@
 - **把数据连接单独拆出来**，是为了让大文件使用自己的拥塞窗口，不挤压控制连接的心跳与 RPC 排队时延（审计 C3）。Wi‑Fi 档位可以配置限速。
 - **帧格式**：`[u32 长度，大端][CBOR map]`。控制连接单帧上限为 **1 MiB（1,048,576 字节）**；读到 4 字节头时若长度为 0 或超过上限，立即拒绝并关闭/丢弃该帧，**不读 body、不按声明长度分配**。CBOR 容器嵌套深度上限为 32；不支持 indefinite 长度 map / array / 字符串，截断或深度超限均在类型化解码前拒绝。使用 `minicbor`；未知 key 忽略，未知枚举值映射为 `Unknown`。**不使用 Postcard**，因为它不支持跳过未知字段。
 - **CBOR 编码约定**：map key 一律为文本，并等于本文中的字段名（snake_case）；方法名、事件名、枚举值、错误码也编码为文本。`Option` 字段为 `None` 时不写 key。128 位 id（`request_id` / `session_id` / `instance_id` / `offer_id`）编码为定长 CBOR byte string，长度不符即解码错误；`edid_hash` 是文本标识，与 `displays.toml` 同值，具体格式由 R2 `ws-daemon` 定义并回填本文。解码器不得按对端声明的数组 / 文本 / bytes 长度预分配。
+- **流的逻辑编号**：Stream 0 = 客户端发起的第一条双向流；Stream 1 = 服务端在发出 `server_hello` 后打开的第一条单向流；Stream 2 = 客户端发起的第一条单向流（仅 Active，承载 `presence_lease`）。Stream 0 第一帧必须是 `client_hello`，服务端回 `server_hello` 或 `hello_reject`（随后关闭）；Hello 前收到其他帧或控制连接出现多余流即关闭连接。
 - **顶层 `type` 判别**：控制连接每个 payload 都是 map，并含文本 key `type`：`client_hello` / `server_hello` / `hello_reject` / `request` / `response`（Stream 0）、`event` / `state_snapshot`（Stream 1）、`presence_lease`（Stream 2）。未知 `type` 映射为 `Unknown`；其余字段随对应消息解码，未知 key 忽略。
 - **QUIC 参数**：保留 quinn 默认的 PMTUD；控制连接 `keep_alive_interval = 1000ms`；Windows 的 USO/URO 行为由 Phase 0 E1/E12 实测后决定是否关闭。
 
@@ -51,19 +52,20 @@
 | Sunshine | `sunshine.pair_begin` | C→S | `{ pin, client_name, timeout_s ≤ 30 }`：服务端轮询 `GET /api/pin`，要求**恰好一个**待配对会话的 `address` 属于发起方主控端已认证控制连接的对端地址，再 `POST /api/pin {pairing_id, pin, name: client_name}`；没有或多于一个时失败，不做猜测。**名称不参与匹配**（E5：moonlight-qt 固定上报 `roth`）。失败、超时或取消时立即 `DELETE /api/pin` 清理该会话（moonlight 放弃后 Sunshine 仍会保留到 5 分钟过期）。PIN 错误时 `POST /api/pin` 要等约 `ping_timeout` 才返回 `false` |
 | Sunshine | `sunshine.pair_cancel` | C→S | `DELETE /api/pin {pairing_id}` |
 | Sunshine | `sunshine.end_session` | C→S | **仅用户显式“结束串流会话”时调用**（`POST /api/apps/close`）；切流路径禁止使用 |
+| 会话 | `session.ping` | C→S | `{}` → `{}`；由 `ws-core` 框架直接应答，不进去重缓存、不交给业务处理器；用于升档探测与被提升 Standby 的 Active 保活 |
 | 剪贴板 | `clipboard.offer` | 双向（仅 Win ↔ Mac） | 只含元数据：`{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name, size, mtime}], image?{w, h} }`；**不预先计算内容哈希** |
 | 剪贴板 | `clipboard.pull` | C↔S | 申请一次性 `ticket`（TTL 60s，绑定 `offer_id` 与对端身份）→ 在数据连接上传输，按分片用 BLAKE3 校验 |
 | 事件 | `event.display_changed` / `event.owner_changed` / `event.health_changed` / `event.clip_offer` | S→C | 带会话序号 `seq`，可重放 |
 | 本地 | `event.hosts_changed` | agent 内部 | 注册表变更后通知 Host Actor 做差量协调 |
 
 ### 1.4 会话、顺序与幂等（审计 C1）
-- **会话**：首次连接时服务端分配一个 128 位 `session_id`；断线后保留 10 分钟，期间换任何端点重连都能恢复同一会话。
+- **会话**：首次连接时服务端分配一个 128 位 `session_id`；断线后保留 10 分钟，期间换任何端点重连都能恢复同一会话。`session_id` 只对同一已认证 `host_id` 有效；无 `resume`、会话未知 / 过期 / 属于其他 host_id → 新建会话，`resume_result = snapshot_required` 并先推 `state_snapshot`。有效 `resume` 且缺失区间 `(last_event_seq, 当前 seq]` 为空或全部在环内 → `replayed` 并按序补发；否则（含 `last_event_seq > 当前 seq`）→ `snapshot_required` + `state_snapshot`。`state_snapshot.seq` 为推送时当前 seq，之后只发更大 seq。只有首条连接可以不带 `resume` 发 Hello；同一 Channel 的其他连接等拿到 `session_id` 后再 Hello。Standby 也完成 Hello 并挂接同一会话；事件发往全部挂接连接，客户端按 seq 去重；RPC（`session.ping` 除外）与 `presence_lease` 只走 Active。
 - **事件序号**：服务端事件带会话内单调递增的 `seq`；服务端保留重放环（最近 1024 条或 120 秒）。客户端重连时携带 `last_event_seq`：在环内就补发缺失事件；超出范围就返回 `snapshot_required`，并推送全量 `state_snapshot`。
-- **RPC 幂等**：每个请求带 128 位随机 `request_id`。服务端去重缓存保存“请求 → 结果”（最多 4096 条，保留 10 分钟），重复请求直接返回缓存结果。
+- **RPC 幂等**：每个请求带 128 位随机 `request_id`。服务端去重缓存按会话隔离，保存“请求 → 结果”（最多 4096 条，保留 10 分钟）。重复 `request_id` 在原请求仍执行中时等待同一结果，不再执行；同一 `request_id` 换 method → `invalid_params`。处理器执行不随连接断开而取消。
 - **两类投递语义**：
   - 默认 `at_least_once`：方法本身必须幂等，如 `set_vcp`（带 CAS）、`display_wake`、`display_sleep`；
   - `at_most_once`：用于 `custom_hook` 这类不可重复执行的操作。服务端执行前先落账；若响应丢失，客户端得到 `unknown_outcome`，由 UI 提示用户，**不会自动重试**。
-- **切换连接时**：旧连接上未完成的 RPC 用原 `request_id` 在新连接上重发；依赖上面的去重缓存，重发是安全的。
+- **切换连接时**：Active **失效**导致的切换，`at_least_once` 在途请求用原 `request_id` 在新 Active 重发；`at_most_once` 在途请求本地立即以 `unknown_outcome` 结束且不重发。**升档**（原 Active 仍健康、转为 Standby）时，已发出的请求继续在原连接上等响应，不按失效处理。
 
 
 ### 1.5 载荷字段
@@ -86,6 +88,7 @@
 | `sunshine.pair_cancel` | `{ pairing_id }` | `{}` |
 | `sunshine.end_session` | `{}` | `{}` |
 | `clipboard.offer` | `{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name,size,mtime}], image?{w,h} }` | `{}` |
+| `session.ping` | `{}` | `{}`（框架直接应答，不进去重缓存，用于升档探测与被提升 Standby 的 Active 保活） |
 | `clipboard.pull` | `{ offer_id }` | `{ ticket, expires_in_s }` |
 
 事件 payload 编码为 `event { seq, event, data }`；`event` 文本不带 `event.` 前缀：`display_changed` 的 data 为 `{ displays }`，`owner_changed` 为 `{ edid_hash, owner? }`，`health_changed` 为 `{ status, message? }`，`clip_offer` 为 `clipboard.offer` 的 params。控制连接的 `state_snapshot` payload 为 `{ seq, state }`，其中 `state` 是不透明 CBOR，内容由 R2 定义并回填本文。`presence_lease` 的 payload 为 `{ ttl_ms }`；续租间隔由信道参数表的 `lease_renew_s` 决定。
@@ -139,7 +142,7 @@ stateDiagram-v2
 
 - **Active**：优先级最高的健康端点，承载全部 RPC 与事件。
 - **Standby**：次优健康端点上的一条预先建好的连接，每 5s 保活，不承载流量。降档就是把它直接升为 Active（只是切换一个指针，无需握手），随后在后台为下一个端点补建 Standby。
-- **存活判定**：看是否收到**任何包**（包括 ACK），而不是只看心跳帧，避免大流量排队时误判掉线（审计 C3）。
+- **存活判定**：看该连接 UDP socket 最后一次收到数据报的时刻（任何包，包括 ACK）；`now − last_rx ≥ liveness_timeout_ms` 即降档。连接建立时记下出口网卡；之后出口变为 `not_reachable_from_here`，或出口网卡变化，都按「出口网卡下线」立即降档。Standby 槽位 = 已连接的、优先级最高的非 Active 端点；更高优先级端点恢复后接替低优先级 Standby，后者关闭。只有 Standby 优先级高于 Active 时才每 `probe_interval_ms` 发 `session.ping` 探测，单次超时同为 `probe_interval_ms`；连续 K 次成功且距上次切换（含首次进入 Active）≥ `promote_cooldown_s` 才升档，任一次失败计数清零。失效降档不受 K / 冷却限制。
 
 ### 2.3 默认参数
 
@@ -152,6 +155,11 @@ stateDiagram-v2
 | `liveness_timeout_ms` | 3000 | Active 连接多久没收到任何包就降档 |
 | `standby_keep_alive_ms` | 5000 | — |
 | `lease_ttl_s` / `lease_renew_s` | 15 / 3 | `PresenceLease` |
+| `connect_stagger_ms` | 250 | 并发握手错峰 |
+| `connect_timeout_ms` | 3000 | 单次连接 / Hello 超时 |
+| `backoff_initial_ms` / `backoff_max_ms` | 1000 / 30000 | 每次连接失败翻倍，Hello 成功后复位 |
+| `max_idle_timeout_ms` | 15000 | 传输层兜底，Active / Standby 相同 |
+| `rpc_timeout_ms` | 10000 | RPC 响应超时 |
 
 **预期检测时延**：本机拔线（网卡下线事件）≤ 300ms；对端或中间 Mac 故障 ≤ 3s。QUIC 无法在两端地址同时改变时迁移连接，所以每个端点一条独立连接是必要的。
 

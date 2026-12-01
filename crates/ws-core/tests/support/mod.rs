@@ -1,0 +1,160 @@
+#![allow(dead_code)]
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+use ws_core::identity::Identity;
+use ws_core::server::{ServerConfig, ServerLimits, ServiceHandler, SessionParams};
+use ws_core::tls::TrustStore;
+use ws_proto::RawCbor;
+use ws_proto::wire::rpc::{HostInfoResult, RpcCall, RpcResult, WireError};
+
+pub struct TestHandler {
+    pub connected: AtomicUsize,
+    pub executions: AtomicUsize,
+    pub lease_expired: AtomicUsize,
+    pub leases: AtomicUsize,
+    pub delay: Duration,
+}
+
+impl Default for TestHandler {
+    fn default() -> Self {
+        Self {
+            connected: AtomicUsize::new(0),
+            executions: AtomicUsize::new(0),
+            lease_expired: AtomicUsize::new(0),
+            leases: AtomicUsize::new(0),
+            delay: Duration::ZERO,
+        }
+    }
+}
+
+impl ServiceHandler for TestHandler {
+    async fn handle(
+        &self,
+        _peer: &ws_core::server::PeerInfo,
+        call: RpcCall,
+    ) -> Result<RpcResult, WireError> {
+        self.executions.fetch_add(1, Ordering::Relaxed);
+        if self.delay != Duration::ZERO {
+            tokio::time::sleep(self.delay).await;
+        }
+        Ok(match call {
+            RpcCall::HostInfo(_) => RpcResult::HostInfo(HostInfoResult {
+                os_version: "test".into(),
+                sunshine: None,
+            }),
+            RpcCall::DisplaySetVcp(_) => {
+                RpcResult::DisplaySetVcp(ws_proto::wire::rpc::SetVcpResult {})
+            }
+            _ => {
+                return Err(WireError {
+                    code: ws_proto::error_code::ErrorCode::NotSupported,
+                    message: "not supported".into(),
+                });
+            }
+        })
+    }
+    async fn state_snapshot(&self, _peer: &ws_core::server::PeerInfo) -> RawCbor {
+        RawCbor::from_bytes(vec![0xf6]).expect("valid null CBOR")
+    }
+    fn on_connected(&self, _peer: &ws_core::server::PeerInfo) {
+        self.connected.fetch_add(1, Ordering::Relaxed);
+    }
+    fn on_lease(&self, _peer: &ws_core::server::PeerInfo, _ttl: Duration) {
+        self.leases.fetch_add(1, Ordering::Relaxed);
+    }
+    fn on_lease_expired(&self, _peer: &ws_core::server::PeerInfo) {
+        self.lease_expired.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn server_config(
+    listen: Vec<SocketAddr>,
+    server: Identity,
+    client: ws_core::HostId,
+) -> ServerConfig {
+    ServerConfig {
+        listen,
+        identity: server,
+        trust: TrustStore::new([client]),
+        capabilities: vec![],
+        session: SessionParams::default(),
+        limits: ServerLimits::default(),
+    }
+}
+
+pub async fn wait_until(mut f: impl FnMut() -> bool) {
+    for _ in 0..100 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("condition not met");
+}
+
+pub struct UdpProxy {
+    pub addr: SocketAddr,
+    drop: Arc<AtomicBool>,
+    packets: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl UdpProxy {
+    pub async fn new(target: SocketAddr) -> Self {
+        let socket = Arc::new(
+            tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let addr = socket.local_addr().unwrap();
+        let drop = Arc::new(AtomicBool::new(false));
+        let packets = Arc::new(AtomicUsize::new(0));
+        let drop2 = drop.clone();
+        let packets2 = packets.clone();
+        let task = tokio::spawn(async move {
+            let mut client_peer: Option<SocketAddr> = None;
+            let mut buf = [0u8; 65535];
+            loop {
+                let Ok((n, from)) = socket.recv_from(&mut buf).await else {
+                    break;
+                };
+                if drop2.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if from == target {
+                    if let Some(peer) = client_peer {
+                        let _ = socket.send_to(&buf[..n], peer).await;
+                    }
+                } else {
+                    client_peer = Some(from);
+                    packets2.fetch_add(1, Ordering::Relaxed);
+                    let _ = socket.send_to(&buf[..n], target).await;
+                }
+            }
+        });
+        Self {
+            addr,
+            drop,
+            packets,
+            task,
+        }
+    }
+    pub fn drop_packets(&self) {
+        self.drop.store(true, Ordering::Relaxed);
+    }
+    pub fn restore(&self) {
+        self.drop.store(false, Ordering::Relaxed);
+    }
+    pub fn packet_count(&self) -> usize {
+        self.packets.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for UdpProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}

@@ -254,3 +254,19 @@
   2. `display.set_vcp` 的 `expected_owner` 改为必填 CAS owner；02 § 1.5 同步去掉可选标记，并新增缺失 key 解码测试。
   3. 控制连接新增 Stream 1 `state_snapshot { seq, state }`；02 § 1.1 / § 1.4 / § 1.5 同步，`state` 暂为 R2 定义的不透明 CBOR。
   4. `decode_payload` 在类型化解码前增加迭代式 CBOR well-formedness 预检：深度上限 32、拒绝 indefinite / 截断项；02 § 1.1 同步。
+
+### 交付物 C（进行中提交前记录）
+
+- 02 契约补充（规则 4，同提交）：Stream 0/1/2 逻辑编号与 Hello 前置约束；Standby 挂接同一会话、事件扇出全部连接、RPC/租约只走 Active；新增框架应答的 `session.ping`；会话恢复 / 重放 / 快照 / 去重缓存 / 在途请求失效与升档语义；存活判定、Standby 槽位、升档门禁；新增 `connect_stagger_ms=250`、`connect_timeout_ms=3000`、`backoff_initial_ms=1000`、`backoff_max_ms=30000`、`max_idle_timeout_ms=15000`、`rpc_timeout_ms=10000`；出口网卡变化 / 不可达立即降档。
+- 依赖（workspace 精确钉版，均为 brief 核实过发布满 7 天）：`tokio =1.54.1`（2026-10-21）、`quinn =0.11.12`（2026-09-14）、`rustls =0.23.46`（2026-10-14）、`rcgen =0.14.10`（2026-08-28）、`x509-parser =0.18.1`（2026-02-05）、`sha2 =0.11.3`（2026-11-30）、`tracing =0.1.44`、`tracing-subscriber =0.3.23`（dev）、`rand =0.10.4`；`ws-proto` path 依赖。rustls/quinn/rcgen 使用 ring，无 aws-lc / openssl。
+- 实现测试：`cargo test -p ws-core` 通过；包括 identity 文件权限 / symlink / SPKI、参数默认值、Backoff、PromotionGate、EventRing、DedupCache；验收 5 TLS 8 项、验收 6 session 12 项、验收 7 failover 7 项。`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过。`grep -R -n unbounded crates/` 无输出。
+- failover Mac 实测（`ChannelParams::default()`，UDP 中转代理）：`silent_drop elapsed_ms=1753`；`endpoint_closed elapsed_ms=0`；`via_host_down elapsed_ms=0`；`egress_down elapsed_ms=0`；在途 `at_least_once display.set_vcp` 切换后成功且 `handler_executions=1`。
+- Mac 加锁完整 `scripts/validate.sh`：锁立即获得，7 步全过。`cargo deny check`：`advisories ok, bans ok, licenses ok, sources ok`；ring exception-not-encountered warning 已消失（只剩重复版本类 warning）。
+- example 本机冒烟（身份文件在仓库外 `~/.cache/ws-dev/r1c/`，以下只保留前 8 位）：
+  - `keygen --identity .../server.pem` → server `3b955c69…`；`keygen --identity .../client.pem` → client `3f18dd3c…`
+  - `serve --listen 127.0.0.1:17443 --identity .../server.pem --trust <client> --hold-secs 4` → `listening [127.0.0.1:17443]`、`connected peer=3f18dd3c addr=127.0.0.1:50730 session=05eb9048`
+  - `connect --addr 127.0.0.1:17443 --identity .../client.pem --pin <server> --call host.info` → `connected revision=1 min_revision=1 resume=SnapshotRequired session=05eb9048`，`HostInfoResult { os_version: "macos", sunshine: None }`
+  - 换未锚定密钥连接 → exit 1，`connect error code=Internal I/O error: connection closed`。
+- Windows 交叉检查：`cargo check -p ws-core --target x86_64-pc-windows-msvc` 在本机止于 ring C 编译链，`'assert.h' file not found`（macOS 无 MSVC 头文件/链接环境）；按 brief 记录，不算失败，留 CI 构建。
+- Arch 加锁完整 `scripts/validate.sh`：锁立即获得，7 步全过；Arch failover：`silent_drop elapsed_ms=1752`，`endpoint_closed / via_host_down / egress_down elapsed_ms=0`，7 项全过。
+- 待做：验收 8（升档防抖集成测试）、验收 9（跨机握手）、验收 11（RSS）；TLS key-swap / TLS1.2 内存握手 / unknown ALPN / server 端证书有效期负向项的完整补齐。
