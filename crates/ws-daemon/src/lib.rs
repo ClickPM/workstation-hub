@@ -9,11 +9,15 @@ pub mod config;
 pub mod display;
 pub mod fsutil;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod net;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod paths;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
 pub mod platform;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod privacy;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod rpc;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod sunshine;

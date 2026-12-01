@@ -76,6 +76,19 @@ pub fn edid_hash(edid: &[u8]) -> Option<String> {
     Some(format!("{pnp}{product:04x}-{suffix}"))
 }
 
+/// 02 §3.2 的 edid_hash 格式：`^[a-z]{3}[0-9a-f]{4}-[0-9a-f]{16}$`（手写，避免 regex 依赖）。
+pub fn is_valid_edid_hash(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 24 {
+        return false;
+    }
+    let lower_hex = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    bytes[0..3].iter().all(|b| b.is_ascii_lowercase())
+        && bytes[3..7].iter().all(lower_hex)
+        && bytes[7] == b'-'
+        && bytes[8..24].iter().all(lower_hex)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +113,18 @@ mod tests {
         let hash = edid_hash(&edid).unwrap();
         assert!(hash.starts_with("xmi27a1-"));
         assert_eq!(hash.len(), "xmi27a1-".len() + 16);
+    }
+
+    #[test]
+    fn edid_hash_format_validation() {
+        assert!(is_valid_edid_hash("xmi27a1-9a5e19b758511d6b"));
+        assert!(!is_valid_edid_hash("XMI27a1-9a5e19b758511d6b"));
+        assert!(!is_valid_edid_hash("xmi27a1-9A5e19b758511d6b"));
+        assert!(!is_valid_edid_hash("xmi27a1-9a5e19b758511d6"));
+        assert!(!is_valid_edid_hash("xmi27a1-9a5e19b758511d6bc"));
+        assert!(!is_valid_edid_hash("xmi27a1_9a5e19b758511d6b"));
+        assert!(!is_valid_edid_hash("xmi27a-9a5e19b758511d6b0"));
+        assert!(!is_valid_edid_hash(""));
     }
 
     #[test]

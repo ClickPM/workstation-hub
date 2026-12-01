@@ -21,7 +21,9 @@ mod imp {
              usage: wsd_dev ddc <list|probe-lib|read <edid_hash> <code>|rewrite-same <edid_hash> <code>>\n\
              usage: wsd_dev privacy\n\
              usage: wsd_dev power state                                                        (Linux, read-only)\n\
-             usage: wsd_dev capture-cycle [--width PX] [--height PX] [--hz HZ]                  (macOS)"
+             usage: wsd_dev capture-cycle [--width PX] [--height PX] [--hz HZ]                  (macOS)\n\
+             usage: wsd_dev config check <path>\n\
+             usage: wsd_dev rpc <host-info|net [listen...]|privacy|display-list|read-vcp <edid_hash> <code>|sunshine-status>"
         );
     }
 
@@ -627,6 +629,105 @@ mod imp {
         result
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn config_command(args: &[String]) -> Result<(), String> {
+        match args {
+            [_, _, command, path] if command == "check" => {
+                match ws_daemon::config::load_daemon_config(std::path::Path::new(path)) {
+                    Ok(cfg) => {
+                        println!("ok: true");
+                        println!("listen: {:?}", cfg.network.listen);
+                        println!("sunshine_manage: {}", cfg.sunshine.manage);
+                        println!(
+                            "virtual_display: {:?}",
+                            cfg.display
+                                .virtual_display
+                                .as_ref()
+                                .map(|v| (v.width, v.height, v.hz))
+                        );
+                        println!("clipboard_enabled: {}", cfg.clipboard.enabled);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        println!("ok: false");
+                        println!("error: {e}");
+                        Err(e.to_string())
+                    }
+                }
+            }
+            _ => Err("invalid config arguments".to_owned()),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn display_service() -> ws_daemon::rpc::display::DisplayService {
+        ws_daemon::rpc::display::DisplayService::new(
+            std::sync::Arc::from(ddc_backend()),
+            "dev-self",
+            ws_daemon::rpc::display::DEFAULT_SWITCH_COOLDOWN,
+        )
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub async fn rpc_command(args: &[String]) -> Result<(), String> {
+        use ws_proto::wire::ids::EdidHash;
+        match args[2].as_str() {
+            "host-info" if args.len() == 3 => {
+                let s = sunshine()?;
+                let sunshine = ws_daemon::rpc::sunshine::sunshine_status(&s).await;
+                let out = ws_daemon::rpc::host::host_info(Some(sunshine));
+                println!("{out:#?}");
+                Ok(())
+            }
+            "net" => {
+                let listen: Result<Vec<std::net::SocketAddr>, _> = args[3..]
+                    .iter()
+                    .map(|a| a.parse::<std::net::SocketAddr>())
+                    .collect();
+                let listen = listen.map_err(|e| format!("invalid listen addr: {e}"))?;
+                let out = ws_daemon::net::network_interfaces(&listen).map_err(|e| e.to_string())?;
+                println!("{out:#?}");
+                Ok(())
+            }
+            "privacy" if args.len() == 3 => {
+                let s = sunshine()?;
+                let out = ws_daemon::rpc::host::privacy_status(&s).await;
+                println!("{out:#?}");
+                Ok(())
+            }
+            "display-list" if args.len() == 3 => {
+                let service = display_service();
+                let out = tokio::task::spawn_blocking(move || service.list())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                println!("{out:#?}");
+                Ok(())
+            }
+            "read-vcp" if args.len() == 5 => {
+                let code = parse_code(&args[4])?;
+                let service = display_service();
+                let params = ws_proto::wire::rpc::ReadVcpParams {
+                    edid_hash: EdidHash::new(args[3].clone()),
+                    code,
+                };
+                let out = tokio::task::spawn_blocking(move || service.read_vcp(&params))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                println!("{out:#?}");
+                Ok(())
+            }
+            "sunshine-status" if args.len() == 3 => {
+                let s = sunshine()?;
+                let out = ws_daemon::rpc::sunshine::sunshine_status(&s).await;
+                println!("{out:#?}");
+                Ok(())
+            }
+            _ => Err("invalid rpc arguments".to_owned()),
+        }
+    }
+
     pub async fn run() -> i32 {
         let args: Vec<String> = std::env::args().collect();
         if args.len() < 2 {
@@ -639,6 +740,10 @@ mod imp {
             "ddc" => ddc_command(&args),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             "privacy" if args.len() == 2 => privacy_command().await,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            "config" => config_command(&args),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            "rpc" if args.len() >= 3 => rpc_command(&args).await,
             #[cfg(target_os = "linux")]
             "power" => power_command(&args).await,
             _ => {
