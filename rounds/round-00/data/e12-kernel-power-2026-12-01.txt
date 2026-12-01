@@ -1,0 +1,6 @@
+14:16:45.689 id=506 Reason=15 LidOpen=false ExtMon=true DisconnectedStandby= SleepDurationUs= AudioPlaying= DripsResidencyUs=
+14:17:10.654 id=507 Reason=1 LidOpen=true ExtMon=true DisconnectedStandby=true SleepDurationUs=24099822 AudioPlaying=true DripsResidencyUs=0
+14:17:36.807 id=506 Reason=11 LidOpen=true ExtMon=true DisconnectedStandby= SleepDurationUs= AudioPlaying= DripsResidencyUs=
+14:17:40.909 id=507 Reason=32 LidOpen=true ExtMon=true DisconnectedStandby=true SleepDurationUs=3811311 AudioPlaying=true DripsResidencyUs=0
+14:23:56.974 id=506 Reason=15 LidOpen=false ExtMon=true DisconnectedStandby= SleepDurationUs= AudioPlaying= DripsResidencyUs=
+14:26:10.614 id=507 Reason=1 LidOpen=true ExtMon=true DisconnectedStandby=true SleepDurationUs=132716119 AudioPlaying=true DripsResidencyUs=0

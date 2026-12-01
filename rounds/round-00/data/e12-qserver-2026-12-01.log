@@ -1,0 +1,11 @@
+SPKI=940c959fcc01bf42ddae073cb81a84135f2dbd469ab1267b5650ced9f078c23f
+LISTENING=10.0.0.2:4435
+SPIKE: trusting any client SPKI=cd0e0613d2c9d5e4fddaec22599bbb927edcb6914295368e3e81ccceb6bb8a22
+CONNECTION from=10.0.0.1:50287 rtt0=2.138958ms
+{"conn_closed":true,"remote":"10.0.0.1:50287","path_rtt_ms":0.500946,"path_min_rtt_ms":0.227541,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":221,"udp_tx_datagrams":220,"udp_rx_datagrams":181,"udp_tx_bytes":16139,"udp_rx_bytes":14613}
+CONNECTION from=10.0.0.1:50287 rtt0=1.427271ms
+stream error: sending stopped by peer: error 0
+stream error: sending stopped by peer: error 0
+{"conn_closed":true,"remote":"10.0.0.1:50287","path_rtt_ms":2.657902,"path_min_rtt_ms":0.212333,"cwnd":2904,"lost_packets":8,"congestion_events":1,"sent_packets":945,"udp_tx_datagrams":943,"udp_rx_datagrams":887,"udp_tx_bytes":47450,"udp_rx_bytes":46223}
+CONNECTION from=10.0.0.1:50287 rtt0=1.514603ms
+{"conn_closed":true,"remote":"10.0.0.1:50287","path_rtt_ms":0.76445,"path_min_rtt_ms":0.365125,"cwnd":12000,"lost_packets":0,"congestion_events":0,"sent_packets":299,"udp_tx_datagrams":297,"udp_rx_datagrams":259,"udp_tx_bytes":19438,"udp_rx_bytes":18027}

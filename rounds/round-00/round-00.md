@@ -108,9 +108,9 @@ sudo：Mac、Arch 均可免密 `sudo -n`；ROG 当前会话非管理员
 |---|---|---|---|---|
 | E11 | [E11-build-diagnostics](E11-build-diagnostics.md) | ROG | 待工具 | — |
 | G1-UI | [G1-UI-cjk-dpi](G1-UI-cjk-dpi.md) | ROG | 待 E11 | — |
-| G1-SNS | [G1-SNS-sensing](G1-SNS-sensing.md) | ROG | 启动冒烟通过，待现场 A | — |
+| G1-SNS | [G1-SNS-sensing](G1-SNS-sensing.md) | ROG | 已完成（修复 spike 的挂起回调注册后） | **通过**；已回改 research/04 |
 | E1 | [E1-throughput](E1-throughput.md) | 三端 | ① ③ 已测（雷电 / Arch / Wi‑Fi）；② 重启 Mac：所有者 2026-12-01 指示批次 C 不做，待定 | 码率档位已回改 research/03 |
-| E12 | [E12-firewall-standby](E12-firewall-standby.md) | ROG | ① QUIC 通过；mDNS / S0ix 待现场 | — |
+| E12 | [E12-firewall-standby](E12-firewall-standby.md) | ROG | 已完成 | **通过**：无需管理员步骤（mDNS 用 legacy 单播查询）；待机恢复约 8 s 重连；已回改 research/04、04 |
 | E3 | [E3-sunshine-stable](E3-sunshine-stable.md) | Mac | TCC / 配对 / 加密串流 / 升级保留授权已过；稳定版不达标 → D2 改裁，预发布版 4K60 达标 | **主项通过**（预发布版）；虚拟屏 / 压测 / 复确认弹窗待测；已回改规则 5 等 |
 | E2 | [E2-virtual-display](E2-virtual-display.md) | Mac | 未开始 | — |
 | E4 | [E4-stream-failover](E4-stream-failover.md) | ROG + Mac | 待 E3 | — |

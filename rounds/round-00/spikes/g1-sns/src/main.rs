@@ -28,7 +28,8 @@ use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Power::{
-    HPOWERNOTIFY, POWERBROADCAST_SETTING, PowerRegisterSuspendResumeNotification,
+    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, POWERBROADCAST_SETTING,
+    PowerRegisterSuspendResumeNotification,
     PowerUnregisterSuspendResumeNotification, RegisterPowerSettingNotification,
     RegisterSuspendResumeNotification, UnregisterPowerSettingNotification,
     UnregisterSuspendResumeNotification,
@@ -525,10 +526,20 @@ fn setup_registrations(hwnd: HWND) -> Registrations {
             false,
         );
 
+        // With DEVICE_NOTIFY_CALLBACK the recipient is a pointer to
+        // DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, not the callback itself (passing the
+        // function pointer made the process die on the first real suspend). The
+        // struct must outlive the registration, so it is leaked for the process
+        // lifetime.
+        let params: &'static mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS =
+            Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+                Callback: Some(device_notify_cb),
+                Context: std::ptr::null_mut(),
+            }));
         let mut power_cb_handle: *mut core::ffi::c_void = std::ptr::null_mut();
         let rc = PowerRegisterSuspendResumeNotification(
             DEVICE_NOTIFY_CALLBACK,
-            HANDLE(device_notify_cb as *mut core::ffi::c_void),
+            HANDLE(params as *mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS as *mut core::ffi::c_void),
             &mut power_cb_handle,
         );
         log_event(

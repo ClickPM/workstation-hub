@@ -1,7 +1,7 @@
 //! qclient: QUIC client for the E1 throughput spike.
 
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -31,6 +31,12 @@ enum Cmd {
     Rtt {
         #[arg(long)]
         count: u32,
+    },
+    /// Long-lived connection for standby tests: one ping per second, reconnect on
+    /// loss; one JSON line per event with wall-clock ms (secs = 0 runs forever)
+    Watch {
+        #[arg(long)]
+        secs: u64,
     },
     /// One bulk stream
     Bulk {
@@ -95,6 +101,78 @@ fn summarize_ms(times: &[f64]) -> serde_json::Value {
     })
 }
 
+fn wall_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+async fn ping(conn: &quinn::Connection, seq: u64) -> anyhow::Result<()> {
+    let payload = seq.to_be_bytes();
+    let (mut send, mut recv) = conn.open_bi().await?;
+    send.write_all(b"P").await?;
+    send.write_all(&payload).await?;
+    send.finish()?;
+    let mut echo = [0u8; 8];
+    recv.read_exact(&mut echo).await?;
+    anyhow::ensure!(echo == payload, "echo mismatch");
+    Ok(())
+}
+
+/// Ping once per second over one connection; on loss, reconnect every 500 ms.
+/// `wall_gap_ms` on each tick exposes process freezes (standby / DAM).
+async fn watch(ep: &quinn::Endpoint, server: SocketAddr, secs: u64) {
+    let end = (secs > 0).then(|| Instant::now() + Duration::from_secs(secs));
+    let done = || end.is_some_and(|e| Instant::now() >= e);
+    let mut seq = 0u64;
+    let mut last_wall = wall_ms();
+    let mut lost_wall: Option<u64> = None;
+    while !done() {
+        let mut attempts = 0u32;
+        let conn = loop {
+            if done() {
+                return;
+            }
+            attempts += 1;
+            match tokio::time::timeout(Duration::from_secs(5), connect(ep, server)).await {
+                Ok(Ok((c, hs))) => {
+                    let now = wall_ms();
+                    println!("{}", json!({"t": now, "ev": "connected", "attempts": attempts,
+                        "handshake_ms": hs.as_secs_f64() * 1000.0,
+                        "since_lost_ms": lost_wall.map(|l| now - l)}));
+                    break c;
+                }
+                Ok(Err(e)) => println!("{}", json!({"t": wall_ms(), "ev": "connect_error", "attempt": attempts, "err": e.to_string()})),
+                Err(_) => println!("{}", json!({"t": wall_ms(), "ev": "connect_timeout", "attempt": attempts})),
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            if done() {
+                conn.close(0u32.into(), b"done");
+                return;
+            }
+            let now = wall_ms();
+            let gap = now - last_wall;
+            last_wall = now;
+            seq += 1;
+            let start = Instant::now();
+            let r = tokio::time::timeout(Duration::from_secs(3), ping(&conn, seq)).await;
+            let rtt = start.elapsed().as_secs_f64() * 1000.0;
+            match r {
+                Ok(Ok(())) => println!("{}", json!({"t": now, "ev": "ping", "seq": seq, "rtt_ms": rtt, "wall_gap_ms": gap})),
+                Ok(Err(e)) => println!("{}", json!({"t": now, "ev": "ping_error", "seq": seq, "wall_gap_ms": gap, "err": e.to_string()})),
+                Err(_) => println!("{}", json!({"t": now, "ev": "ping_timeout", "seq": seq, "wall_gap_ms": gap})),
+            }
+            if let Some(reason) = conn.close_reason() {
+                lost_wall = Some(wall_ms());
+                println!("{}", json!({"t": wall_ms(), "ev": "conn_lost", "reason": reason.to_string(), "conn": stats_json(&conn)}));
+                break;
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -152,6 +230,12 @@ async fn main() -> anyhow::Result<()> {
             summary["conn"] = stats_json(&conn);
             println!("{summary}");
             conn.close(0u32.into(), b"done");
+            ep.close(0u32.into(), b"");
+            ep.wait_idle().await;
+        }
+        Cmd::Watch { secs } => {
+            let (ep, _id) = make_endpoint(args.server, pin, args.bind)?;
+            watch(&ep, args.server, secs).await;
             ep.close(0u32.into(), b"");
             ep.wait_idle().await;
         }

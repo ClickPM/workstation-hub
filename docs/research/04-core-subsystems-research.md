@@ -79,7 +79,7 @@
   - Windows 的发送/接收分段卸载叫 **USO/URO**（不是 GSO），是否关闭由 E1/E12 实测决定；
   - 大流量走独立的数据连接，避免挤压心跳。
 - **吞吐预期**：MTU 1500 的软件网桥加上用户态 QUIC，单连接现实量级约 1–3 Gbps（E1 实测 2026-12-01：Win↔Mac 雷电 quinn 单流下行 1.62–1.71、上行 1.40–1.44 Gbit/s，同路径 iperf3 TCP 6.6–7.7 Gbit/s，瓶颈不在网桥：下行受接收端丢包触发的拥塞控制压制，见 E1 记录）。v1 中“100MB 只要 50–100ms”的说法作废。
-- **Windows 网络类别**：USB4 网卡没有网关，会被识别为“未识别网络”，默认使用**公用**防火墙配置。QUIC 客户端的出站连接不受影响；mDNS 入站需要防火墙规则，或把网卡改为专用网络（一次性管理员操作，E12 确认）。
+- **Windows 网络类别**：USB4 网卡没有网关，会被识别为“未识别网络”，默认使用**公用**防火墙配置。QUIC 客户端的出站连接不受影响；~~mDNS 入站需要防火墙规则，或把网卡改为专用网络（一次性管理员操作，E12 确认）。~~ **E12 实测（2026-12-01）**：被动收组播（绑 5353 入组）在 Public 下会触发首次运行的防火墙确认；改用 **legacy 单播应答查询**（RFC 6762 § 6.7：从临时端口发查询，响应方单播回到该端口）则无弹窗、无规则也能收到 Mac 的应答——M3 的发现照此实现，**不需要一次性管理员步骤**。另：经雷电能收到整个有线办公网的 mDNS（Mac `bridge0` 桥接），发现结果必须按 SPKI 过滤。
 
 ---
 
@@ -93,8 +93,8 @@
 
 ### 3.2 Windows 主控端原生感知（在 `ws-agent` 内实现）
 - **隐藏顶层窗口**：不能用 `HWND_MESSAGE`，纯消息窗口收不到会话与电源广播。
-- **现代待机 S0ix**：ROG 幻14 Air 这类机器进入待机时往往**不发** `PBT_APMSUSPEND`。正确组合是：
-  - `PowerRegisterSuspendResumeNotification`
+- **现代待机 S0ix**：~~ROG 幻14 Air 这类机器进入待机时往往**不发** `PBT_APMSUSPEND`。~~ **G1-SNS 实测（2026-12-01）**：本机合盖进入现代待机时**会发** `PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`，窗口与回调两路都到（回调早约 50 ms）；挂起通知后约 0.1 s 桌面进程即被冻结、整个断网待机期间不解冻，恢复后雷电网卡约 6.7 s 才重新可用（E12）。仍按下列组合注册：
+  - `PowerRegisterSuspendResumeNotification`（`DEVICE_NOTIFY_CALLBACK` 时第二个参数是指向 `DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback, Context }` 的指针，结构体须在注册期间一直有效；直接传函数指针会在第一次真实挂起时让进程终止——G1-SNS 实测踩到）
   - `RegisterPowerSettingNotification`，监听 `GUID_CONSOLE_DISPLAY_STATE`（0=灭，1=亮，2=暗）与 `GUID_LIDSWITCH_STATE_CHANGE`
 - **注册即回调**：`RegisterPowerSettingNotification` 注册时会立即回调一次当前值，首次回调只用于初始化状态，不能触发策略（审计 C7）。
 - **DAM 冻结**：现代待机期间，桌面应用会被冻结。`on_master_sleep` 只能尽力投递，**租约过期才是“主控已离开”的可靠判据**。
