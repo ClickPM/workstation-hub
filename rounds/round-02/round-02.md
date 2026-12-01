@@ -48,6 +48,25 @@
     - `request` / `response` 信封与控制连接相同，本地方法的 `params` / `result` 为不透明 CBOR。
     - `state_snapshot` 的五个状态节在 R3 定义前不透明。
     - `state_delta { seq, ops }` 的每条 op 为 `{ topic, op: upsert|remove, key, value? }`。
+- **R1-C 对 02 的契约改动**（R1 提交 `4b9281c` → `01b4559`，经 `2327048` 合入本分支；02 共 +12 / −4 行，以下按合入后的 02 原文核对）：
+  - **§ 1.1 新增「流的逻辑编号」**：
+    - Stream 0 = 客户端发起的第一条双向流；Stream 1 = 服务端发出 `server_hello` 后打开的第一条单向流；Stream 2 = 客户端发起的第一条单向流（仅 Active，承载 `presence_lease`）。
+    - Stream 0 第一帧必须是 `client_hello`，服务端回 `server_hello` 或 `hello_reject`（随后关闭）；Hello 之前收到其他帧，或控制连接出现多余的流，即关闭连接。
+  - **§ 1.4 会话恢复与快照**：
+    - `session_id` 只对同一已认证 `host_id` 有效。没有 `resume`，或会话未知 / 过期 / 属于别的 `host_id` → 新建会话，`resume_result = snapshot_required`，并先推 `state_snapshot`。
+    - `resume` 有效且缺失区间 `(last_event_seq, 当前 seq]` 为空或全在重放环内 → `replayed`，按序补发；否则（含 `last_event_seq > 当前 seq`）→ `snapshot_required` + `state_snapshot`。`state_snapshot.seq` 为推送时的当前 seq，之后只发更大的 seq。
+    - 只有首条连接可以不带 `resume` 发 Hello；同一 Channel 的其他连接拿到 `session_id` 后再 Hello。**Standby 也完成 Hello 并挂接同一会话**：事件发往全部挂接连接，客户端按 seq 去重；RPC（`session.ping` 除外）与 `presence_lease` 只走 Active。
+  - **§ 1.4 去重与切换**：
+    - 去重缓存按会话隔离。重复 `request_id` 若原请求仍在执行，等待同一结果、不再执行；同一 `request_id` 换 method → `invalid_params`。处理器执行不随连接断开而取消。
+    - Active **失效**导致的切换：`at_least_once` 在途请求用原 `request_id` 在新 Active 重发；`at_most_once` 在途请求本地立即以 `unknown_outcome` 结束，不重发。**升档**（原 Active 仍健康、转为 Standby）时，已发出的请求继续在原连接上等响应。
+  - **§ 1.3 / § 1.5 新增 `session.ping`**：`{}` → `{}`，由 `ws-core` 框架直接应答，不进去重缓存、不交给业务处理器；用于升档探测和被提升的 Standby 作 Active 后的保活。
+  - **§ 2.2 存活判定与升档**：
+    - 数据源是该连接 UDP socket 最后一次收到数据报的时刻（任何包，含 ACK），`now − last_rx ≥ liveness_timeout_ms` 即降档。连接建立时记下出口网卡；之后出口变为 `not_reachable_from_here`，或出口网卡变化，都按「出口网卡下线」立即降档。
+    - Standby 槽位 = 已连接的、优先级最高的非 Active 端点；更高优先级端点恢复后接替低优先级的 Standby，后者关闭。
+    - 只有 Standby 优先级高于 Active 时，才每 `probe_interval_ms` 发 `session.ping` 探测，单次超时同为 `probe_interval_ms`。连续 K 次成功、且距上次切换（含首次进入 Active）≥ `promote_cooldown_s` 才升档，任一次失败计数清零。
+    - **探测串行**：上一次探测完成（成功或超时）后再隔 `probe_interval` 发下一次，同一时刻至多一个在途。失效降档不受 K 与冷却限制。
+  - **§ 2.3 参数表新增 5 行**：`connect_stagger_ms = 250`（并发握手错峰）、`connect_timeout_ms = 3000`（单次连接 / Hello 超时）、`backoff_initial_ms` / `backoff_max_ms` = `1000` / `30000`（每次连接失败翻倍，Hello 成功后复位）、`max_idle_timeout_ms = 15000`（传输层兜底，Active / Standby 相同）、`rpc_timeout_ms = 10000`（RPC 响应超时）。
+  - **同批 `ws-proto` 随附改动**（与 02 § 1.5 对齐，未改 02）：`HostInfoResult` 补 `os` / `arch` / `hostname`；`HostPrivacyStatusResult` 的 key 改为 `mac` / `linux`；`NetworkInterfaceInfo.addresses` 改为 `addrs`；`clipboard.pull` 结果的 `ttl_s` 改为 `expires_in_s`。对应「需要 R1 改动」第 1、2、14 条的一部分，见该段开头的核对说明。`ws-daemon` 跟进 `addrs` 的改动是单独提交 `a2902eb`。
 
 ## 裁定门
 
@@ -163,9 +182,16 @@
 
 同一验收项针对性整改后连续 2 次验证仍不过 → 写 `rounds/round-02/BLOCKED.md`，停下呼人。禁止放宽验收标准自我通过。
 
+## 实现取舍（总监督已接受）
+
+- **Arch 的 `host.network_interfaces` 会列出 docker 网桥（`docker0`、`br-*`）及其 veth**：服务端如实列出全部接口（只去掉回环与只有链路本地地址的接口），由主控端按 `kind` 筛选（`bridge` / `virtual` 不作为候选端点）。总监督 2026-12-01 接受。
+- **`display.set_vcp` 的冷却按显示器计、对所有 VCP 码生效**，不只针对 `0x60`。服务端不知道哪个码用于切输入，按显示器统一冷却偏保守：亮度等非切换写入也会触发 4 s 冷却。总监督 2026-12-01 接受。
+
 ## 需要 R1 改动（单写者）
 
 对照合入后（`d11ce00`，R1 头 `e8cd7ac`）的 `ws-proto` 实际类型逐字段核对。本分支不改 `crates/ws-proto/`、`crates/ws-core/` 与 02 § 1。下面只列真缺的项；R1 改好之前，`ws-daemon` 先用 `src/rpc/types.rs` 里形状相同的内部类型。
+
+总监督 2026-12-01 判定：14 条全部交给 R1 实现（02 也由 R1 改，含 § 3.4「信任库」那一句改为拒绝未知字段）；第 14 条以 02 为准改代码（`addrs` / `expires_in_s` 不变，`kind` 改为枚举）。合入 `01b4559` 后核对：第 1 条已满足；第 2 条的 key 已改为 `mac` / `linux`，`ArchPrivacyStatus` 未改名（不影响线格式）；第 14 条的 `addrs`、`expires_in_s` 已按 02 改，`kind` 枚举与 § 1.1 的指向还没改。其余各条未变。
 
 1. **`wire::rpc::HostInfoResult` 缺 `os`、`arch`、`hostname`**：02 § 1.5 已写 `{ os, os_version, arch, hostname, sunshine }`，代码只有 `os_version` 与 `sunshine?`。
    - **期望形状**：req `os: String`、`os_version: String`、`arch: String`、`hostname: String`，opt `sunshine`。
