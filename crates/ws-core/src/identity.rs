@@ -3,6 +3,7 @@
 use crate::HostId;
 use rustls::pki_types::CertificateDer;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
@@ -114,9 +115,12 @@ impl Identity {
     pub fn load_or_create(path: &Path) -> Result<Self, IdentityError> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         loop {
-            if let Some(parent) = path.parent()
-                && !parent.exists()
-            {
+            // 单段相对路径的 parent 是空串：按 "." 处理。
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            if !parent.exists() {
                 std::fs::create_dir_all(parent)?;
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
             }
@@ -152,9 +156,12 @@ impl Identity {
                     .create_new(true)
                     .mode(0o600)
                     .open(&tmp)?;
-                use std::io::Write;
-                file.write_all(pem.as_bytes())?;
-                file.sync_all()?;
+                // 写入 / 落盘失败：清掉临时文件再返回原始错误，不留残迹。
+                if let Err(err) = write_tmp(&mut file, pem.as_bytes()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err.into());
+                }
             }
             // hard_link 不覆盖已存在的目标：另一调用先落盘时清理临时文件并回环加载。
             match std::fs::hard_link(&tmp, path) {
@@ -170,9 +177,7 @@ impl Identity {
                     return Err(err.into());
                 }
             }
-            if let Some(parent) = path.parent() {
-                std::fs::File::open(parent)?.sync_all()?;
-            }
+            std::fs::File::open(parent)?.sync_all()?;
             return Ok(identity);
         }
     }
@@ -219,6 +224,24 @@ impl Identity {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_TMP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 写入并落盘临时身份文件。
+#[cfg(unix)]
+fn write_tmp(file: &mut std::fs::File, pem: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    file.write_all(pem)?;
+    file.sync_all()?;
+    #[cfg(test)]
+    if FAIL_TMP_SYNC.with(|f| f.get()) {
+        return Err(std::io::Error::other("injected"));
+    }
+    Ok(())
+}
+
 /// 从 X.509 证书 DER 提取 SPKI 并计算 SHA-256。
 pub fn host_id_from_cert(cert: &CertificateDer<'_>) -> Result<HostId, IdentityError> {
     let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
@@ -227,4 +250,28 @@ pub fn host_id_from_cert(cert: &CertificateDer<'_>) -> Result<HostId, IdentityEr
     let mut out = [0u8; 32];
     out.copy_from_slice(&Sha256::digest(spki));
     Ok(HostId::from_bytes(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tmp_file_removed_when_write_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "ws-identity-tmp-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        FAIL_TMP_SYNC.with(|f| f.set(true));
+        let out = Identity::load_or_create(&dir.join("identity.pem"));
+        assert!(out.is_err(), "injected sync failure must error");
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(entries.is_empty(), "no residue allowed: {entries:?}");
+        FAIL_TMP_SYNC.with(|f| f.set(false));
+        let out = Identity::load_or_create(&dir.join("identity.pem"));
+        assert!(out.is_ok(), "must succeed after clearing the flag");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
