@@ -309,6 +309,8 @@ pub struct ChannelStatus {
     pub switches: u64,
     /// 当前会话 id。
     pub session_id: Option<SessionId>,
+    /// 当前 Standby 连续探测成功次数。
+    pub probe_streak: u32,
 }
 
 enum Command {
@@ -358,6 +360,8 @@ struct Slot {
     backoff: Backoff,
     next_attempt: Option<Instant>,
     last_error: Option<ErrorCode>,
+    /// 建连时使用的 keep-alive；大于 params.keep_alive 的 Standby 提升后需要应用层 ping。
+    keep_alive: Duration,
 }
 
 impl Slot {
@@ -370,6 +374,7 @@ impl Slot {
             backoff: Backoff::new(params.backoff_initial, params.backoff_max),
             next_attempt: None,
             last_error: None,
+            keep_alive: Duration::ZERO,
         }
     }
 }
@@ -385,6 +390,8 @@ struct Inflight {
 struct SharedSession {
     session: Option<SessionId>,
     last_seq: u64,
+    /// actor 维护：当前是否有 Active；无 Active 时允许采用新会话。
+    has_active: bool,
 }
 
 type SharedSessionRef = Arc<StdMutex<SharedSession>>;
@@ -463,6 +470,7 @@ fn spawn_connect(
         opts.capabilities = cfg.capabilities.clone();
         opts.keep_alive = keep_alive;
         opts.connect_timeout = cfg.params.connect_timeout;
+        opts.max_idle_timeout = cfg.params.max_idle_timeout;
         let result = async {
             let quic = connect_quic(&opts, ALPN_CONTROL).await?;
             // Hello 串行化：首个成功者写会话，其余带 resume。
@@ -483,8 +491,13 @@ fn spawn_connect(
                     shared.last_seq = 0;
                 }
                 Some(current) if current != hello_session => {
-                    client.close();
-                    return Err(ConnectError::Protocol("session mismatch".into()));
+                    if shared.has_active {
+                        client.close();
+                        return Err(ConnectError::Protocol("session mismatch".into()));
+                    }
+                    // 无 Active：服务端重启或会话过期，采用新会话，排序器由随后的快照重新开始。
+                    shared.session = Some(hello_session);
+                    shared.last_seq = 0;
                 }
                 _ => {}
             }
@@ -664,6 +677,7 @@ fn make_status(
     last_switch: Option<SwitchRecord>,
     switches: u64,
     session_id: Option<SessionId>,
+    probe_streak: u32,
 ) -> ChannelStatus {
     let endpoints = (0..cfg.endpoints.len())
         .map(|i| {
@@ -684,6 +698,676 @@ fn make_status(
         last_switch,
         switches,
         session_id,
+        probe_streak,
+    }
+}
+
+/// 启动信道管理器。
+/// actor 全部状态：失效切换、升档、连接评估的唯一事实来源。
+struct Actor {
+    cfg: Arc<ChannelConfig>,
+    slots: Vec<Slot>,
+    active: Option<usize>,
+    standby: Option<usize>,
+    inflight: HashMap<RequestId, Inflight>,
+    switches: u64,
+    last_switch: Option<SwitchRecord>,
+    last_switch_at: Instant,
+    state: ChannelState,
+    gate: PromotionGate,
+    next_probe: Option<Instant>,
+    probe_streak: u32,
+    /// 门禁通过后延迟执行的升档时刻：让 probe_streak 证据对外可见。
+    promote_at: Option<Instant>,
+    next_conn_id: u64,
+    active_tasks: HashMap<usize, Vec<tokio::task::JoinHandle<()>>>,
+    /// 按优先级排序的端点下标。
+    order: Vec<usize>,
+    internal: mpsc::Sender<Internal>,
+    hello_lock: Arc<TokioMutex<()>>,
+    shared_session: SharedSessionRef,
+    seq_tx: mpsc::Sender<SeqMsg>,
+    status_tx: watch::Sender<ChannelStatus>,
+}
+
+impl Actor {
+    fn publish(&self) {
+        let session_id = self.shared_session.lock().expect("session").session;
+        let _ = self.status_tx.send(make_status(
+            &self.cfg,
+            &self.slots,
+            self.state,
+            self.active,
+            self.standby,
+            self.last_switch.clone(),
+            self.switches,
+            session_id,
+            self.probe_streak,
+        ));
+    }
+
+    fn set_has_active(&self, value: bool) {
+        self.shared_session.lock().expect("session").has_active = value;
+    }
+
+    fn conn_index(&self, conn_id: u64) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| s.conn_id == Some(conn_id) && s.kind == SlotKind::Connected)
+    }
+
+    fn start_connect(&mut self, index: usize, delay: Duration, keep_alive: Duration) {
+        let conn_id = self.next_conn_id;
+        self.next_conn_id += 1;
+        self.slots[index].kind = SlotKind::Connecting;
+        self.slots[index].conn_id = Some(conn_id);
+        self.slots[index].keep_alive = keep_alive;
+        self.slots[index].next_attempt = None;
+        spawn_connect(
+            self.cfg.clone(),
+            index,
+            conn_id,
+            delay,
+            keep_alive,
+            self.hello_lock.clone(),
+            self.shared_session.clone(),
+            self.internal.clone(),
+        );
+    }
+
+    /// Standby 槽位变空或被替换后：重新评估所有 Idle 端点的补建时刻。
+    fn rebuild_standby(&mut self, now: Instant) {
+        if self.active.is_none() {
+            return;
+        }
+        for index in 0..self.slots.len() {
+            if Some(index) == self.active || self.slots[index].kind != SlotKind::Idle {
+                continue;
+            }
+            let better = self.standby.is_none_or(|sb| {
+                self.cfg.endpoints[index].priority < self.cfg.endpoints[sb].priority
+            });
+            let (nr, blocked, _, _) = availability(&self.cfg, index);
+            if better && !nr && !blocked && self.slots[index].next_attempt.is_none() {
+                self.slots[index].next_attempt = Some(now);
+            }
+        }
+    }
+
+    /// 启动 Active 角色任务：租约流总是开；应用层 ping 只在建连 keep-alive 大于参数时（Standby 提升）启动。
+    fn spawn_active_tasks(&mut self, index: usize) {
+        let Some(client) = self.slots[index].client.clone() else {
+            return;
+        };
+        let mut tasks = Vec::new();
+        if self.slots[index].keep_alive > self.cfg.params.keep_alive {
+            tasks.push(spawn_active_ping(
+                client.clone(),
+                self.cfg.params.keep_alive,
+            ));
+        }
+        tasks.push(spawn_lease_loop(
+            client,
+            self.cfg.params.lease_ttl,
+            self.cfg.params.lease_renew,
+        ));
+        self.active_tasks.insert(index, tasks);
+    }
+
+    fn stop_active_tasks(&mut self, index: usize) {
+        if let Some(tasks) = self.active_tasks.remove(&index) {
+            for t in tasks {
+                t.abort();
+            }
+        }
+    }
+
+    /// 在 index 成为新 Active 后，重发需要重发的在途请求。
+    fn resend_inflight(&mut self, index: usize, failed_conn: Option<u64>) {
+        let Some(client) = self.slots[index].client.clone() else {
+            return;
+        };
+        let cid = self.slots[index].conn_id.unwrap_or(0);
+        let ids: Vec<RequestId> = self.inflight.keys().copied().collect();
+        for id in ids {
+            let Some(infl) = self.inflight.get_mut(&id) else {
+                continue;
+            };
+            let needsend = match infl.attempt_conn_id {
+                // 从未发出的请求（不论 delivery）在新 Active 首发。
+                None => true,
+                // 在失效连接上发出的 at_least_once 用原 request_id 重发。
+                Some(c) if Some(c) == failed_conn && infl.req.delivery != Delivery::AtMostOnce => {
+                    true
+                }
+                _ => false,
+            };
+            if needsend {
+                infl.attempt_conn_id = Some(cid);
+                spawn_call(client.clone(), infl.req.clone(), cid, self.internal.clone());
+            }
+        }
+    }
+
+    /// 失效连接上的 at_most_once 以 UnknownOutcome 结束；返回清理后的状态。
+    fn fail_inflight_at_most_once(&mut self, failed_conn: u64) {
+        let ids: Vec<RequestId> = self.inflight.keys().copied().collect();
+        for id in ids {
+            let dominated = self.inflight.get(&id).is_some_and(|i| {
+                i.req.delivery == Delivery::AtMostOnce && i.attempt_conn_id == Some(failed_conn)
+            });
+            if dominated
+                && let Some(mut done) = self.inflight.remove(&id)
+                && let Some(tx) = done.tx.take()
+            {
+                let _ = tx.send(Err(CallError::UnknownOutcome));
+            }
+        }
+    }
+
+    /// 唯一失效切换路径：ConnClosed / 存活超时 / 出口变化 / 依赖阻断统一走这里。
+    fn fail_active(&mut self, reason: SwitchReason, now: Instant) {
+        let Some(ai) = self.active else { return };
+        let failed_conn = self.slots[ai].conn_id;
+        self.stop_active_tasks(ai);
+        if let Some(c) = self.slots[ai].client.take() {
+            c.close();
+        }
+        if self.slots[ai].kind == SlotKind::Connected {
+            self.slots[ai].kind = SlotKind::Idle;
+            self.slots[ai].next_attempt = Some(now);
+        }
+        let failed_conn_id = self.slots[ai].conn_id;
+        self.slots[ai].conn_id = None;
+        let from = self.active;
+        let _ = failed_conn;
+        // at_most_once 在失效连接上的立即 UnknownOutcome；未发出的保留。
+        if let Some(cid) = failed_conn_id {
+            self.fail_inflight_at_most_once(cid);
+        }
+        // 失效连接的 at_least_once 改回未发出状态，等待重发。
+        let ids: Vec<RequestId> = self.inflight.keys().copied().collect();
+        for id in ids {
+            if let Some(infl) = self.inflight.get_mut(&id)
+                && infl.attempt_conn_id == failed_conn_id
+            {
+                infl.attempt_conn_id = None;
+            }
+        }
+
+        if let Some(sb) = self.standby.filter(|s| self.slots[*s].client.is_some()) {
+            self.active = Some(sb);
+            self.standby = None;
+            self.switches += 1;
+            self.last_switch_at = now;
+            self.last_switch = Some(SwitchRecord {
+                from,
+                to: sb,
+                reason,
+                at: now,
+            });
+            self.gate.reset();
+            self.probe_streak = 0;
+            self.next_probe = None;
+            self.spawn_active_tasks(sb);
+            self.resend_inflight(sb, failed_conn_id);
+            self.set_has_active(true);
+        } else {
+            self.active = None;
+            self.standby = None;
+            self.state = ChannelState::Connecting;
+            self.set_has_active(false);
+        }
+        // 补建 Standby / 重连。
+        self.rebuild_standby(now);
+        self.publish();
+    }
+
+    /// 升档：Standby 更优且探测门禁通过。
+    fn promote(&mut self, now: Instant) {
+        let (Some(ai), Some(sb)) = (self.active, self.standby) else {
+            return;
+        };
+        let from = self.active;
+        self.stop_active_tasks(ai);
+        self.active = Some(sb);
+        self.standby = Some(ai);
+        self.switches += 1;
+        self.last_switch_at = now;
+        self.last_switch = Some(SwitchRecord {
+            from,
+            to: sb,
+            reason: SwitchReason::Promote,
+            at: now,
+        });
+        self.gate.reset();
+        self.probe_streak = 0;
+        self.next_probe = None;
+        self.promote_at = None;
+        self.spawn_active_tasks(sb);
+        // 原 Active 上的在途请求继续等，不重发。
+        self.publish();
+    }
+
+    fn on_connected(
+        &mut self,
+        index: usize,
+        conn_id: u64,
+        result: Result<ControlClient, ConnectError>,
+        now: Instant,
+    ) {
+        if self.slots[index].conn_id != Some(conn_id)
+            || self.slots[index].kind != SlotKind::Connecting
+        {
+            if let Ok(client) = result {
+                client.close();
+            }
+            return;
+        }
+        match result {
+            Ok(client) => {
+                self.slots[index].backoff.reset();
+                self.slots[index].last_error = None;
+                let (_, _, _, egress_name) = availability(&self.cfg, index);
+                self.slots[index].egress_name = egress_name;
+                let client = Arc::new(client);
+                spawn_conn_closed_watcher(client.clone(), conn_id, self.internal.clone());
+                if let Some(session_id) = self.shared_session.lock().expect("session").session
+                    && session_id == client.server_hello().session_id
+                {
+                    spawn_stream1_forwarder(client.clone(), session_id, self.seq_tx.clone());
+                }
+                self.slots[index].kind = SlotKind::Connected;
+                self.slots[index].client = Some(client.clone());
+                self.slots[index].conn_id = Some(conn_id);
+
+                if self.active.is_none() {
+                    self.active = Some(index);
+                    self.state = ChannelState::Active;
+                    self.switches += 1;
+                    self.last_switch_at = now;
+                    self.last_switch = Some(SwitchRecord {
+                        from: None,
+                        to: index,
+                        reason: SwitchReason::Initial,
+                        at: now,
+                    });
+                    self.set_has_active(true);
+                    self.spawn_active_tasks(index);
+                    self.resend_inflight(index, None);
+                    self.rebuild_standby(now);
+                } else if Some(index) != self.active {
+                    let better = self.standby.is_none_or(|sb| {
+                        self.cfg.endpoints[index].priority < self.cfg.endpoints[sb].priority
+                    });
+                    if better {
+                        if let Some(old) = self.standby {
+                            if let Some(c) = self.slots[old].client.take() {
+                                c.close();
+                            }
+                            self.slots[old].kind = SlotKind::Idle;
+                            self.slots[old].conn_id = None;
+                        }
+                        self.standby = Some(index);
+                        self.gate.reset();
+                        self.probe_streak = 0;
+                        self.next_probe = Some(now + self.cfg.params.probe_interval);
+                        self.rebuild_standby(now);
+                    } else {
+                        client.close();
+                        self.slots[index].kind = SlotKind::Idle;
+                        self.slots[index].client = None;
+                        self.slots[index].conn_id = None;
+                    }
+                }
+                self.publish();
+            }
+            Err(err) => {
+                self.slots[index].last_error = Some(err.code());
+                self.slots[index].kind = SlotKind::Idle;
+                self.slots[index].conn_id = None;
+                let delay = self.slots[index].backoff.next_delay();
+                self.slots[index].next_attempt = Some(now + delay);
+                self.publish();
+            }
+        }
+    }
+
+    fn on_conn_closed(&mut self, conn_id: u64, now: Instant) {
+        let Some(index) = self.conn_index(conn_id) else {
+            return;
+        };
+        if Some(index) == self.active {
+            self.fail_active(SwitchReason::ConnectionLost, now);
+        } else {
+            self.slots[index].client = None;
+            self.slots[index].kind = SlotKind::Idle;
+            self.slots[index].conn_id = None;
+            self.slots[index].next_attempt = Some(now);
+            if Some(index) == self.standby {
+                self.standby = None;
+                self.gate.reset();
+                self.probe_streak = 0;
+                self.rebuild_standby(now);
+            }
+            self.publish();
+        }
+    }
+
+    fn on_probe_result(&mut self, conn_id: u64, ok: bool, now: Instant) {
+        let Some(sb) = self.standby else { return };
+        if self.slots[sb].conn_id != Some(conn_id) {
+            return;
+        }
+        if ok {
+            self.probe_streak += 1;
+        } else {
+            self.probe_streak = 0;
+        }
+        // 先发布最新 streak（含达到 K 的这次）；升档延迟到下一截止时刻执行，证据对外可见。
+        if self.gate.probe(ok, now, self.last_switch_at)
+            && self
+                .active
+                .is_some_and(|ai| self.cfg.endpoints[sb].priority < self.cfg.endpoints[ai].priority)
+        {
+            self.promote_at = Some(now + Duration::from_millis(100));
+            self.next_probe = None;
+        } else {
+            self.next_probe = Some(now + self.cfg.params.probe_interval);
+        }
+        self.publish();
+    }
+
+    fn on_call_done(&mut self, id: RequestId, conn_id: u64, result: Result<RpcResult, CallError>) {
+        let accept = match self.inflight.get(&id) {
+            Some(infl) => {
+                if !result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e: &CallError| e.is_local_failure())
+                {
+                    true
+                } else {
+                    infl.attempt_conn_id == Some(conn_id)
+                }
+            }
+            None => false,
+        };
+        if accept
+            && let Some(mut infl) = self.inflight.remove(&id)
+            && let Some(tx) = infl.tx.take()
+        {
+            let _ = tx.send(result);
+        }
+    }
+
+    fn on_call(&mut self, job: CallJob, now: Instant) {
+        let id = job.req.request_id;
+        let deadline = now + self.cfg.params.rpc_timeout;
+        self.inflight.insert(
+            id,
+            Inflight {
+                req: job.req.clone(),
+                tx: Some(job.tx),
+                attempt_conn_id: None,
+                deadline,
+            },
+        );
+        if let Some(ai) = self.active
+            && let Some(client) = self.slots[ai].client.clone()
+        {
+            let conn_id = self.slots[ai].conn_id.unwrap_or(0);
+            if let Some(infl) = self.inflight.get_mut(&id) {
+                infl.attempt_conn_id = Some(conn_id);
+            }
+            spawn_call(client, job.req, conn_id, self.internal.clone());
+        }
+    }
+
+    fn on_env_changed(&mut self, now: Instant) {
+        let mut active_down: Option<SwitchReason> = None;
+        for index in 0..self.slots.len() {
+            let (nr, blocked, _, egress_name) = availability(&self.cfg, index);
+            let name_changed = self.slots[index].kind == SlotKind::Connected
+                && egress_name != self.slots[index].egress_name;
+            let down = nr || blocked || name_changed;
+            match self.slots[index].kind {
+                SlotKind::SkippedUnreachable | SlotKind::SkippedBlocked if !nr && !blocked => {
+                    self.slots[index].kind = SlotKind::Idle;
+                    self.slots[index].backoff.reset();
+                    self.slots[index].next_attempt = Some(now);
+                }
+                SlotKind::Idle | SlotKind::Connecting | SlotKind::Connected if down => {
+                    if Some(index) == self.active {
+                        active_down = Some(if blocked {
+                            SwitchReason::BlockedByDependency
+                        } else {
+                            SwitchReason::EgressDown
+                        });
+                    } else {
+                        if let Some(c) = self.slots[index].client.take() {
+                            c.close();
+                        }
+                        if Some(index) == self.standby {
+                            self.standby = None;
+                            self.gate.reset();
+                            self.probe_streak = 0;
+                        }
+                        self.slots[index].kind = if nr || name_changed {
+                            SlotKind::SkippedUnreachable
+                        } else {
+                            SlotKind::SkippedBlocked
+                        };
+                        if name_changed && !nr && !blocked {
+                            self.slots[index].kind = SlotKind::Idle;
+                            self.slots[index].next_attempt = Some(now);
+                        }
+                        self.slots[index].conn_id = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(reason) = active_down {
+            // Active 端点失效：标记跳过后走统一切换。
+            if let Some(ai) = self.active {
+                self.slots[ai].kind = if reason == SwitchReason::BlockedByDependency {
+                    SlotKind::SkippedBlocked
+                } else {
+                    SlotKind::SkippedUnreachable
+                };
+            }
+            self.fail_active(reason, now);
+        } else {
+            self.rebuild_standby(now);
+            self.publish();
+        }
+    }
+
+    /// 定时器到期：存活判定、在途超时、端点重试、升档探测、Disconnected 判定。
+    fn on_timer(&mut self, now: Instant) {
+        if let Some(ai) = self.active {
+            let expired = self.slots[ai].client.as_ref().is_some_and(|c| {
+                now.duration_since(c.last_rx()) >= self.cfg.params.liveness_timeout
+            });
+            if expired {
+                self.fail_active(SwitchReason::Liveness, now);
+            }
+        }
+        // 在途超时。
+        let expired_ids: Vec<RequestId> = self
+            .inflight
+            .iter()
+            .filter(|(_, i)| i.deadline <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired_ids {
+            if let Some(mut infl) = self.inflight.remove(&id)
+                && let Some(tx) = infl.tx.take()
+            {
+                let err = if infl.attempt_conn_id.is_some() {
+                    if infl.req.delivery == Delivery::AtMostOnce {
+                        CallError::UnknownOutcome
+                    } else {
+                        CallError::Timeout
+                    }
+                } else if self.state == ChannelState::Disconnected {
+                    let all_blocked = self
+                        .slots
+                        .iter()
+                        .all(|s| s.kind == SlotKind::SkippedBlocked);
+                    let any_unreachable = self
+                        .slots
+                        .iter()
+                        .any(|s| s.kind == SlotKind::SkippedUnreachable);
+                    let all_skipped = self.slots.iter().all(|s| {
+                        matches!(
+                            s.kind,
+                            SlotKind::SkippedBlocked | SlotKind::SkippedUnreachable
+                        )
+                    });
+                    if all_blocked {
+                        CallError::NoRoute(ErrorCode::BlockedByDependency)
+                    } else if all_skipped && any_unreachable {
+                        CallError::NoRoute(ErrorCode::NotReachableFromHere)
+                    } else {
+                        CallError::Timeout
+                    }
+                } else {
+                    CallError::Timeout
+                };
+                let _ = tx.send(Err(err));
+            }
+        }
+        // 端点重试：只在需要时发起；不更优的端点不再周期重排。
+        for index in 0..self.slots.len() {
+            if self.slots[index].kind != SlotKind::Idle
+                || !self.slots[index].next_attempt.is_some_and(|t| t <= now)
+            {
+                continue;
+            }
+            let (nr, blocked, _, _) = availability(&self.cfg, index);
+            if nr || blocked {
+                self.slots[index].next_attempt = None;
+                continue;
+            }
+            if self.active.is_some() {
+                let better = self.standby.is_none_or(|sb| {
+                    self.cfg.endpoints[index].priority < self.cfg.endpoints[sb].priority
+                });
+                if !better && Some(index) != self.active {
+                    // 暂不需要：不周期重排，等 Standby 槽位变化时由 rebuild_standby 触发。
+                    self.slots[index].next_attempt = None;
+                    continue;
+                }
+            }
+            let keep = if self.active.is_some() {
+                self.cfg.params.standby_keep_alive
+            } else {
+                self.cfg.params.keep_alive
+            };
+            self.start_connect(index, Duration::ZERO, keep);
+        }
+        // 延迟升档。
+        if self.promote_at.is_some_and(|t| t <= now) {
+            self.promote_at = None;
+            self.promote(now);
+        }
+        // Standby 连接静默即重置升档门禁：QUIC 重传会让下行窗口的探测在恢复后"成功"，
+        // 只有持续有入站流量的连接才允许累计连续成功。阈值 1.2x probe_interval：
+        // 健康探测节奏间隙约 1x，抖动下行窗口造成静默必然超过它。
+        if let (Some(ai), Some(sb)) = (self.active, self.standby)
+            && self.cfg.endpoints[sb].priority < self.cfg.endpoints[ai].priority
+            && let Some(client) = self.slots[sb].client.as_ref()
+        {
+            let silence = now.duration_since(client.last_rx());
+            let threshold = self.cfg.params.probe_interval + self.cfg.params.probe_interval / 5;
+            if silence >= threshold && self.probe_streak > 0 {
+                self.probe_streak = 0;
+                self.gate.reset();
+                self.publish();
+            }
+        }
+        // 升档探测。
+        if self.next_probe.is_some_and(|t| t <= now) {
+            self.next_probe = None;
+            if let (Some(ai), Some(sb)) = (self.active, self.standby)
+                && self.cfg.endpoints[sb].priority < self.cfg.endpoints[ai].priority
+                && let (Some(client), Some(cid)) =
+                    (self.slots[sb].client.clone(), self.slots[sb].conn_id)
+            {
+                spawn_probe(
+                    client,
+                    cid,
+                    self.cfg.params.probe_interval,
+                    self.internal.clone(),
+                );
+                self.next_probe = Some(now + self.cfg.params.probe_interval);
+            }
+        }
+        self.refresh_state();
+    }
+
+    /// Disconnected 判定：无 Active 无 Standby，且所有端点被跳过或最近尝试失败。
+    fn refresh_state(&mut self) {
+        if self.active.is_none() {
+            let any_alive = self
+                .slots
+                .iter()
+                .any(|s| matches!(s.kind, SlotKind::Connected | SlotKind::Connecting));
+            let all_dead = self.slots.iter().all(|s| {
+                matches!(
+                    s.kind,
+                    SlotKind::SkippedUnreachable | SlotKind::SkippedBlocked
+                ) || (s.kind == SlotKind::Idle && s.last_error.is_some())
+            });
+            let new_state = if any_alive {
+                ChannelState::Connecting
+            } else if all_dead {
+                ChannelState::Disconnected
+            } else {
+                ChannelState::Connecting
+            };
+            if new_state != self.state {
+                self.state = new_state;
+                self.publish();
+            }
+        }
+    }
+
+    /// 计算最近截止时刻。
+    fn nearest_deadline(&self) -> Option<Instant> {
+        let mut nearest: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            nearest = Some(nearest.map_or(t, |x| x.min(t)));
+        };
+        if let Some(ai) = self.active
+            && let Some(client) = self.slots.get(ai).and_then(|s| s.client.as_ref())
+        {
+            consider(client.last_rx() + self.cfg.params.liveness_timeout);
+        }
+        for infl in self.inflight.values() {
+            consider(infl.deadline);
+        }
+        for slot in &self.slots {
+            if let Some(t) = slot.next_attempt {
+                consider(t);
+            }
+        }
+        if let Some(t) = self.next_probe {
+            consider(t);
+        }
+        if let Some(t) = self.promote_at {
+            consider(t);
+        }
+        if let (Some(ai), Some(sb)) = (self.active, self.standby)
+            && self.cfg.endpoints[sb].priority < self.cfg.endpoints[ai].priority
+            && let Some(client) = self.slots[sb].client.as_ref()
+        {
+            let threshold = self.cfg.params.probe_interval + self.cfg.params.probe_interval / 5;
+            consider(client.last_rx() + threshold);
+        }
+        nearest
     }
 }
 
@@ -696,6 +1380,7 @@ pub fn spawn_channel(cfg: ChannelConfig) -> (ChannelHandle, mpsc::Receiver<Chann
     let shared_session: SharedSessionRef = Arc::new(StdMutex::new(SharedSession {
         session: None,
         last_seq: 0,
+        has_active: false,
     }));
     let hello_lock = Arc::new(TokioMutex::new(()));
     let initial_slots: Vec<Slot> = (0..cfg.endpoints.len())
@@ -710,9 +1395,9 @@ pub fn spawn_channel(cfg: ChannelConfig) -> (ChannelHandle, mpsc::Receiver<Chann
         None,
         0,
         None,
+        0,
     );
     let (status_tx, status_rx) = watch::channel(initial_status);
-    // 排序器。
     let (seq_tx, seq_rx) = mpsc::channel::<SeqMsg>(256);
     {
         let shared = shared_session.clone();
@@ -723,589 +1408,95 @@ pub fn spawn_channel(cfg: ChannelConfig) -> (ChannelHandle, mpsc::Receiver<Chann
 
     let task_cfg = cfg.clone();
     let task = tokio::spawn(async move {
-        let cfg = task_cfg;
-        let n = cfg.endpoints.len();
-        let mut slots: Vec<Slot> = initial_slots;
-        let mut active: Option<usize> = None;
-        let mut standby: Option<usize> = None;
-        let mut inflight: HashMap<RequestId, Inflight> = HashMap::new();
-        let mut switches = 0u64;
-        let mut last_switch: Option<SwitchRecord> = None;
-        let mut next_conn_id = 1u64;
-        let mut state = ChannelState::Connecting;
-        let mut last_switch_at = Instant::now();
-        let mut gate = PromotionGate::new(cfg.params.promote_k, cfg.params.promote_cooldown);
-        let mut next_probe: Option<Instant> = None;
-        let mut active_tasks: HashMap<usize, Vec<tokio::task::JoinHandle<()>>> = HashMap::new();
-        let mut env_changes = cfg.env.changes();
-        let mut shutdown = false;
-
-        fn conn_index(slots: &[Slot], conn_id: u64) -> Option<usize> {
-            slots
-                .iter()
-                .position(|s| s.conn_id == Some(conn_id) && s.kind == SlotKind::Connected)
-        }
-
-        // 初始：无 Active，全部可用端点错峰发起。
-        let order: Vec<usize> = {
-            let mut v: Vec<_> = (0..n).collect();
-            v.sort_by_key(|i| cfg.endpoints[*i].priority);
-            v
+        let n = task_cfg.endpoints.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|i| task_cfg.endpoints[*i].priority);
+        let mut actor = Actor {
+            cfg: task_cfg,
+            slots: initial_slots,
+            active: None,
+            standby: None,
+            inflight: HashMap::new(),
+            switches: 0,
+            last_switch: None,
+            last_switch_at: Instant::now(),
+            state: ChannelState::Connecting,
+            gate: PromotionGate::new(cfg.params.promote_k, cfg.params.promote_cooldown),
+            next_probe: None,
+            probe_streak: 0,
+            promote_at: None,
+            next_conn_id: 1,
+            active_tasks: HashMap::new(),
+            order,
+            internal: internal_tx.clone(),
+            hello_lock,
+            shared_session,
+            seq_tx,
+            status_tx,
         };
-        let mut stagger_count = 0u32;
-        for index in &order {
-            let (nr, blocked, _, _) = availability(&cfg, *index);
+        // 初始：无 Active，全部可用端点错峰发起。
+        let mut stagger = 0u32;
+        let order_snapshot = actor.order.clone();
+        for index in &order_snapshot {
+            let (nr, blocked, _, _) = availability(&actor.cfg, *index);
             if nr {
-                slots[*index].kind = SlotKind::SkippedUnreachable;
+                actor.slots[*index].kind = SlotKind::SkippedUnreachable;
             } else if blocked {
-                slots[*index].kind = SlotKind::SkippedBlocked;
+                actor.slots[*index].kind = SlotKind::SkippedBlocked;
             } else {
-                let conn_id = next_conn_id;
-                next_conn_id += 1;
-                slots[*index].kind = SlotKind::Connecting;
-                slots[*index].conn_id = Some(conn_id);
-                spawn_connect(
-                    cfg.clone(),
-                    *index,
-                    conn_id,
-                    cfg.params.connect_stagger * stagger_count,
-                    cfg.params.keep_alive,
-                    hello_lock.clone(),
-                    shared_session.clone(),
-                    internal_tx.clone(),
-                );
-                stagger_count += 1;
+                let delay = actor.cfg.params.connect_stagger * stagger;
+                let keep = actor.cfg.params.keep_alive;
+                actor.start_connect(*index, delay, keep);
+                stagger += 1;
             }
         }
+        actor.refresh_state();
+        actor.publish();
 
-        macro_rules! publish {
-            () => {{
-                let session_id = shared_session.lock().expect("session").session;
-                let _ = status_tx.send(make_status(
-                    &cfg,
-                    &slots,
-                    state,
-                    active,
-                    standby,
-                    last_switch.clone(),
-                    switches,
-                    session_id,
-                ));
-            }};
-        }
-        publish!();
-
-        // 单一定时器：最近截止时刻驱动。
         let timer =
             tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_secs(3600));
         tokio::pin!(timer);
+        let mut env_changes = actor.cfg.env.changes();
+        let mut shutdown = false;
 
         while !shutdown {
-            // 计算最近截止时刻。
-            let mut nearest: Option<Instant> = None;
-            let mut consider = |t: Instant| {
-                nearest = Some(nearest.map_or(t, |x| x.min(t)));
-            };
-            if let Some(ai) = active
-                && let Some(client) = slots.get(ai).and_then(|s| s.client.as_ref())
-            {
-                consider(client.last_rx() + cfg.params.liveness_timeout);
-            }
-            for infl in inflight.values() {
-                consider(infl.deadline);
-            }
-            for slot in &slots {
-                if let Some(t) = slot.next_attempt {
-                    consider(t);
+            match actor.nearest_deadline() {
+                Some(t) => {
+                    let t2 = tokio::time::Instant::from_std(t);
+                    timer.as_mut().reset(if t2 > tokio::time::Instant::now() {
+                        t2
+                    } else {
+                        tokio::time::Instant::now()
+                    });
                 }
-            }
-            if let Some(t) = next_probe {
-                consider(t);
-            }
-            if let Some(t) = nearest {
-                let t2 = tokio::time::Instant::from_std(t);
-                if t2 > tokio::time::Instant::now() {
-                    timer.as_mut().reset(t2);
-                } else {
-                    timer.as_mut().reset(tokio::time::Instant::now());
-                }
-            } else {
-                timer
+                None => timer
                     .as_mut()
-                    .reset(tokio::time::Instant::now() + Duration::from_secs(3600));
+                    .reset(tokio::time::Instant::now() + Duration::from_secs(3600)),
             }
-
             tokio::select! {
                 cmd = cmd_rx.recv() => match cmd {
-                    Some(Command::Call(job)) => {
-                        let id = job.req.request_id;
-                        let deadline = Instant::now() + cfg.params.rpc_timeout;
-                        inflight.insert(id, Inflight { req: job.req.clone(), tx: Some(job.tx), attempt_conn_id: None, deadline });
-                        if let Some(ai) = active
-                            && let Some(client) = slots[ai].client.clone() {
-                                let conn_id = slots[ai].conn_id.unwrap_or(0);
-                                if let Some(infl) = inflight.get_mut(&id) {
-                                    infl.attempt_conn_id = Some(conn_id);
-                                }
-                                spawn_call(client, job.req, conn_id, internal_tx.clone());
-                            }
-                    }
+                    Some(Command::Call(job)) => actor.on_call(job, Instant::now()),
                     Some(Command::Shutdown) | None => shutdown = true,
                 },
                 msg = internal_rx.recv() => match msg {
-                    Some(Internal::Connected { index, conn_id, result }) => {
-                        if slots[index].conn_id != Some(conn_id) || slots[index].kind != SlotKind::Connecting {
-                            continue;
-                        }
-                        match result {
-                            Ok(client) => {
-                                slots[index].backoff.reset();
-                                slots[index].last_error = None;
-                                let (_, _, _, egress_name) = availability(&cfg, index);
-                                slots[index].egress_name = egress_name;
-                                let client = Arc::new(client);
-                                spawn_conn_closed_watcher(client.clone(), conn_id, internal_tx.clone());
-                                if let Some(session_id) = shared_session.lock().expect("session").session
-                                    && session_id == client.server_hello().session_id {
-                                        spawn_stream1_forwarder(client.clone(), session_id, seq_tx.clone());
-                                    }
-                                slots[index].kind = SlotKind::Connected;
-                                slots[index].client = Some(client.clone());
-                                slots[index].conn_id = Some(conn_id);
-
-                                if active.is_none() {
-                                    active = Some(index);
-                                    state = ChannelState::Active;
-                                    switches += 1;
-                                    last_switch_at = Instant::now();
-                                    last_switch = Some(SwitchRecord { from: None, to: index, reason: SwitchReason::Initial, at: last_switch_at });
-                                    let mut tasks = Vec::new();
-                                    tasks.push(spawn_active_ping(client.clone(), cfg.params.keep_alive));
-                                    tasks.push(spawn_lease_loop(client.clone(), cfg.params.lease_ttl, cfg.params.lease_renew));
-                                    active_tasks.insert(index, tasks);
-                                    // 补建 Standby。
-                                    for other in &order {
-                                        if Some(*other) != active && slots[*other].kind == SlotKind::Idle {
-                                            let cid = next_conn_id;
-                                            next_conn_id += 1;
-                                            slots[*other].kind = SlotKind::Connecting;
-                                            slots[*other].conn_id = Some(cid);
-                                            spawn_connect(cfg.clone(), *other, cid, Duration::ZERO, cfg.params.standby_keep_alive, hello_lock.clone(), shared_session.clone(), internal_tx.clone());
-                                        }
-                                    }
-                                    // 重发等待中的 at_least_once。
-                                    let ids: Vec<RequestId> = inflight.keys().copied().collect();
-                                    for id in ids {
-                                        if let Some(infl) = inflight.get_mut(&id)
-                                            && infl.attempt_conn_id.is_none() {
-                                                infl.attempt_conn_id = Some(conn_id);
-                                                spawn_call(client.clone(), infl.req.clone(), conn_id, internal_tx.clone());
-                                            }
-                                    }
-                                } else if Some(index) != active {
-                                    let better = standby.is_none_or(|sb| cfg.endpoints[index].priority < cfg.endpoints[sb].priority);
-                                    if better {
-                                        if let Some(old) = standby {
-                                            if let Some(c) = slots[old].client.take() {
-                                                c.close();
-                                            }
-                                            slots[old].kind = SlotKind::Idle;
-                                            slots[old].conn_id = None;
-                                        }
-                                        standby = Some(index);
-                                        gate.reset();
-                                        next_probe = Some(Instant::now() + cfg.params.probe_interval);
-                                    } else {
-                                        client.close();
-                                        slots[index].kind = SlotKind::Idle;
-                                        slots[index].client = None;
-                                        slots[index].conn_id = None;
-                                    }
-                                }
-                                publish!();
-                            }
-                            Err(err) => {
-                                slots[index].last_error = Some(err.code());
-                                slots[index].kind = SlotKind::Idle;
-                                slots[index].conn_id = None;
-                                let delay = slots[index].backoff.next_delay();
-                                slots[index].next_attempt = Some(Instant::now() + delay);
-                                publish!();
-                            }
-                        }
-                    }
-                    Some(Internal::ConnClosed { conn_id }) => {
-                        if let Some(index) = conn_index(&slots, conn_id) {
-                            slots[index].client = None;
-                            slots[index].kind = SlotKind::Idle;
-                            slots[index].conn_id = None;
-                            slots[index].next_attempt = Some(Instant::now());
-                            if Some(index) == active {
-                                // 连接失效切换。
-                                let from = active;
-                                if let Some(tasks) = active_tasks.remove(&index) {
-                                    for t in tasks { t.abort(); }
-                                }
-                                if let Some(sb) = standby.filter(|s| slots[*s].client.is_some()) {
-                                    active = Some(sb);
-                                    standby = None;
-                                    switches += 1;
-                                    last_switch_at = Instant::now();
-                                    last_switch = Some(SwitchRecord { from, to: sb, reason: SwitchReason::ConnectionLost, at: last_switch_at });
-                                    gate.reset();
-                                    if let Some(client) = slots[sb].client.clone() {
-                                        let cid = slots[sb].conn_id.unwrap_or(0);
-                                        let mut tasks = Vec::new();
-                                        tasks.push(spawn_active_ping(client.clone(), cfg.params.keep_alive));
-                                        tasks.push(spawn_lease_loop(client.clone(), cfg.params.lease_ttl, cfg.params.lease_renew));
-                                        active_tasks.insert(sb, tasks);
-                                        let ids: Vec<RequestId> = inflight.keys().copied().collect();
-                                        for id in ids {
-                                            if let Some(infl) = inflight.get_mut(&id) {
-                                                match infl.req.delivery {
-                                                    Delivery::AtMostOnce => {
-                                                        if let Some(mut done) = inflight.remove(&id)
-                                                            && let Some(tx) = done.tx.take() { let _ = tx.send(Err(CallError::UnknownOutcome)); }
-                                                    }
-                                                    _ => {
-                                                        infl.attempt_conn_id = Some(cid);
-                                                        spawn_call(client.clone(), infl.req.clone(), cid, internal_tx.clone());
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    // 补建 Standby。
-                                    for other in &order {
-                                        if Some(*other) != active && slots[*other].kind == SlotKind::Idle {
-                                            slots[*other].next_attempt = Some(Instant::now());
-                                        }
-                                    }
-                                } else {
-                                    active = None;
-                                    standby = None;
-                                    state = ChannelState::Connecting;
-                                    let ids: Vec<RequestId> = inflight.keys().copied().collect();
-                                    for id in ids {
-                                        if let Some(infl) = inflight.get_mut(&id) {
-                                            if infl.req.delivery == Delivery::AtMostOnce {
-                                                if let Some(mut done) = inflight.remove(&id)
-                                                    && let Some(tx) = done.tx.take() { let _ = tx.send(Err(CallError::UnknownOutcome)); }
-                                            } else {
-                                                infl.attempt_conn_id = None;
-                                            }
-                                        }
-                                    }
-                                }
-                                publish!();
-                            } else if Some(index) == standby {
-                                standby = None;
-                                publish!();
-                            }
-                        }
-                    }
-                    Some(Internal::ProbeResult { conn_id, ok }) => {
-                        if let Some(sb) = standby
-                            && slots[sb].conn_id == Some(conn_id) {
-                                if gate.probe(ok, Instant::now(), last_switch_at) {
-                                    // 升档：Standby 更优，原 Active 转 Standby。
-                                    if let Some(ai) = active
-                                        && cfg.endpoints[sb].priority < cfg.endpoints[ai].priority {
-                                            let from = active;
-                                            if let Some(tasks) = active_tasks.remove(&ai) {
-                                                for t in tasks { t.abort(); }
-                                            }
-                                            active = Some(sb);
-                                            standby = Some(ai);
-                                            switches += 1;
-                                            last_switch_at = Instant::now();
-                                            last_switch = Some(SwitchRecord { from, to: sb, reason: SwitchReason::Promote, at: last_switch_at });
-                                            gate.reset();
-                                            next_probe = None;
-                                            if let Some(client) = slots[sb].client.clone() {
-                                                let mut tasks = Vec::new();
-                                                tasks.push(spawn_active_ping(client.clone(), cfg.params.keep_alive));
-                                                tasks.push(spawn_lease_loop(client.clone(), cfg.params.lease_ttl, cfg.params.lease_renew));
-                                                active_tasks.insert(sb, tasks);
-                                            }
-                                            publish!();
-                                        }
-                                } else {
-                                    next_probe = Some(Instant::now() + cfg.params.probe_interval);
-                                }
-                            }
-                    }
-                    Some(Internal::CallDone { id, conn_id, result }) => {
-                        let accept = match inflight.get(&id) {
-                            Some(infl) => {
-                                if !result.as_ref().err().is_some_and(|e: &CallError| e.is_local_failure()) {
-                                    true
-                                } else {
-                                    infl.attempt_conn_id == Some(conn_id)
-                                }
-                            }
-                            None => false,
-                        };
-                        if accept
-                            && let Some(mut infl) = inflight.remove(&id)
-                                && let Some(tx) = infl.tx.take() {
-                                    let _ = tx.send(result);
-                                }
-                    }
+                    Some(Internal::Connected { index, conn_id, result }) => actor.on_connected(index, conn_id, result, Instant::now()),
+                    Some(Internal::ConnClosed { conn_id }) => actor.on_conn_closed(conn_id, Instant::now()),
+                    Some(Internal::ProbeResult { conn_id, ok }) => actor.on_probe_result(conn_id, ok, Instant::now()),
+                    Some(Internal::CallDone { id, conn_id, result }) => actor.on_call_done(id, conn_id, result),
                     None => break,
                 },
                 changed = env_changes.changed() => {
-                    if changed.is_err() {
-                        continue;
-                    }
-                    let mut active_down: Option<SwitchReason> = None;
-                    for index in 0..n {
-                        let (nr, blocked, _, egress_name) = availability(&cfg, index);
-                        let down = nr || blocked || (slots[index].kind == SlotKind::Connected && egress_name != slots[index].egress_name);
-                        match slots[index].kind {
-                            SlotKind::SkippedUnreachable | SlotKind::SkippedBlocked if !nr && !blocked => {
-                                slots[index].kind = SlotKind::Idle;
-                                slots[index].backoff.reset();
-                                slots[index].next_attempt = Some(Instant::now());
-                            }
-                            SlotKind::Idle | SlotKind::Connecting | SlotKind::Connected => {
-                                if nr {
-                                    if Some(index) == active {
-                                        active_down = Some(SwitchReason::EgressDown);
-                                    } else {
-                                        if slots[index].kind == SlotKind::Connected
-                                            && let Some(c) = slots[index].client.take() { c.close(); }
-                                        if Some(index) == standby { standby = None; }
-                                        slots[index].kind = SlotKind::SkippedUnreachable;
-                                        slots[index].conn_id = None;
-                                    }
-                                } else if blocked {
-                                    if Some(index) == active {
-                                        active_down = Some(SwitchReason::BlockedByDependency);
-                                    } else {
-                                        if slots[index].kind == SlotKind::Connected
-                                            && let Some(c) = slots[index].client.take() { c.close(); }
-                                        if Some(index) == standby { standby = None; }
-                                        slots[index].kind = SlotKind::SkippedBlocked;
-                                        slots[index].conn_id = None;
-                                    }
-                                } else if down && slots[index].kind == SlotKind::Connected {
-                                    // 出口网卡变化。
-                                    if Some(index) == active {
-                                        active_down = Some(SwitchReason::EgressDown);
-                                    } else {
-                                        if let Some(c) = slots[index].client.take() { c.close(); }
-                                        if Some(index) == standby { standby = None; }
-                                        slots[index].kind = SlotKind::Idle;
-                                        slots[index].conn_id = None;
-                                        slots[index].next_attempt = Some(Instant::now());
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(reason) = active_down {
-                        // 与 ConnClosed 同一切换逻辑（简化内联）。
-                        let ai = active.unwrap();
-                        if let Some(tasks) = active_tasks.remove(&ai) {
-                            for t in tasks { t.abort(); }
-                        }
-                        if let Some(c) = slots[ai].client.take() { c.close(); }
-                        slots[ai].kind = if reason == SwitchReason::EgressDown { SlotKind::SkippedUnreachable } else { SlotKind::SkippedBlocked };
-                        slots[ai].conn_id = None;
-                        let from = active;
-                        if let Some(sb) = standby.filter(|s| slots[*s].client.is_some()) {
-                            active = Some(sb);
-                            standby = None;
-                            switches += 1;
-                            last_switch_at = Instant::now();
-                            last_switch = Some(SwitchRecord { from, to: sb, reason, at: last_switch_at });
-                            gate.reset();
-                            if let Some(client) = slots[sb].client.clone() {
-                                let cid = slots[sb].conn_id.unwrap_or(0);
-                                let mut tasks = Vec::new();
-                                tasks.push(spawn_active_ping(client.clone(), cfg.params.keep_alive));
-                                tasks.push(spawn_lease_loop(client.clone(), cfg.params.lease_ttl, cfg.params.lease_renew));
-                                active_tasks.insert(sb, tasks);
-                                let ids: Vec<RequestId> = inflight.keys().copied().collect();
-                                for id in ids {
-                                    if let Some(infl) = inflight.get_mut(&id) {
-                                        match infl.req.delivery {
-                                            Delivery::AtMostOnce => {
-                                                if let Some(mut done) = inflight.remove(&id)
-                                                    && let Some(tx) = done.tx.take() { let _ = tx.send(Err(CallError::UnknownOutcome)); }
-                                            }
-                                            _ => {
-                                                infl.attempt_conn_id = Some(cid);
-                                                spawn_call(client.clone(), infl.req.clone(), cid, internal_tx.clone());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            active = None;
-                            state = ChannelState::Connecting;
-                            let ids: Vec<RequestId> = inflight.keys().copied().collect();
-                            for id in ids {
-                                if let Some(infl) = inflight.get_mut(&id) {
-                                    if infl.req.delivery == Delivery::AtMostOnce {
-                                        if let Some(mut done) = inflight.remove(&id)
-                                            && let Some(tx) = done.tx.take() { let _ = tx.send(Err(CallError::UnknownOutcome)); }
-                                    } else {
-                                        infl.attempt_conn_id = None;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    publish!();
-                }
-                _ = &mut timer => {
-                    let now = Instant::now();
-                    // Active 存活判定。
-                    if let Some(ai) = active {
-                        let expired = slots[ai].client.as_ref().is_some_and(|c| now.duration_since(c.last_rx()) >= cfg.params.liveness_timeout);
-                        if expired {
-                            if let Some(tasks) = active_tasks.remove(&ai) {
-                                for t in tasks { t.abort(); }
-                            }
-                            if let Some(c) = slots[ai].client.take() { c.close(); }
-                            slots[ai].kind = SlotKind::Idle;
-                            slots[ai].conn_id = None;
-                            slots[ai].next_attempt = Some(now);
-                            let from = active;
-                            if let Some(sb) = standby.filter(|s| slots[*s].client.is_some()) {
-                                active = Some(sb);
-                                standby = None;
-                                switches += 1;
-                                last_switch_at = Instant::now();
-                                last_switch = Some(SwitchRecord { from, to: sb, reason: SwitchReason::Liveness, at: last_switch_at });
-                                gate.reset();
-                                if let Some(client) = slots[sb].client.clone() {
-                                    let cid = slots[sb].conn_id.unwrap_or(0);
-                                    let mut tasks = Vec::new();
-                                    tasks.push(spawn_active_ping(client.clone(), cfg.params.keep_alive));
-                                    tasks.push(spawn_lease_loop(client.clone(), cfg.params.lease_ttl, cfg.params.lease_renew));
-                                    active_tasks.insert(sb, tasks);
-                                    let ids: Vec<RequestId> = inflight.keys().copied().collect();
-                                    for id in ids {
-                                        if let Some(infl) = inflight.get_mut(&id) {
-                                            match infl.req.delivery {
-                                                Delivery::AtMostOnce => {
-                                                    if let Some(mut done) = inflight.remove(&id)
-                                                        && let Some(tx) = done.tx.take() { let _ = tx.send(Err(CallError::UnknownOutcome)); }
-                                                }
-                                                _ => {
-                                                    infl.attempt_conn_id = Some(cid);
-                                                    spawn_call(client.clone(), infl.req.clone(), cid, internal_tx.clone());
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                active = None;
-                                standby = None;
-                                state = ChannelState::Connecting;
-                                let ids: Vec<RequestId> = inflight.keys().copied().collect();
-                                for id in ids {
-                                    if let Some(infl) = inflight.get_mut(&id) {
-                                        if infl.req.delivery == Delivery::AtMostOnce {
-                                            if let Some(mut done) = inflight.remove(&id)
-                                                && let Some(tx) = done.tx.take() { let _ = tx.send(Err(CallError::UnknownOutcome)); }
-                                        } else {
-                                            infl.attempt_conn_id = None;
-                                        }
-                                    }
-                                }
-                            }
-                            publish!();
-                        }
-                    }
-                    // 在途超时。
-                    let now2 = Instant::now();
-                    let expired_ids: Vec<RequestId> = inflight.iter().filter(|(_, i)| i.deadline <= now2).map(|(id, _)| *id).collect();
-                    for id in expired_ids {
-                        if let Some(mut infl) = inflight.remove(&id)
-                            && let Some(tx) = infl.tx.take() {
-                                let err = if infl.attempt_conn_id.is_none() {
-                                    if state == ChannelState::Disconnected {
-                                        let any_unreachable = (0..n).any(|i| slots[i].kind == SlotKind::SkippedUnreachable);
-                                        let any_blocked = (0..n).any(|i| slots[i].kind == SlotKind::SkippedBlocked);
-                                        if any_blocked && !any_unreachable {
-                                            CallError::NoRoute(ErrorCode::Internal)
-                                        } else {
-                                            CallError::NoRoute(ErrorCode::Internal)
-                                        }
-                                    } else {
-                                        CallError::Timeout
-                                    }
-                                } else if infl.req.delivery == Delivery::AtMostOnce {
-                                    CallError::UnknownOutcome
-                                } else {
-                                    CallError::Timeout
-                                };
-                                let _ = tx.send(Err(err));
-                            }
-                    }
-                    // 端点重试。
-                    for index in 0..n {
-                        if slots[index].kind == SlotKind::Idle
-                            && slots[index].next_attempt.is_some_and(|t| t <= now)
-                            && slots[index].conn_id.is_none()
-                        {
-                            let (nr, blocked, _, _) = availability(&cfg, index);
-                            if nr || blocked {
-                                continue;
-                            }
-                            // 有 Active 时只补建比当前 Standby 更优或无 Standby 的端点。
-                            if active.is_some() {
-                                let better = standby.is_none_or(|sb| cfg.endpoints[index].priority < cfg.endpoints[sb].priority);
-                                if !better && Some(index) != active {
-                                    slots[index].next_attempt = Some(now + Duration::from_secs(5));
-                                    continue;
-                                }
-                            }
-                            slots[index].next_attempt = None;
-                            let cid = next_conn_id;
-                            next_conn_id += 1;
-                            slots[index].kind = SlotKind::Connecting;
-                            slots[index].conn_id = Some(cid);
-                            let keep = if active.is_some() { cfg.params.standby_keep_alive } else { cfg.params.keep_alive };
-                            spawn_connect(cfg.clone(), index, cid, Duration::ZERO, keep, hello_lock.clone(), shared_session.clone(), internal_tx.clone());
-                        }
-                    }
-                    // 升档探测。
-                    if next_probe.is_some_and(|t| t <= now) {
-                        next_probe = None;
-                        if let (Some(ai), Some(sb)) = (active, standby)
-                            && cfg.endpoints[sb].priority < cfg.endpoints[ai].priority
-                                && let (Some(client), Some(cid)) = (slots[sb].client.clone(), slots[sb].conn_id) {
-                                    spawn_probe(client, cid, cfg.params.probe_interval, internal_tx.clone());
-                                    next_probe = Some(now + cfg.params.probe_interval);
-                                }
-                    }
-                    // Disconnected 判定。
-                    if active.is_none() {
-                        let any_alive = slots.iter().any(|s| matches!(s.kind, SlotKind::Connected | SlotKind::Connecting));
-                        if !any_alive {
-                            let all_dead = slots.iter().all(|s| matches!(s.kind, SlotKind::SkippedUnreachable | SlotKind::SkippedBlocked) || (s.kind == SlotKind::Idle && s.last_error.is_some()));
-                            let new_state = if all_dead { ChannelState::Disconnected } else { ChannelState::Connecting };
-                            if new_state != state {
-                                state = new_state;
-                                publish!();
-                            }
-                        } else if state == ChannelState::Disconnected {
-                            state = ChannelState::Connecting;
-                            publish!();
-                        }
+                    if changed.is_ok() {
+                        actor.on_env_changed(Instant::now());
                     }
                 }
+                _ = &mut timer => actor.on_timer(Instant::now()),
+            }
+            if !shutdown {
+                actor.refresh_state();
             }
         }
-        for slot in &mut slots {
+        for slot in &mut actor.slots {
             if let Some(c) = slot.client.take() {
                 c.close();
             }

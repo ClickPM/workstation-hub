@@ -188,11 +188,13 @@ impl Identity {
         &self.cert_der
     }
 
-    pub(crate) fn private_key_der(&self) -> rustls::pki_types::PrivateKeyDer<'static> {
+    #[doc(hidden)]
+    pub fn private_key_der(&self) -> rustls::pki_types::PrivateKeyDer<'static> {
         rustls::pki_types::PrivatePkcs8KeyDer::from(self.key.serialize_der()).into()
     }
 
-    pub(crate) fn certificate_chain(&self) -> Vec<CertificateDer<'static>> {
+    #[doc(hidden)]
+    pub fn certificate_chain(&self) -> Vec<CertificateDer<'static>> {
         vec![self.cert_der.clone()]
     }
 }

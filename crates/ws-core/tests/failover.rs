@@ -12,6 +12,29 @@ use ws_core::server::{ServerConfig, serve};
 use ws_core::tls::TrustStore;
 use ws_proto::wire::rpc::{Delivery, RpcCall, SetVcpParams};
 
+/// 取 ephemeral 范围外的空闲端口，避免重启重绑时被并发临时 socket 抢占。
+fn high_free_ports(n: usize) -> Vec<SocketAddr> {
+    use std::net::UdpSocket;
+    for base_attempt in 0..200 {
+        let base = 21000 + (base_attempt * 7 + (std::process::id() as usize) % 500) % 3000;
+        let mut socks = Vec::new();
+        let mut ok = true;
+        for i in 0..n {
+            match UdpSocket::bind((Ipv4Addr::LOCALHOST, (base + i * 13) as u16)) {
+                Ok(s) => socks.push(s),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return socks.iter().map(|s| s.local_addr().unwrap()).collect();
+        }
+    }
+    panic!("no free high ports");
+}
+
 fn loopback() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
 }
@@ -380,12 +403,45 @@ async fn concurrent_calls_on_one_connection() {
 
 #[tokio::test]
 async fn channel_uses_single_session() {
-    let f = fixture(Duration::ZERO).await;
-    let (handle, _e) = channel(&f);
+    // 300ms 代理延迟让错峰握手真正重叠，验证 Hello 串行化只建一个会话。
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let cfg = ServerConfig {
+        listen: vec![loopback(), loopback()],
+        identity: server_id.clone(),
+        trust: TrustStore::new([client_id.host_id()]),
+        capabilities: vec![],
+        session: Default::default(),
+        limits: Default::default(),
+    };
+    let handler = Arc::new(TestHandler::default());
+    let server = serve(cfg, handler).await.unwrap();
+    let mut proxies = Vec::new();
+    for addr in server.local_addrs() {
+        proxies.push(UdpProxy::new_with_delay(addr, Duration::from_millis(300)).await);
+    }
+    let endpoints = proxies
+        .iter()
+        .enumerate()
+        .map(|(i, p)| EndpointSpec {
+            id: format!("ep{i}"),
+            priority: i as u32,
+            addr: p.addr,
+            via_host: None,
+            bind: None,
+        })
+        .collect();
+    let (handle, _e) = spawn_channel(ChannelConfig {
+        identity: client_id,
+        peer: server_id.host_id(),
+        endpoints,
+        capabilities: vec![],
+        params: ChannelParams::default(),
+        env: Arc::new(ManualEnvironment::new()),
+    });
     wait_active_standby(&handle, 0, 1).await;
-    // 等待错峰尝试全部落定的会话收敛。
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let stats = f.server.stats();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let stats = server.stats();
     assert_eq!(
         stats.sessions, 1,
         "expected single session, got {}",
@@ -393,7 +449,7 @@ async fn channel_uses_single_session() {
     );
     assert!(handle.status().borrow().session_id.is_some());
     handle.shutdown().await;
-    f.server.shutdown().await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -514,6 +570,7 @@ async fn promotion_requires_k3_and_8s_and_no_flap() {
         .unwrap_or_else(Instant::now);
     // ep0 抖动 1.5s 通 / 1.5s 断，约 12s；期间不得切换。
     let flap_start = Instant::now();
+    let _max_streak_during_flap = 0u32;
     while flap_start.elapsed() < Duration::from_secs(12) {
         f.proxies[0].restore();
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -539,8 +596,25 @@ async fn promotion_requires_k3_and_8s_and_no_flap() {
     // ep0 稳定，等待升档。
     f.proxies[0].restore();
     let stable_at = Instant::now();
+    let streak_watcher = {
+        let rx = handle.status();
+        tokio::spawn(async move {
+            let mut max = 0u32;
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline && max < 3 {
+                max = max.max(rx.borrow().probe_streak);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            max
+        })
+    };
     let (reason, _, at) = wait_switch(&handle, 0).await;
     assert_eq!(reason, SwitchReason::Promote);
+    let max_streak = streak_watcher.await.unwrap_or(0);
+    assert!(
+        max_streak >= 3,
+        "promotion without 3 consecutive probes (max streak {max_streak})"
+    );
     let since_last = at - last_switch_at;
     let stable_to_promote = at - stable_at;
     println!(
@@ -567,4 +641,295 @@ async fn promotion_requires_k3_and_8s_and_no_flap() {
     );
     handle.shutdown().await;
     f.server.shutdown().await;
+}
+
+fn channel_custom(
+    f: &Fixture,
+    all_via_host: bool,
+    rpc_timeout: Duration,
+) -> (
+    ws_core::channel::ChannelHandle,
+    tokio::sync::mpsc::Receiver<ws_core::channel::ChannelEvent>,
+) {
+    let endpoints = f
+        .proxies
+        .iter()
+        .enumerate()
+        .map(|(i, p)| EndpointSpec {
+            id: format!("ep{i}"),
+            priority: i as u32,
+            addr: p.addr,
+            via_host: (all_via_host || i == 0).then(|| "dep".to_owned()),
+            bind: None,
+        })
+        .collect();
+    spawn_channel(ChannelConfig {
+        identity: f.client_id.clone(),
+        peer: f.server_id.host_id(),
+        endpoints,
+        capabilities: vec![],
+        params: ChannelParams {
+            rpc_timeout,
+            ..ChannelParams::default()
+        },
+        env: f.env.clone(),
+    })
+}
+
+fn set_vcp_call() -> RpcCall {
+    RpcCall::DisplaySetVcp(SetVcpParams {
+        edid_hash: "x".into(),
+        code: 0x10,
+        value: 50,
+        expected_owner: "owner".into(),
+    })
+}
+
+async fn wait_disconnected(handle: &ws_core::channel::ChannelHandle) {
+    use ws_core::channel::ChannelState;
+    let mut rx = handle.status();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if rx.borrow().state == ChannelState::Disconnected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "state did not reach Disconnected: {:?}",
+            rx.borrow()
+        );
+        tokio::time::timeout(Duration::from_millis(100), rx.changed())
+            .await
+            .ok();
+    }
+}
+
+#[tokio::test]
+async fn call_without_route_returns_no_route() {
+    use ws_core::channel::Egress;
+    use ws_core::client::CallError;
+    use ws_proto::error_code::ErrorCode;
+    // 全部端点 NotReachableFromHere。
+    let f = fixture(Duration::ZERO).await;
+    for p in &f.proxies {
+        f.env.set_egress(p.addr, Egress::NotReachableFromHere);
+    }
+    let (handle, _events) = channel_custom(&f, false, Duration::from_millis(1500));
+    wait_disconnected(&handle).await;
+    let err = handle
+        .call(set_vcp_call(), Delivery::AtLeastOnce)
+        .await
+        .expect_err("call must fail");
+    assert!(
+        matches!(err, CallError::NoRoute(ErrorCode::NotReachableFromHere)),
+        "expected NoRoute(NotReachableFromHere), got {err:?}"
+    );
+    handle.shutdown().await;
+    f.server.shutdown().await;
+    // 全部端点被依赖主机阻断。
+    let f2 = fixture(Duration::ZERO).await;
+    f2.env.set_host_up("dep", false);
+    let (handle2, _events2) = channel_custom(&f2, true, Duration::from_millis(1500));
+    wait_disconnected(&handle2).await;
+    let err2 = handle2
+        .call(set_vcp_call(), Delivery::AtLeastOnce)
+        .await
+        .expect_err("call must fail");
+    assert!(
+        matches!(err2, CallError::NoRoute(ErrorCode::BlockedByDependency)),
+        "expected NoRoute(BlockedByDependency), got {err2:?}"
+    );
+    handle2.shutdown().await;
+    f2.server.shutdown().await;
+}
+
+async fn wait_new_session(
+    handle: &ws_core::channel::ChannelHandle,
+    old: ws_proto::wire::ids::SessionId,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let rx = handle.status();
+    loop {
+        {
+            let s = rx.borrow();
+            if s.active.is_some() && s.session_id.is_some() && s.session_id != Some(old) {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no reconnection with new session: {:?}",
+            handle.status().borrow()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn expect_snapshot_then_event(
+    events: &mut tokio::sync::mpsc::Receiver<ws_core::channel::ChannelEvent>,
+    server: &ws_core::server::ServerHandle,
+) {
+    use ws_core::channel::ChannelEvent;
+    use ws_proto::wire::event::{EventBody, HealthChanged, HealthStatus};
+    let mut got_snapshot = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+        if matches!(ev, ChannelEvent::Snapshot(_)) {
+            got_snapshot = true;
+            break;
+        }
+    }
+    assert!(got_snapshot, "no snapshot after re-adoption");
+    server.publish(EventBody::HealthChanged(HealthChanged {
+        status: HealthStatus::Healthy,
+        message: None,
+    }));
+    let mut got_event = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+        if matches!(ev, ChannelEvent::Event(_)) {
+            got_event = true;
+            break;
+        }
+    }
+    assert!(got_event, "no event after re-adoption");
+}
+
+#[tokio::test]
+async fn reconnects_after_server_restart() {
+    // 初次监听即用 ephemeral 范围外的端口：重启重绑时端口不会被并发临时 socket 抢占。
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let listen = high_free_ports(3);
+    let cfg0 = ServerConfig {
+        listen: listen.clone(),
+        identity: server_id.clone(),
+        trust: TrustStore::new([client_id.host_id()]),
+        capabilities: vec![],
+        session: Default::default(),
+        limits: Default::default(),
+    };
+    let server = serve(cfg0, Arc::new(TestHandler::default())).await.unwrap();
+    let mut proxies = Vec::new();
+    for addr in server.local_addrs() {
+        proxies.push(UdpProxy::new(addr).await);
+    }
+    let env = Arc::new(ManualEnvironment::new());
+    let endpoints = proxies
+        .iter()
+        .enumerate()
+        .map(|(i, p)| EndpointSpec {
+            id: format!("ep{i}"),
+            priority: i as u32,
+            addr: p.addr,
+            via_host: None,
+            bind: None,
+        })
+        .collect();
+    let (handle, mut events) = spawn_channel(ChannelConfig {
+        identity: client_id.clone(),
+        peer: server_id.host_id(),
+        endpoints,
+        capabilities: vec![],
+        params: ChannelParams::default(),
+        env,
+    });
+    wait_active_standby(&handle, 0, 1).await;
+    let old_session = handle.status().borrow().session_id.expect("session");
+    let addrs = server.local_addrs();
+    // 重绑窗口期阻断 client 流量：否则 client 重连的 Initial 会在半绑定的新 endpoint
+    // 里留下握手状态，干扰后续绑定尝试。
+    for pr in &proxies {
+        pr.drop_packets();
+    }
+    server.shutdown().await;
+    let cfg = ServerConfig {
+        listen: addrs,
+        identity: server_id.clone(),
+        trust: TrustStore::new([client_id.host_id()]),
+        capabilities: vec![],
+        session: Default::default(),
+        limits: Default::default(),
+    };
+    // 等旧 endpoint 的 socket 全部释放后再一次性 serve，避免半绑定尝试
+    // 自身的僵尸 endpoint 与后续重试相互干扰。
+    let bind_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if cfg
+            .listen
+            .iter()
+            .all(|a| std::net::UdpSocket::bind(a).is_ok())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < bind_deadline,
+            "old server ports still bound after 20s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let server2 = serve(cfg.clone(), Arc::new(TestHandler::default()))
+        .await
+        .expect("rebind serve");
+    for pr in &proxies {
+        pr.restore();
+    }
+    wait_new_session(&handle, old_session).await;
+    expect_snapshot_then_event(&mut events, &server2).await;
+    handle.shutdown().await;
+    server2.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconnects_after_session_expired() {
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let cfg = ServerConfig {
+        listen: vec![loopback(), loopback(), loopback()],
+        identity: server_id.clone(),
+        trust: TrustStore::new([client_id.host_id()]),
+        capabilities: vec![],
+        session: ws_core::server::SessionParams {
+            retention: Duration::from_millis(500),
+            ..Default::default()
+        },
+        limits: Default::default(),
+    };
+    let server = serve(cfg, Arc::new(TestHandler::default())).await.unwrap();
+    let mut proxies = Vec::new();
+    for addr in server.local_addrs() {
+        proxies.push(UdpProxy::new(addr).await);
+    }
+    let env = Arc::new(ManualEnvironment::new());
+    let endpoints = proxies
+        .iter()
+        .enumerate()
+        .map(|(i, p)| EndpointSpec {
+            id: format!("ep{i}"),
+            priority: i as u32,
+            addr: p.addr,
+            via_host: None,
+            bind: None,
+        })
+        .collect();
+    let (handle, mut events) = spawn_channel(ChannelConfig {
+        identity: client_id.clone(),
+        peer: server_id.host_id(),
+        endpoints,
+        capabilities: vec![],
+        params: ChannelParams::default(),
+        env,
+    });
+    wait_active_standby(&handle, 0, 1).await;
+    let old_session = handle.status().borrow().session_id.expect("session");
+    // 只丢 server->client：client 的 close 帧到达 server，会话脱附后按短 retention 过期。
+    for p in &proxies {
+        p.drop_inbound();
+    }
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    for p in &proxies {
+        p.restore_inbound();
+    }
+    wait_new_session(&handle, old_session).await;
+    expect_snapshot_then_event(&mut events, &server).await;
+    handle.shutdown().await;
+    server.shutdown().await;
 }

@@ -86,6 +86,7 @@ impl Default for ServerLimits {
 }
 
 /// 服务端配置。
+#[derive(Clone)]
 pub struct ServerConfig {
     /// 监听地址。
     pub listen: Vec<SocketAddr>,
@@ -319,8 +320,28 @@ impl ServerHandle {
         for (_, ep) in self.endpoints.lock().expect("endpoints").drain(..) {
             ep.close(0u32.into(), b"shutdown");
         }
-        for task in self.tasks.lock().await.drain(..) {
+        // 显式关闭并清空全部会话：lease watchdog 等长睡眠任务持有 Shared，
+        // 若会话（及其 conns / 事件发送端）滞留，连接对象被间接保活，
+        // 监听 socket 最长 lease TTL 后才释放，服务端无法立即在原地址重启。
+        let drained: Vec<SessionState> = self
+            .shared
+            .sessions
+            .lock()
+            .expect("sessions")
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
+        for sess in drained {
+            for (_, entry) in sess.conns {
+                entry.conn.close(0u32.into(), b"shutdown");
+            }
+        }
+        let tasks: Vec<_> = self.tasks.lock().await.drain(..).collect();
+        for task in &tasks {
             task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
         }
     }
 }

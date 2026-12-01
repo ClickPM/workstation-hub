@@ -101,12 +101,16 @@ pub async fn wait_until(mut f: impl FnMut() -> bool) {
 pub struct UdpProxy {
     pub addr: SocketAddr,
     drop: Arc<AtomicBool>,
+    drop_from_target: Arc<AtomicBool>,
     packets: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl UdpProxy {
     pub async fn new(target: SocketAddr) -> Self {
+        Self::new_with_delay(target, Duration::ZERO).await
+    }
+    pub async fn new_with_delay(target: SocketAddr, delay: Duration) -> Self {
         let socket = Arc::new(
             tokio::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .await
@@ -114,8 +118,10 @@ impl UdpProxy {
         );
         let addr = socket.local_addr().unwrap();
         let drop = Arc::new(AtomicBool::new(false));
+        let drop_from_target = Arc::new(AtomicBool::new(false));
         let packets = Arc::new(AtomicUsize::new(0));
         let drop2 = drop.clone();
+        let drop_from_target2 = drop_from_target.clone();
         let packets2 = packets.clone();
         let task = tokio::spawn(async move {
             let mut client_peer: Option<SocketAddr> = None;
@@ -127,20 +133,37 @@ impl UdpProxy {
                 if drop2.load(Ordering::Relaxed) {
                     continue;
                 }
+                if from == target && drop_from_target2.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let data = buf[..n].to_vec();
                 if from == target {
                     if let Some(peer) = client_peer {
-                        let _ = socket.send_to(&buf[..n], peer).await;
+                        let socket2 = socket.clone();
+                        tokio::spawn(async move {
+                            if delay != Duration::ZERO {
+                                tokio::time::sleep(delay).await;
+                            }
+                            let _ = socket2.send_to(&data, peer).await;
+                        });
                     }
                 } else {
                     client_peer = Some(from);
                     packets2.fetch_add(1, Ordering::Relaxed);
-                    let _ = socket.send_to(&buf[..n], target).await;
+                    let socket2 = socket.clone();
+                    tokio::spawn(async move {
+                        if delay != Duration::ZERO {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let _ = socket2.send_to(&data, target).await;
+                    });
                 }
             }
         });
         Self {
             addr,
             drop,
+            drop_from_target,
             packets,
             task,
         }
@@ -150,6 +173,13 @@ impl UdpProxy {
     }
     pub fn restore(&self) {
         self.drop.store(false, Ordering::Relaxed);
+    }
+    /// 只丢 server->client 方向（client 的 close 帧仍能到达 server）。
+    pub fn drop_inbound(&self) {
+        self.drop_from_target.store(true, Ordering::Relaxed);
+    }
+    pub fn restore_inbound(&self) {
+        self.drop_from_target.store(false, Ordering::Relaxed);
     }
     pub fn packet_count(&self) -> usize {
         self.packets.load(Ordering::Relaxed)

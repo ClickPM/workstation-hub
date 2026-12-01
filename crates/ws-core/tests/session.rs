@@ -438,3 +438,64 @@ async fn instance_id_stable_across_connections() {
     );
     server.shutdown().await;
 }
+
+struct PanicHandler {
+    inner: TestHandler,
+}
+impl ws_core::server::ServiceHandler for PanicHandler {
+    async fn handle(
+        &self,
+        peer: &ws_core::server::PeerInfo,
+        call: RpcCall,
+    ) -> Result<ws_proto::wire::rpc::RpcResult, ws_proto::wire::rpc::WireError> {
+        if matches!(call, RpcCall::DisplaySetVcp(_)) {
+            panic!("intentional test panic");
+        }
+        self.inner.handle(peer, call).await
+    }
+    async fn state_snapshot(&self, peer: &ws_core::server::PeerInfo) -> ws_proto::RawCbor {
+        self.inner.state_snapshot(peer).await
+    }
+}
+
+#[tokio::test]
+async fn handler_panic_does_not_hang_duplicates() {
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let c = cfg(server_id.clone(), client_id.clone());
+    let handler = Arc::new(PanicHandler {
+        inner: TestHandler::default(),
+    });
+    let server = serve(c, handler).await.unwrap();
+    let addr = server.local_addrs()[0];
+    let client = connect(addr, client_id.clone(), server_id.host_id(), None).await;
+    let req = Request {
+        request_id: RequestId::from(rand::random::<[u8; 16]>()),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::DisplaySetVcp(ws_proto::wire::rpc::SetVcpParams {
+            edid_hash: "x".into(),
+            code: 0x10,
+            value: 1,
+            expected_owner: "o".into(),
+        }),
+    };
+    let resp = tokio::time::timeout(Duration::from_secs(3), client.send_request(req.clone()))
+        .await
+        .expect("first call hung")
+        .expect("first call transport");
+    let err = resp.outcome.expect_err("panic must yield error");
+    assert_eq!(err.code, ErrorCode::Internal, "unexpected code: {err:?}");
+    let before = server.stats().handler_executions;
+    let resp2 = tokio::time::timeout(Duration::from_secs(3), client.send_request(req))
+        .await
+        .expect("duplicate hung")
+        .expect("duplicate transport");
+    let err2 = resp2.outcome.expect_err("duplicate must replay error");
+    assert_eq!(err2.code, ErrorCode::Internal);
+    assert_eq!(
+        server.stats().handler_executions,
+        before,
+        "handler executed twice"
+    );
+    server.shutdown().await;
+}

@@ -270,7 +270,8 @@ pub fn ring_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-pub(crate) fn client_tls_config(
+#[doc(hidden)]
+pub fn client_tls_config(
     identity: &Identity,
     verifier: Arc<PinnedServerVerifier>,
     alpn: &[u8],
@@ -285,10 +286,8 @@ pub(crate) fn client_tls_config(
     Ok(cfg)
 }
 
-pub(crate) fn server_tls_config(
-    identity: &Identity,
-    trust: TrustStore,
-) -> Result<ServerConfig, Error> {
+#[doc(hidden)]
+pub fn server_tls_config(identity: &Identity, trust: TrustStore) -> Result<ServerConfig, Error> {
     let verifier = Arc::new(PinnedClientVerifier::new(trust, ring_provider()));
     let mut cfg = ServerConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])

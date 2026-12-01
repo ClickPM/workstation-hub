@@ -470,3 +470,166 @@ fn client_verifier_mismatch_is_pinned_key_mismatch() {
         "unexpected error: {msg}"
     );
 }
+
+// ---- TLS 1.2 真实内存握手负例 ----
+
+/// 在 ClientConnection 与 ServerConnection 之间搬字节，返回双方的首个错误。
+fn pump_handshake(
+    client: &mut rustls::ClientConnection,
+    server: &mut rustls::ServerConnection,
+) -> Result<(), rustls::Error> {
+    for _ in 0..200 {
+        // client -> server
+        let mut buf = Vec::new();
+        while client.wants_write() {
+            match client.write_tls(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => return Err(rustls::Error::General(format!("client write: {e}"))),
+            }
+        }
+        if !buf.is_empty() {
+            let mut slice = buf.as_slice();
+            if server.read_tls(&mut slice).is_err() {
+                return Err(rustls::Error::General("server read".into()));
+            }
+            server.process_new_packets()?;
+        }
+        // server -> client
+        let mut buf = Vec::new();
+        while server.wants_write() {
+            match server.write_tls(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => return Err(rustls::Error::General(format!("server write: {e}"))),
+            }
+        }
+        if !buf.is_empty() {
+            let mut slice = buf.as_slice();
+            if client.read_tls(&mut slice).is_err() {
+                return Err(rustls::Error::General("client read".into()));
+            }
+            client.process_new_packets()?;
+        }
+        if !client.is_handshaking() && !server.is_handshaking() {
+            return Ok(());
+        }
+    }
+    Err(rustls::Error::General("handshake did not complete".into()))
+}
+
+fn tls12_server_config(id: &Identity) -> rustls::ServerConfig {
+    rustls::ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(id.certificate_chain(), id.private_key_der())
+        .unwrap()
+}
+
+fn tls12_client_config(id: &Identity) -> rustls::ClientConfig {
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    #[derive(Debug)]
+    struct Any;
+    impl ServerCertVerifier for Any {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            vec![rustls::SignatureScheme::ED25519]
+        }
+    }
+    rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Any))
+        .with_client_auth_cert(id.certificate_chain(), id.private_key_der())
+        .unwrap()
+}
+
+#[test]
+fn tls12_rejected_client_side() {
+    // 我方 client（TLS1.3 only）对 TLS1.2-only 对端：握手必须失败。
+    let (server_id, client_id) = ids();
+    let verifier = Arc::new(ws_core::tls::PinnedServerVerifier::new(
+        server_id.host_id(),
+        rustls::crypto::ring::default_provider().into(),
+    ));
+    let cfg = ws_core::tls::client_tls_config(&client_id, verifier, b"ws/test").unwrap();
+    let mut client = rustls::ClientConnection::new(
+        Arc::new(cfg),
+        rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    let mut server =
+        rustls::ServerConnection::new(Arc::new(tls12_server_config(&server_id))).unwrap();
+    let out = pump_handshake(&mut client, &mut server);
+    assert!(
+        out.is_err(),
+        "TLS1.2-only peer must not complete handshake with TLS1.3-only client"
+    );
+}
+
+#[test]
+fn tls12_rejected_server_side() {
+    // 我方 server（TLS1.3 only）被 TLS1.2-only client 连接：握手必须失败。
+    let (server_id, client_id) = ids();
+    let cfg = ws_core::tls::server_tls_config(&server_id, TrustStore::new([client_id.host_id()]))
+        .unwrap();
+    let mut server = rustls::ServerConnection::new(Arc::new(cfg)).unwrap();
+    let mut client = rustls::ClientConnection::new(
+        Arc::new(tls12_client_config(&client_id)),
+        rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    let out = pump_handshake(&mut client, &mut server);
+    assert!(
+        out.is_err(),
+        "TLS1.2-only client must not complete handshake with TLS1.3-only server"
+    );
+}
+
+#[test]
+fn server_verifier_mismatch_is_pinned_key_mismatch() {
+    use rustls::server::danger::ClientCertVerifier;
+    let (a, _) = ids();
+    let b = Identity::generate().unwrap();
+    let verifier = ws_core::tls::PinnedClientVerifier::new(
+        TrustStore::new([a.host_id()]),
+        rustls::crypto::ring::default_provider().into(),
+    );
+    let out = verifier.verify_client_cert(
+        &rustls::pki_types::CertificateDer::from(b.certificate_der().to_vec()),
+        &[],
+        rustls::pki_types::UnixTime::now(),
+    );
+    let msg = format!("{:?}", out.unwrap_err());
+    assert!(
+        msg.contains("PinnedKeyMismatch") || msg.contains("mismatch"),
+        "unexpected error: {msg}"
+    );
+}

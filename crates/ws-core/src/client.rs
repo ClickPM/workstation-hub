@@ -44,6 +44,8 @@ pub struct ConnectOptions {
     pub keep_alive: Duration,
     /// 连接超时。
     pub connect_timeout: Duration,
+    /// QUIC 传输 idle 超时兜底。
+    pub max_idle_timeout: Duration,
 }
 
 impl ConnectOptions {
@@ -62,6 +64,7 @@ impl ConnectOptions {
             },
             keep_alive: Duration::from_secs(1),
             connect_timeout: Duration::from_secs(3),
+            max_idle_timeout: Duration::from_millis(15_000),
         }
     }
 }
@@ -672,7 +675,9 @@ pub async fn connect_quic(
     let mut cc = quinn::ClientConfig::new(Arc::new(crypto));
     let mut tc = quinn::TransportConfig::default();
     tc.keep_alive_interval(Some(opts.keep_alive));
-    tc.max_idle_timeout(Some(quinn::VarInt::from_u32(15_000).into()));
+    tc.max_idle_timeout(Some(
+        quinn::VarInt::from_u32(opts.max_idle_timeout.as_millis() as u32).into(),
+    ));
     cc.transport_config(Arc::new(tc));
 
     let bind_ip = opts.bind.unwrap_or(if opts.addr.is_ipv4() {
