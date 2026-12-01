@@ -1,6 +1,6 @@
 # Round 02 — `ws-daemon`（macOS / Linux）
 
-> 状态：进行中（2026-12-01 开工：平台层 + Sunshine 托管；网络层与 RPC 分发待 R1 接口稳定）　里程碑：M1-②　分支：`round-02`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-ca76dcd3-acc091e8214e0e87`）　基线：`round-01` 骨架提交 = `82f40f5`；R1 合并 `main` 后改为合入 `main`
+> 状态：进行中（2026-12-01 开工：第一批平台层 + Sunshine 托管；第二批合入 R1 `ws-proto`、`daemon.toml`、与传输无关的 RPC 业务逻辑；网络层与 RPC 分发待 `ws-core` 服务端接口稳定）　里程碑：M1-②　分支：`round-02`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-ca76dcd3-acc091e8214e0e87`）　基线：`round-01` 骨架提交 = `82f40f5`；R1 合并 `main` 后改为合入 `main`
 
 ## 角色（由所有者指定；空着就先问，不自选）
 
@@ -28,6 +28,26 @@
 - **单写者**：本轮不改 `crates/ws-proto/`、`crates/ws-core/`。需要它们的改动时报总监督，由 R1 开发者实现；R1 已合并后改动在本分支进行，并按规则 4 先改 02。
 - 机器：Mac mini M4（本机，macOS 27.2.1）、Arch 130（SSH `130`，GNOME + GDM，kernel 7.3.6）。Mac↔Arch 经 `bridge0`：Mac `10.0.0.2` / `192.168.100.169`，Arch `10.0.0.3` / `192.168.100.130`。
 - 上游：Sunshine `v2026.1128.53041`（两台都已装；Mac 的 Sunshine 所有者未在使用，可随意改配置、重置凭据）。
+- **R1-B 对 02 的契约改动**（规则 4 要求两张卡都记；R1 提交 `fff2e50`、`e8cd7ac`，经 `d11ce00` 合入本分支，以下按合入后的 02 原文核对）：
+  - **§ 1.1**：
+    - 帧上限写死为 1 MiB（1,048,576 字节）：长度为 0 或超限时读完 4 字节头就拒绝，不读 body、不按声明长度分配；CBOR 嵌套深度上限 32，不支持 indefinite 长度，截断与超深在类型化解码前拒绝。
+    - 新增「CBOR 编码约定」：map key 为文本、等于 snake_case 字段名；方法名 / 事件名 / 枚举值 / 错误码都编码为文本；`Option` 为 `None` 时不写 key；128 位 id（`request_id` / `session_id` / `instance_id` / `offer_id`）为定长 byte string，长度不符即解码错误；`edid_hash` 是文本，格式由 R2 定义（本分支 02 § 3.2「`edid_hash` 定义」）；解码不按对端声明长度预分配。
+    - 新增「顶层 `type` 判别」：Stream 0 为 `client_hello` / `server_hello` / `hello_reject` / `request` / `response`，Stream 1 为 `event` / `state_snapshot`，Stream 2 为 `presence_lease`；未知 `type` 映射为 `Unknown`。
+  - **§ 1.2**：版本协商规则——双方兼容当且仅当各自 `api_revision ≥ 对方 api_min_revision`，协商结果取两者 `api_revision` 的较小值；不兼容时服务端以 `hello_reject { code: "version_incompatible", api_revision, api_min_revision, message }` 代替 `server_hello` 并关闭连接，`message` 写清双方区间与该升级哪一侧。
+  - **§ 1.3 / § 1.4**：`request_id` 与 `delivery` 移进信封，`display.set_vcp`、`display.ensure_capture_target`、`policy.exec_action`、`sunshine.pair_begin` 的参数不再含它们；`policy.exec_action` 改为 `{ action, hook_name? }`；`state.snapshot` 改名 `state_snapshot`。
+  - **新增 § 1.5 载荷字段**：
+    - `request` 信封为 `request_id` / `delivery`（缺省 `at_least_once`）/ `method` / `params`；`response` 信封为 `request_id` / `method`，`result` 与 `error { code, message }` 恰有一个。
+    - 15 个方法的 params / result 表；`display.set_vcp` 的 `expected_owner` 为必填（`e8cd7ac`）。
+    - 事件 payload 为 `event { seq, event, data }`（`event` 不带 `event.` 前缀）。
+    - 控制连接 `state_snapshot { seq, state }` 的 `state` 为不透明 CBOR，内容由 R2 定义并回填。
+    - `presence_lease { ttl_ms }`。
+  - **新增 § 1.6 错误码目录**（20 个）：`pinned_key_mismatch`、`snapshot_required`、`unknown_outcome`、`blocked_by_dependency`、`not_reachable_from_here`、`unknown_hook`、`version_incompatible`、`frame_too_large`、`cas_mismatch`、`cooldown_active`、`unknown_method`、`invalid_params`、`not_supported`、`local_only`、`pair_no_pending_session`、`pair_ambiguous`、`pin_rejected`、`ticket_expired`、`timeout`、`internal`。
+  - **§ 3 开头**：配置文件拒绝未知字段与未知枚举值（与线协议相反）。除 `daemon.toml` 的 `[network]` 外，省略的节取保守缺省。新增校验清单：各类 id / priority 唯一；`via_host` 存在、不指向自己且无环；`ssh_bootstrap_target` 不以 `-` 开头；socket 地址端口非 0 且不得为未指定地址；`listen` 非空无重复；Sunshine enforce 三项精确等于安全值；`admin_url` 为回环 HTTPS；`custom_hook` 必须 `at_most_once`。
+  - **§ 4.1 `ws-local`**：
+    - 帧上限同为 1 MiB；顶层 `type` 为 `local_hello` / `request` / `response` / `state_snapshot` / `state_delta` / `resync_required`。
+    - `request` / `response` 信封与控制连接相同，本地方法的 `params` / `result` 为不透明 CBOR。
+    - `state_snapshot` 的五个状态节在 R3 定义前不透明。
+    - `state_delta { seq, ops }` 的每条 op 为 `{ topic, op: upsert|remove, key, value? }`。
 
 ## 裁定门
 
@@ -142,6 +162,69 @@
 ## 失败处理
 
 同一验收项针对性整改后连续 2 次验证仍不过 → 写 `rounds/round-02/BLOCKED.md`，停下呼人。禁止放宽验收标准自我通过。
+
+## 需要 R1 改动（单写者）
+
+对照合入后（`d11ce00`，R1 头 `e8cd7ac`）的 `ws-proto` 实际类型逐字段核对。本分支不改 `crates/ws-proto/`、`crates/ws-core/` 与 02 § 1。下面只列真缺的项；R1 改好之前，`ws-daemon` 先用 `src/rpc/types.rs` 里形状相同的内部类型。
+
+1. **`wire::rpc::HostInfoResult` 缺 `os`、`arch`、`hostname`**：02 § 1.5 已写 `{ os, os_version, arch, hostname, sunshine }`，代码只有 `os_version` 与 `sunshine?`。
+   - **期望形状**：req `os: String`、`os_version: String`、`arch: String`、`hostname: String`，opt `sunshine`。
+   - **02 § 1.5 建议补一句**：「`os` 取 `macos` / `linux`，`arch` 取 Rust `std::env::consts::ARCH`（如 `aarch64` / `x86_64`）」。
+2. **`wire::rpc::HostPrivacyStatusResult` 的 key 与 02 不一致**：代码用 `macos` / `arch`，02 § 1.5 是 `mac?` / `linux?`。
+   - **期望**：key 改为 `mac` / `linux`，02 不动。`ArchPrivacyStatus` 建议同时改名为 `LinuxPrivacyStatus`。
+3. **`MacPrivacyStatus` 三项 Sunshine 权限是 `Option<bool>`，表达不了 Sunshine `/api/permissions` 的四种状态**：Mac 实测系统录音为 `on_use`。
+   - **期望**：新增 `wire_enum! PermissionStatus { Granted = "granted", Denied = "denied", NotDetermined = "not_determined", OnUse = "on_use" }`；`sunshine_screen_recording` / `sunshine_accessibility` / `sunshine_system_audio` 改为 `Option<PermissionStatus>`；`clipboard_access_policy: Option<String>` 不变。
+   - **02 § 1.5 建议文字**：「mac 三项权限取 `granted | denied | not_determined | on_use`（来自 Sunshine `/api/permissions`；`on_use` 表示首次使用时才由系统询问）；`clipboard_access_policy` 取 `default | ask | always_allow | always_deny`（本进程 `NSPasteboard.accessBehavior`）」。
+4. **`ArchPrivacyStatus.gsd_power_suspend_enabled` 只有一个布尔值，验收 11 要用户与 `gdm` 两侧分开报**：
+   - **期望**：改为 `gsd_power_suspend_user: Option<bool>` 与 `gsd_power_suspend_gdm: Option<bool>`。
+   - **02 § 1.5 建议文字**：
+     - 「`gsd_power_suspend_user` / `gsd_power_suspend_gdm`：该侧 `org.gnome.settings-daemon.plugins.power` 的 `sleep-inactive-ac-type` 或 `sleep-inactive-battery-type` 任一不为 `nothing` 即为 true」；
+     - 「`i2c_permission`：当前进程能以读写打开至少一个 `/dev/i2c-*`（组成员或 uaccess ACL 均可）」；
+     - 「`sunshine_setcap`：Sunshine 可执行文件的 permitted 集合含 `cap_sys_admin`」。
+5. **`wire::rpc::DisplayInfo` 的 `edid_hash` / `uuid` / `connector` 是必填，`is_virtual` 的语义与 02 不一致**（`event::DisplayChanged.displays` 用同一类型，也受影响）：
+   - `edid_hash`：本项目的虚拟屏没有 EDID（02 § 3.2「没有 `edid_hash` 的显示器」），改为 `Option<EdidHash>`。
+   - `uuid`：Linux DRM 没有显示器 UUID，改为 `Option<String>`。
+   - `connector`：macOS 只在 `IODisplayIsHDMISink` 时能确定是 `HDMI`，改为 `Option<String>`。
+   - `is_virtual`：代码注释是「本项目创建的虚拟屏」，02 § 1.3 是「是否为虚拟屏」。建议采用代码的含义；`ws-daemon` 不列出别的虚拟屏（AirPlay / 随航：无 EDID、无 DDC，与 owner 推导无关）。
+   - **02 建议**：§ 1.5 改为 `{ displays: [{ edid_hash?, uuid?, connector?, hpd, ddc_capable, is_virtual }] }`；§ 1.3 `display.list` 行改为「……是否为本项目创建的虚拟屏（其他虚拟屏不列出）」。
+6. **`SetVcpParams.expected_owner: String` 没有定义格式与比较对象**：类型形状不变，缺的是 02 文字。
+   - **02 § 1.3 `display.set_vcp` 行建议补**：「`expected_owner` 为客户端推导出的当前视频源主机的 `host_id`（64 位小写十六进制，规则 4）；服务端只在它等于本机 `host_id` 时继续，否则返回 `cas_mismatch`，不碰总线」。
+   - 本机读回能否作为额外证据，等现场批次的 Mac `0x60` 读回结果出来再定。
+7. **`switch_cooldown_s` 在服务端拿不到**：它只在 `displays.toml`（每台显示器一个值）里，`daemon.toml` 和 `SetVcpParams` 都没有。`ws-daemon` 暂用固定 4 s（02 § 3.2 示例值，research/04 § 1.3 第 7 条）。
+   - **期望**：`SetVcpParams` 加 opt `switch_cooldown_s: Option<u32>`，客户端从对应 monitor 带上；省略时服务端用 4。
+   - **02 建议**：§ 1.5 改为 `{ edid_hash, code, value, expected_owner, switch_cooldown_s? }`；§ 1.3 补「冷却时长取请求里的 `switch_cooldown_s`，省略为 4 s」。
+8. **`wire::rpc::SunshineStatus` 的 `version` / `encoder` / `capture_backend` 是必填**：Sunshine 没运行或日志读不到时这几项未知，而 `CaptureBackend::Unknown` 编码会报错（`wire_enum!` 不编码 `Unknown`）。
+   - **期望**：`version: Option<String>`、`encoder: Option<String>`、`capture_backend: Option<CaptureBackend>`；枚举补 `nvfbc`、`wlr`、`x11`（Sunshine 的 Linux 采集方式；Arch 当前为 KMS）。
+   - **02 § 1.5 建议**：`{ version?, running, sessions, encoder?, capture_backend?: avfoundation|sck|kms|nvfbc|wlr|x11 }`，并补一句「`running` 表示管理 API 可达；`encoder` 是当前一次启动日志里探测到的编码器，多个用 `, ` 连接」。
+9. **`PairCancelParams { pairing_id }` 改为空参数**（总监督已采纳「取消当前在途配对」）。`pairing_id` 从不离开 daemon（规则 8），`PairingId` 可以不再出现在线协议里。
+   - **02 建议**：§ 1.3 `sunshine.pair_cancel` 行改为「取消本控制连接当前在途的 `pair_begin`，由它负责 `DELETE /api/pin` 清理；没有在途配对时直接成功」；§ 1.5 params 改为 `{}`。
+10. **`pair_begin` 有两种结果没有错误码**：被 `pair_cancel` 取消，以及已有另一个在途配对。
+    - **期望**：`ErrorCode` 加 `pair_cancelled`、`pair_busy`，02 § 1.6 加对应两行。
+    - `pair_begin` 接 RPC 时 R1 若还没改，`ws-daemon` 先映射到 `internal`，在 `message` 里写明原因。
+11. **`config::daemon::VirtualDisplay` 缺 `hidpi`**（总监督已同意列入）。
+    - **期望**：`hidpi: bool`，缺省 `true`。
+    - **02 § 3.4 示例建议**：改为 `virtual = { width = 2880, height = 1800, hz = 120, hidpi = true }`，注释补「HiDPI 时 width / height 是像素，点数取一半，所以两者必须是偶数」。
+    - 在此之前，`ws-daemon` 固定按 HiDPI 处理，并要求宽高为偶数。
+12. **`local::LocalMethod` 缺 `trust.add_client`**：02 § 4.1 自 `c17ffc4` 起已有。期望加 `TrustAddClient = "trust.add_client"`，02 不动。
+13. **`ws-proto` 没有 `trust.toml` 的配置类型；另外 02 § 3.4 与 § 3 开头互相矛盾**：
+    - **期望类型**：`config::trust::TrustStore { clients: Vec<TrustedClient> }`，`TrustedClient { spki_sha256: String, label: String, added_at: toml datetime }`；校验 `spki_sha256` 为 64 位小写十六进制且文件内唯一。
+    - **矛盾**：§ 3.4「信任库」段（R2 `c17ffc4` 写的）说「未知 key 忽略」，§ 3 开头（R1 `fff2e50`）说配置文件拒绝未知字段。建议 `trust.toml` 遵从 § 3 开头，同样拒绝未知字段；§ 3.4 那一句由 R2 改，等总监督点头后单独提交。
+14. **02 与代码只差命名或文字的地方**（R1 二选一对齐即可）：
+    - `host.network_interfaces`：02 写 `addrs`，代码是 `addresses`。
+    - `kind` 没有定义取值。`ws-daemon` 输出的是 `bridge | wired | wifi | usb_ethernet | thunderbolt | virtual | other`，建议写进 02 § 1.5（代码可以保持 `String`，也可以改为 `wire_enum!`）。
+    - § 1.1「`edid_hash` 具体格式由 R2 定义并回填本文」改为指向 § 3.2「`edid_hash` 定义」。
+    - 顺带发现（不属 R2）：`clipboard.pull` 的结果字段，02 写 `expires_in_s`，代码是 `ttl_s`。
+
+第一批回报的需求中下列已满足，划掉：
+- ~~错误码 `pair_no_pending_session` / `pair_ambiguous` / `pin_rejected` / `timeout` / `unknown_hook`~~：`ErrorCode` 已有。
+- ~~DDC 错误码~~：映射到现有的 `invalid_params`（找不到 / 一个 `edid_hash` 对应多台）、`not_supported`（不支持 DDC / 不支持该 VCP / DDC 不可用）、`internal`（应答无效 / I/O），不需要新码。
+- ~~`display.read_vcp` 的 `{ value, max }`、`display.ensure_capture_target` 的 `{ target, display_id }`、`policy.exec_action` 的 `hook_name?`~~：已有。
+- ~~`sunshine.pair_begin` 的 `{ pin, client_name, timeout_s ≤ 30 }`、PIN 的 `Debug` 打码~~：已有。
+- ~~`edid_hash` 用文本类型~~：`EdidHash`（`e8cd7ac`）。
+- ~~`daemon.toml`：拒绝未指定地址、端口非 0、`listen` 非空无重复、enforce 三项、`admin_url` 回环 HTTPS、未知字段~~：已有。`ws-daemon` 在此之上另加本地规则：只接受 `https://127.0.0.1:47990`；Team ID 与发布通道必须等于 pins；Linux 拒绝 `[display] virtual` 与 `clipboard.enabled = true`。
+- ~~`host.network_interfaces` 的形状 `{ name, kind, addresses, bridge_members, listening? }`~~：可用，只差命名（第 14 条）。
+- ~~隐私状态里的 `clipboard_access_policy`、`i2c_permission`、`gdm_autologin_enabled`、`sunshine_setcap`~~：布尔或文本即可表达，只差 02 的语义文字（第 3、4 条）。
+- ~~RPC handler 拿对端 `host_id` 与对端 socket 地址；Mac 主线程跑 AppKit~~：属 `ws-core` 服务端接口要求，总监督已转 R1，不在 `ws-proto`。
 
 ## 本轮实测
 
@@ -278,6 +361,103 @@ f133374 round-02: B/C platform - review fixes
 - 接网络层后：验收 2、3、4、8（真机 moonlight-qt 配对）、9 的租约部分、10、14；验收 5 的 CAS / 冷却 / 幂等与验收 6 的 `event.display_changed`。
 - 验收 9 的 Mac 真机熄屏 / 唤醒：按总监督安排放在 R2 最后。
 - 验收 13：LaunchAgent / `systemd --user` 单元的安装与运行。
+
+### 2026-12-01 · 第二批：合入 R1 `ws-proto`、缺口清单、`daemon.toml`、与传输无关的 RPC 业务逻辑（不依赖 `ws-core`）
+
+提交：
+- `d11ce00`：合入 R1 `e8cd7ac`；
+- `a7203cc`：`docs(02)` `edid_hash` 定义；
+- `3d290a6`：`docs(02)` `daemon.toml` 路径；
+- `c4cc0ef`：`daemon.toml` 加载与校验；
+- `5e50e32`：RPC 处理器。
+
+**合入 R1 `ws-proto`（`git merge e8cd7ac`）**
+- `Cargo.lock` 内容冲突：取本分支版本后，`cargo check --workspace --locked` 报锁文件需要更新（缺 `minicbor`，`toml` 要从 1.2.1 升到 workspace 钉的 `=1.2.2`）。改跑不加 `--locked` 的 `cargo check --workspace` 做最小重解析，结果只多了 `minicbor 2.3.1`、`toml 1.2.1 → 1.2.2`，其余锁定版本不变，没有跑 `cargo update`。之后 `cargo check --workspace --locked --all-targets` 通过。
+- `rounds/BACKLOG.md` 没有文本冲突，但有语义冲突：两边各加一条（R1 的 P4 LICENSE、R2 的 P2 `custom_hook`），并且都把合计从 8 改成 9，自动合并后留下 9。按各档条数 1+1+1+3+4 改为 10，在合入提交里一并修正。
+- 02 自动合并（R1 改 § 1、§ 3 开头、§ 4.1；R2 改 § 3.4、§ 4.1 的 trust 方法），没有冲突标记。R1-B 的契约改动已登记在「前置」。合并后发现 § 3.4「信任库」段与 § 3 开头在「未知 key 是否拒绝」上矛盾，记入「需要 R1 改动」第 13 条。
+
+**契约（规则 4）**
+- 02 § 3.2 新增「`edid_hash` 定义」（`a7203cc`），即第一批暂定的算法。总监督已采纳；「跨主机一致」写明是假设，待 R3 在 Windows / USB‑C 侧核对。
+- 02 § 3.4 标题补上 `daemon.toml` 路径（`3d290a6`），与同节信任库段的「与 `daemon.toml` 同目录」一致，并写明文件缺失或校验失败时拒绝启动。
+
+**`daemon.toml`（交付物 A 第 1 条，`src/config.rs`）**
+- 先用 `DaemonConfig::from_toml_str` 解析与校验，再跑 `ws-daemon` 自己的规则：
+  - `listen` 再查一遍未指定地址（含 `::ffff:0.0.0.0`）；
+  - `admin_url` 只接受 `https://127.0.0.1:47990`；
+  - `expected_team_id` 与 `release_channel` 必须等于 pins；
+  - mac 虚拟屏宽、高、刷新率非 0，宽高为偶数；
+  - Linux 拒绝 `[display] virtual` 与 `clipboard.enabled = true`。
+- 单测 10 个：
+  - 拒绝 `0.0.0.0` / `::`（缺端口，解析失败）和 `0.0.0.0:7443` / `[::]:7443` / `[::ffff:0.0.0.0]:7443`；
+  - 直接构造结构体，验证自有防线；
+  - 接受 `10.0.0.2:7443` + `192.168.100.169:7443` 与 `[fd00::2]:7443`；
+  - 未知节、未知键、未知枚举都被拒；
+  - 02 § 3.4 示例逐字（与文档逐字节比对一致）在 mac 通过、在 Linux 被拒；
+  - 文件缺失；临时文件加载。
+- Mac 真机 `wsd_dev config check`：02 示例 → `ok: true`；`listen = ["0.0.0.0:7443"]` → `ok: false`，报 `invalid config at network.listen[0]: unspecified address is not allowed`。
+
+**RPC 业务逻辑（`src/rpc/`，不接 `ws-core`）**
+- `display.set_vcp` 依次做五步，后一步的前提是前一步通过：
+  1. `edid_hash` 格式；
+  2. CAS：`expected_owner` 必须等于本机 `host_id`；
+  3. 冷却：按显示器计，默认 4 s；
+  4. 读回：已是目标值时直接成功，不写、也不启动冷却；
+  5. 写入。
+
+  读回不可靠（不支持该 VCP / 应答无效 / I/O 错误）时照常写入，不阻塞切换。整个调用持一把锁，串行完成。`request_id` 去重属 `ws-core` 框架，这里不重复实现。
+- 单测（假 DDC + 假时钟）：CAS 不匹配时 0 读 0 写；第一次切换后 3.9 s 再切被拒（`cooldown_active`，不多写），4 s 放行；同值时 0 写且不启动冷却（紧接着写不同值仍成功）；读回无效仍写；不支持 DDC 时报 `not_supported` 且 0 写；`edid_hash` 非法时不碰总线；`list` 过滤别的虚拟屏并映射可选字段。
+- 内部类型的形状与「需要 R1 改动」的期望形状一致；`host.network_interfaces` 与 `display.read_vcp` 直接用 `ws-proto` 类型。
+- `ws-daemon` 单测：Mac 67 → 95，Arch 64 → 89（Linux 不跑 mac 专属测试，反之亦然），全过。
+
+**真机输出**（打码：Wi‑Fi 共享网段地址写成 `10.10.x.x`；全文 Mac `/tmp/ws-r2-evidence/R2B2-mac-rpc.txt`、Arch `~/ws-r2-evidence/R2B2-arch-rpc.txt`）
+- Mac `wsd_dev rpc net 10.0.0.2:7443 192.168.100.169:7443`：
+
+  ```text
+  bridge0      bridge        10.0.0.2/24 192.168.100.169/24 fe80::…/64   members [en0 en2 en3 en4 en7]  listening true
+  en0          wired         —                                                                       listening false
+  en1          wifi          10.10.x.x/21 fe80::…/64                                                 listening false
+  en2/en3/en4  thunderbolt   —                                                                       listening false
+  en7          usb_ethernet  —                                                                       listening false
+  ```
+
+- Mac `wsd_dev rpc display-list`：
+
+  ```text
+  edid_hash xmi27a1-9a5e19b758511d6b  uuid C3744EFA-E4AB-4CEA-A860-2B75E3B13CC1  connector HDMI  hpd true  ddc_capable true  is_virtual false
+  ```
+
+- Mac 其余：
+  - `rpc read-vcp … 0x10` → `value 76 max 100`（只读）；
+  - `rpc host-info` → `macos` / `macOS 27.2.1 (26B131)` / `aarch64` / Sunshine `2026.1128.53041` running、SCK；
+  - `rpc privacy` → 屏幕录制 Granted、辅助功能 Granted、系统录音 OnUse、`clipboard_access_policy = always_allow`。
+- Arch `wsd_dev rpc net 10.0.0.3:7443 192.168.100.130:7443`：
+
+  ```text
+  enp0s20f0u1  usb_ethernet  10.0.0.3/24 192.168.100.130/24 fe80::…/64   listening true
+  wlp3s0       wifi          10.10.x.x/21 …                              listening false
+  docker0 / br-×4  bridge    172.17–21.0.1/16，成员为 11 个 veth（kind virtual，各自也有条目）   listening false
+  ```
+
+- Arch `wsd_dev rpc display-list` → `displays: []`，不报错（没有外接显示器）。
+- Arch 其余：
+  - `rpc host-info` → `linux` / `Arch Linux (kernel 7.3.6-arch1-2)` / `x86_64` / Sunshine running、KMS、vaapi；
+  - `rpc privacy` → `i2c_permission` true、`gsd_power_suspend_user` true（battery = suspend）、`gsd_power_suspend_gdm` false、`gdm_autologin_enabled` true、`sunshine_setcap` true，与第一批 C-03 的实际值一致。
+- 本批没有任何 DDC 写入、熄屏、Sunshine 配置或凭据改动。
+
+**验收 1（门禁）**
+- Mac、Arch 各加锁跑一次 `scripts/validate.sh`，7 步全过（Mac `/tmp/ws-r2-evidence/R2B2-mac-validate.txt`、Arch `~/ws-r2-evidence/R2B2-arch-validate.txt`），两台都不用等锁。
+- 跑完门禁后我又做了三处只涉及文本的微改（示例用法字符串的换行写法、一条注释、删掉测试里的残留语句），随后补跑：Mac `cargo fmt --check`、`cargo clippy -p ws-daemon --all-targets --locked -D warnings`、`cargo test -p ws-daemon --locked`（95）；Arch 同步后 clippy 与 test（89）；`cargo check -p ws-daemon --target x86_64-pc-windows-msvc`，全部通过。
+- 规则 2 自查：`/api/apps/close` 仍只在 `sunshine/session.rs`，没有新增锁屏代码。
+
+**踩的坑**
+- 只写 `path` 的依赖会被 `deny.toml` 的 `wildcards = "deny"` 当成通配版本，`ws-proto` 依赖必须同时写 `version = "0.1.0"`。
+- macOS 上 `sockaddr_in.sin_addr.s_addr` 是网络字节序，算 IPv4 前缀长度前要先 `u32::from_be`。第一次真机输出是 `10.0.0.2/0`，修正后两台的 /24、/16 都对了。单测覆盖不到，靠真机才发现。
+
+**偏离**
+- `host.network_interfaces` 纳入接口的规则：非 loopback、且至少有一个非链路本地地址的接口，再加上这些网桥的全部成员。因此 Arch 上 docker 网桥和它们的 veth 成员都会列出（kind 分别为 `bridge` / `virtual`），由主控端按 kind 筛选。02 只说「只作为提示」，没有规定过滤规则。
+- `set_vcp` 的冷却按显示器计、对所有 VCP 码生效，不只限 `0x60`：服务端不知道哪个码是输入切换（`vcp_code` 在 `displays.toml`）。
+
+本批没有新增现场项。
 
 ## 现场批次（待所有者就绪）
 
