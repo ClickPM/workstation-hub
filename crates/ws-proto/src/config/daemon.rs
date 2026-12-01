@@ -239,9 +239,12 @@ fn valid_loopback_https(url: &str) -> bool {
         return false;
     }
     if bracketed {
-        return host.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+        return host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
     }
-    host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl DaemonConfig {
