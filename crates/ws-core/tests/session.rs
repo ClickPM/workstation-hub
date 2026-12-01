@@ -865,16 +865,18 @@ async fn lease_renewal_and_expiry_are_serialized() {
     let addr = server.local_addrs()[0];
     let c = connect(addr, cid.clone(), sid.host_id(), None).await;
     c.send_lease(Duration::from_millis(100)).await.unwrap();
-    // 到期回调在约 +100ms 进入并阻塞 300ms；+200ms 的续租落在回调窗口内。
-    // （不能等 entered 再续租：阻塞回调饿死 runtime，续租会被拖到回调结束后。）
-    // 用 yield 空转代替 tokio 计时器：回调里的 thread::sleep 阻塞 worker 时，
-    // 本 runtime 的计时器随之停摆（睡眠任务只能在回调结束后醒来），
-    // 续租会被拖到回调窗口之外，测试失去意义。
+    // yield 空转到 entered 置位（上限 2s），随后立即续租：
+    // 续租落在到期回调的 300ms 阻塞窗口内，串行化时它在回调结束后生效并覆盖状态。
     let spin_start = std::time::Instant::now();
-    while spin_start.elapsed() < Duration::from_millis(200) {
+    while !handler.entered.load(std::sync::atomic::Ordering::Relaxed)
+        && spin_start.elapsed() < Duration::from_secs(2)
+    {
         tokio::task::yield_now().await;
     }
-    assert!(handler.entered.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(
+        handler.entered.load(std::sync::atomic::Ordering::Relaxed),
+        "expiry callback must be entered within 2s"
+    );
     c.send_lease(Duration::from_secs(10)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(600)).await;
     let leased = matches!(*handler.state.lock().expect("state"), LeaseState::Leased);

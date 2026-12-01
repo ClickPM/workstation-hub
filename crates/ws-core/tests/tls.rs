@@ -862,6 +862,10 @@ fn tls13_signature_failure_rejected_client_side() {
         !msg.contains("PinnedKeyMismatch") && !msg.contains("mismatch"),
         "failure must be a signature error, not pin mismatch: {msg}"
     );
+    assert!(
+        msg.contains("InvalidCertificate(BadSignature)"),
+        "must be the TLS1.3 signature failure, got: {msg}"
+    );
     // 钉检查已通过（证书就是锚定的那张），失败发生在签名验证。
     assert!(verifier.last_failure().is_none());
 }
@@ -910,6 +914,10 @@ fn tls13_signature_failure_rejected_server_side() {
     assert!(
         !msg.contains("PinnedKeyMismatch") && !msg.contains("mismatch"),
         "failure must be a signature error, not pin mismatch: {msg}"
+    );
+    assert!(
+        msg.contains("InvalidCertificate(BadSignature)"),
+        "must be the TLS1.3 signature failure, got: {msg}"
     );
 }
 
