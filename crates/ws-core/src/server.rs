@@ -65,11 +65,11 @@ pub struct ServerLimits {
     pub max_sessions_per_peer: usize,
     /// 每会话连接上限。
     pub max_connections_per_session: usize,
-    /// 每会话在途 RPC 上限。
+    /// 每会话同时在执行的 RPC 上限；许可从帧读完持有到响应进入发送阶段。
     pub max_inflight_per_session: usize,
     /// 每连接事件队列。
     pub event_queue_per_connection: usize,
-    /// 每连接响应队列。
+    /// 每连接等待写入响应的任务上限（发送阶段并发约束）。
     pub response_queue_per_connection: usize,
 }
 impl Default for ServerLimits {
@@ -210,6 +210,7 @@ struct SessionState {
     pending: HashMap<RequestId, (RpcMethod, Arc<Pending>)>,
     detached_at: Option<Instant>,
     lease_tx: Option<watch::Sender<Option<Instant>>>,
+    lease_serial: Arc<Mutex<()>>,
     inflight: Arc<Semaphore>,
 }
 
@@ -224,6 +225,7 @@ impl SessionState {
             pending: HashMap::new(),
             detached_at: None,
             lease_tx: None,
+            lease_serial: Arc::new(Mutex::new(())),
             inflight: Arc::new(Semaphore::new(cfg.limits.max_inflight_per_session)),
         }
     }
@@ -255,7 +257,7 @@ pub enum ServeError {
 /// 服务端句柄。
 pub struct ServerHandle {
     shared: Arc<Shared>,
-    endpoints: StdMutex<Vec<(SocketAddr, quinn::Endpoint)>>,
+    endpoints: Arc<StdMutex<Vec<(SocketAddr, quinn::Endpoint)>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -292,18 +294,14 @@ impl ServerHandle {
             .collect()
     }
 
-    /// 断开 peer 现有连接。
+    /// 断开 peer 现有连接。撤销信任时先 `TrustStore::remove` 再调本方法。
     pub fn disconnect_peer(&self, peer: &HostId) {
-        let conns: Vec<quinn::Connection> = self
-            .shared
-            .sessions
-            .lock()
-            .expect("sessions")
+        let sessions = self.shared.sessions.lock().expect("sessions");
+        for conn in sessions
             .values()
             .filter(|s| s.host == *peer)
             .flat_map(|s| s.conns.values().map(|c| c.conn.clone()))
-            .collect();
-        for conn in conns {
+        {
             conn.close(0u32.into(), b"peer disconnected");
         }
     }
@@ -598,6 +596,17 @@ async fn handle_connection<H: ServiceHandler>(
     let now = Instant::now();
     let (session_id, snapshot_needed, initial, snapshot_seq) = {
         let mut sessions = shared.sessions.lock().expect("sessions");
+        // 挂接前复核信任：TLS 完成后、Hello 到达前信任可能已被撤销，
+        // disconnect_peer 的扫描看不到尚未挂接的连接。锁序只许 sessions → trust。
+        if !shared.cfg.trust.contains(&host) {
+            drop(sessions);
+            shared
+                .stats
+                .handshakes_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            conn.close(0u32.into(), b"untrusted");
+            return;
+        }
         let resume = hello.resume.clone();
         let reusable = resume.as_ref().and_then(|r| {
             sessions.get(&r.session_id).map(|s| {
@@ -691,9 +700,11 @@ async fn handle_connection<H: ServiceHandler>(
         .await
         .is_err()
     {
+        conn.close(0u32.into(), b"hello write failed");
         return;
     }
     let Ok(event_send) = conn.open_uni().await else {
+        conn.close(0u32.into(), b"event stream failed");
         return;
     };
     tokio::spawn(event_writer(event_send, initial, event_rx));
@@ -735,19 +746,37 @@ async fn handle_connection<H: ServiceHandler>(
         lease_reader(lease_conn, lease_shared, lease_handler, lease_peer).await;
     });
 
+    let send_slots = Arc::new(Semaphore::new(
+        shared.cfg.limits.response_queue_per_connection,
+    ));
     loop {
-        // 先拿在途许可再读 = 背压。
-        let permit = match inflight.clone().acquire_owned().await {
-            Ok(permit) => permit,
-            Err(_) => break,
-        };
+        // 完整读取一帧后才申请执行许可：空闲连接的读等待不占在途配额（背压仍在：
+        // 许可耗尽时本循环停在下一次 acquire，不再继续读）。
         let body = match read_frame(&mut recv).await {
             Ok(body) => body,
             Err(_) => break,
         };
         let msg = match decode_payload::<ControlMessage>(&body) {
             Ok(msg) => msg,
-            Err(_) => break,
+            Err(_) => {
+                // 类型化解码失败但信封可辨认：回 invalid_params 后继续读下一帧。
+                if let Some((request_id, method)) = Request::peek_head(&body) {
+                    let response = Response {
+                        request_id,
+                        method,
+                        outcome: Err(wire_error(ErrorCode::InvalidParams, "invalid params")),
+                    };
+                    let mut guard = response_send.lock().await;
+                    if write_frame(&mut guard, &ControlMessage::Response(response))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
         };
         match msg {
             ControlMessage::Request(req) => {
@@ -755,13 +784,22 @@ async fn handle_connection<H: ServiceHandler>(
                     .stats
                     .requests_received
                     .fetch_add(1, Ordering::Relaxed);
+                let permit = match inflight.clone().acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                };
                 let shared2 = shared.clone();
                 let handler2 = handler.clone();
                 let peer2 = peer.clone();
                 let response_send2 = response_send.clone();
+                let send_slots2 = send_slots.clone();
                 tokio::spawn(async move {
-                    let _permit = permit;
                     let response = process_request(&shared2, handler2, &peer2, req).await;
+                    // 发送阶段受每连接响应队列约束；拿到发送位后才释放执行许可。
+                    let Ok(_slot) = send_slots2.acquire_owned().await else {
+                        return;
+                    };
+                    drop(permit);
                     let mut guard = response_send2.lock().await;
                     let _ = write_frame(&mut guard, &ControlMessage::Response(response)).await;
                 });
@@ -772,6 +810,7 @@ async fn handle_connection<H: ServiceHandler>(
             }
         }
     }
+    conn.close(0u32.into(), b"control stream ended");
     drop(conn_guard);
     handler.on_disconnected(&peer);
 }
@@ -806,7 +845,8 @@ async fn lease_reader<H: ServiceHandler>(
         let ttl =
             Duration::from_millis(u64::from(lease.ttl_ms)).min(shared.cfg.session.max_lease_ttl);
         let deadline = Instant::now() + ttl;
-        {
+        // sessions 锁内只取句柄；续租与到期回调在 lease_serial 下串行。
+        let (tx, serial) = {
             let mut sessions = shared.sessions.lock().expect("sessions");
             let Some(sess) = sessions.get_mut(&peer.session_id) else {
                 continue;
@@ -819,12 +859,16 @@ async fn lease_reader<H: ServiceHandler>(
                     handler.clone(),
                     peer.clone(),
                     rx,
+                    sess.lease_serial.clone(),
                 ));
             }
-            if let Some(tx) = &sess.lease_tx {
-                let _ = tx.send(Some(deadline));
-            }
-        }
+            (
+                sess.lease_tx.clone().expect("lease_tx"),
+                sess.lease_serial.clone(),
+            )
+        };
+        let _g = serial.lock().await;
+        tx.send_replace(Some(deadline));
         handler.on_lease(&peer, ttl);
     }
 }
@@ -834,6 +878,7 @@ async fn lease_watchdog<H: ServiceHandler>(
     handler: Arc<H>,
     peer: PeerInfo,
     mut rx: watch::Receiver<Option<Instant>>,
+    serial: Arc<Mutex<()>>,
 ) {
     let mut fired_for: Option<Instant> = None;
     loop {
@@ -852,6 +897,9 @@ async fn lease_watchdog<H: ServiceHandler>(
             Some(d) => {
                 tokio::select! {
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(d)) => {
+                        // 与续租同一串行锁：到账的续租要么先于本锁被处理
+                        // （则下面的复核失败、不再误报），要么排在回调之后。
+                        let _g = serial.lock().await;
                         if rx.borrow().as_ref() == Some(&d) {
                             fired_for = Some(d);
                             // 会话已删除则不再回调。
@@ -1076,27 +1124,51 @@ pub async fn serve<H: ServiceHandler>(
         instance_id: InstanceId::from(rand::random::<[u8; 16]>()),
         expire_notify: Notify::new(),
     });
-    let mut endpoints = Vec::new();
-    let mut tasks = Vec::new();
-    tasks.push(tokio::spawn(expire_sessions(shared.clone())));
+    // 先绑定全部监听地址，全部成功才启动任务；任一失败时关闭已创建的端点。
+    let mut bound: Vec<(std::net::SocketAddr, quinn::Endpoint)> = Vec::new();
     for addr in listen {
-        let endpoint = quinn::Endpoint::server(server_cfg.clone(), addr)
-            .map_err(|e| ServeError::Io(e.to_string()))?;
+        let endpoint = match quinn::Endpoint::server(server_cfg.clone(), addr) {
+            Ok(endpoint) => endpoint,
+            Err(err) => {
+                for (_, ep) in &bound {
+                    ep.close(0u32.into(), b"partial bind failure");
+                }
+                return Err(ServeError::Io(err.to_string()));
+            }
+        };
         let local = endpoint
             .local_addr()
             .map_err(|e| ServeError::Io(e.to_string()))?;
-        endpoints.push((local, endpoint.clone()));
+        bound.push((local, endpoint));
+    }
+    let endpoints = Arc::new(StdMutex::new(bound));
+    let mut tasks = Vec::new();
+    tasks.push(tokio::spawn(expire_sessions(shared.clone())));
+    let listeners: Vec<quinn::Endpoint> = endpoints
+        .lock()
+        .expect("endpoints")
+        .iter()
+        .map(|(_, ep)| ep.clone())
+        .collect();
+    for endpoint in listeners {
         let shared2 = shared.clone();
         let handler2 = handler.clone();
+        let registry = endpoints.clone();
         tasks.push(tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
-                if shared2.stats.live_connections.load(Ordering::Relaxed) as usize
-                    >= shared2.cfg.limits.max_connections
-                {
-                    incoming.refuse();
-                    continue;
-                }
-                match incoming.accept() {
+                // 注册表锁内检查并接受：quinn 在 accept() 时同步把连接计入
+                // proto 表，检查-接受因此原子。计数覆盖握手、控制、数据、
+                // 版本拒绝与 draining 连接的完整 QUIC 生命周期。
+                let connecting = {
+                    let eps = registry.lock().expect("endpoints");
+                    let open: usize = eps.iter().map(|(_, ep)| ep.open_connections()).sum();
+                    if open >= shared2.cfg.limits.max_connections {
+                        incoming.refuse();
+                        continue;
+                    }
+                    incoming.accept()
+                };
+                match connecting {
                     Ok(connecting) => {
                         let shared3 = shared2.clone();
                         let handler3 = handler2.clone();
@@ -1127,7 +1199,7 @@ pub async fn serve<H: ServiceHandler>(
     }
     Ok(ServerHandle {
         shared,
-        endpoints: StdMutex::new(endpoints),
+        endpoints,
         tasks: Mutex::new(tasks),
     })
 }

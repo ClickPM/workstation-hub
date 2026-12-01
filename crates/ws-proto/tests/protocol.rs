@@ -1063,3 +1063,41 @@ fn trust_toml_requires_offset_datetime() {
     let date_only = valid_trust_toml().replace("2026-12-01T12:00:00Z", "2026-12-01");
     assert!(TrustFile::from_toml_str(&date_only).is_err());
 }
+
+#[test]
+fn request_peek_head_extracts_envelope() {
+    use ws_proto::wire::rpc::{HostInfoParams, Request, RpcMethod};
+    // 正例：完整请求信封。
+    let req = Request {
+        request_id: RequestId::from([7u8; 16]),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::HostInfo(HostInfoParams {}),
+    };
+    let frame = encode_frame(&ControlMessage::Request(req)).unwrap();
+    let payload = &frame[4..];
+    let (id, method) = Request::peek_head(payload).expect("head");
+    assert_eq!(id.as_bytes(), &[7u8; 16]);
+    assert_eq!(method, RpcMethod::HostInfo);
+    // type 不是 request：None。
+    let hello = ControlMessage::ServerHello(ws_proto::wire::hello::ServerHello {
+        api_revision: 1,
+        api_min_revision: 1,
+        capabilities: vec![],
+        instance_id: ws_proto::wire::ids::InstanceId::from([0u8; 16]),
+        session_id: ws_proto::wire::ids::SessionId::from([0u8; 16]),
+        resume_result: ws_proto::wire::hello::ResumeResult::SnapshotRequired,
+    });
+    let frame = encode_frame(&hello).unwrap();
+    assert!(Request::peek_head(&frame[4..]).is_none());
+    // 未知方法：None。
+    let req = Request {
+        request_id: RequestId::from([7u8; 16]),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::Unknown {
+            method: "no.such".into(),
+            params: None,
+        },
+    };
+    let frame = encode_frame(&ControlMessage::Request(req)).unwrap();
+    assert!(Request::peek_head(&frame[4..]).is_none());
+}

@@ -869,6 +869,53 @@ pub struct Request {
 }
 
 impl Request {
+    /// 类型化解码失败时，从完整 Stream 0 payload 取出 `type = "request"` 信封的
+    /// request_id 与已知 method；信封不合法或方法未知返回 None（02 § 1.5）。
+    pub fn peek_head(payload: &[u8]) -> Option<(RequestId, RpcMethod)> {
+        struct Head {
+            request_id: RequestId,
+            method: RpcMethod,
+        }
+        impl<'b, C> Decode<'b, C> for Head {
+            fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
+                let len = d
+                    .map()?
+                    .ok_or_else(|| decode::Error::message("indefinite maps are not supported"))?;
+                let mut type_ok = false;
+                let mut request_id = None;
+                let mut method = None;
+                for _ in 0..len {
+                    let key = d.str()?;
+                    match key {
+                        "type" => {
+                            if d.str()? != "request" {
+                                return Err(decode::Error::message("type is not request"));
+                            }
+                            type_ok = true;
+                        }
+                        "request_id" => request_id = Some(RequestId::decode(d, ctx)?),
+                        "method" => method = Some(RpcMethod::decode(d, ctx)?),
+                        _ => d.skip()?,
+                    }
+                }
+                if !type_ok {
+                    return Err(decode::Error::message("missing required key type"));
+                }
+                Ok(Self {
+                    request_id: request_id
+                        .ok_or_else(|| decode::Error::message("missing required key request_id"))?,
+                    method: method
+                        .ok_or_else(|| decode::Error::message("missing required key method"))?,
+                })
+            }
+        }
+        let head = crate::frame::decode_payload::<Head>(payload).ok()?;
+        if head.method == RpcMethod::Unknown {
+            return None;
+        }
+        Some((head.request_id, head.method))
+    }
+
     /// 校验与方法相关的投递约束。
     pub fn validate(&self) -> Result<(), &'static str> {
         if let RpcCall::PolicyExecAction(params) = &self.call

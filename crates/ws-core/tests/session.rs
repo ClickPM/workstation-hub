@@ -556,3 +556,373 @@ async fn server_handle_usable_from_non_runtime_thread() {
         .await
         .expect("client connection closed within 2s");
 }
+
+// ---- review-1 server fixes (#9 #10 #12 #13 #14 #20 #23) ----
+
+#[tokio::test]
+async fn connection_cap_counts_full_quic_lifetime() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.limits.max_connections = 2;
+    let (server, _) = start_with(config).await;
+    let addr = server.local_addrs()[0];
+    let mut joins = Vec::new();
+    for _ in 0..16 {
+        let opts = ConnectOptions::new(addr, cid.clone(), sid.host_id());
+        joins.push(tokio::spawn(async move {
+            ws_core::client::connect_quic(&opts, ws_core::ALPN_CONTROL).await
+        }));
+    }
+    let mut ok = 0usize;
+    let mut conns = Vec::new();
+    for j in joins {
+        if let Ok(Ok(q)) = j.await {
+            ok += 1;
+            conns.push(q);
+        }
+    }
+    assert!((1..=2).contains(&ok), "accepted {ok}, expected 1..=2");
+    drop(conns);
+    server.shutdown().await;
+}
+
+struct DataConnHandler {
+    inner: TestHandler,
+    data: std::sync::Mutex<Vec<quinn::Connection>>,
+}
+impl ws_core::server::ServiceHandler for DataConnHandler {
+    async fn handle(
+        &self,
+        peer: &ws_core::server::PeerInfo,
+        call: RpcCall,
+    ) -> Result<ws_proto::wire::rpc::RpcResult, ws_proto::wire::rpc::WireError> {
+        self.inner.handle(peer, call).await
+    }
+    async fn state_snapshot(&self, peer: &ws_core::server::PeerInfo) -> ws_proto::RawCbor {
+        self.inner.state_snapshot(peer).await
+    }
+    fn on_data_connection(
+        &self,
+        _host_id: ws_core::HostId,
+        _remote_addr: SocketAddr,
+        conn: quinn::Connection,
+    ) {
+        self.data.lock().expect("data").push(conn);
+    }
+}
+
+#[tokio::test]
+async fn connection_cap_includes_data_connections() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.limits.max_connections = 1;
+    let handler = Arc::new(DataConnHandler {
+        inner: TestHandler::default(),
+        data: std::sync::Mutex::new(Vec::new()),
+    });
+    let server = serve(config, handler.clone()).await.unwrap();
+    let addr = server.local_addrs()[0];
+    let opts = ConnectOptions::new(addr, cid.clone(), sid.host_id());
+    let data = ws_core::client::connect_data(opts)
+        .await
+        .expect("data connect");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!handler.data.lock().expect("data").is_empty());
+    let opts = ConnectOptions::new(addr, cid.clone(), sid.host_id());
+    let result = connect_control(opts).await;
+    assert!(
+        result.is_err(),
+        "control connect must fail while data conn open"
+    );
+    drop(data);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_connection_does_not_starve_session_inflight() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.limits.max_inflight_per_session = 1;
+    let (server, _) = start_with(config).await;
+    let addr = server.local_addrs()[0];
+    let c1 = connect(addr, cid.clone(), sid.host_id(), None).await;
+    let session = c1.server_hello().session_id;
+    let _c2 = connect(
+        addr,
+        cid.clone(),
+        sid.host_id(),
+        Some(Resume {
+            session_id: session,
+            last_event_seq: 0,
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for i in 0..3 {
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            c1.call(RpcCall::HostInfo(HostInfoParams {}), Delivery::AtLeastOnce),
+        )
+        .await;
+        assert!(result.is_ok(), "call {i} timed out");
+        assert!(result.expect("timeout").is_ok(), "call {i} failed");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn response_send_queue_bounds_pending_writes() {
+    use std::sync::atomic::Ordering as AOrd;
+    use ws_proto::frame::{MAX_CONTROL_FRAME_LEN, encode_frame, parse_frame_header};
+    use ws_proto::version::{API_MIN_REVISION, API_REVISION};
+    use ws_proto::wire::hello::ClientHello;
+    use ws_proto::wire::message::ControlMessage;
+
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.limits.max_inflight_per_session = 4;
+    config.limits.response_queue_per_connection = 2;
+    let (server, handler) = start_with(config).await;
+    let addr = server.local_addrs()[0];
+
+    let verifier = Arc::new(ws_core::tls::PinnedServerVerifier::new(
+        sid.host_id(),
+        ws_core::tls::ring_provider(),
+    ));
+    let tls = ws_core::tls::client_tls_config(&cid, verifier, ws_core::ALPN_CONTROL).unwrap();
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut cc = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut tc = quinn::TransportConfig::default();
+    tc.stream_receive_window(quinn::VarInt::from_u32(2048));
+    tc.receive_window(quinn::VarInt::from_u32(2048));
+    cc.transport_config(Arc::new(tc));
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(cc);
+    let conn = ep.connect(addr, "workstation-hub").unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = ClientHello {
+        api_revision: API_REVISION,
+        api_min_revision: API_MIN_REVISION,
+        capabilities: vec![],
+        resume: None,
+    };
+    send.write_all(&encode_frame(&ControlMessage::ClientHello(hello)).unwrap())
+        .await
+        .unwrap();
+    let mut head = [0u8; 4];
+    recv.read_exact(&mut head).await.unwrap();
+    let len = parse_frame_header(head, MAX_CONTROL_FRAME_LEN).unwrap();
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await.unwrap();
+
+    // 服务端默认接收窗口足够大，200 帧同步写完不会阻塞；send 必须存活到
+    // 读完响应之后，否则 drop 会终结/复位流，服务端随之关闭连接。
+    for _ in 0..200 {
+        let req = Request {
+            request_id: RequestId::from(rand::random::<[u8; 16]>()),
+            delivery: Delivery::AtLeastOnce,
+            call: RpcCall::HostInfo(HostInfoParams {}),
+        };
+        let frame = encode_frame(&ControlMessage::Request(req)).unwrap();
+        send.write_all(&frame).await.unwrap();
+    }
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mid = handler.executions.load(AOrd::Relaxed);
+    assert!(mid < 100, "executions {mid} not bounded by send queue");
+
+    let read_all = async {
+        let mut responses = 0usize;
+        while responses < 200 {
+            let mut head = [0u8; 4];
+            if recv.read_exact(&mut head).await.is_err() {
+                break;
+            }
+            let len = parse_frame_header(head, MAX_CONTROL_FRAME_LEN).unwrap();
+            let mut body = vec![0u8; len];
+            if recv.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            if let Ok(ControlMessage::Response(_)) =
+                ws_proto::frame::decode_payload::<ControlMessage>(&body)
+            {
+                responses += 1;
+            }
+        }
+        responses
+    };
+    let responses = tokio::time::timeout(Duration::from_secs(15), read_all)
+        .await
+        .expect("all responses within 15s");
+    assert_eq!(responses, 200);
+    drop(send);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn serve_partial_bind_failure_releases_ports() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    // P1：临时绑定后释放，得到空闲端口。与 reconnects_after_server_restart
+    // 注释相同：释放出的端口在 ephemeral 范围内，存在被并发 port-0 绑定抢占的
+    // 小概率残余竞态，属测试固有而非产品缺陷。
+    let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let p1 = probe.local_addr().unwrap();
+    drop(probe);
+    let blocker = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let p2 = blocker.local_addr().unwrap();
+    let mut config = cfg(sid, cid);
+    config.listen = vec![p1, p2];
+    let result = serve(config, Arc::new(TestHandler::default())).await;
+    assert!(
+        result.is_err(),
+        "serve must fail when one address is occupied"
+    );
+    let mut bound = false;
+    for _ in 0..200 {
+        if std::net::UdpSocket::bind(p1).is_ok() {
+            bound = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(bound, "P1 must be released after partial bind failure");
+    drop(blocker);
+}
+
+#[tokio::test]
+async fn untrusted_midhandshake_connection_is_closed() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let trust = TrustStore::new([cid.host_id()]);
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.trust = trust.clone();
+    let (server, _) = start_with(config).await;
+    let addr = server.local_addrs()[0];
+    let opts = ConnectOptions::new(addr, cid.clone(), sid.host_id());
+    // TLS 完成、尚未发 Hello。
+    let q = ws_core::client::connect_quic(&opts, ws_core::ALPN_CONTROL)
+        .await
+        .unwrap();
+    // 等服务端 handshake 真正完成（否则信任撤销早于服务端证书校验，测试测偏）。
+    wait_until(|| server.stats().connections_accepted >= 1).await;
+    trust.remove(&cid.host_id());
+    server.disconnect_peer(&cid.host_id());
+    let result = q.hello(&opts, None).await;
+    assert!(result.is_err(), "hello must fail after trust revoked");
+    server.shutdown().await;
+}
+
+enum LeaseState {
+    None,
+    Leased,
+    Expired,
+}
+
+struct LeaseSerialHandler {
+    inner: TestHandler,
+    entered: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<LeaseState>,
+}
+impl ws_core::server::ServiceHandler for LeaseSerialHandler {
+    async fn handle(
+        &self,
+        peer: &ws_core::server::PeerInfo,
+        call: RpcCall,
+    ) -> Result<ws_proto::wire::rpc::RpcResult, ws_proto::wire::rpc::WireError> {
+        self.inner.handle(peer, call).await
+    }
+    async fn state_snapshot(&self, peer: &ws_core::server::PeerInfo) -> ws_proto::RawCbor {
+        self.inner.state_snapshot(peer).await
+    }
+    fn on_lease(&self, _peer: &ws_core::server::PeerInfo, _ttl: Duration) {
+        *self.state.lock().expect("state") = LeaseState::Leased;
+    }
+    fn on_lease_expired(&self, _peer: &ws_core::server::PeerInfo) {
+        self.entered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(300));
+        *self.state.lock().expect("state") = LeaseState::Expired;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lease_renewal_and_expiry_are_serialized() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let handler = Arc::new(LeaseSerialHandler {
+        inner: TestHandler::default(),
+        entered: std::sync::atomic::AtomicBool::new(false),
+        state: std::sync::Mutex::new(LeaseState::None),
+    });
+    let server = serve(cfg(sid.clone(), cid.clone()), handler.clone())
+        .await
+        .unwrap();
+    let addr = server.local_addrs()[0];
+    let c = connect(addr, cid.clone(), sid.host_id(), None).await;
+    c.send_lease(Duration::from_millis(100)).await.unwrap();
+    // 到期回调在约 +100ms 进入并阻塞 300ms；+200ms 的续租落在回调窗口内。
+    // （不能等 entered 再续租：阻塞回调饿死 runtime，续租会被拖到回调结束后。）
+    // 用 yield 空转代替 tokio 计时器：回调里的 thread::sleep 阻塞 worker 时，
+    // 本 runtime 的计时器随之停摆（睡眠任务只能在回调结束后醒来），
+    // 续租会被拖到回调窗口之外，测试失去意义。
+    let spin_start = std::time::Instant::now();
+    while spin_start.elapsed() < Duration::from_millis(200) {
+        tokio::task::yield_now().await;
+    }
+    assert!(handler.entered.load(std::sync::atomic::Ordering::Relaxed));
+    c.send_lease(Duration::from_secs(10)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let leased = matches!(*handler.state.lock().expect("state"), LeaseState::Leased);
+    assert!(
+        leased,
+        "final state must be Leased (renewal wins over stale expiry)"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_params_rpc_returns_invalid_params() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let (server, _) = start_with(cfg(sid.clone(), cid.clone())).await;
+    let addr = server.local_addrs()[0];
+    let c = connect(addr, cid.clone(), sid.host_id(), None).await;
+    // 手工构造缺 expected_owner 的 display.set_vcp 参数。
+    let mut buf = vec![0xa3]; // map(3)
+    buf.push(0x69); // text(9) "edid_hash"
+    buf.extend_from_slice(b"edid_hash");
+    buf.push(0x61); // text(1) "x"
+    buf.extend_from_slice(b"x");
+    buf.push(0x64); // text(4) "code"
+    buf.extend_from_slice(b"code");
+    buf.push(0x10); // 16
+    buf.push(0x65); // text(5) "value"
+    buf.extend_from_slice(b"value");
+    buf.push(0x18); // uint8 50
+    buf.push(50);
+    let params = ws_proto::RawCbor::from_bytes(buf).unwrap();
+    let req = Request {
+        request_id: RequestId::from(rand::random::<[u8; 16]>()),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::Unknown {
+            method: "display.set_vcp".into(),
+            params: Some(params),
+        },
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(3), c.send_request(req))
+        .await
+        .expect("malformed call must not hang");
+    let response = outcome.expect("response, not transport error");
+    let err = response.outcome.expect_err("must be a protocol error");
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    let ok = c
+        .call(RpcCall::HostInfo(HostInfoParams {}), Delivery::AtLeastOnce)
+        .await;
+    assert!(ok.is_ok(), "stream 0 must stay usable after invalid_params");
+    server.shutdown().await;
+}
