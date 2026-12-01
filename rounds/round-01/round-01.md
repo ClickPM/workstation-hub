@@ -572,3 +572,39 @@
 
 6. 7443 端口和 R2 已安装的服务（Mac `dev.workstationhub.daemon`、Arch `ws-daemon`）本批都没有动过。两机都没有遗留锁和测试进程。
 7. **失败项**：无。**待现场**：无。
+
+### PR 自动审查整改（R1-I，采纳第 1 条；第 2 条记 BACKLOG，未做）
+
+1. **提交**（未 push）：`16a21c8` 02 § 2.2（契约先行，规则 4）→ `bf1147c` 修复与测试。两个提交逐个检出跑 `cargo fmt --all -- --check` 和 `cargo clippy --workspace --all-targets --locked -- -D warnings`，2/2 通过（`/tmp/ws-r1i-evidence/per-commit.txt`）。
+2. **02 改动**（`16a21c8`，§ 2.2 Standby 段补一句）：没有可接任的 Standby 时（例如 Active 与 Standby 经同一 `via_host`，该主机下线时两者同时失效），回到 Connecting，立即向其余可达、未被阻断的端点发起连接，首个成功者成为 Active；正在退避的端点保持原定的重试时刻。
+3. **根因**（按代码核对）：
+   - 初始建连错峰：A +0、B +250 ms、C +500 ms。A 成为 Active，B 成为 Standby。C 建连成功后，`on_connected` 判定它不比 B 更优，关闭连接，C 回到 Idle。`start_connect` 已经把 C 的 `next_attempt` 清空，此后它一直没有重试时刻。
+   - `set_host_up(false)` 后，`on_env_changed` 把 B 标成 `SkippedBlocked` 并清掉 Standby，A 也标成 `SkippedBlocked`，然后调用 `fail_active`。没有 Standby 可接任，`active` 置空，接着调用 `rebuild_standby`，它开头的 `if self.active.is_none() { return; }` 直接返回。
+   - `on_timer` 只重试已有到期 `next_attempt` 的 Idle 端点，C 因此永远不会被连，信道一直离线。
+4. **改法**（`channel.rs` `rebuild_standby`）：去掉没有 Active 时的提前返回。没有 Active 时，所有可达、未被阻断、`next_attempt` 为空的 Idle 端点都设 `next_attempt = now`；有 Active 时照旧，只补建比现有 Standby 更优的端点。`next_attempt.is_none()` 这个条件保证已有的退避时刻不被覆盖。其他机制没动。
+5. **`on_timer` 核对，未改**：重试分支里按 `better` 跳过端点的判断包在 `if self.active.is_some()` 里面，没有 Active 时不生效，到期的 Idle 端点都会以 Active 的 keep-alive 发起连接，不会出现同样的问题。
+6. **测试**：`failover_via_host_down_both_to_third_endpoint_within_3s`（`tests/failover.rs`）。
+   - 拓扑：A、B 经同一个 `via_host`（`dep`），C 走独立路径，优先级 A < B < C。
+   - 前置：等到 A 为 Active、B 为 Standby；再等到服务端 `connections_accepted == 3 && live_connections == 2`，确认 C 已被接受、又被关闭回到 Idle。服务端先建 `LiveConnGuard` 再计 `connections_accepted`，所以这个条件只会在 C 被关闭之后成立。
+   - 动作：一次 `set_host_up("dep", false)`。
+   - 断言：C 在 3 s 内接任 Active；A、B 都是 `blocked_by_dependency`；一次 `at_least_once` 调用在 3 s 内成功。
+   - 测试里打印接任耗时。
+   - **修复前**：失败。5 s 后 `wait_switch` 报 `no switch to 2`，状态为 `state: Connecting, active: None, standby: None`（`pre-pr1.txt`）。
+   - **修复后**：通过。Mac 连跑 10/10，接任 14–19 ms（`post-pr1-loop.txt`）；Arch 加锁单独跑 3 次，13 / 13 / 15 ms。
+7. **验收 1（最终态 `bf1147c`，两机都加了锁，都没等锁）**：
+   - Mac、Arch 的 `scripts/validate.sh` 都是 7 步全过，计数一致：ws-core lib 3、failover 29（28 + 新增 1）、session 44、tls 25、unit 12、identity_cwd 1、ws-proto lib 1 + protocol 63。
+   - `crates/` 下全部 `.rs` 和 02 的 sha256 两机一致。
+   - failover 连跑 Mac 5/5、Arch 3/3，每次 29/29，没有偶发失败。
+   - 日志：Mac `/tmp/ws-r1i-evidence/Z-mac-{validate,failover-<i>}.txt`；Arch 的拷回 Mac `/tmp/ws-r1i-evidence/arch/`。
+8. **验收 7–8 实测**：每台机器另跑了一次带 `--nocapture` 的 failover（都是 29/29），取的是单点值。新增的「主备同经 `via_host` 下线」是验收 7 的第 4 种拓扑，判定标准同样是 E1 的 ≤ 3 s。
+
+| 项 | Mac | Arch | 审查第 4 轮整改 | 变化 |
+|---|---|---|---|---|
+| 7 静默丢包 `Liveness` | 2750 ms | 2746 ms | 2750 / 2745 ms | 持平 |
+| 7 端点关闭 `ConnectionLost` | 1 ms | 0 ms | 1 / 0 ms | 无 |
+| 7 `via_host` 下线 / 出口下线 | 0 ms | 0 ms | 0 ms | 无 |
+| 7 主备同经 `via_host` 下线 → 第三端点接任（第 4 种拓扑，新增） | 17 ms（连跑 10 次 14–19 ms） | 9 ms（单独 3 次 13 / 13 / 15 ms） | 修复前不接任，信道一直离线 | 新增 |
+| 8 升档 streak / 距上次切换 | 3 / 18796 ms | 3 / 18806 ms | 3 / 18798、18800 ms | 持平 |
+
+9. 7443 端口和 R2 已安装的服务本批都没有动过。两机都没有遗留锁和测试进程。
+10. **失败项**：无。**待现场**：无。
