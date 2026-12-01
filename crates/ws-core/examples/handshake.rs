@@ -16,7 +16,10 @@ impl ServiceHandler for ExampleHandler {
     async fn handle(&self, _peer: &PeerInfo, call: RpcCall) -> Result<RpcResult, WireError> {
         match call {
             RpcCall::HostInfo(_) => Ok(RpcResult::HostInfo(HostInfoResult {
+                os: std::env::consts::OS.into(),
                 os_version: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
+                hostname: "localhost".into(),
                 sunshine: None,
             })),
             _ => Err(WireError {

@@ -159,9 +159,27 @@ async fn failover_endpoint_closed_within_3s() {
     let f = fixture(Duration::ZERO).await;
     let (handle, _events) = channel(&f);
     wait_active_standby(&handle, 0, 1).await;
+    // 在途 at_least_once 必须跨切换成功（旧连接的 Closed 被忽略）。
+    let inflight = {
+        let h = handle.clone();
+        tokio::spawn(async move {
+            h.call(
+                RpcCall::DisplaySetVcp(SetVcpParams {
+                    edid_hash: "x".into(),
+                    code: 0x10,
+                    value: 50,
+                    expected_owner: "owner".into(),
+                }),
+                Delivery::AtLeastOnce,
+            )
+            .await
+        })
+    };
     let t0 = Instant::now();
     assert!(f.server.close_listener(f.server.local_addrs()[0]));
     let (reason, _, at) = wait_switch(&handle, 1).await;
+    let out = inflight.await.expect("inflight task");
+    assert!(out.is_ok(), "inflight at_least_once failed: {out:?}");
     let elapsed = at - t0;
     println!(
         "failover scenario=endpoint_closed elapsed_ms={}",
@@ -288,6 +306,264 @@ async fn failover_inflight_at_least_once_executes_once() {
             .executions
             .load(std::sync::atomic::Ordering::Relaxed),
         1
+    );
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn slow_rpc_does_not_trigger_failover() {
+    let f = fixture(Duration::from_secs(5)).await;
+    let (handle, _e) = channel(&f);
+    wait_active_standby(&handle, 0, 1).await;
+    let before = handle.status().borrow().switches;
+    let out = handle
+        .call(
+            RpcCall::DisplaySetVcp(SetVcpParams {
+                edid_hash: "x".into(),
+                code: 0x10,
+                value: 50,
+                expected_owner: "owner".into(),
+            }),
+            Delivery::AtLeastOnce,
+        )
+        .await;
+    assert!(out.is_ok(), "slow rpc failed: {out:?}");
+    assert_eq!(
+        handle.status().borrow().switches,
+        before,
+        "slow rpc triggered failover"
+    );
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_calls_on_one_connection() {
+    let f = fixture(Duration::from_millis(1500)).await;
+    let (handle, _e) = channel(&f);
+    wait_active_standby(&handle, 0, 1).await;
+    // 先发慢的 set_vcp，后发快的 host_info；快的应先返回。
+    let slow = {
+        let h = handle.clone();
+        tokio::spawn(async move {
+            h.call(
+                RpcCall::DisplaySetVcp(SetVcpParams {
+                    edid_hash: "x".into(),
+                    code: 0x10,
+                    value: 50,
+                    expected_owner: "owner".into(),
+                }),
+                Delivery::AtLeastOnce,
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let t_fast = Instant::now();
+    let fast = handle
+        .call(
+            RpcCall::HostInfo(ws_proto::wire::rpc::HostInfoParams {}),
+            Delivery::AtLeastOnce,
+        )
+        .await;
+    let fast_elapsed = t_fast.elapsed();
+    assert!(fast.is_ok(), "fast call failed: {fast:?}");
+    assert!(
+        fast_elapsed < Duration::from_millis(1200),
+        "fast call blocked behind slow: {fast_elapsed:?}"
+    );
+    assert!(slow.await.expect("slow task").is_ok());
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn channel_uses_single_session() {
+    let f = fixture(Duration::ZERO).await;
+    let (handle, _e) = channel(&f);
+    wait_active_standby(&handle, 0, 1).await;
+    // 等待错峰尝试全部落定的会话收敛。
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let stats = f.server.stats();
+    assert_eq!(
+        stats.sessions, 1,
+        "expected single session, got {}",
+        stats.sessions
+    );
+    assert!(handle.status().borrow().session_id.is_some());
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn at_most_once_lost_response_yields_unknown_outcome_without_retry() {
+    let f = fixture(Duration::ZERO).await;
+    let (handle, _e) = channel(&f);
+    wait_active_standby(&handle, 0, 1).await;
+    let before = f
+        .handler
+        .executions
+        .load(std::sync::atomic::Ordering::Relaxed);
+    // 静默 active 后立刻发 at_most_once：请求在失效连接上发出后丢失。
+    f.proxies[0].drop_packets();
+    let out = handle
+        .call(
+            RpcCall::DisplaySetVcp(SetVcpParams {
+                edid_hash: "x".into(),
+                code: 0x10,
+                value: 50,
+                expected_owner: "owner".into(),
+            }),
+            Delivery::AtMostOnce,
+        )
+        .await;
+    assert!(
+        matches!(out, Err(ws_core::client::CallError::UnknownOutcome)),
+        "expected UnknownOutcome, got {out:?}"
+    );
+    let after = f
+        .handler
+        .executions
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        after - before <= 1,
+        "at_most_once executed more than once: {} -> {}",
+        before,
+        after
+    );
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn events_in_order_across_failover() {
+    use ws_proto::wire::event::{EventBody, HealthChanged};
+    let f = fixture(Duration::ZERO).await;
+    let (handle, mut events) = channel(&f);
+    wait_active_standby(&handle, 0, 1).await;
+    // 前奏事件，随后静默 active 触发切换，切换后继续 publish。
+    for _ in 0..5 {
+        f.server.publish(EventBody::HealthChanged(HealthChanged {
+            status: ws_proto::wire::event::HealthStatus::Healthy,
+            message: None,
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    f.proxies[0].drop_packets();
+    for _ in 0..150 {
+        f.server.publish(EventBody::HealthChanged(HealthChanged {
+            status: ws_proto::wire::event::HealthStatus::Healthy,
+            message: None,
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if handle.status().borrow().active == Some(1)
+            && handle
+                .status()
+                .borrow()
+                .last_switch
+                .as_ref()
+                .is_some_and(|sw| sw.reason != SwitchReason::Initial)
+        {
+            // 切换完成后继续发一段。
+            for _ in 0..20 {
+                f.server.publish(EventBody::HealthChanged(HealthChanged {
+                    status: ws_proto::wire::event::HealthStatus::Healthy,
+                    message: None,
+                }));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            break;
+        }
+    }
+    let mut last = 0u64;
+    let mut count = 0u32;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(400), events.recv()).await {
+        if let ws_core::channel::ChannelEvent::Event(e) = ev {
+            if last != 0 {
+                assert_eq!(
+                    e.seq,
+                    last + 1,
+                    "gap or duplicate at seq {} after {}",
+                    e.seq,
+                    last
+                );
+            }
+            last = e.seq;
+            count += 1;
+        }
+    }
+    assert!(count > 10, "too few events received: {count}");
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn promotion_requires_k3_and_8s_and_no_flap() {
+    let f = fixture(Duration::ZERO).await;
+    // ep0 先静默，Active = ep1。
+    f.proxies[0].drop_packets();
+    let (handle, _e) = channel(&f);
+    wait_active_standby(&handle, 1, 2).await;
+    let initial = handle.status().borrow().clone();
+    let base_switches = initial.switches;
+    let last_switch_at = initial
+        .last_switch
+        .clone()
+        .map(|s| s.at)
+        .unwrap_or_else(Instant::now);
+    // ep0 抖动 1.5s 通 / 1.5s 断，约 12s；期间不得切换。
+    let flap_start = Instant::now();
+    while flap_start.elapsed() < Duration::from_secs(12) {
+        f.proxies[0].restore();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        f.proxies[0].drop_packets();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let s = handle.status().borrow().clone();
+        assert_eq!(
+            s.switches, base_switches,
+            "flap caused switch: {:?}",
+            s.last_switch
+        );
+        assert_eq!(s.active, Some(1), "flap changed active");
+    }
+    // 末尾保持下行 2.5s：确保失败的探测把连续计数清零，再进入稳定期。
+    f.proxies[0].drop_packets();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let s = handle.status().borrow().clone();
+    assert_eq!(
+        s.switches, base_switches,
+        "flap caused switch at end: {:?}",
+        s.last_switch
+    );
+    // ep0 稳定，等待升档。
+    f.proxies[0].restore();
+    let stable_at = Instant::now();
+    let (reason, _, at) = wait_switch(&handle, 0).await;
+    assert_eq!(reason, SwitchReason::Promote);
+    let since_last = at - last_switch_at;
+    let stable_to_promote = at - stable_at;
+    println!(
+        "promotion elapsed_since_last_switch_ms={} ep0_stable_to_promote_ms={}",
+        since_last.as_millis(),
+        stable_to_promote.as_millis()
+    );
+    assert!(
+        since_last >= Duration::from_secs(8),
+        "cooldown violated: {since_last:?}"
+    );
+    // 升档前至少经过约 3 轮探测（probe_interval=1s，首轮可立即发出）。
+    assert!(
+        stable_to_promote >= Duration::from_millis(2000),
+        "promoted before k3 probes: {stable_to_promote:?}"
+    );
+    // 升档后 5s 内不再切换。
+    let after = handle.status().borrow().switches;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        handle.status().borrow().switches,
+        after,
+        "switch after promotion"
     );
     handle.shutdown().await;
     f.server.shutdown().await;

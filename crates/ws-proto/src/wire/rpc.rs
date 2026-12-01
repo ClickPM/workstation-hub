@@ -162,8 +162,14 @@ wire_struct! {
     /// `host.info` 的返回结果。
     pub struct HostInfoResult {
         req {
+            /// 远端操作系统。
+            os: String = "os",
             /// 远端操作系统版本描述。
             os_version: String = "os_version",
+            /// CPU 架构。
+            arch: String = "arch",
+            /// 主机名。
+            hostname: String = "hostname",
         }
         opt {
             /// 可获取时的 Sunshine 状态摘要。
@@ -220,9 +226,9 @@ wire_struct! {
         req {}
         opt {
             /// macOS 专项检查。
-            macos: Option<MacPrivacyStatus> = "macos",
+            mac: Option<MacPrivacyStatus> = "mac",
             /// Arch Linux 专项检查。
-            arch: Option<ArchPrivacyStatus> = "arch",
+            linux: Option<ArchPrivacyStatus> = "linux",
         }
     }
 }
@@ -244,7 +250,7 @@ wire_struct! {
             /// 接口类型提示。
             kind: String = "kind",
             /// 接口地址（CIDR 文本）。
-            addresses: Vec<String> = "addresses",
+            addrs: Vec<String> = "addrs",
             /// 网桥成员接口名；非网桥为空数组。
             bridge_members: Vec<String> = "bridge_members",
         }
@@ -683,7 +689,7 @@ wire_struct! {
             /// 一次性数据连接 ticket。
             ticket: String = "ticket",
             /// ticket 存活秒数。
-            ttl_s: u32 = "ttl_s",
+            expires_in_s: u32 = "expires_in_s",
         }
         opt {}
     }

@@ -37,15 +37,18 @@ impl ServiceHandler for TestHandler {
         call: RpcCall,
     ) -> Result<RpcResult, WireError> {
         self.executions.fetch_add(1, Ordering::Relaxed);
-        if self.delay != Duration::ZERO {
-            tokio::time::sleep(self.delay).await;
-        }
         Ok(match call {
             RpcCall::HostInfo(_) => RpcResult::HostInfo(HostInfoResult {
+                os: "test".into(),
                 os_version: "test".into(),
+                arch: "test".into(),
+                hostname: "test".into(),
                 sunshine: None,
             }),
             RpcCall::DisplaySetVcp(_) => {
+                if self.delay != Duration::ZERO {
+                    tokio::time::sleep(self.delay).await;
+                }
                 RpcResult::DisplaySetVcp(ws_proto::wire::rpc::SetVcpResult {})
             }
             _ => {

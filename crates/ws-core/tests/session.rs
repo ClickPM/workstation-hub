@@ -116,7 +116,7 @@ async fn resume_beyond_ring_returns_snapshot_required() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     server.publish(event());
     server.publish(event());
-    let mut c2 = connect(
+    let c2 = connect(
         addr,
         cid,
         sid.host_id(),
@@ -375,5 +375,66 @@ async fn lease_renewal_keeps_session_alive() {
         0
     );
     assert!(handler.leases.load(std::sync::atomic::Ordering::Relaxed) >= 3);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn connection_limit_uses_live_count() {
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let mut c = cfg(server_id.clone(), client_id.clone());
+    c.limits.max_connections = 4;
+    let (server, _h) = start_with(c).await;
+    let addr = server.local_addrs()[0];
+    // 连接/断开 8 轮（超过 max_connections 累计计数），第 9 次仍能连上 = 用的是在线计数。
+    for _ in 0..8 {
+        let client = connect(addr, client_id.clone(), server_id.host_id(), None).await;
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let client = connect(addr, client_id.clone(), server_id.host_id(), None).await;
+    assert!(client.peer() == server_id.host_id());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn sessions_per_peer_bounded() {
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let mut c = cfg(server_id.clone(), client_id.clone());
+    c.limits.max_sessions_per_peer = 2;
+    c.session.retention = Duration::from_secs(600);
+    let (server, _h) = start_with(c).await;
+    let addr = server.local_addrs()[0];
+    // 依次建立 3 个独立会话：前两个同时在线时第三个应被拒绝或淘汰最旧脱附会话。
+    let c1 = connect(addr, client_id.clone(), server_id.host_id(), None).await;
+    let s1 = c1.server_hello().session_id;
+    let c2 = connect(addr, client_id.clone(), server_id.host_id(), None).await;
+    assert_ne!(c2.server_hello().session_id, s1);
+    // 两条都在线，会话数已达上限；第三条必须被拒绝。
+    let r = connect_control(ConnectOptions::new(
+        addr,
+        client_id.clone(),
+        server_id.host_id(),
+    ))
+    .await;
+    assert!(r.is_err(), "third concurrent session must be rejected");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn instance_id_stable_across_connections() {
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let (server, _h) = start_with(cfg(server_id.clone(), client_id.clone())).await;
+    let addr = server.local_addrs()[0];
+    let c1 = connect(addr, client_id.clone(), server_id.host_id(), None).await;
+    let i1 = c1.server_hello().instance_id;
+    let c2 = connect(addr, client_id.clone(), server_id.host_id(), None).await;
+    assert_eq!(
+        c2.server_hello().instance_id,
+        i1,
+        "instance_id must be stable per serve()"
+    );
     server.shutdown().await;
 }

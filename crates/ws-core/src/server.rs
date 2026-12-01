@@ -2,6 +2,7 @@
 
 use crate::HostId;
 use crate::identity::{Identity, host_id_from_cert};
+use crate::logic::{DedupCache, DedupState, EventRing};
 use crate::tls::TrustStore;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -9,11 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot, watch};
 use ws_proto::RawCbor;
 use ws_proto::error_code::ErrorCode;
 use ws_proto::frame::{MAX_CONTROL_FRAME_LEN, decode_payload, encode_frame, parse_frame_header};
-use ws_proto::version::{API_MIN_REVISION, API_REVISION};
+use ws_proto::version::{API_MIN_REVISION, API_REVISION, RevisionRange, negotiate};
 use ws_proto::wire::Capability;
 use ws_proto::wire::event::{ControlStateSnapshot, Event, EventBody};
 use ws_proto::wire::hello::{HelloReject, ResumeResult, ServerHello};
@@ -131,8 +132,13 @@ pub trait ServiceHandler: Send + Sync + 'static {
     fn on_lease(&self, _peer: &PeerInfo, _ttl: Duration) {}
     /// 租约过期回调。
     fn on_lease_expired(&self, _peer: &PeerInfo) {}
-    /// 数据连接回调。
-    fn on_data_connection(&self, _peer: &PeerInfo, conn: quinn::Connection) {
+    /// 数据连接回调；host_id 由已认证证书推导。
+    fn on_data_connection(
+        &self,
+        _host_id: HostId,
+        _remote_addr: SocketAddr,
+        conn: quinn::Connection,
+    ) {
         conn.close(0u32.into(), b"unsupported");
     }
 }
@@ -150,6 +156,10 @@ pub struct ServerStats {
     pub dedup_hits: u64,
     /// 处理器执行数。
     pub handler_executions: u64,
+    /// 当前在线连接数。
+    pub live_connections: u64,
+    /// 当前会话数。
+    pub sessions: u64,
 }
 
 #[derive(Default)]
@@ -159,6 +169,7 @@ struct StatsInner {
     requests_received: AtomicU64,
     dedup_hits: AtomicU64,
     handler_executions: AtomicU64,
+    live_connections: AtomicU64,
 }
 
 struct ConnEntry {
@@ -167,22 +178,35 @@ struct ConnEntry {
 }
 
 struct Pending {
-    result: tokio::sync::watch::Sender<Option<Response>>,
-}
-
-enum DedupEntry {
-    Pending(Arc<Pending>),
-    Done(Response, Instant),
+    result: watch::Sender<Option<Response>>,
 }
 
 struct SessionState {
     host: HostId,
     seq: u64,
-    ring: std::collections::VecDeque<(u64, Instant, Event)>,
+    ring: EventRing<Event>,
     conns: HashMap<u64, ConnEntry>,
-    dedup: HashMap<RequestId, (RpcMethod, DedupEntry)>,
+    dedup: DedupCache<RequestId, (RpcMethod, Response)>,
+    pending: HashMap<RequestId, (RpcMethod, Arc<Pending>)>,
     detached_at: Option<Instant>,
-    lease_generation: u64,
+    lease_tx: Option<watch::Sender<Option<Instant>>>,
+    inflight: Arc<Semaphore>,
+}
+
+impl SessionState {
+    fn new(host: HostId, cfg: &ServerConfig) -> Self {
+        Self {
+            host,
+            seq: 0,
+            ring: EventRing::new(cfg.session.replay_len, cfg.session.replay_age),
+            conns: HashMap::new(),
+            dedup: DedupCache::new(cfg.session.dedup_len, cfg.session.dedup_ttl),
+            pending: HashMap::new(),
+            detached_at: None,
+            lease_tx: None,
+            inflight: Arc::new(Semaphore::new(cfg.limits.max_inflight_per_session)),
+        }
+    }
 }
 
 struct Shared {
@@ -190,33 +214,8 @@ struct Shared {
     sessions: StdMutex<HashMap<SessionId, SessionState>>,
     stats: StatsInner,
     next_conn: AtomicU64,
-}
-
-impl SessionState {
-    fn new(host: HostId) -> Self {
-        Self {
-            host,
-            seq: 0,
-            ring: Default::default(),
-            conns: Default::default(),
-            dedup: Default::default(),
-            detached_at: None,
-            lease_generation: 0,
-        }
-    }
-    fn prune(&mut self, params: &SessionParams, now: Instant) {
-        while self
-            .ring
-            .front()
-            .is_some_and(|(_, at, _)| now.duration_since(*at) > params.replay_age)
-        {
-            self.ring.pop_front();
-        }
-        self.dedup.retain(|_, (_, entry)| match entry {
-            DedupEntry::Pending(_) => true,
-            DedupEntry::Done(_, at) => now.duration_since(*at) <= params.dedup_ttl,
-        });
-    }
+    instance_id: InstanceId,
+    expire_notify: Notify,
 }
 
 /// 服务端错误。
@@ -310,6 +309,8 @@ impl ServerHandle {
             requests_received: s.requests_received.load(Ordering::Relaxed),
             dedup_hits: s.dedup_hits.load(Ordering::Relaxed),
             handler_executions: s.handler_executions.load(Ordering::Relaxed),
+            live_connections: s.live_connections.load(Ordering::Relaxed),
+            sessions: self.shared.sessions.lock().expect("sessions").len() as u64,
         }
     }
 
@@ -336,10 +337,7 @@ fn publish_inner(shared: &Shared, host: Option<HostId>, body: EventBody) {
             seq: sess.seq,
             body: body.clone(),
         };
-        sess.ring.push_back((sess.seq, now, event.clone()));
-        while sess.ring.len() > shared.cfg.session.replay_len {
-            sess.ring.pop_front();
-        }
+        sess.ring.push(sess.seq, now, event.clone());
         for conn in sess.conns.values() {
             if conn
                 .tx
@@ -403,9 +401,7 @@ async fn event_writer(
             }
         }
         InitialEvents::Snapshot(snapshot) => {
-            let Ok(snapshot) = snapshot.await else {
-                return;
-            };
+            let Ok(snapshot) = snapshot.await else { return };
             if write_frame(&mut send, &ControlMessage::StateSnapshot(snapshot))
                 .await
                 .is_err()
@@ -428,24 +424,63 @@ fn alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
         .protocol
 }
 
+/// 在线连接计数 guard。
+struct LiveConnGuard {
+    shared: Arc<Shared>,
+}
+impl LiveConnGuard {
+    fn new(shared: Arc<Shared>) -> Self {
+        shared
+            .stats
+            .live_connections
+            .fetch_add(1, Ordering::Relaxed);
+        Self { shared }
+    }
+}
+impl Drop for LiveConnGuard {
+    fn drop(&mut self) {
+        self.shared
+            .stats
+            .live_connections
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// 会话挂接 guard：drop 时移除连接，空会话设置脱附时刻并唤醒过期计时。
+struct ConnGuard {
+    shared: Arc<Shared>,
+    session_id: SessionId,
+    conn_id: u64,
+}
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        let mut sessions = self.shared.sessions.lock().expect("sessions");
+        if let Some(sess) = sessions.get_mut(&self.session_id) {
+            sess.conns.remove(&self.conn_id);
+            if sess.conns.is_empty() && sess.detached_at.is_none() {
+                sess.detached_at = Some(Instant::now());
+                drop(sessions);
+                self.shared.expire_notify.notify_one();
+            }
+        }
+    }
+}
+
 async fn handle_connection<H: ServiceHandler>(
     conn: quinn::Connection,
     shared: Arc<Shared>,
     handler: Arc<H>,
+    _live: LiveConnGuard,
 ) {
     shared
         .stats
         .connections_accepted
         .fetch_add(1, Ordering::Relaxed);
     if alpn(&conn).as_deref() == Some(crate::ALPN_DATA) {
-        let host = peer_cert_host(&conn).unwrap_or(HostId::from_bytes([0; 32]));
-        let peer = PeerInfo {
-            host_id: host,
-            remote_addr: conn.remote_address(),
-            session_id: SessionId::from([0; 16]),
-            connection_id: 0,
-        };
-        handler.on_data_connection(&peer, conn);
+        match peer_cert_host(&conn) {
+            Some(host) => handler.on_data_connection(host, conn.remote_address(), conn),
+            None => conn.close(0u32.into(), b"missing peer certificate"),
+        }
         return;
     }
     let Some(host) = peer_cert_host(&conn) else {
@@ -489,18 +524,31 @@ async fn handle_connection<H: ServiceHandler>(
             return;
         }
     };
-    if hello.api_min_revision > API_REVISION || API_MIN_REVISION > hello.api_revision {
+    let client_range = RevisionRange {
+        api_revision: hello.api_revision,
+        api_min_revision: hello.api_min_revision,
+    };
+    let server_range = RevisionRange {
+        api_revision: API_REVISION,
+        api_min_revision: API_MIN_REVISION,
+    };
+    if let Err(mismatch) = negotiate(server_range, client_range) {
         let reject = HelloReject {
             code: ErrorCode::VersionIncompatible,
             api_revision: API_REVISION,
             api_min_revision: API_MIN_REVISION,
-            message: format!(
-                "版本区间不兼容：客户端 [{}, {}]，服务端 [{API_MIN_REVISION}, {API_REVISION}]；请升级较低一端",
-                hello.api_min_revision, hello.api_revision
-            ),
+            message: mismatch.to_string(),
         };
-        let _ = write_frame(&mut send, &ControlMessage::HelloReject(reject)).await;
-        conn.close(0u32.into(), b"version incompatible");
+        if write_frame(&mut send, &ControlMessage::HelloReject(reject))
+            .await
+            .is_ok()
+        {
+            let _ = send.finish();
+        }
+        // 保持连接直到对端读完拒绝帧后自行关闭，避免提前 close 冲掉拒绝帧。
+        tokio::spawn(async move {
+            let _ = conn.closed().await;
+        });
         return;
     }
 
@@ -510,9 +558,6 @@ async fn handle_connection<H: ServiceHandler>(
     let now = Instant::now();
     let (session_id, snapshot_needed, initial, snapshot_seq) = {
         let mut sessions = shared.sessions.lock().expect("sessions");
-        for sess in sessions.values_mut() {
-            sess.prune(&shared.cfg.session, now);
-        }
         let resume = hello.resume.clone();
         let reusable = resume.as_ref().and_then(|r| {
             sessions.get(&r.session_id).map(|s| {
@@ -524,7 +569,7 @@ async fn handle_connection<H: ServiceHandler>(
                 )
             })
         });
-        let (session_id, new_session) = if let Some((id, same_host, live)) = reusable {
+        let (mut session_id, new_session) = if let Some((id, same_host, live)) = reusable {
             if same_host && live {
                 (id, false)
             } else {
@@ -533,31 +578,47 @@ async fn handle_connection<H: ServiceHandler>(
         } else {
             (SessionId::from(rand::random::<[u8; 16]>()), true)
         };
-        let sess = sessions
-            .entry(session_id)
-            .or_insert_with(|| SessionState::new(host));
-        if sess.host != host {
-            let session_id = SessionId::from(rand::random::<[u8; 16]>());
-            sessions.insert(session_id, SessionState::new(host));
+        if new_session {
+            // 每 peer 会话数上限：先淘汰最旧的已脱附会话，没有可淘汰的则拒绝。
+            let count = sessions.values().filter(|s| s.host == host).count();
+            if count >= shared.cfg.limits.max_sessions_per_peer {
+                let victim = sessions
+                    .iter()
+                    .filter(|(_, s)| s.host == host && s.conns.is_empty())
+                    .min_by_key(|(_, s)| s.detached_at.unwrap_or(Instant::now()))
+                    .map(|(id, _)| *id);
+                if let Some(victim) = victim {
+                    sessions.remove(&victim);
+                } else {
+                    drop(sessions);
+                    conn.close(0u32.into(), b"too many sessions");
+                    return;
+                }
+            }
+            sessions.insert(session_id, SessionState::new(host, &shared.cfg));
         }
+        sessions.entry(session_id).or_insert_with(|| {
+            session_id = SessionId::from(rand::random::<[u8; 16]>());
+            SessionState::new(host, &shared.cfg)
+        });
         let sess = sessions.get_mut(&session_id).expect("session");
+        if sess.conns.len() >= shared.cfg.limits.max_connections_per_session {
+            drop(sessions);
+            conn.close(0u32.into(), b"too many session connections");
+            return;
+        }
         sess.detached_at = None;
         let current = sess.seq;
         let (snapshot_needed, initial) = if new_session {
             (true, InitialEvents::Snapshot(snapshot_rx))
         } else if let Some(resume) = resume {
-            match replay_events(sess, resume.last_event_seq) {
+            match replay_events(sess, resume.last_event_seq, now) {
                 Some(events) => (false, InitialEvents::Replay(events)),
                 None => (true, InitialEvents::Snapshot(snapshot_rx)),
             }
         } else {
             (true, InitialEvents::Snapshot(snapshot_rx))
         };
-        if sess.conns.len() >= shared.cfg.limits.max_connections_per_session {
-            drop(sessions);
-            conn.close(0u32.into(), b"too many session connections");
-            return;
-        }
         sess.conns.insert(
             conn_id,
             ConnEntry {
@@ -567,12 +628,18 @@ async fn handle_connection<H: ServiceHandler>(
         );
         (session_id, snapshot_needed, initial, current)
     };
+    // 此后任何提前返回都必须脱附；guard 负责。
+    let conn_guard = ConnGuard {
+        shared: shared.clone(),
+        session_id,
+        conn_id,
+    };
 
     let server_hello = ServerHello {
         api_revision: API_REVISION,
         api_min_revision: API_MIN_REVISION,
         capabilities: shared.cfg.capabilities.clone(),
-        instance_id: InstanceId::from(rand::random::<[u8; 16]>()),
+        instance_id: shared.instance_id,
         session_id,
         resume_result: if snapshot_needed {
             ResumeResult::SnapshotRequired
@@ -606,7 +673,20 @@ async fn handle_connection<H: ServiceHandler>(
         });
     }
 
+    // 多余流监控：第二条双向流即违规。
+    let monitor_conn = conn.clone();
+    tokio::spawn(async move {
+        while monitor_conn.accept_bi().await.is_ok() {
+            monitor_conn.close(0u32.into(), b"unexpected extra bidirectional stream");
+        }
+    });
+
     let response_send = Arc::new(Mutex::new(send));
+    let inflight = {
+        let sessions = shared.sessions.lock().expect("sessions");
+        sessions.get(&session_id).map(|s| s.inflight.clone())
+    };
+    let Some(inflight) = inflight else { return };
     let lease_conn = conn.clone();
     let lease_shared = shared.clone();
     let lease_handler = handler.clone();
@@ -616,6 +696,11 @@ async fn handle_connection<H: ServiceHandler>(
     });
 
     loop {
+        // 先拿在途许可再读 = 背压。
+        let permit = match inflight.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => break,
+        };
         let body = match read_frame(&mut recv).await {
             Ok(body) => body,
             Err(_) => break,
@@ -635,6 +720,7 @@ async fn handle_connection<H: ServiceHandler>(
                 let peer2 = peer.clone();
                 let response_send2 = response_send.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let response = process_request(&shared2, handler2, &peer2, req).await;
                     let mut guard = response_send2.lock().await;
                     let _ = write_frame(&mut guard, &ControlMessage::Response(response)).await;
@@ -646,38 +732,13 @@ async fn handle_connection<H: ServiceHandler>(
             }
         }
     }
-    {
-        let mut sessions = shared.sessions.lock().expect("sessions");
-        if let Some(sess) = sessions.get_mut(&session_id) {
-            sess.conns.remove(&conn_id);
-            if sess.conns.is_empty() {
-                sess.detached_at = Some(Instant::now());
-            }
-        }
-    }
+    drop(conn_guard);
     handler.on_disconnected(&peer);
 }
 
-fn replay_events(sess: &SessionState, after: u64) -> Option<Vec<Event>> {
-    if after > sess.seq {
-        return None;
-    }
-    if after == sess.seq {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::new();
-    let mut expected = after + 1;
-    for (seq, _, event) in &sess.ring {
-        if *seq <= after {
-            continue;
-        }
-        if *seq != expected {
-            return None;
-        }
-        out.push(event.clone());
-        expected += 1;
-    }
-    (expected == sess.seq + 1).then_some(out)
+fn replay_events(sess: &SessionState, after: u64, now: Instant) -> Option<Vec<Event>> {
+    let events = sess.ring.replay_after(after, sess.seq, now)?;
+    Some(events.into_iter().cloned().collect())
 }
 
 async fn lease_reader<H: ServiceHandler>(
@@ -690,6 +751,13 @@ async fn lease_reader<H: ServiceHandler>(
         Ok(recv) => recv,
         Err(_) => return,
     };
+    // 第二条单向流即违规。
+    let extra_conn = conn.clone();
+    tokio::spawn(async move {
+        while extra_conn.accept_uni().await.is_ok() {
+            extra_conn.close(0u32.into(), b"unexpected extra unidirectional stream");
+        }
+    });
     while let Ok(body) = read_frame(&mut recv).await {
         let Ok(ControlMessage::PresenceLease(lease)) = decode_payload::<ControlMessage>(&body)
         else {
@@ -697,30 +765,70 @@ async fn lease_reader<H: ServiceHandler>(
         };
         let ttl =
             Duration::from_millis(u64::from(lease.ttl_ms)).min(shared.cfg.session.max_lease_ttl);
-        let generation = {
+        let deadline = Instant::now() + ttl;
+        {
             let mut sessions = shared.sessions.lock().expect("sessions");
             let Some(sess) = sessions.get_mut(&peer.session_id) else {
                 continue;
             };
-            sess.lease_generation += 1;
-            sess.lease_generation
-        };
-        handler.on_lease(&peer, ttl);
-        let shared2 = shared.clone();
-        let handler2 = handler.clone();
-        let peer2 = peer.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(ttl).await;
-            let expired = {
-                let sessions = shared2.sessions.lock().expect("sessions");
-                sessions
-                    .get(&peer2.session_id)
-                    .is_some_and(|s| s.lease_generation == generation)
-            };
-            if expired {
-                handler2.on_lease_expired(&peer2);
+            if sess.lease_tx.is_none() {
+                let (tx, rx) = watch::channel(None::<Instant>);
+                sess.lease_tx = Some(tx);
+                tokio::spawn(lease_watchdog(
+                    shared.clone(),
+                    handler.clone(),
+                    peer.clone(),
+                    rx,
+                ));
             }
-        });
+            if let Some(tx) = &sess.lease_tx {
+                let _ = tx.send(Some(deadline));
+            }
+        }
+        handler.on_lease(&peer, ttl);
+    }
+}
+
+async fn lease_watchdog<H: ServiceHandler>(
+    shared: Arc<Shared>,
+    handler: Arc<H>,
+    peer: PeerInfo,
+    mut rx: watch::Receiver<Option<Instant>>,
+) {
+    let mut fired_for: Option<Instant> = None;
+    loop {
+        let deadline = *rx.borrow();
+        match deadline {
+            None => {
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+            Some(d) if fired_for == Some(d) => {
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+            Some(d) => {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(d)) => {
+                        if rx.borrow().as_ref() == Some(&d) {
+                            fired_for = Some(d);
+                            // 会话已删除则不再回调。
+                            let alive = shared.sessions.lock().expect("sessions").contains_key(&peer.session_id);
+                            if alive {
+                                handler.on_lease_expired(&peer);
+                            }
+                        }
+                    }
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -753,6 +861,7 @@ async fn process_request<H: ServiceHandler>(
         };
     }
 
+    let now = Instant::now();
     let pending_for_wait = {
         let mut sessions = shared.sessions.lock().expect("sessions");
         let Some(sess) = sessions.get_mut(&peer.session_id) else {
@@ -762,98 +871,88 @@ async fn process_request<H: ServiceHandler>(
                 outcome: Err(wire_error(ErrorCode::Internal, "missing session")),
             };
         };
-        match sess.dedup.get(&req.request_id) {
-            Some((old_method, DedupEntry::Done(response, _))) => {
-                shared.stats.dedup_hits.fetch_add(1, Ordering::Relaxed);
-                if *old_method != method {
-                    return Response {
-                        request_id: req.request_id,
-                        method,
-                        outcome: Err(wire_error(
-                            ErrorCode::InvalidParams,
-                            "request_id reused with different method",
-                        )),
-                    };
-                }
-                return response.clone();
+        if let Some((old_method, pending)) = sess.pending.get(&req.request_id) {
+            shared.stats.dedup_hits.fetch_add(1, Ordering::Relaxed);
+            if *old_method != method {
+                return Response {
+                    request_id: req.request_id,
+                    method,
+                    outcome: Err(wire_error(
+                        ErrorCode::InvalidParams,
+                        "request_id reused with different method",
+                    )),
+                };
             }
-            Some((old_method, DedupEntry::Pending(pending))) => {
-                shared.stats.dedup_hits.fetch_add(1, Ordering::Relaxed);
-                if *old_method != method {
-                    return Response {
-                        request_id: req.request_id,
-                        method,
-                        outcome: Err(wire_error(
-                            ErrorCode::InvalidParams,
-                            "request_id reused with different method",
-                        )),
-                    };
-                }
-                Some(pending.clone())
+            Some(pending.clone())
+        } else if let Some(DedupState::Done((old_method, response))) =
+            sess.dedup.get(&req.request_id, now).cloned()
+        {
+            shared.stats.dedup_hits.fetch_add(1, Ordering::Relaxed);
+            if old_method != method {
+                return Response {
+                    request_id: req.request_id,
+                    method,
+                    outcome: Err(wire_error(
+                        ErrorCode::InvalidParams,
+                        "request_id reused with different method",
+                    )),
+                };
             }
-            None => {
-                let (tx, _) = tokio::sync::watch::channel(None);
-                let pending = Arc::new(Pending { result: tx });
-                sess.dedup
-                    .insert(req.request_id, (method, DedupEntry::Pending(pending)));
-                None
-            }
+            return response;
+        } else {
+            let (tx, _) = watch::channel(None);
+            let pending = Arc::new(Pending { result: tx });
+            sess.pending.insert(req.request_id, (method, pending));
+            sess.dedup.insert(req.request_id, now, DedupState::Pending);
+            None
         }
     };
 
     if let Some(pending) = pending_for_wait {
         let mut rx = pending.result.subscribe();
-        if let Ok(Some(response)) = rx
-            .wait_for(|value| value.is_some())
-            .await
-            .map(|value| value.clone())
-        {
-            return response;
-        }
-        return Response {
-            request_id: req.request_id,
-            method,
-            outcome: Err(wire_error(ErrorCode::Internal, "pending request lost")),
+        return match rx.wait_for(|value| value.is_some()).await {
+            Ok(value) => value.clone().expect("some"),
+            Err(_) => Response {
+                request_id: req.request_id,
+                method,
+                outcome: Err(wire_error(ErrorCode::Internal, "pending request lost")),
+            },
         };
     }
 
+    // 在独立任务里执行处理器：panic / 取消不会拖死等待者。
+    let handler_peer = peer.clone();
+    let handler_call = req.call.clone();
+    let handler2 = handler.clone();
+    let joined =
+        tokio::spawn(async move { handler2.handle(&handler_peer, handler_call).await }).await;
     shared
         .stats
         .handler_executions
         .fetch_add(1, Ordering::Relaxed);
-    let outcome = handler.handle(peer, req.call).await;
+    let outcome = match joined {
+        Ok(outcome) => outcome,
+        Err(_) => Err(wire_error(
+            ErrorCode::Internal,
+            "handler panicked or was cancelled",
+        )),
+    };
     let response = Response {
         request_id: req.request_id,
         method,
         outcome,
     };
+
     let pending = {
         let mut sessions = shared.sessions.lock().expect("sessions");
         if let Some(sess) = sessions.get_mut(&peer.session_id) {
-            while sess.dedup.len() >= shared.cfg.session.dedup_len {
-                let victim = sess
-                    .dedup
-                    .iter()
-                    .filter_map(|(id, (_, entry))| match entry {
-                        DedupEntry::Done(_, at) => Some((*id, *at)),
-                        _ => None,
-                    })
-                    .min_by_key(|(_, at)| *at)
-                    .map(|(id, _)| id);
-                if let Some(victim) = victim {
-                    sess.dedup.remove(&victim);
-                } else {
-                    break;
-                }
-            }
-            let old = sess.dedup.insert(
+            let old = sess.pending.remove(&req.request_id);
+            sess.dedup.insert(
                 req.request_id,
-                (method, DedupEntry::Done(response.clone(), Instant::now())),
+                Instant::now(),
+                DedupState::Done((method, response.clone())),
             );
-            match old {
-                Some((_, DedupEntry::Pending(p))) => Some(p),
-                _ => None,
-            }
+            old.map(|(_, p)| p)
         } else {
             None
         }
@@ -866,16 +965,43 @@ async fn process_request<H: ServiceHandler>(
 
 async fn expire_sessions(shared: Arc<Shared>) {
     loop {
-        tokio::time::sleep(Duration::from_millis(20)).await;
         let now = Instant::now();
-        let mut sessions = shared.sessions.lock().expect("sessions");
-        sessions.retain(|_, sess| {
-            sess.prune(&shared.cfg.session, now);
-            !(sess.conns.is_empty()
-                && sess
-                    .detached_at
-                    .is_some_and(|at| now.duration_since(at) >= shared.cfg.session.retention))
-        });
+        let (next_deadline, expired) = {
+            let mut sessions = shared.sessions.lock().expect("sessions");
+            let retention = shared.cfg.session.retention;
+            let expired: Vec<SessionId> = sessions
+                .iter()
+                .filter(|(_, s)| {
+                    s.conns.is_empty()
+                        && s.detached_at
+                            .is_some_and(|at| now.duration_since(at) >= retention)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &expired {
+                sessions.remove(id);
+            }
+            let next = sessions
+                .values()
+                .filter(|s| s.conns.is_empty())
+                .filter_map(|s| s.detached_at.map(|at| at + retention))
+                .min();
+            (next, expired)
+        };
+        if !expired.is_empty() {
+            continue;
+        }
+        match next_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                    _ = shared.expire_notify.notified() => {}
+                }
+            }
+            None => {
+                shared.expire_notify.notified().await;
+            }
+        }
     }
 }
 
@@ -909,6 +1035,8 @@ pub async fn serve<H: ServiceHandler>(
         sessions: StdMutex::new(HashMap::new()),
         stats: StatsInner::default(),
         next_conn: AtomicU64::new(1),
+        instance_id: InstanceId::from(rand::random::<[u8; 16]>()),
+        expire_notify: Notify::new(),
     });
     let mut endpoints = Vec::new();
     let mut tasks = Vec::new();
@@ -924,7 +1052,7 @@ pub async fn serve<H: ServiceHandler>(
         let handler2 = handler.clone();
         tasks.push(tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
-                if shared2.stats.connections_accepted.load(Ordering::Relaxed) as usize
+                if shared2.stats.live_connections.load(Ordering::Relaxed) as usize
                     >= shared2.cfg.limits.max_connections
                 {
                     incoming.refuse();
@@ -936,7 +1064,10 @@ pub async fn serve<H: ServiceHandler>(
                         let handler3 = handler2.clone();
                         tokio::spawn(async move {
                             match connecting.await {
-                                Ok(conn) => handle_connection(conn, shared3, handler3).await,
+                                Ok(conn) => {
+                                    let live = LiveConnGuard::new(shared3.clone());
+                                    handle_connection(conn, shared3, handler3, live).await;
+                                }
                                 Err(_) => {
                                     shared3
                                         .stats

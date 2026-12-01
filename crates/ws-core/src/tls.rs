@@ -43,14 +43,6 @@ impl TrustStore {
     pub fn contains(&self, id: &HostId) -> bool {
         self.inner.read().expect("trust lock").contains(id)
     }
-    fn snapshot(&self) -> Vec<HostId> {
-        self.inner
-            .read()
-            .expect("trust lock")
-            .iter()
-            .copied()
-            .collect()
-    }
 }
 
 /// 证书校验失败的类型化原因。
@@ -242,13 +234,8 @@ impl ClientCertVerifier for PinnedClientVerifier {
     ) -> Result<ClientCertVerified, Error> {
         let actual = checked_host_id(end_entity, now)?;
         if !self.trust.contains(&actual) {
-            let expected = self
-                .trust
-                .snapshot()
-                .first()
-                .copied()
-                .unwrap_or(HostId::from_bytes([0; 32]));
-            return Err(mismatch_error(expected, actual));
+            tracing::warn!(actual = %hex8(&actual), "client SPKI not in trust store");
+            return Err(mismatch_error(HostId::from_bytes([0; 32]), actual));
         }
         Ok(ClientCertVerified::assertion())
     }
