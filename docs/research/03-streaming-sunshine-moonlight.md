@@ -90,7 +90,7 @@
   - 用 `sunshine --creds` 设置 32 字节随机管理员凭据；
   - **`lan_encryption_mode = 2`**：源码中默认值是 `ENCRYPTION_MODE_NEVER`，即局域网视频流默认明文（审计 S2）；
   - `wan_encryption_mode = 2`；
-  - `bind_address` 只能填一个地址，而 Mac 的 `bridge0` 上有两个 IP，所以媒体端口（TCP 47984/47989/47990/48010，UDP 47998–48010，以所用版本文档为准）改用 pf（mac）或 nftables（linux）限定到允许的接口，**排除 Mac 的 Wi‑Fi `en1` 所在共享网段**。
+  - `bind_address` 只能填一个地址，而 Mac 的 `bridge0` 上有两个 IP，所以 Sunshine 不绑定地址，监听全部网卡（实测 `*:47984/47989/47990/48010`，含 Wi‑Fi `en1`）。原方案用 pf / nftables 把媒体端口限定到允许的网卡；**所有者 2026-12-01 裁定：身份认证放在 C/S 握手阶段，Sunshine 端口不再用 pf / nftables 限定网卡**。残余风险：同网段设备能查询 serverinfo、发起配对请求（E5 的按地址唯一匹配会拒绝歧义，但会让当次配对失败），以及 `/pair` 明文 + 4 位 PIN 的中间人风险（见下文）。
 - **管理 API 现状**（v2026.914）：
   - 需要 HTTP Basic Auth；
   - 不带 `Origin`/`Referer` 的非浏览器请求不触发 CSRF 校验；

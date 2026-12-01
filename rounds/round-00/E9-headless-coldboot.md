@@ -78,7 +78,7 @@ ss: *:3389 gnome-remote-desktop；0.0.0.0:47989/47990 sunshine
 - 关机到 SSH 可用约 28 s；**合盖时 eDP-1 仍 connected / enabled**（mutter 只在有外接屏时才关内屏），所以**不需要强制 EDID 也有可采集的输出**。
 - 自动登录后 login keyring 未解锁（research/03 § 2.2 已预见）；本轮没有组件依赖 keyring，记录不处理。
 - avahi 未运行，Sunshine 报 `Failed to create client: Daemon 不在运行`（mDNS 发布失败）；按 IP 配对不受影响，留给 M3 / E12。
-- Sunshine 默认监听 `0.0.0.0`；nftables 限定接口属 R2 / E15 ⑤ 范围，本轮未做。
+- Sunshine 默认监听 `0.0.0.0`；原计划的 nftables 网卡限定已由所有者 2026-12-01 裁定删除（见 E15）。
 
 **配对与串流**（ROG moonlight-qt 6.2.0 → `10.0.0.3`，经 Mac `bridge0` + Arch USB 千兆）：免手抄 PIN 流程同 E3，Sunshine 看到的对端地址是 `10.0.0.1`（桥接为二层）；`Video encryption enabled`、`Creating encoder [hevc_vaapi]`。所有者确认：**画面流畅跟手、键鼠生效、串流同时 RDP 可连可操作**。所有者指出：**1080p 在 4K 显示器上很糊**（eDP 面板 1920×1200）。
 

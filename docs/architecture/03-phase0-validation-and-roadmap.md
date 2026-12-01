@@ -45,7 +45,7 @@
 |---|---|---|---|
 | **E6** 侧车窗口 | moonlight-qt 分别以 `windowed` 和 `borderless`（无边框全屏）运行；外部用 `SetWindowPos` 一次性移动到目标屏；跨 DPI；Alt‑Tab；键鼠捕获与 Win 键；最小化与恢复 | 体验可接受 → V1 内嵌降为可选 | — |
 | **E13** DDC 实测 | Windows 经 USB‑C 对 `XMI27A1` 调 `SetVCPFeature(0x60)`；在三端分别读回 `0x60`，看是否可靠；记录每个输入的 HPD 行为 | 回填 `vcp_readback_reliable` 与 `auto_input_scan` | 读回不可靠时，owner 推导只靠 HPD 与 EDID |
-| **E15** 安全冒烟 | 以 `ssh://-oProxyCommand=…` 为目标时被拒；known_hosts 中无记录时，引导在未确认前拒绝继续；rustls 校验器的负向测试；`lan_encryption_mode=2` 下 moonlight-qt 能正常串流；pf 规则在 en1 上拦截 Sunshine 端口 | 全部按预期拒绝或通过 | — |
+| **E15** 安全冒烟 | 以 `ssh://-oProxyCommand=…` 为目标时被拒；known_hosts 中无记录时，引导在未确认前拒绝继续；rustls 校验器的负向测试；`lan_encryption_mode=2` 下 moonlight-qt 能正常串流；pf 规则在 en1 上拦截 Sunshine 端口（**2026-12-01 所有者裁定删除此项**） | 全部按预期拒绝或通过 | — |
 
 > E14（图片往返像素哈希）已随 D5 取消；改为在 M2 验收中检查“图片在 Win ↔ Mac 之间往返不回环”。
 
@@ -56,7 +56,7 @@
 ### M1 — 控制面闭环（6–8 周）
 **目标**：完全替代旧仓库的 3 个 exe 和 PowerShell 事件桥。
 1. `ws-proto` / `ws-core`：quinn 双向认证、SPKI 校验器（含负向测试）、会话重放与 RPC 幂等、双连接热备信道管理（`via_host`、按出口网卡分类）。
-2. `ws-daemon`（mac/linux）：仅监听显式地址；DDC（mac 为进程内 IOAVService，枚举时跳过没有 IORegistry 路径的显示器，不再回退 m1ddc——E2：有虚拟屏时 m1ddc 崩溃；linux 为 libddcutil）；显示电源；`privacy_status`；Sunshine 托管（跟进官方预发布版、强制配置项、pf/nftables 规则、`pairing_id` 配对）；采集目标（默认物理屏，切走输入会掉 HPD 的显示器才用 `CGVirtualDisplay` 虚拟屏，D1 改裁）。
+2. `ws-daemon`（mac/linux）：仅监听显式地址；DDC（mac 为进程内 IOAVService，枚举时跳过没有 IORegistry 路径的显示器，不再回退 m1ddc——E2：有虚拟屏时 m1ddc 崩溃；linux 为 libddcutil）；显示电源；`privacy_status`；Sunshine 托管（跟进官方预发布版、强制配置项、`pairing_id` 配对）；采集目标（默认物理屏，切走输入会掉 HPD 的显示器才用 `CGVirtualDisplay` 虚拟屏，D1 改裁）。
 3. `ws-agent` + `ws.exe`：Win32 感知、策略引擎（`policies.toml` 中 3 条核心规则）、本地 DDC、Host 注册表与 CLI（`ws hosts list|check|put|remove|bootstrap`）、SSH 引导（加固版，见 arch/04 §1.1）。
 4. `ws-ui`（最小版）：托盘、主机与信道状态页、手动切换信道、DDC 切换、“启动串流”按钮。
 5. 串流：一次性自动配对；moonlight-qt 作为独立窗口启动；切换信道时在新端点重新执行 `/resume`。

@@ -120,4 +120,4 @@ sudo：Mac、Arch 均可免密 `sudo -n`；ROG 当前会话非管理员
 | E9 | [E9-headless-coldboot](E9-headless-coldboot.md) | Arch | 启动链 / RDP 共存 / uinput / setcap 通过；强制 EDID 本机不可行；60 分钟空闲通过（62 分钟无挂起） | 启用退路：HDMI 4K 假负载（待采购） |
 | E6 | [E6-sidecar-window](E6-sidecar-window.md) | ROG + Mac | 已完成 | **通过**：windowed / borderless 跨 DPI 挪屏、Win 键、最小化还原正常；Alt‑Tab 需先 `Ctrl+Alt+Shift+Z`；V1 内嵌降为可选 |
 | E13 | [E13-ddc](E13-ddc.md) | ROG + Mac（Arch 未接显示器） | 已完成 | **通过**；读回按输入标注，已回改 02 / research/04 |
-| E15 | [E15-security-smoke](E15-security-smoke.md) | 三端 | ①②③④ 通过；⑤ pf 待做 | — |
+| E15 | [E15-security-smoke](E15-security-smoke.md) | 三端 | 已完成 | **通过**：①②③④ 通过；⑤ pf 网卡限定由所有者裁定删除，已回改 AGENTS 规则 7 / 01 / 02 / 03 / 04 / research/03 / ROUNDS |

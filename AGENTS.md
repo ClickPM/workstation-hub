@@ -114,7 +114,7 @@ workstation-hub/
    特权操作（配对窗口、信任库写入、配置覆盖写）**只走本地 IPC**：Windows 命名管道（当前用户 SID 的 DACL + `PIPE_REJECT_REMOTE_CLIENTS` + 服务端 `FILE_FLAG_FIRST_PIPE_INSTANCE`），Unix 为 `0600` 的 UDS；远端 QUIC 一律拒绝。
    rustls 自定义校验器必须调用 `verify_tls13_signature` 并比对锚定 SPKI，严禁直接返回 `HandshakeSignatureValid::assertion()`，且必须带负向测试（换密钥 / SPKI 不同 / 过期）。
    SSH 引导按 [`04-host-management-and-onboarding`](docs/architecture/04-host-management-and-onboarding.md) § 1.1 加固：拒绝以 `-` 开头的目标、`ssh` 目标前加 `--`、禁止 `StrictHostKeyChecking=no / accept-new`、远端不拼接 shell 字符串、先校验 sha256 再原子替换。
-   Sunshine 强制 `lan_encryption_mode = 2` / `wan_encryption_mode = 2`、`origin_web_ui_allowed = pc`，媒体端口由 pf / nftables 限定到允许的接口。**不实施任何远程自动锁屏。**
+   Sunshine 强制 `lan_encryption_mode = 2` / `wan_encryption_mode = 2`、`origin_web_ui_allowed = pc`；媒体端口不另做网卡限定（所有者 2026-12-01 裁定删除原「pf / nftables 限定到允许的接口」）。**不实施任何远程自动锁屏。**
 8. **密钥与隐私不入库、不入日志。** Ed25519 私钥、签名用 P12、Sunshine 管理凭据、配对 PIN、`pairing_id`、SSH 输出中的敏感行、剪贴板内容，一律不进仓库、不进日志与诊断导出（日志只记长度 / 类型 / 哈希前缀）。凭据存储：Windows 用 DPAPI（用户范围），mac / linux 为 `0600` 文件。标记为敏感的剪贴板条目一律不同步。`.env*`、`*.pem`、`*.key`、`*.p12` 已在 `.gitignore`。
 9. **不动用户数据；写入要原子、可回滚。** `hosts.toml` 等本项目状态文件只有一个写者（Windows 侧是 `ws-agent`），一律「临时文件 + rename」；对第三方 / 系统配置的写入**只限架构文档列明的项**（Sunshine 强制配置项、pf anchor、nftables 片段、LaunchAgent plist、`systemd --user` 单元、HKCU `Run`），并能卸载回滚。
    剪贴板落地文件做完整路径与文件名净化并打来源标记（Windows `Zone.Identifier` ZoneId=3、macOS `com.apple.quarantine`），缓存目录 `0700`、锁屏时清空。禁止对用户文件做任何破坏性操作。

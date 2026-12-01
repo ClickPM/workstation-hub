@@ -222,7 +222,6 @@ release_channel = "prerelease"                        # 官方 GitHub Releases �
 admin_url = "https://127.0.0.1:47990"
 expected_team_id = "F8XQ7XCN2R"                       # mac：校验官方包签名，禁止重签
 enforce = { origin_web_ui_allowed = "pc", lan_encryption_mode = 2, wan_encryption_mode = 2 }
-restrict_media_ports_to = ["bridge0"]                 # 生成 pf（mac）/ nftables（linux）规则
 
 [display]
 virtual = { width = 2880, height = 1800, hz = 120 }   # 只在 agent 请求 virtual 采集目标时使用（D1 改裁：默认采集物理屏）；按主控屏实际分辨率填写

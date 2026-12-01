@@ -1,6 +1,6 @@
 # E15 — 安全冒烟
 
-> 来源：[`03`](../../docs/architecture/03-phase0-validation-and-roadmap.md) § 一 G5　机器：ROG + Mac　状态：未开始　任务卡：[round-00](round-00.md)
+> 来源：[`03`](../../docs/architecture/03-phase0-validation-and-roadmap.md) § 一 G5　机器：ROG + Mac　状态：已完成（⑤ 所有者裁定删除）　任务卡：[round-00](round-00.md)
 
 ## 步骤（照抄 03）
 
@@ -53,10 +53,13 @@ spike [`spikes/e15-spki-verifier`](spikes/e15-spki-verifier/)（rustls 0.23.46 +
 ### 待做
 
 - ④ `lan_encryption_mode=2` 下 moonlight-qt 能正常串流：**通过**（2026-12-01，Mac Sunshine v2026.914 → ROG moonlight-qt 6.2.0，雷电）。Sunshine 日志 `Video encryption enabled`，moonlight `Launch response` 为 `rtspenc://192.168.100.169:48010`，1080p60 / 4K60 均出画面。见 [E3](E3-sunshine-stable.md)。
-- ⑤ pf 规则在 `en1` 上拦截 Sunshine 端口：等 Sunshine 安装；pf anchor 加载需所有者 sudo。
+- ⑤ pf 规则在 `en1` 上拦截 Sunshine 端口：**所有者 2026-12-01 裁定删除此要求**——「没必要做如此加固，只需要在 C/S 握手阶段做认证」。删除前实测：Sunshine 监听 `*:47984/47989/47990/48010`（含 Wi‑Fi `en1` `10.10.14.67/21`）。
 
 <!-- 每步：命令原文 + 原始输出摘录 + 观察；带日期 -->
 
 ## 结论
 
-<!-- 通过 / 启用退路：<哪条>；推翻架构结论时链接到 docs/ 的改动 -->
+**通过**：①②③④ 全部按预期拒绝或通过；⑤ 按所有者裁定删除，不再测试。
+
+- 回改：[AGENTS 规则 7](../../AGENTS.md)（删去「媒体端口由 pf / nftables 限定到允许的接口」，规则编号不变）、[01 § 五 第 4 条与目录](../../docs/architecture/01-system-architecture.md)、[02 `daemon.toml`](../../docs/architecture/02-protocol-and-ffi-spec.md)（删除 `restrict_media_ports_to`，配置契约改动）、[03](../../docs/architecture/03-phase0-validation-and-roadmap.md)、[04 § 一](../../docs/architecture/04-host-management-and-onboarding.md)、[research/03 § 2.3](../../docs/research/03-streaming-sunshine-moonlight.md)、[ROUNDS](../../ROUNDS.md) R2。
+- 残余风险（所有者已知悉）：同一 Wi‑Fi 网段的设备能查询 Sunshine 的 serverinfo、发起配对请求；`/pair` 为明文 + 4 位 PIN。串流本身仍要求已配对证书与加密（`lan_encryption_mode = 2`），管理网页仅限本机（`origin_web_ui_allowed = pc`）。

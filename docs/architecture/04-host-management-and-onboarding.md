@@ -50,8 +50,7 @@ ssh.exe -o BatchMode=yes -o StrictHostKeyChecking=yes -- <target> <固定命令>
   - GDM 自动登录；
   - 关闭 gsd 与 GDM 登录界面的自动挂起；
   - 把用户加入 `i2c` 组；
-  - 安装 Sunshine 以及维持 `setcap` 的 pacman hook；
-  - 配置 nftables 规则。
+  - 安装 Sunshine 以及维持 `setcap` 的 pacman hook。
 
   这些项 MVP 只检测、给出提示，不自动修改。
 - **可选：Sunshine 自动配对**：检测到 Sunshine 时，优先经雷电端点执行 arch/01 §4.3 的配对流程。

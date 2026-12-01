@@ -20,7 +20,7 @@
 |---|---|---|---|---|
 | **R0** | Phase 0′ | 13 项编号实验（E1–E15，E10 / E14 已删：G1 E11；G2 E1 / E12；G3 E3 / E2 / E4 / E5 / E7 / E8；G4 E9；G5 E6 / E13 / E15）+ G1 的 G1-UI / G1-SNS 两项检查，每项一份 `rounds/round-00/E<N>-<短名>.md`；spike 放 `rounds/round-00/spikes/` | — | 每项有结论；被推翻的架构结论已回改 `docs/` |
 | **R1** | M1-① | 工程骨架：Cargo workspace、`rust-toolchain.toml`、`pins/upstream.json`、`deny.toml`、`scripts/validate.sh`、CI（GitHub Actions，§ 3 第 6 项）、`client-odin/vendor/imgui` 按 pins 拉取并 gitignored（§ 3 第 5 项）；`ws-proto`（CBOR 帧、RPC / 事件目录、版本协商）+ `ws-core`（quinn mTLS、SPKI 校验器与负向测试、会话重放与幂等、双连接热备信道管理） | E1、E12、E15 | validate 全绿；校验器负向测试；故障注入下 `via_host` 降档 ≤ 3s（E1 通过标准） |
-| **R2** | M1-② | `ws-daemon`（mac / linux）：显式地址监听、DDC、显示电源、`privacy_status`、Sunshine 托管（官方预发布版、强制配置、pf / nftables、`pairing_id` 配对）、采集目标（mac：默认物理屏，虚拟屏按需，D1 改裁）、IOAVService DDC（mac） | E2、E3、E5、E9、E13 | Mac mini / Arch 130 实测；空闲 RSS ≤ 30 MB |
+| **R2** | M1-② | `ws-daemon`（mac / linux）：显式地址监听、DDC、显示电源、`privacy_status`、Sunshine 托管（官方预发布版、强制配置、`pairing_id` 配对）、采集目标（mac：默认物理屏，虚拟屏按需，D1 改裁）、IOAVService DDC（mac） | E2、E3、E5、E9、E13 | Mac mini / Arch 130 实测；空闲 RSS ≤ 30 MB |
 | **R3** | M1-③ | `ws-agent` + `ws.exe`：Win32 感知、策略引擎（3 条核心规则）、本地 DDC、Host 注册表（唯一写者、原子落盘、Actor 差量协调）、`ws hosts list/check/put/remove/bootstrap`、加固版 SSH 引导、`ws-local` 命名管道服务 | G1-SNS、E8、E13、E15 | ROG 实测；拔插雷电线 20 次状态一致、无泄漏 |
 | **R4** | M1-④⑤ | `ws-ui` 最小版：窗口 / 托盘 / DPI / 主题模块（浅 + 深）、主机树、信道 / 显示器 / 串流卡、状态栏；串流编排（一次性自动配对、moonlight-qt 独立窗口、切信道走 `/resume`） | E11、G1-UI、E4、E5、E6 | 画板 01 / 02 对应区域对照；E4 指标达标；**M1 验收**（旧组件下线，见 03 § 四） |
 | **R5** | M2 | `ws-ui` 完整界面：SSH 引导向导与端点编辑、快速切换浮层、设置 · 剪贴板、环境策略卡、事件流；Win ↔ Mac 文本 / 图片剪贴板（三层防回环、尺寸上限、敏感过滤） | E7 | 画板 01–06 对应区域对照；图片 Win ↔ Mac 往返不回环；**M2 验收** |

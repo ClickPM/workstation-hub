@@ -34,7 +34,7 @@ graph TB
 
     subgraph mac["Mac mini M4（macOS 27.2.1，bridge0 = 雷电×3 + 有线×2）"]
         MAC_D["WorkStationDaemon.app（ws-daemon，Aqua LaunchAgent）\nIOAVService DDC（跳过无 IORegistry 路径的显示器） · NSPasteboard\n按需虚拟屏 (CGVirtualDisplay) · caffeinate/pmset\nprivacy_status 自检 · 仅监听 bridge0 地址"]
-        MAC_SUN["Sunshine.app（官方 Developer ID + 公证，禁止重签）\n预发布版（ScreenCaptureKit 采集 + 原生 VideoToolbox）+ Core Audio Tap\nHEVC · lan_encryption_mode=2 · pf 限定 bridge0"]
+        MAC_SUN["Sunshine.app（官方 Developer ID + 公证，禁止重签）\n预发布版（ScreenCaptureKit 采集 + 原生 VideoToolbox）+ Core Audio Tap\nHEVC · lan_encryption_mode=2"]
         MAC_D -->|"https://127.0.0.1:47990\nGET/POST /api/pin（pairing_id）"| MAC_SUN
     end
 
@@ -88,8 +88,8 @@ workstation-hub/                       # LICENSE: GPL-3.0-or-later
 │   └── stream/                        # V1：libwsstream 合成与输入捕获
 ├── stream-engine/                     # [V1] CMake + MSVC C++20 libwsstream
 ├── extras/
-│   ├── macos-bundle/                  # Info.plist、LaunchAgent 模板、rcodesign 配置、pf anchor 模板
-│   └── linux/                         # systemd user 单元、Sunshine setcap pacman hook、nftables 片段
+│   ├── macos-bundle/                  # Info.plist、LaunchAgent 模板、rcodesign 配置
+│   └── linux/                         # systemd user 单元、Sunshine setcap pacman hook
 └── docs/
     ├── research/                      # 调研 01–04
     ├── architecture/                  # 架构规范 01–04
@@ -147,7 +147,7 @@ workstation-hub/                       # LICENSE: GPL-3.0-or-later
 1. **身份**：每个节点持有一把 Ed25519 密钥；`host_id = SHA-256(SPKI)`，**只从 TLS 握手中已认证的对端证书推导**，协议中不信任任何自声明的身份字段。锚定 SPKI 而非证书指纹（证书可以轮换）。
 2. **证书校验器**：rustls 自定义 `ServerCertVerifier` / `ClientCertVerifier` 必须调用 `verify_tls13_signature` 并比对锚定的 SPKI，严禁直接返回 `HandshakeSignatureValid::assertion()`。CI 必须包含负向测试：换一把密钥、证书有效但 SPKI 不同、证书过期。
 3. **信任引导**：MVP **只**通过 SSH 引导（SSH 会话本身就是已认证通道）交换双方 SPKI。M3 引入 mDNS 发现 + CPace：服务端必须先在本机执行 `ws pair open --ttl 120` 打开配对窗口；同一时间只允许一个窗口；最多尝试 3 次后锁定；握手记录绑定双方 SPKI。**不采用 6 位数字比对 SAS**。
-4. **监听面**：`ws-daemon` 只监听配置中显式列出的地址（Mac 为 `bridge0` 上的两个地址，**排除 Wi‑Fi `en1` 所在共享网段**）；mDNS 只在允许的接口上广播。Sunshine：`origin_web_ui_allowed = pc`、`lan_encryption_mode = 2`、`wan_encryption_mode = 2`；由于 `bind_address` 只能填一个地址，媒体端口由 pf（mac）/ nftables（linux）限定到允许的接口。
+4. **监听面**：`ws-daemon` 只监听配置中显式列出的地址（Mac 为 `bridge0` 上的两个地址，**排除 Wi‑Fi `en1` 所在共享网段**）；mDNS 只在允许的接口上广播。Sunshine：`origin_web_ui_allowed = pc`、`lan_encryption_mode = 2`、`wan_encryption_mode = 2`；Sunshine 端口不另做网卡限定（所有者 2026-12-01 裁定：身份认证放在 C/S 握手阶段，Sunshine 端口不再用 pf / nftables 限定网卡；Sunshine 侧依靠自身的配对证书与加密）。
 5. **本地特权边界**：配对窗口、信任库写入、配置覆盖写只允许通过本地 IPC 调用——Windows 命名管道（仅当前用户 SID 的 DACL + `PIPE_REJECT_REMOTE_CLIENTS` + 服务端 `FILE_FLAG_FIRST_PIPE_INSTANCE` 防抢占），Unix 为 `0600` 的 UDS。远端 QUIC 一律拒绝这类请求。
 6. **密钥与凭据存储**：Windows 用 DPAPI（用户范围）；mac/linux 存为 `0600` 文件（`~/Library/Application Support/WorkstationHub/`、`$XDG_CONFIG_HOME/workstation-hub/`）；Sunshine 管理凭据为 32 字节随机值。
 7. **剪贴板**：路径与文件名净化（见 research/04 §4.4）；落地文件打来源标记（Windows `Zone.Identifier` ZoneId=3，macOS `com.apple.quarantine`）；缓存目录 `0700`，排除备份与索引，锁屏时清空；解码与解压设上限；标记为敏感的条目一律不同步。
