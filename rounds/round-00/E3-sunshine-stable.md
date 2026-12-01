@@ -1,6 +1,6 @@
 # E3 — Sunshine 稳定版验证（D2）
 
-> 来源：[`03`](../../docs/architecture/03-phase0-validation-and-roadmap.md) § 一 G3　机器：Mac　状态：主项通过（预发布版）；压测 / 复确认弹窗 / 虚拟屏待测　任务卡：[round-00](round-00.md)
+> 来源：[`03`](../../docs/architecture/03-phase0-validation-and-roadmap.md) § 一 G3　机器：Mac　状态：已完成（D2 改裁；压测与复确认弹窗移入 BACKLOG）　任务卡：[round-00](round-00.md)
 
 ## 步骤（照抄 03）
 
@@ -65,4 +65,13 @@ Mac 串流回退到 Parsec，控制面不受影响；SCK 后端进入正式版�
 
 **主项通过（D2 改裁后）**：稳定版 v2026.914 在 M4 上**不通过**（4K ≈ 30 FPS、光标滞后，上游 #5441）；所有者 2026-12-01 改裁 D2 为**跟进官方预发布版**，`v2026.1128.53041`（原生 VideoToolbox + ScreenCaptureKit）4K60 达到所有者要求，升级后 TCC 授权保留。已回改 [AGENTS 规则 5](../../AGENTS.md)、[README](../../README.md)、[01](../../docs/architecture/01-system-architecture.md)、[02 `release_channel`](../../docs/architecture/02-protocol-and-ffi-spec.md)、[03](../../docs/architecture/03-phase0-validation-and-roadmap.md)、[research/03 § 2.1](../../docs/research/03-streaming-sunshine-moonlight.md)、[审计记录](../../docs/reviews/2026-11-30-red-team-audit.md)、[ROUNDS](../../ROUNDS.md)、[审查任务书](../../.review/review-prompt.md)。
 
-仍待测（不改变主结论，但 E3 收口前要补）：采集常驻虚拟屏（依赖 E2）、30 分钟 4K60 压测、屏幕录制复确认弹窗频率、显示器切到 Windows 输入时的行为（E13 已知 HDMI HPD 不掉）；`libvirtualhid` 许可证核查。
+原列的待测项（2026-12-01 收口）：
+
+- 采集常驻虚拟屏：**取消**。D1 改裁为默认采集物理屏，见 [E2](E2-virtual-display.md)。
+- 显示器切到 Windows 输入时的行为：**已测**。HDMI HPD 不掉，串流不断，物理屏窗口不被重排（E2）。
+- 30 分钟 4K60 压测：所有者裁定不在验证阶段做，移入 [BACKLOG](../BACKLOG.md) P5。
+- 屏幕录制复确认弹窗频率：需要长期观察，移入 [BACKLOG](../BACKLOG.md) P5。
+- `libvirtualhid` 许可证：**已核查，不涉及规则 1**。
+  - 上游 `LICENSE.md` 写明：库本体、头文件和非驱动后端是 MIT；Windows / macOS Broker 与授权相关源码属 LizardByte Source-Available License 1.0。
+  - Sunshine 由用户安装官方包，本项目不捆绑其中任何组件。
+  - 本机没有装 Broker（日志 `Installed Virtual HID Broker unknown`），桌面键鼠走 MIT 的 `macos-virtual-hid-coregraphics` 后端，只有手柄因缺 Broker 许可证被禁用。

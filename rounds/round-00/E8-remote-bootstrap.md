@@ -1,6 +1,6 @@
 # E8 — 远程引导预演
 
-> 来源：[`03`](../../docs/architecture/03-phase0-validation-and-roadmap.md) § 一 G3　机器：ROG → Mac　状态：已登录态完成；登录窗口态按所有者要求不测（不重启）　任务卡：[round-00](round-00.md)
+> 来源：[`03`](../../docs/architecture/03-phase0-validation-and-roadmap.md) § 一 G3　机器：ROG → Mac　状态：已完成（登录窗口态移入 BACKLOG）　任务卡：[round-00](round-00.md)
 
 ## 步骤（照抄 03）
 
@@ -43,11 +43,11 @@ bootstrapped gui/501/dev.workstationhub.e7probe
 
 ## 结论
 
-**部分通过**：已登录态的远程投递 + `launchctl bootstrap` 全流程可行，通知符合预期。现场一次性清单（macOS 部分）据此定稿为：
+**通过（登录窗口态移入 BACKLOG）**：已登录态的远程投递 + `launchctl bootstrap` 全流程可行，通知符合预期。现场一次性清单（macOS 部分）据此定稿为：
 
 1. 在 Mac 前为 Sunshine 授予「屏幕录制」「辅助功能」（系统录音在 27.2.1 + 预发布版上未单独弹窗）；授予屏幕录制后重启 Sunshine。
 2. 首次投递后会出现「已添加后台项目」通知，无需操作（可在「登录项与扩展」里看到）。
 3. 「从其他 App 粘贴」：**仅当** `privacy_status` 报告 `accessBehavior ≠ alwaysAllow` 时才需要设置（E7：27.2.1 上为 `alwaysAllow`）。
 4. 确认 Sunshine 为官方签名（Team ID `F8XQ7XCN2R`），不要重签。
 
-登录窗口态待所有者同意重启时补测；补测前 04 的「下次登录生效」分支视为未验证。
+登录窗口态：所有者 2026-12-01 裁定 R0 不做重启，记入 [BACKLOG](../BACKLOG.md) P4「Mac 重启相关场景未验证」；补测前 04 的「下次登录生效」分支视为未验证。

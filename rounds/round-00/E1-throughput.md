@@ -1,6 +1,6 @@
 # E1 — 吞吐与依赖
 
-> 来源：[`03`](../../docs/architecture/03-phase0-validation-and-roadmap.md) § 一 G2　机器：ROG + Mac + Arch　状态：进行中（① ③ 已测；② 重启 Mac 留到现场批次 C）　任务卡：[round-00](round-00.md)
+> 来源：[`03`](../../docs/architecture/03-phase0-validation-and-roadmap.md) § 一 G2　机器：ROG + Mac + Arch　状态：已完成（② 重启 Mac 移入 BACKLOG）　任务卡：[round-00](round-00.md)
 
 ## 步骤（照抄 03）
 
@@ -87,4 +87,12 @@ PS> tracert -d 192.168.100.169             →  1: 10.10.10.1  2: 192.168.100.16
 
 ## 结论
 
-<!-- 通过 / 启用退路：<哪条>；推翻架构结论时链接到 docs/ 的改动 -->
+**通过（② 移入 BACKLOG）**：① ③ 已拿到三条路径的实测吞吐与 RTT，码率档位已据此回改 [research/03](../../docs/research/03-streaming-sunshine-moonlight.md)；不需要退路。
+
+| 路径 | TCP 上行 / 下行 | QUIC RTT p50 |
+|---|---|---|
+| 雷电 Win↔Mac | 6.6 / 7.3–7.7 Gbit/s | 0.31 ms |
+| Win↔Arch（经 Mac 网桥，Arch 侧 USB 千兆网卡） | ≈ 948 / 947 Mbit/s | 0.63 ms |
+| Wi‑Fi Win↔Mac | 40–62 / 47–70 Mbit/s | 11 ms |
+
+- ②「测量中重启 Mac」：所有者 2026-12-01 裁定 R0 不做重启，记入 [BACKLOG](../BACKLOG.md) P4「Mac 重启相关场景未验证」。通过标准里的「`via_host` 降档 ≤ 3s」随之未验证。

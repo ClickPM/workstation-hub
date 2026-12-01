@@ -1,6 +1,6 @@
 # Round 00 — Phase 0′ 实机排雷门禁
 
-> 状态：进行中　里程碑：Phase 0′　分支：`round-00`（worktree `D:\variFlight_work\workstation-hub-round-00`）　基线：`main` = 657bdd7
+> 状态：已完成（2026-12-01）　里程碑：Phase 0′　分支：`round-00`（worktree `D:\variFlight_work\workstation-hub-round-00`）　基线：`main` = 657bdd7
 
 ## 角色（由所有者指定；空着就先问，不自选）
 
@@ -25,6 +25,11 @@
 | 3 | 实验工具安装 | 开发者装用户级、sudo 归所有者 | **全部由所有者装**（开发者只列清单与版本）；开发者用 sudo | 已裁定（2026-12-01）：**全部由所有者装**，清单见下；**同日改裁：由开发者直接安装并验证**（所有者原话「要安装的工具你直接帮我装，帮我验证」），ROG 需要提权的步骤走 UAC 由所有者点确认 |
 | 5 | Sunshine 发布通道（E3） | 仅 R0 试预发布版取证，不改 D2 | 直接启用退路（Parsec）；等下一个稳定版 | 已裁定（2026-12-01）：**项目从稳定版切换到预发布版，并且后续跟进预发布版**（所有者原话）；已回改 AGENTS 规则 5、README、01 / 02 / 03、research/03、ROUNDS、审查任务书 |
 | 4 | 分支形态 | **独立 worktree + `round-00` 分支**（owner-rulings § 4：活动期间不在共享工作副本开分支） | 共享副本 `git switch -c` | 按既有规则执行 |
+| 6 | 采集目标与切流（E2） | **默认采集物理屏，虚拟屏只用于会掉 HPD 的显示器；切到 Mac 时结束 moonlight** | 保持常驻虚拟屏；切到 Mac 时不管串流 | 已裁定（2026-12-01，按推荐）；另裁定 Mac DDC 由 `ws-daemon` 自实现 IOAVService、跳过没有 IORegistry 路径的显示器 |
+| 7 | Sunshine 媒体端口网卡限定（E15 ⑤） | 保留 pf / nftables 限定 | 删除 | 已裁定（2026-12-01）：**删除**（所有者原话「没必要做如此加固，只需要在 C/S 握手阶段做认证」）；已回改规则 7 |
+| 8 | `ws-daemon` 只监听显式地址 | **保留**（规则 2 / 01 § 五） | 放开为 `0.0.0.0` | 已裁定（2026-12-01，按推荐） |
+| 9 | 重启类场景（E1 ②、E8 登录窗口态）与 30 分钟压测（E3） | — | — | 已裁定（2026-12-01）：验证阶段不做，记入 BACKLOG |
+| 10 | 旧版 IME（G1-UI） | — | — | 已裁定（2026-12-01）：不测（所有者原话「我常用的输入法能输入就行」） |
 
 ## 工具安装清单（所有者执行；版本为 2026-12-01 各上游最新稳定版）
 
@@ -72,6 +77,19 @@
 
 默认继承：不加画板没有的界面功能（规则 3）；不越过运行单元边界（规则 2）；不在上游源码里改代码（规则 5）；不在 Phase 0′ 结论前写产品代码（规则 11）。另：不改三台机器上的系统配置（防火墙、网络类别、内核参数、GDM、pf）——这类步骤列命令交所有者执行；不重启 / 不让任何机器睡眠，除非所有者当场确认。
 
+## 验收结果（2026-12-01）
+
+1. **15 份记录都有结论**：13 项「通过」，E9 为「启动链通过 + 启用退路」，E11 为「通过（④ 限注入）」。验证阶段不做的场景都已记入 [BACKLOG](../BACKLOG.md)，共 8 条。
+2. **回改文档**：被推翻的结论都已回改，各记录的「结论」段里链接到改动处。改动包括：
+   - E13 读回可靠性；
+   - E1 码率档位；
+   - D2 改为跟进预发布版；
+   - E7、E12、G1-SNS 的结论；
+   - D1 改为采集物理屏，Mac DDC 改为 IOAVService；
+   - E5 改为按地址匹配；
+   - 规则 7 删去 pf 网卡限定。
+3. **spike 只在 R0 目录**：`git diff --name-only main...HEAD` 除 `rounds/`、`docs/`、`ROUNDS.md` 外，还有 `AGENTS.md`（规则 5、规则 7）、`README.md`（修订记录与决策摘要）、`.review/review-prompt.md`（Sunshine 通道）。三处都是所有者裁定后回改的规则与决策文档，不含 spike 代码；`crates/`、`client-odin/` 没有改动。
+
 ## 代码审查
 
 - 审查器与模型：免审（所有者指定 2026-12-01）
@@ -109,15 +127,15 @@ sudo：Mac、Arch 均可免密 `sudo -n`；ROG 当前会话非管理员
 | E11 | [E11-build-diagnostics](E11-build-diagnostics.md) | ROG | 已完成 | **通过（④ 限注入）**：`/MT` 构建、管道快照 / 增量 / resync、托盘唤醒约 0.1 ms、panic / 访问违例 + 归档 PDB 还原；Win+Ctrl+Shift+B 不触发设备丢失、dxcap 装不上，真实 TDR 记为残余风险；imgui 库需 `/Z7` |
 | G1-UI | [G1-UI-cjk-dpi](G1-UI-cjk-dpi.md) | ROG | 已完成（旧版 IME 按所有者裁定不测） | **通过**：新版微软拼音在 175% / 150% 下清晰、候选窗贴近；内存分阶梯后平稳（私有约 133–141 MB） |
 | G1-SNS | [G1-SNS-sensing](G1-SNS-sensing.md) | ROG | 已完成（修复 spike 的挂起回调注册后） | **通过**；已回改 research/04 |
-| E1 | [E1-throughput](E1-throughput.md) | 三端 | ① ③ 已测（雷电 / Arch / Wi‑Fi）；② 重启 Mac：所有者 2026-12-01 指示批次 C 不做，待定 | 码率档位已回改 research/03 |
+| E1 | [E1-throughput](E1-throughput.md) | 三端 | 已完成（② 移入 BACKLOG） | **通过**：三条路径吞吐 / RTT 已测，码率档位已回改 research/03；② 重启 Mac 与 `via_host` 降档移入 BACKLOG |
 | E12 | [E12-firewall-standby](E12-firewall-standby.md) | ROG | 已完成 | **通过**：无需管理员步骤（mDNS 用 legacy 单播查询）；待机恢复约 8 s 重连；已回改 research/04、04 |
-| E3 | [E3-sunshine-stable](E3-sunshine-stable.md) | Mac | TCC / 配对 / 加密串流 / 升级保留授权已过；稳定版不达标 → D2 改裁，预发布版 4K60 达标 | **主项通过**（预发布版）；压测 / 复确认弹窗待测（虚拟屏采集随 D1 改裁取消）；已回改规则 5 等 |
+| E3 | [E3-sunshine-stable](E3-sunshine-stable.md) | Mac | 已完成 | **通过**（D2 改裁，预发布版）；压测 / 复确认弹窗移入 BACKLOG，虚拟屏采集随 D1 改裁取消，`libvirtualhid` 不涉及规则 1；已回改规则 5 等 |
 | E2 | [E2-virtual-display](E2-virtual-display.md) | Mac | 已完成 | **通过（D1 改裁）**：`CGVirtualDisplay` 可用；XMI27A1 切输入 HPD 不掉、串流不断、窗口不重排；有虚拟屏时 `m1ddc` 崩溃。所有者裁定：切到 Mac 不维持串流、默认采集物理屏、Mac DDC 自实现 IOAVService；已回改 README / 01 / 02 / 03 / research/03 / research/04 / ROUNDS / 审计记录 |
 | E4 | [E4-stream-failover](E4-stream-failover.md) | ROG + Mac | 已完成 | **通过**：拔雷电后约 2.6 s 恢复（带 `--absolute-mouse` 约 6 s），无 503、无 `undo`；待解决：moonlight 会改用 mDNS 地址，雷电路径靠旧仓库 `/32` 路由；已回改 01 |
 | E5 | [E5-auto-pairing](E5-auto-pairing.md) | ROG + Mac | 已完成 | **通过**：一次成功；PIN 错 / 并发 / 过期可识别；moonlight 固定上报 `roth`，改为按地址匹配唯一会话；已回改 02 / research/03 |
 | E7 | [E7-clipboard-privacy](E7-clipboard-privacy.md) | Mac | 已完成 | **通过**：不弹窗，`accessBehavior = alwaysAllow`；已回改 research/04、04 清单 |
-| E8 | [E8-remote-bootstrap](E8-remote-bootstrap.md) | ROG + Mac | 已登录态完成；登录窗口态不测（所有者：本批不重启） | 部分通过；macOS 现场清单已定稿 |
-| E9 | [E9-headless-coldboot](E9-headless-coldboot.md) | Arch | 启动链 / RDP 共存 / uinput / setcap 通过；强制 EDID 本机不可行；60 分钟空闲通过（62 分钟无挂起） | 启用退路：HDMI 4K 假负载（待采购） |
+| E8 | [E8-remote-bootstrap](E8-remote-bootstrap.md) | ROG + Mac | 已完成（登录窗口态移入 BACKLOG） | **通过**：已登录态全流程可行，macOS 现场清单已定稿 |
+| E9 | [E9-headless-coldboot](E9-headless-coldboot.md) | Arch | 已完成 | **启动链通过；启用退路**：HDMI 4K 假负载（待采购，到货补测记入 BACKLOG） |
 | E6 | [E6-sidecar-window](E6-sidecar-window.md) | ROG + Mac | 已完成 | **通过**：windowed / borderless 跨 DPI 挪屏、Win 键、最小化还原正常；Alt‑Tab 需先 `Ctrl+Alt+Shift+Z`；V1 内嵌降为可选 |
 | E13 | [E13-ddc](E13-ddc.md) | ROG + Mac（Arch 未接显示器） | 已完成 | **通过**；读回按输入标注，已回改 02 / research/04 |
 | E15 | [E15-security-smoke](E15-security-smoke.md) | 三端 | 已完成 | **通过**：①②③④ 通过；⑤ pf 网卡限定由所有者裁定删除，已回改 AGENTS 规则 7 / 01 / 02 / 03 / 04 / research/03 / ROUNDS |

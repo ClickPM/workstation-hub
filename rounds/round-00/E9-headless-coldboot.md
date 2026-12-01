@@ -117,6 +117,6 @@ $ pgrep -a sunshine → 11774 /usr/bin/sunshine（与 14:05 同一 PID）
 
 ## 结论
 
-**启动链通过；高分辨率启用退路**：合盖冷启动 → GDM 自动登录 → GNOME → Sunshine（KMS + VAAPI，预发布版）→ 加密串流 → RDP 共存 → uinput 注入全部无人值守可用，`setcap` 包升级后保留；但只能采到内屏 1920×1200。强制 EDID 在本机 HDMI 口（DP++）上被 i915 限到 165 MHz，**所有者 2026-12-01 选择退路：外接 HDMI 4K 假负载**（待采购；到货后补测 4K60 与 mutter 关闭合盖内屏后的单屏行为）。空闲 60 分钟不睡眠：通过（实测 62 分钟无挂起）。
+**启动链通过；高分辨率启用退路**：合盖冷启动 → GDM 自动登录 → GNOME → Sunshine（KMS + VAAPI，预发布版）→ 加密串流 → RDP 共存 → uinput 注入全部无人值守可用，`setcap` 包升级后保留；但只能采到内屏 1920×1200。强制 EDID 在本机 HDMI 口（DP++）上被 i915 限到 165 MHz，**所有者 2026-12-01 选择退路：外接 HDMI 4K 假负载**（待采购；到货后补测 4K60 与 mutter 关闭合盖内屏后的单屏行为，已记入 [BACKLOG](../BACKLOG.md) P4）。空闲 60 分钟不睡眠：通过（实测 62 分钟无挂起）。
 
 已回改 [research/03 § 2.2](../../docs/research/03-streaming-sunshine-moonlight.md)。
