@@ -102,6 +102,12 @@
 
 另有只用于测试的 dev-dependency 若干，以 `cargo deny` 通过为准。
 
+**D. R2 缺口清单 + 验收 9、11（R1-D，总监督 2026-12-01 派发）**
+- 实现 R2 任务卡「需要 R1 改动（单写者）」14 条（02 契约先行，`054a67a` / `8c7de9e`）。
+- 验收 9（跨机握手 Mac ↔ Arch）、验收 11（RSS）。
+- AppKit 主线程确认（ws-core 非 runtime 线程可用性证据）。
+- 固定端口测试改写为 OS 分配端口 + 同端口重绑。
+
 ## 验收
 
 | # | 检查 | 命令 / 期望 | 平台 |
@@ -271,4 +277,62 @@
   - 换未锚定密钥连接 → exit 1，`connect error code=PinnedKeyMismatch peer rejected our certificate`
   - client 退出前 `close()` 干净关闭（否则会话滞留服务端，快速连续重连会撞 `max_sessions_per_peer=4`）
 - Windows 交叉检查：`cargo check -p ws-core --target x86_64-pc-windows-msvc` 在本机止于 ring C 编译链，`'assert.h' file not found`（macOS 无 MSVC 头文件/链接环境）；按 brief 记录，不算失败，留 CI 构建。
-- 待做：验收 9（跨机握手）、验收 11（RSS）。
+- 验收 9、11：见「交付物 D」。
+
+### 交付物 D（R1-D：R2 缺口清单 + 验收 9、11）
+
+1. **提交**：`054a67a`（cherry-pick R2 `c17ffc4`，让本分支 02 先有 trust.toml / `trust.add_client` 契约，规则 4）、`8c7de9e docs(02): R2 gap list contract changes`（02 契约先行）、`462f135`（D1 ws-proto，14 条 + ws-core 编译适配）、`9bde56c`（D1 ws-core，restart 测试改写 / 非 runtime 线程证据 / example stats）。未 push。
+
+2. **14 条对照表**：
+
+| # | 判定 | 改法 |
+|---|---|---|
+| 1 | 已有 | C 已补 `os` / `arch` / `hostname`；02 § 1.5 补取值 |
+| 2 | 改名 | key 已在 C 改为 `mac` / `linux`，本次 `ArchPrivacyStatus` → `LinuxPrivacyStatus` |
+| 3 | 改类型 | 新增 `PermissionStatus { granted, denied, not_determined, on_use }`，mac 三项 Sunshine 权限由 bool 改用它 |
+| 4 | 改字段 | `gsd_power_suspend_user` / `gsd_power_suspend_gdm` 取代 `gsd_power_suspend_enabled` |
+| 5 | 可选化 | `DisplayInfo` 的 `edid_hash` / `uuid` / `connector` 改为可选（`DisplayChanged` 同类型） |
+| 6 | 02-only | `expected_owner` 的 CAS 语义定义：本机 `host_id`（64 位小写 hex）比较，不等返回 `cas_mismatch`、不碰总线（02 § 1.3）；ws-proto 类型不变 |
+| 7 | 新增 | `SetVcpParams.switch_cooldown_s?`，`DEFAULT_SWITCH_COOLDOWN_S = 4`，`effective_switch_cooldown_s()`；`displays.toml` 缺省同为 4（02 § 3） |
+| 8 | 可选化 | `SunshineStatus` 的 `version` / `encoder` / `capture_backend` 可选；`CaptureBackend` 补 `nvfbc` / `wlr` / `x11` |
+| 9 | 收紧 | `PairCancelParams` 为空 params，删除 `PairingId`（规则 8：不出现在线协议）；02 § 1.3 |
+| 10 | 新增 | `ErrorCode::PairCancelled` / `PairBusy`（02 § 1.6 错误码目录） |
+| 11 | 新增 | `VirtualDisplay.hidpi`（缺省 true），hidpi 时宽高必须为偶数（02 § 3 `daemon.toml`） |
+| 12 | 新增 | `LocalMethod::TrustAddClient`（02 § 4.1） |
+| 13 | 新增 | `config::trust::{TrustFile, TrustedClient}`：拒绝未知字段、`spki_sha256` 文件内唯一、`added_at` 必须带时区（02 § 3.4「信任库」） |
+| 14 | 改类型 | `addrs` / `expires_in_s` 已在 C 对齐，本次 `kind` → `InterfaceKind` 七值枚举（02 § 1.5），§ 1.1 指向 § 3.2「`edid_hash` 定义」 |
+
+   另：每条带往返测试（ws-proto 52 项全过），新增可选字段另有「缺省按旧形状解码」测试；`SpkiSha256` 反序列化复用 `FromStr`；`RpcMethod` 文档注释归位。
+   **`pair_cancel` 范围注记**：取消对象是「同一已认证 `host_id` 的在途 `pair_begin`」，不是「本控制连接」——信道切换后取消可能走另一条连接；R2 的 `PairingCoordinator` 必须记住发起方 `host_id`。
+
+3. **验收 1（门禁）**：两机各自加锁跑完整 `scripts/validate.sh`，锁均立即获得（无等待、无 40 分钟残留）。
+   - Mac（`/tmp/ws-r1d-evidence/Z-mac-validate.txt`）：7 步全过（fmt / clippy / test / deny / unsafe 位置门 / forbid 门 / 画板索引）。test：failover 16、session 17、tls 21、unit 11、ws-proto 52，全绿。
+   - Arch（`~/ws-r1d-evidence/Z-arch-validate.txt`）：7 步全过，test 计数同上（failover 24.09s）。
+
+4. **验收 9（跨机握手）**：身份文件在仓库外 `~/.cache/ws-dev/r1d/`（0600），release 构建 `target/release/examples/handshake`。7443 端口锁按 Mac → Arch 顺序立即获得；两方向完成后双向释放。
+   - **方向 1**：Mac server（`cb917300…`）`serve --listen 10.0.0.2:7443 --trust c52a8924…(arch-client) --hold-secs 120`；Arch client（`c52a8924…`）`connect --addr 10.0.0.2:7443 --bind 10.0.0.3 --pin cb917300… --call host.info --hold-secs 30` → exit 0，`connected revision=1 min_revision=1 resume=SnapshotRequired session=67057c08`，`HostInfoResult { os: "macos", os_version: "macos", arch: "aarch64", hostname: "localhost", sunshine: None }`；服务端 `connected peer=c52a8924 addr=10.0.0.3:54227`。
+     - N1（未锚定 client 密钥 `rogue`）→ exit 1 `connect error code=PinnedKeyMismatch peer rejected our certificate`；N2（错误 pin = Arch rogue id）→ exit 1 `connect error code=PinnedKeyMismatch pinned key mismatch: expected …, actual cb917300…`。
+     - 服务端收尾 `stats connections_accepted=1 handshakes_rejected=2 live_connections=0 sessions=1`（两次负例各记一次 rejected）。
+   - **方向 2**：Arch server（`64bf77ba…`）`serve --listen 10.0.0.3:7443 --trust ac07caf8…(mac-client)`；Mac client（`ac07caf8…`）`connect --addr 10.0.0.3:7443 --bind 10.0.0.2 --pin 64bf77ba… --call host.info --hold-secs 30` → exit 0，`connected revision=1 … session=7c141fee`，`HostInfoResult { os: "linux", os_version: "linux", arch: "x86_64", hostname: "localhost", sunshine: None }`；服务端 `connected peer=ac07caf8 addr=10.0.0.2:54358`。
+     - N1（Mac rogue）→ exit 1 `PinnedKeyMismatch peer rejected our certificate`；N2（错误 pin = Mac rogue id）→ exit 1 `PinnedKeyMismatch pinned key mismatch`。
+     - 服务端收尾 `stats connections_accepted=1 handshakes_rejected=2 live_connections=0 sessions=1`。
+   - 清理确认：两方向结束后两机 `pgrep -fl 'examples/handshake'` 均为空；7443 端口锁与测试锁全部释放。证据文件：Mac `/tmp/ws-r1d-evidence/D2-1-mac-serve.txt`、`D2-2-mac-connect{,-N1,-N2}.txt`；Arch `~/ws-r1d-evidence/D2-1-arch-connect{,-N1,-N2}.txt`、`D2-2-arch-serve.txt`。
+
+5. **验收 11（RSS）**：release 构建（`target/release/examples/handshake`），`ps -o rss=`（KiB），Arch 另取 `/proc/<pid>/status` 的 VmRSS / VmHWM。
+
+| 机器 | 角色 | 状态 | RSS KiB | MiB | VmHWM KiB |
+|---|---|---|---|---|---|
+| Mac | server | idle 无 client | 3728 | 3.6 | — |
+| Mac | server | 1 client 空闲 | 4640 | 4.5 | — |
+| Mac | client | 连接后空闲 | 4560 | 4.5 | — |
+| Arch | server | idle 无 client | 5784 | 5.6 | 5784 |
+| Arch | server | 1 client 空闲 | 6264 | 6.1 | 6264 |
+| Arch | client | 连接后空闲 | 6164 | 6.0 | 6164 |
+
+   空闲 RSS 均在 4–7 MiB 量级，VmHWM 与 VmRSS 持平（无增长迹象）。
+
+6. **AppKit 主线程确认**：ws-core 没有 `#[tokio::main]`、没有任何代码假定主线程；异步 API 与 `spawn_channel`（内部 `tokio::spawn`）必须在 tokio runtime 上下文内调用，但在哪个线程不限。`ServerHandle` 的同步方法（`publish` / `publish_to` / `peer_addrs` / `disconnect_peer` / `close_listener` / `stats` / `local_addrs`）与 `TrustStore` 可从无 runtime 的裸线程（如 AppKit 主线程）调用——证据 `server_handle_usable_from_non_runtime_thread`（`std::thread::scope` 内断言 `Handle::try_current().is_err()`，publish / peer_addrs / stats / trust insert+remove / disconnect_peer 全部生效，客户端在 Stream 1 收到事件、连接 2s 内关闭）。`ServerHandle` 不是 `Clone`，跨线程共享用 `Arc`；`shutdown(self)` 是异步的、必须在 runtime 上调用。`ServiceHandler` 回调跑在 tokio worker 线程，R2 若有 AppKit 操作需自行 hop 回主线程。
+
+7. **固定端口测试改写**：`reconnects_after_server_restart` 改用 OS 分配端口 + 同端口重绑（5ms 轮询等待释放，截止 20s），删除 21000 段固定端口与 `high_free_ports`。同端口重绑成功即 shutdown 释放 socket 的证据（真实 daemon 重启就绑定 7443）。残余风险（注释写明）：释放出的端口在 ephemeral 范围内，测试进程内并发的 port-0 绑定理论上可能在 ≤5ms 窗口抢走它导致失败——属测试固有竞态，非产品缺陷。本地 10/10 + 两机门禁各一次全过。
+
+8. **合并注记**：`round-02` 合并时 02 § 3.4「信任库」会在「未知 key …」一行冲突——取 round-01 的版本；§ 1.1 现指向 § 3.2「`edid_hash` 定义」，该节在 round-02 上。
