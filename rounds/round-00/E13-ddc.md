@@ -42,7 +42,7 @@ Windows 经 USB‑C 对 `XMI27A1` 调 `SetVCPFeature(0x60)`；在三端分别读
 
 - 能力串（`ddc caps`）里 `60` 的可选值为 `0F 10 11 12`（DP1? / USB‑C / HDMI1 / HDMI2），与旧仓库的 16 / 17 一致。
 - **HPD / 枚举全程不变**：Windows 的 `WmiMonitorID` / `Get-PnpDevice -Class Monitor` 在切走、切回期间都没变；g1-sns 在 120 s 里**没有收到任何 CM 到达 / 移除事件**（显示器的 USB Hub 也没有重新枚举）；Mac 的 `system_profiler` 一直是 `Mi Monitor … Online: Yes, Main Display: Yes`。
-- **事后漂移**（数据文件末尾补记）：约 20 分钟后无人操作 DDC，Windows 读回再次报同一错误（即输入已不是 16）；`m1ddc set input 16` 后恢复。怀疑是 ROG 外屏信号中断（熄屏）后显示器**自动扫描**跳到了仍有信号的 HDMI——未直接观测到，记为假设。
+- **事后漂移**（数据文件末尾补记）：约 20 分钟后无人操作 DDC，Windows 读回再次报同一错误（即输入已不是 16）；`m1ddc set input 16` 后恢复。→ **所有者说明（2026-12-01）：这是现有机制的预期影响**（不是显示器自发的自动扫描）。
 
 ### 结论推导
 
@@ -59,7 +59,7 @@ Windows 经 USB‑C 对 `XMI27A1` 调 `SetVCPFeature(0x60)`；在三端分别读
 **通过**（不启用退路；退路「owner 推导只靠 HPD 与 EDID」在这台显示器上本来也走不通，因为 HPD 不变）。回填：
 
 - `vcp_readback_reliable` 不能是整台显示器一个布尔值，改为**按输入标注**：`master-windows`（USB‑C）= `active_only`（是当前源时可靠，读失败即「不是当前源」）；`mac-mini-m4`（HDMI）= `unreliable`。
-- `auto_input_scan = true`（**待确认**：只有事后漂移这一条间接证据，E2 ④「Mac 熄屏后是否自动扫描到 Windows」时一并直接观测）。
+- `auto_input_scan = true`（**待确认**：20 分钟后的漂移已由所有者说明为现有机制的预期影响，不能当显示器自发扫描的证据；E2 ④「Mac 熄屏后是否自动扫描到 Windows」时直接观测）。
 - 切换后的确认手段：一律用 Windows 读回（≤ 3 s 内重试读 0x60），不用 HPD / Hub 事件；`SetVCPFeature` 返回成功不算确认。
 
 已回改文档：`docs/architecture/02-protocol-and-ffi-spec.md` § 1.3（`display.read_vcp` / `display.set_vcp`）与 § 3.2（`displays.toml`）、`docs/research/04-core-subsystems-research.md` § 1.1 / § 1.3。
