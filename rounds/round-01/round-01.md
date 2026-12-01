@@ -1,6 +1,6 @@
 # Round 01 — 工程骨架 + `ws-proto` / `ws-core`
 
-> 状态：进行中　里程碑：M1-①　分支：`round-01`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-dfb68cd0-45bc55f4e4bcb8ce`）　基线：`main` = `df6bcfb`
+> 状态：进行中　里程碑：M1-①　分支：`round-01`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-dfb68cd0-45bc55f4e4bcb8ce`）　基线：`main` = `df6bcfb`　骨架提交（R2 分支点）= `82f40f5`（CI 三平台全绿于 `0c794d4`，2026-12-01）　PR：[#1](https://github.com/ClickPM/workstation-hub/pull/1)（draft）
 
 ## 角色（由所有者指定；空着就先问，不自选）
 
