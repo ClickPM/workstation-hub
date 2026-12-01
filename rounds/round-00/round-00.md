@@ -39,7 +39,7 @@
 | Mac | Sunshine | ~~`v2026.914.233613`~~ → **`v2026.1128.53041` 预发布版**（D2 改裁，2026-12-01 已装）；原稳定版：`v2026.914.233613`（`Sunshine-macOS-arm64.dmg`，上游仓库已迁到 `SunshineStream/Sunshine`）；装后 `spctl -a -vv /Applications/Sunshine.app` 核 Team ID `F8XQ7XCN2R`，**不重签** | E3、E2、E4、E5、E15 |
 | Mac | iperf3 | `brew install iperf3` | E1 |
 | Mac | rcodesign | `brew install rcodesign` 或 `cargo install apple-codesign` | E7、E8 |
-| Arch | Sunshine | 已装 `v2026.914.233613`，**待升级到同一预发布版**（D2 改裁）；原：`v2026.914.233613`（`sunshine-2026.914.233613-1-x86_64.pkg.tar.zst`，`pacman -U`） | E9 |
+| Arch | Sunshine | **`v2026.1128.53041` 预发布版**（D2 改裁，2026-12-01 已升级）；原：`v2026.914.233613`（`sunshine-2026.914.233613-1-x86_64.pkg.tar.zst`，`pacman -U`） | E9 |
 | Arch | ddcutil、iperf3 | `pacman -S ddcutil iperf3`；`i2c-dev` 模块 | E13、E1 |
 
 本机已有（2026-12-01 实测）：ROG — rustc / cargo 1.98.1（msvc）、VS 2022 Build Tools 17.14（含 VC x64 工具集）、Windows SDK 10.0.26100.0、Python 3.14、OpenSSH；Mac — cargo、Xcode（`swiftc`）、`m1ddc`、`dns-sd`、brew、Parsec.app；Arch — cargo。
@@ -117,7 +117,7 @@ sudo：Mac、Arch 均可免密 `sudo -n`；ROG 当前会话非管理员
 | E5 | [E5-auto-pairing](E5-auto-pairing.md) | ROG + Mac | 待 E3 | — |
 | E7 | [E7-clipboard-privacy](E7-clipboard-privacy.md) | Mac | 已完成 | **通过**：不弹窗，`accessBehavior = alwaysAllow`；已回改 research/04、04 清单 |
 | E8 | [E8-remote-bootstrap](E8-remote-bootstrap.md) | ROG + Mac | 已登录态完成；登录窗口态不测（所有者：本批不重启） | 部分通过；macOS 现场清单已定稿 |
-| E9 | [E9-headless-coldboot](E9-headless-coldboot.md) | Arch | 现状已快照，待工具 / 现场 D | — |
+| E9 | [E9-headless-coldboot](E9-headless-coldboot.md) | Arch | 启动链 / RDP 共存 / uinput / setcap 通过；强制 EDID 本机不可行；60 分钟空闲待复核 | 启用退路：HDMI 4K 假负载（待采购） |
 | E6 | [E6-sidecar-window](E6-sidecar-window.md) | ROG + Mac | 待 E3 | — |
 | E13 | [E13-ddc](E13-ddc.md) | ROG + Mac（Arch 未接显示器） | 已完成 | **通过**；读回按输入标注，已回改 02 / research/04 |
 | E15 | [E15-security-smoke](E15-security-smoke.md) | 三端 | ①②③④ 通过；⑤ pf 待做 | — |

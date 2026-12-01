@@ -65,11 +65,14 @@
 ### 2.2 Arch Linux 130（x86_64 无头合盖，GNOME Wayland + 原生 RDP `:3389`）
 - **采集后端**
   - `capture = kms`：直接读 DRM/KMS 帧缓冲，可全程零拷贝送入 VAAPI，无需弹窗授权，适合无头。需要 `CAP_SYS_ADMIN`（`setcap cap_sys_admin+p`）。
-    - **注意**：`pacman` 升级会替换二进制，导致 `setcap` 丢失。需要一个 pacman hook 在升级后重新设置（先确认官方包的安装脚本是否已经处理）。
+    - ~~**注意**：`pacman` 升级会替换二进制，导致 `setcap` 丢失。需要一个 pacman hook 在升级后重新设置（先确认官方包的安装脚本是否已经处理）。~~ **E9 实测**：官方包安装脚本会重设 `cap_sys_admin,cap_sys_nice=p`，`pacman -U` 升级后保留，**不需要 hook**；包自带的 udev 规则（`TAG+="uaccess"`）也让会话用户直接获得 `/dev/uinput` 写权限。
   - `capture = portal`：首次运行需要交互授权；在 GDM 无头 Remote Login 模式下，键鼠会注入物理 `seat0`，而不是进入虚拟会话，因此不采用。
 - **无头合盖配置**（Phase 0 E9 验证完整启动链）：
   1. logind：`HandleLidSwitch=ignore`、`HandleLidSwitchExternalPower=ignore`。
   2. 内核参数：`video=<CONN>:e drm.edid_firmware=<CONN>:edid/custom.bin`（Intel/AMD 可用；**NVIDIA 专有驱动不支持**）。
+     - **E9 实测（2026-12-01）**：合盖时 eDP 仍 connected / enabled（mutter 只在有外接屏时关内屏），所以**不强制 EDID 也有可采集输出**，但分辨率就是内屏 1920×1200。
+     - 想要 2K / 4K 而强制 HDMI 口：本机 HDMI 是 DP++ 双模口，无真实设备时 i915 双模探测失败（`err -6`），按 Type‑1 DVI 适配器限 TMDS 165 MHz，2560×1440 与 4K 全部 `CLOCK_HIGH` 被拒，**与 EDID 内容无关**。**结论：>1080p 改用 HDMI 4K 假负载**（E9 退路，所有者已选）。
+     - RDP（gnome-remote-desktop `screen-share-mode = 'extend'`）的 2K 来自 mutter 按客户端新建的虚拟屏，KMS 采集采不到它。
   3. **GDM `AutomaticLogin`**：保证无人值守重启后能自动进入 GNOME 会话（需要处理 keyring 解锁）。
   4. **关闭自动挂起**：对用户和 `gdm` 分别设置 `org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'`，否则空闲约 20 分钟后会睡眠。
   5. Sunshine：`capture = kms`、`encoder = vaapi`、`adapter_name = /dev/dri/renderD128`；GNOME Desktop Sharing（`:3389`）作为应急通道共存。

@@ -1,0 +1,68 @@
+# E9 Arch 130 raw output, 2026-12-01 (batch D)
+
+## current boot
+7.3.6-arch1-2
+BOOT_IMAGE=/vmlinuz-linux root=UUID=09dc970a-5a3d-454c-94d2-16b0cf963ffa rw rootflags=subvol=@ zswap.enabled=0 rootfstype=btrfs loglevel=5 resume=UUID=2d43f0b4-9d0a-457c-8a00-241cd26ce25f drm.edid_firmware=HDMI-A-1:edid/xmi27a1.bin video=HDMI-A-1:e
+state:      closed
+Startup finished in 5.861s (firmware) + 6.199s (loader) + 3.713s (kernel) + 7.992s (userspace) = 23.766s 
+card1-DP-1 disconnected disabled
+card1-DP-2 disconnected disabled
+card1-HDMI-A-1 disconnected disabled
+card1-eDP-1 connected enabled
+sunshine 2026.1128.53041-1
+/usr/bin/sunshine cap_sys_admin,cap_sys_nice=p
+user::rw-
+user:chenkun:rw-
+user-db:user
+system-db:gdm
+file-db:/usr/share/gdm/greeter-dconf-defaults
+# workstation-hub E9 (2026-12-01): never auto-suspend at the GDM greeter
+[org/gnome/settings-daemon/plugins/power]
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='nothing'
+gdm sleep-inactive-*: read back as nothing/nothing at 13:40 (see E9 record)
+masked masked masked masked 
+'extend'
+enabled
+0.0.0.0:47989 users:(("sunshine",pid=11774,fd=22))
+0.0.0.0:47990 users:(("sunshine",pid=11774,fd=28))
+0.0.0.0:47984 users:(("sunshine",pid=11774,fd=19))
+0.0.0.0:48010 users:(("sunshine",pid=11774,fd=11))
+*:3389 users:(("gnome-remote-de",pid=888,fd=19))
+## sunshine.log (filtered, current boot)
+[2026-12-01 14:05:35.896]: Info: Sunshine version: 2026.1128.53041 commit: 738edb646494753fed1a4e4155389ae8e6e11fba
+[2026-12-01 14:05:35.896]: Info: config: 'lan_encryption_mode' = 2
+[2026-12-01 14:05:35.896]: Info: config: 'wan_encryption_mode' = 2
+[2026-12-01 14:05:35.898]: Info: Monitor 0 is eDP-1: 内置显示器
+[2026-12-01 14:05:35.916]: Info: Screencasting with KMS
+[2026-12-01 14:05:35.917]: Info: Monitor 0 is eDP-1: 内置显示器
+[2026-12-01 14:05:35.922]: Info: Creating encoder [h264_vaapi]
+[2026-12-01 14:05:35.970]: Info: Creating encoder [hevc_vaapi]
+[2026-12-01 14:05:36.008]: Info: Creating encoder [av1_vaapi]
+[2026-12-01 14:05:36.018]: Info: Screencasting with KMS
+[2026-12-01 14:05:36.018]: Info: Monitor 0 is eDP-1: 内置显示器
+[2026-12-01 14:05:36.020]: Info: Screencasting with KMS
+## first reboot (boot -2): autologin chain
+[    4.782041] archlinux gdm-autologin][701]: pam_unix(gdm-autologin:session): session opened for user chenkun(uid=1000) by chenkun(uid=0)
+[    4.903357] archlinux gdm-autologin][701]: gkr-pam: couldn't unlock the login keyring.
+[    4.921477] archlinux systemd[643]: Startup finished in 265ms.
+[   10.775084] archlinux systemd[1]: Startup finished in 5.845s (firmware) + 6.188s (loader) + 2.373s (kernel) + 8.401s (userspace) = 22.809s.
+[   11.585571] archlinux systemd[643]: Started Self-hosted game stream host for Moonlight.
+## i915 mode pruning on forced HDMI-A-1 (current boot, drm.debug=0x04 at runtime)
+[   78.632509] archlinux kernel: i915 0000:00:02.0: [drm:update_display_info.part.0] [CONNECTOR:521:HDMI-A-1] HDMI: DVI dual 0, max TMDS clock 340000 kHz
+[   78.633666] archlinux kernel: i915 0000:00:02.0: [drm:update_display_info.part.0] [CONNECTOR:521:HDMI-A-1] HF-VSDB: max TMDS clock: 600000 KHz, HDMI 2.1 support: no, DSC 1.2 support: no
+[   78.635039] archlinux kernel: i915 0000:00:02.0: [drm:drm_dp_dual_mode_detect [drm_display_helper]] DP dual mode HDMI ID:  (err -6)
+[   78.635400] archlinux kernel: i915 0000:00:02.0: [drm:drm_mode_prune_invalid] Rejected mode: "3840x2160": 60 594000 3840 4016 4104 4400 2160 2168 2178 2250 0x48 0x5 (CLOCK_HIGH)
+[   78.635583] archlinux kernel: i915 0000:00:02.0: [drm:drm_mode_prune_invalid] Rejected mode: "2560x1440": 60 241500 2560 2608 2640 2720 1440 1443 1448 1481 0x40 0x9 (CLOCK_HIGH)
+[   78.635764] archlinux kernel: i915 0000:00:02.0: [drm:drm_mode_prune_invalid] Rejected mode: "3840x2160": 60 594000 3840 4016 4104 4400 2160 2168 2178 2250 0x40 0x5 (CLOCK_HIGH)
+[   78.635936] archlinux kernel: i915 0000:00:02.0: [drm:drm_mode_prune_invalid] Rejected mode: "3840x2160": 50 594000 3840 4896 4984 5280 2160 2168 2178 2250 0x40 0x5 (CLOCK_HIGH)
+[   78.636126] archlinux kernel: i915 0000:00:02.0: [drm:drm_mode_prune_invalid] Rejected mode: "3840x2160": 24 297000 3840 5116 5204 5500 2160 2168 2178 2250 0x40 0x5 (CLOCK_HIGH)
+[   78.636305] archlinux kernel: i915 0000:00:02.0: [drm:drm_mode_prune_invalid] Rejected mode: "3840x2160": 25 297000 3840 4896 4984 5280 2160 2168 2178 2250 0x40 0x5 (CLOCK_HIGH)
+[   78.636496] archlinux kernel: i915 0000:00:02.0: [drm:drm_mode_prune_invalid] Rejected mode: "3840x2160": 30 297000 3840 4016 4104 4400 2160 2168 2178 2250 0x40 0x5 (CLOCK_HIGH)
+[   78.636680] archlinux kernel: i915 0000:00:02.0: [drm:drm_mode_prune_invalid] Rejected mode: "3840x2160": 60 593407 3840 4016 4104 4400 2160 2168 2178 2250 0x40 0x5 (CLOCK_HIGH)
+[   78.636870] archlinux kernel: i915 0000:00:02.0: [drm:drm_mode_prune_invalid] Rejected mode: "3840x2160": 24 296703 3840 5116 5204 5500 2160 2168 2178 2250 0x40 0x5 (CLOCK_HIGH)
+[   78.637062] archlinux kernel: i915 0000:00:02.0: [drm:drm_mode_prune_invalid] Rejected mode: "3840x2160": 30 296703 3840 4016 4104 4400 2160 2168 2178 2250 0x40 0x5 (CLOCK_HIGH)
+## gnome-control-center coredumps
+TIME                         PID  UID  GID SIG     COREFILE EXE                            SIZE
+Tue 2026-12-01 13:43:02 CST 6859 1000 1000 SIGSEGV present  /usr/bin/gnome-control-center 16.8M
+Tue 2026-12-01 13:43:15 CST 7022 1000 1000 SIGSEGV present  /usr/bin/gnome-control-center  7.3M
