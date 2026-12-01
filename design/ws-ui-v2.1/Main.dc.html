@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Workstation Hub 主窗口</title>
+<script src="./_runtime/react.js"></script>
+<script src="./_runtime/react-dom.js"></script>
+<script src="./_runtime/support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;family=Noto+Sans+SC:wght@400;500;600&amp;display=swap">
+<style>
+body{margin:0}
+</style>
+</helmet>
+<div style="width: 100%; min-height: 900px; display: flex; flex-wrap: wrap; background: {{t.surface}}; color: {{t.text}}; font-family: 'Segoe UI Variable Text', 'Segoe UI', Inter, 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', sans-serif; font-size: 13px; line-height: 1.45; -webkit-font-smoothing: antialiased">
+
+<!-- ========== 侧栏：主机树 ========== -->
+<nav aria-label="主机" style="flex: 0 0 240px; box-sizing: border-box; display: flex; flex-direction: column; padding: 8px 10px 10px 10px; gap: 2px">
+<div style="height: 36px; display: flex; align-items: center; gap: 4px; margin-bottom: 8px">
+<div aria-hidden="true" style="width: 28px; height: 28px; display: flex; align-items: center; justify-content: center">
+<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="13" height="10" rx="2.5" fill="{{t.accent}}"></rect><rect x="9" y="10" width="13" height="10" rx="2.5" fill="#1c7b85" opacity="0.9"></rect></svg>
+</div>
+<button type="button" aria-label="应用菜单" style="width: 28px; height: 28px; border: 0; background: transparent; color: {{t.text}}; border-radius: 6px; display: flex; align-items: center; justify-content: center; cursor: pointer; padding: 0">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"></path></svg>
+</button>
+<div style="flex: 1"></div>
+<button type="button" aria-label="快速切换 Ctrl+K" style="width: 28px; height: 28px; border: 0; background: transparent; color: {{t.muted}}; border-radius: 6px; display: flex; align-items: center; justify-content: center; cursor: pointer; padding: 0">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6"></circle><path d="M20 20l-4.5-4.5"></path></svg>
+</button>
+<button type="button" aria-label="命令面板 Ctrl+Shift+P" style="width: 28px; height: 28px; border: 0; background: transparent; color: {{t.muted}}; border-radius: 6px; display: flex; align-items: center; justify-content: center; cursor: pointer; padding: 0">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"></path></svg>
+</button>
+<button type="button" aria-label="添加主机" style="width: 28px; height: 28px; border: 0; background: transparent; color: {{t.muted}}; border-radius: 6px; display: flex; align-items: center; justify-content: center; cursor: pointer; padding: 0">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+</button>
+</div>
+
+<!-- 本机 -->
+<div style="height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 8px">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="11" rx="1.5"></rect><path d="M2 19h20"></path></svg>
+<span style="font-weight: 600; flex: 1">CKROG14AIR</span>
+<span style="font-size: 12px; color: {{t.muted}}">本机</span>
+</div>
+<div style="padding: 0 8px; height: 22px; display: flex; align-items: center; font-size: 12px; color: {{t.muted}}">主控端 · ws-agent</div>
+<a href="#" style="height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px; border-radius: 6px; color: {{t.text}}; text-decoration: none">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1.5"></rect><path d="M9 20h6M12 16v4"></path></svg>
+<span>工位主屏 4K</span>
+</a>
+
+<!-- Mac mini -->
+<div style="height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 8px; margin-top: 14px">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="8" width="18" height="9" rx="2.5"></rect><path d="M7 12.5h2"></path></svg>
+<span style="font-weight: 600; flex: 1">Mac mini M4</span>
+<span style="font-size: 12px; font-weight: 500; padding: 1px 6px; border-radius: 4px; background: {{t.accentSoft}}; color: {{t.accent}}">雷电</span>
+</div>
+<div style="padding: 0 8px; height: 22px; display: flex; align-items: center; gap: 6px; font-size: 12px; color: {{t.muted}}">
+<span aria-hidden="true" style="width: 6px; height: 6px; border-radius: 3px; background: {{t.ok}}"></span>在线 · 0.4 ms
+</div>
+<a href="#" aria-current="page" style="height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px; border-radius: 6px; color: {{t.text}}; text-decoration: none; background: {{t.sel}}; box-shadow: {{t.shadow}}">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"></rect><rect x="13" y="4" width="7" height="7" rx="1.5"></rect><rect x="4" y="13" width="7" height="7" rx="1.5"></rect><rect x="13" y="13" width="7" height="7" rx="1.5"></rect></svg>
+<span style="flex: 1">概览</span>
+</a>
+<a href="#" style="height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px; border-radius: 6px; color: {{t.text}}; text-decoration: none">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1.5"></rect><path d="M9 20h6M12 16v4"></path></svg>
+<span style="flex: 1">显示器</span><span style="font-size: 12px; color: {{t.muted}}">HDMI-1</span>
+</a>
+<a href="#" style="height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px; border-radius: 6px; color: {{t.text}}; text-decoration: none">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"></path></svg>
+<span style="flex: 1">串流</span><span style="font-size: 12px; color: {{t.muted}}">虚拟屏</span>
+</a>
+<a href="#" style="height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px; border-radius: 6px; color: {{t.text}}; text-decoration: none">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="3" width="8" height="4" rx="1"></rect><path d="M16 5h2a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h2"></path></svg>
+<span style="flex: 1">剪贴板</span><span style="font-size: 12px; color: {{t.muted}}">双向</span>
+</a>
+
+<!-- Arch -->
+<div style="height: 30px; display: flex; align-items: center; gap: 8px; padding: 0 8px; margin-top: 14px">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="7" rx="1.5"></rect><rect x="4" y="13" width="16" height="7" rx="1.5"></rect><path d="M8 7.5h.01M8 16.5h.01"></path></svg>
+<span style="font-weight: 600; flex: 1">Arch Linux 130</span>
+<span style="font-size: 12px; font-weight: 500; padding: 1px 6px; border-radius: 4px; background: {{t.accentSoft}}; color: {{t.accent}}">雷电 · 经 Mac</span>
+</div>
+<div style="padding: 0 8px; height: 22px; display: flex; align-items: center; gap: 6px; font-size: 12px; color: {{t.muted}}">
+<span aria-hidden="true" style="width: 6px; height: 6px; border-radius: 3px; background: {{t.ok}}"></span>在线 · 0.7 ms
+</div>
+<a href="#" style="height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px; border-radius: 6px; color: {{t.text}}; text-decoration: none">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"></path></svg>
+<span style="flex: 1">串流</span>
+</a>
+<a href="#" style="height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px; border-radius: 6px; color: {{t.text}}; text-decoration: none">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="{{t.warn}}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7.5v5.5M12 16.5h.01"></path></svg>
+<span style="flex: 1">现场清单</span><span style="font-size: 12px; color: {{t.warn}}">2 项待处理</span>
+</a>
+
+<div style="flex: 1"></div>
+<div style="display: flex; align-items: center; gap: 4px; padding: 0 2px">
+<button type="button" aria-label="筛选" style="width: 28px; height: 28px; border: 0; background: transparent; color: {{t.muted}}; border-radius: 6px; display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M7 12h10M10 17h4"></path></svg>
+</button>
+<div style="flex: 1"></div>
+<button type="button" aria-label="设置 Ctrl+," style="width: 28px; height: 28px; border: 0; background: transparent; color: {{t.muted}}; border-radius: 6px; display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"></path><circle cx="15" cy="7" r="2"></circle><circle cx="9" cy="17" r="2"></circle></svg>
+</button>
+<button type="button" aria-label="切换浅色/深色" style="width: 28px; height: 28px; border: 0; background: transparent; color: {{t.muted}}; border-radius: 6px; display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"></path></svg>
+</button>
+</div>
+</nav>
+
+<!-- ========== 主工作区 ========== -->
+<main style="flex: 999 1 560px; min-width: 0; margin-top: 8px; background: {{t.bg}}; border-top: 1px solid {{t.divider}}; border-left: 1px solid {{t.divider}}; border-top-left-radius: 10px; display: flex; flex-direction: column">
+
+<!-- 标题栏 -->
+<div style="height: 36px; display: flex; align-items: center; gap: 8px; padding: 0 0 0 14px; color: {{t.text}}">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="8" width="18" height="9" rx="2.5"></rect><path d="M7 12.5h2"></path></svg>
+<span>Mac mini M4 · 概览</span>
+<div style="flex: 1"></div>
+<button type="button" aria-label="左右分屏" style="width: 32px; height: 30px; border: 0; background: transparent; color: {{t.muted}}; display: flex; align-items: center; justify-content: center; padding: 0">
+<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M12 4v16"></path></svg>
+</button>
+<button type="button" aria-label="上下分屏" style="width: 32px; height: 30px; border: 0; background: transparent; color: {{t.muted}}; display: flex; align-items: center; justify-content: center; padding: 0">
+<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M3 12h18"></path></svg>
+</button>
+<div style="width: 24px"></div>
+<button type="button" aria-label="最小化" style="width: 46px; height: 36px; border: 0; background: transparent; color: {{t.text}}; display: flex; align-items: center; justify-content: center; padding: 0">
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M5 12h14"></path></svg>
+</button>
+<button type="button" aria-label="还原" style="width: 46px; height: 36px; border: 0; background: transparent; color: {{t.text}}; display: flex; align-items: center; justify-content: center; padding: 0">
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="8" width="11" height="11" rx="1.5"></rect><path d="M8 8V6.5A1.5 1.5 0 0 1 9.5 5H17.5A1.5 1.5 0 0 1 19 6.5V14.5A1.5 1.5 0 0 1 17.5 16H16"></path></svg>
+</button>
+<button type="button" aria-label="关闭到托盘" style="width: 46px; height: 36px; border: 0; background: transparent; color: {{t.text}}; display: flex; align-items: center; justify-content: center; padding: 0">
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+</button>
+</div>
+
+<div style="flex: 1; padding: 14px 24px 18px 24px; display: flex; flex-direction: column; gap: 16px; min-width: 0">
+
+<!-- 页头 -->
+<header style="display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px">
+<div style="flex: 1 1 360px; min-width: 0">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<h1 style="margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em">Mac mini M4</h1>
+<span style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 2px 8px; border-radius: 999px; background: {{t.okSoft}}; color: {{t.ok}}; font-weight: 500"><span aria-hidden="true" style="width: 6px; height: 6px; border-radius: 3px; background: {{t.ok}}"></span>已连接</span>
+<span style="font-size: 12px; color: {{t.muted}}">macOS 27.2.1 · WorkStationDaemon.app</span>
+</div>
+<div style="margin-top: 4px; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px; color: {{t.muted}}">host_id 7c1e 9a04 … (SPKI 锚定) · PresenceLease 15s 续约中</div>
+</div>
+<div style="display: flex; gap: 8px; flex-wrap: wrap">
+<button type="button" style="height: 32px; padding: 0 12px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.card}}; color: {{t.text}}; font: inherit; display: inline-flex; align-items: center; gap: 6px; cursor: pointer">
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>测试全部端点</button>
+<button type="button" style="height: 32px; padding: 0 14px; border-radius: 6px; border: 0; background: {{t.accent}}; color: {{t.onAccent}}; font: inherit; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; cursor: pointer">
+<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"></path></svg>开始串流</button>
+</div>
+</header>
+
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); gap: 14px">
+
+<!-- 信道 -->
+<section style="background: {{t.card}}; border: 1px solid {{t.line}}; border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px">
+<div style="display: flex; align-items: center; gap: 8px">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3L5 14h6l-1 7 8-11h-6l1-7z"></path></svg>
+<h2 style="margin: 0; font-size: 13px; font-weight: 600; flex: 1">信道</h2>
+<span style="font-size: 12px; color: {{t.muted}}">双连接热备</span>
+</div>
+<div style="display: flex; align-items: center; gap: 12px; padding: 9px 10px; border-radius: 8px; background: {{t.accentSoft}}">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="{{t.accent}}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3L5 14h6l-1 7 8-11h-6l1-7z"></path></svg>
+<div style="flex: 1; min-width: 0">
+<div style="display: flex; gap: 8px; align-items: baseline"><span style="font-weight: 600">雷电</span><span style="font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">10.0.0.2:7443</span></div>
+<div style="font-size: 12px; color: {{t.muted}}">出口网卡 USB4 · 绑定 10.0.0.1</div>
+</div>
+<span style="font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">0.4 ms</span>
+<span style="font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 4px; background: {{t.accent}}; color: {{t.onAccent}}">Active</span>
+</div>
+<div style="display: flex; align-items: center; gap: 12px; padding: 9px 10px; border-radius: 8px; border: 1px solid {{t.line}}">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="5" rx="1"></rect><rect x="3" y="16" width="6" height="5" rx="1"></rect><rect x="15" y="16" width="6" height="5" rx="1"></rect><path d="M12 8v4M6 16v-4h12v4"></path></svg>
+<div style="flex: 1; min-width: 0">
+<div style="display: flex; gap: 8px; align-items: baseline"><span style="font-weight: 600">有线</span><span style="font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">192.168.100.169:7443</span></div>
+<div style="font-size: 12px; color: {{t.muted}}">与雷电同在 Mac bridge0 · 每 5s 保活</div>
+</div>
+<span style="font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">0.9 ms</span>
+<span style="font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 4px; background: {{t.hover}}; color: {{t.text}}">Standby</span>
+</div>
+<div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: {{t.muted}}">
+<span style="flex: 1">升档：连续 3 次探测通过且距上次切换 ≥ 8s · 3s 无包即降档</span>
+<a href="#" style="color: {{t.accent}}; text-decoration: none; font-weight: 500">编辑端点</a>
+</div>
+</section>
+
+<!-- 显示器 -->
+<section style="background: {{t.card}}; border: 1px solid {{t.line}}; border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px">
+<div style="display: flex; align-items: center; gap: 8px">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1.5"></rect><path d="M9 20h6M12 16v4"></path></svg>
+<h2 style="margin: 0; font-size: 13px; font-weight: 600; flex: 1">显示器</h2>
+<span style="font-size: 12px; color: {{t.muted}}">工位主屏 4K · 共享多输入</span>
+</div>
+<div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+<span style="font-size: 12px; color: {{t.muted}}">当前视频源</span>
+<span style="font-weight: 600">Mac mini M4</span>
+<span style="font-size: 12px; padding: 1px 7px; border-radius: 4px; background: {{t.okSoft}}; color: {{t.ok}}; font-weight: 500">推导 · 高置信</span>
+</div>
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px">
+<button type="button" aria-pressed="false" style="text-align: left; padding: 9px 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: transparent; color: {{t.text}}; font: inherit; cursor: pointer">
+<div style="font-weight: 600">USB-C</div>
+<div style="font-size: 12px; color: {{t.muted}}">CKROG14AIR · 本机</div>
+</button>
+<button type="button" aria-pressed="true" style="text-align: left; padding: 8px 11px; border-radius: 8px; border: 2px solid {{t.accent}}; background: {{t.accentSoft}}; color: {{t.text}}; font: inherit; cursor: pointer; display: flex; align-items: center; gap: 8px">
+<div style="flex: 1">
+<div style="font-weight: 600">HDMI-1</div>
+<div style="font-size: 12px; color: {{t.muted}}">Mac mini M4 · 当前</div>
+</div>
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="{{t.accent}}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>
+</button>
+</div>
+<div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+<button type="button" style="height: 30px; padding: 0 12px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.card}}; color: {{t.text}}; font: inherit; cursor: pointer">切到本机</button>
+<button type="button" style="height: 30px; padding: 0 10px; border-radius: 6px; border: 0; background: transparent; color: {{t.accent}}; font: inherit; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; cursor: pointer">
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>我手动切过输入</button>
+<span style="flex: 1"></span>
+<span style="font-size: 12px; color: {{t.muted}}">VCP 0x60 · 切换冷却 4s</span>
+</div>
+</section>
+
+<!-- 串流 -->
+<section style="background: {{t.card}}; border: 1px solid {{t.line}}; border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px">
+<div style="display: flex; align-items: center; gap: 8px">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"></path></svg>
+<h2 style="margin: 0; font-size: 13px; font-weight: 600; flex: 1">串流</h2>
+<span style="font-size: 12px; color: {{t.muted}}">Sunshine 稳定版 v2026.914</span>
+</div>
+<div style="display: grid; grid-template-columns: 72px minmax(0, 1fr); row-gap: 6px; column-gap: 12px; font-size: 13px">
+<span style="color: {{t.muted}}">采集</span><span>常驻虚拟屏 2880×1800 @120Hz · 与 DDC 切换解耦</span>
+<span style="color: {{t.muted}}">签名</span><span style="display: flex; align-items: center; gap: 6px">官方 Developer ID · F8XQ7XCN2R<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="{{t.ok}}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="已核验" role="img"><path d="M5 12.5l4.5 4.5L19 7"></path></svg></span>
+<span style="color: {{t.muted}}">加密</span><span>LAN / WAN 强制加密 · 媒体端口限定 bridge0</span>
+<span style="color: {{t.muted}}">客户端</span><span>moonlight-qt · 独立顶层窗口</span>
+</div>
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 2px">
+<div role="group" aria-label="显示模式" style="display: inline-flex; padding: 2px; border-radius: 7px; background: {{t.hover}}">
+<button type="button" aria-pressed="true" style="height: 26px; padding: 0 10px; border: 0; border-radius: 5px; background: {{t.card}}; color: {{t.text}}; font: inherit; font-size: 12px; box-shadow: {{t.shadow}}; cursor: pointer">窗口</button>
+<button type="button" aria-pressed="false" style="height: 26px; padding: 0 10px; border: 0; border-radius: 5px; background: transparent; color: {{t.muted}}; font: inherit; font-size: 12px; cursor: pointer">无边框全屏</button>
+</div>
+<span style="font-size: 12px; color: {{t.muted}}">切信道走 /resume，约 3–6s 恢复画面</span>
+</div>
+</section>
+
+<!-- 剪贴板 -->
+<section style="background: {{t.card}}; border: 1px solid {{t.line}}; border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px">
+<div style="display: flex; align-items: center; gap: 8px">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="3" width="8" height="4" rx="1"></rect><path d="M16 5h2a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h2"></path></svg>
+<h2 style="margin: 0; font-size: 13px; font-weight: 600; flex: 1">剪贴板</h2>
+<span style="font-size: 12px; color: {{t.muted}}">Windows ↔ macOS</span>
+</div>
+<div style="display: flex; align-items: center; gap: 10px">
+<span style="flex: 1">文本与图片自动同步</span>
+<button type="button" aria-pressed="true" aria-label="文本与图片自动同步" style="width: 36px; height: 20px; border: 0; border-radius: 10px; background: {{t.accent}}; padding: 2px; display: flex; justify-content: flex-end; cursor: pointer"><span style="width: 16px; height: 16px; border-radius: 8px; background: #ffffff"></span></button>
+</div>
+<div style="display: flex; align-items: center; gap: 10px">
+<span style="flex: 1">小文件自动落盘 <span style="color: {{t.muted}}; font-size: 12px">· 单项 ≤ 8 MB，默认关闭</span></span>
+<button type="button" aria-pressed="false" aria-label="小文件自动落盘" style="width: 36px; height: 20px; border: 0; border-radius: 10px; background: {{t.track}}; padding: 2px; display: flex; justify-content: flex-start; cursor: pointer"><span style="width: 16px; height: 16px; border-radius: 8px; background: #ffffff"></span></button>
+</div>
+<div style="border-top: 1px solid {{t.line}}; margin-top: 2px; padding-top: 6px; display: flex; flex-direction: column; gap: 2px; font-size: 12px">
+<div style="display: flex; align-items: center; gap: 8px; height: 24px"><span style="width: 32px; color: {{t.muted}}">文本</span><span style="flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis">ws hosts check mac-mini-m4</span><span style="color: {{t.faint}}">Mac → 本机 · 2 分钟前</span></div>
+<div style="display: flex; align-items: center; gap: 8px; height: 24px"><span style="width: 32px; color: {{t.muted}}">图片</span><span style="flex: 1">PNG 2880×1800</span><span style="color: {{t.faint}}">本机 → Mac · 6 分钟前</span></div>
+<div style="display: flex; align-items: center; gap: 8px; height: 24px"><span style="width: 32px; color: {{t.muted}}">文件</span><span style="flex: 1">设计评审.pdf · 4.2 MB</span><a href="#" style="color: {{t.accent}}; text-decoration: none; font-weight: 500">按需拉取</a></div>
+</div>
+</section>
+
+<!-- 环境策略 -->
+<section style="background: {{t.card}}; border: 1px solid {{t.line}}; border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px">
+<div style="display: flex; align-items: center; gap: 8px">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"></path><circle cx="15" cy="7" r="2"></circle><circle cx="9" cy="17" r="2"></circle></svg>
+<h2 style="margin: 0; font-size: 13px; font-weight: 600; flex: 1">环境策略</h2>
+<span style="font-size: 12px; color: {{t.muted}}">非锁屏类 · 由 ws-agent 执行</span>
+</div>
+<div style="display: flex; align-items: center; gap: 10px; height: 30px">
+<span style="flex: 1">USB Hub 到达 <span style="color: {{t.muted}}">→</span> 显示器切到本机</span>
+<button type="button" aria-pressed="true" aria-label="启用规则：USB Hub 到达" style="width: 36px; height: 20px; border: 0; border-radius: 10px; background: {{t.accent}}; padding: 2px; display: flex; justify-content: flex-end; cursor: pointer"><span style="width: 16px; height: 16px; border-radius: 8px; background: #ffffff"></span></button>
+</div>
+<div style="display: flex; align-items: center; gap: 10px; height: 30px">
+<span style="flex: 1">主控解锁 <span style="color: {{t.muted}}">→</span> 唤醒 Mac 显示</span>
+<button type="button" aria-pressed="true" aria-label="启用规则：主控解锁" style="width: 36px; height: 20px; border: 0; border-radius: 10px; background: {{t.accent}}; padding: 2px; display: flex; justify-content: flex-end; cursor: pointer"><span style="width: 16px; height: 16px; border-radius: 8px; background: #ffffff"></span></button>
+</div>
+<div style="display: flex; align-items: center; gap: 10px; min-height: 30px; flex-wrap: wrap">
+<span style="flex: 1">主控熄屏 <span style="color: {{t.muted}}">→</span> Mac 熄屏</span>
+<span style="font-size: 12px; padding: 1px 7px; border-radius: 4px; background: {{t.warnSoft}}; color: {{t.warn}}; font-weight: 500">熄屏不锁屏 · 需按主机开启</span>
+<button type="button" aria-pressed="false" aria-label="启用规则：主控熄屏" style="width: 36px; height: 20px; border: 0; border-radius: 10px; background: {{t.track}}; padding: 2px; display: flex; justify-content: flex-start; cursor: pointer"><span style="width: 16px; height: 16px; border-radius: 8px; background: #ffffff"></span></button>
+</div>
+<div style="font-size: 12px; color: {{t.muted}}">主控离开以 PresenceLease（15s）过期为准；串流进行中不会让 Mac 熄屏</div>
+</section>
+
+<!-- 事件 -->
+<section style="background: {{t.card}}; border: 1px solid {{t.line}}; border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; min-width: 0">
+<div style="display: flex; align-items: center; gap: 8px">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7l5 5-5 5M12 17h7"></path></svg>
+<h2 style="margin: 0; font-size: 13px; font-weight: 600; flex: 1">事件</h2>
+<a href="#" style="font-size: 12px; color: {{t.accent}}; text-decoration: none; font-weight: 500">打开诊断</a>
+</div>
+<div style="font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'Noto Sans SC', monospace; font-size: 12px; line-height: 1.75; color: {{t.mono}}; overflow-x: auto; white-space: nowrap">
+<div><span style="color: {{t.faint}}">10:42:07</span>  <span style="color: {{t.accent}}">信道</span>    升档 有线 → 雷电（连续 3 次通过）</div>
+<div><span style="color: {{t.faint}}">10:42:07</span>  <span style="color: {{t.accent}}">信道</span>    有线 转为 Standby 热备</div>
+<div><span style="color: {{t.faint}}">10:41:55</span>  <span style="color: {{t.ok}}">显示器</span>  视频源推导 Known(Mac mini M4, 高)</div>
+<div><span style="color: {{t.faint}}">10:36:20</span>  <span style="color: {{t.ok}}">剪贴板</span>  图片 2880×1800 → Mac</div>
+<div><span style="color: {{t.faint}}">10:30:02</span>  <span style="color: {{t.ok}}">策略</span>    主控解锁 → 唤醒 Mac 显示 ✓</div>
+<div><span style="color: {{t.faint}}">10:29:58</span>  <span style="color: {{t.warn}}">主机</span>    Arch Linux 130 现场清单 2 项待处理</div>
+</div>
+</section>
+
+</div>
+</div>
+
+<!-- 状态栏 -->
+<footer style="min-height: 28px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 4px 24px; border-top: 1px solid {{t.line}}; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'Noto Sans SC', monospace; font-size: 12px; color: {{t.muted}}">
+<span>ws-agent 已连接 · 命名管道 workstation-hub.{SID}</span>
+<span style="flex: 1"></span>
+<span>本机出口：雷电 10.0.0.1 · 有线 · Wi‑Fi</span>
+<span>主机 3 · 在线 3</span>
+</footer>
+</main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"dark":{"editor":"boolean","default":false},"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+renderVals() {
+const dark = this.props.dark ?? false;
+const light = {
+surface: '#e6e6e9', hover: '#d7d7dc', divider: 'rgba(0,0,0,0.2)', text: '#111318', muted: '#464a52', faint: '#5f6670',
+accent: '#0969da', onAccent: '#ffffff', accentSoft: 'rgba(9,105,218,0.10)',
+bg: '#fafafa', card: '#ffffff', line: 'rgba(0,0,0,0.10)', sel: '#fafafa', mono: '#1f2328',
+ok: '#0e6428', okSoft: 'rgba(14,100,40,0.10)', warn: '#a05c00', warnSoft: 'rgba(160,92,0,0.12)', err: '#d1202c',
+track: '#b9b9c2', shadow: '0 1px 2px rgba(0,0,0,0.08)'
+};
+const darkT = {
+surface: '#262626', hover: '#333333', divider: '#404040', text: '#ffffff', muted: '#d1d1db', faint: '#a3a9b5',
+accent: '#5b9cff', onAccent: '#0b1220', accentSoft: 'rgba(91,156,255,0.16)',
+bg: '#14171e', card: '#1b1f28', line: '#2c313c', sel: '#333333', mono: '#d8dee9',
+ok: '#b6bd66', okSoft: 'rgba(182,189,102,0.14)', warn: '#f3c673', warnSoft: 'rgba(243,198,115,0.14)', err: '#ca6764',
+track: '#55555e', shadow: 'none'
+};
+return { t: dark ? darkT : light };
+}
+}
+</script>
+</body>
+</html>

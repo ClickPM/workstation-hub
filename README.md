@@ -83,6 +83,20 @@
 | [default-light.toml](docs/ui-reference/themes/default-light.toml) / [default-dark.toml](docs/ui-reference/themes/default-dark.toml) | 内置默认主题（Interface / Terminal 精确色值 + ANSI 16 色） |
 | [themes.json](docs/ui-reference/themes/themes.json) | 机器可读的全量主题、`ui_defaults` 与 `ImGuiCol_*` 映射表 |
 
+### 设计稿（`design/`，`ws-ui` 的功能边界）
+| 文档 | 核心内容 |
+|---|---|
+| [design/README.md](design/README.md) | 画板索引：`ws-ui` 设计稿 v2.1 六张画板（主窗口浅 / 深、Ctrl+K 快速切换、添加主机 SSH 引导两态、设置 · 剪贴板）的源文件、PNG 基准与状态 |
+| [design/DIVERGENCE.md](design/DIVERGENCE.md) | 实现与画板的偏离清单 |
+
+### 开发流程（AI 自动化开发，移植自 [AcpAgentClient](https://github.com/ClickPM/AcpAgentClient)）
+| 文档 | 核心内容 |
+|---|---|
+| [AGENTS.md](AGENTS.md) | **开发规范正本**：轮次与迭代、角色与执行器（开发者 / 审查者的 agent 与模型由所有者在开发阶段指定）、硬性规则 1–12 |
+| [ROUNDS.md](ROUNDS.md) | Phase 0′ 与 M1–M3 的轮次拆解、画板区域 → 轮次、裁定门、进度表 |
+| [docs/review-workflow.md](docs/review-workflow.md) | 独立审查的发起（`scripts/review.sh`）、取回与失败处置 |
+| [rounds/](rounds/README.md) / [iterations/](iterations/README.md) | 任务卡模板、BACKLOG 台账、迭代流程 |
+
 ---
 
 ## 四、实施路线图总览
@@ -108,3 +122,4 @@ Phase 0′ (2–3 周)        M1 (6–8 周)              M2 (4–6 周)        
 | v1 | 2026-11 | 调研与架构初稿（方案 B：Odin + Rust `staticlib`） |
 | v2 | 2026-11-30 | 根据[红队审计](docs/reviews/2026-11-30-red-team-audit.md)修订：Windows 拆为双进程；信任模型改为 SSH 引导 + SPKI 锚定；信道改为按出口网卡分类 + `via_host` + 双连接热备；Sunshine 配对与切流按 v2026.914 源码重写；MVP 串流改为独立窗口；剪贴板改为“元数据公告 + 文件按需拉取”；Phase 0 扩为 2–3 周 15 项实验；工期重估 |
 | v2.1 | 2026-11-30 | Phase 0′ 待定项收口（[审计记录 §四](docs/reviews/2026-11-30-red-team-audit.md)）：Mac 采集常驻虚拟屏；Sunshine 只用稳定版；Linux 剪贴板同步移出范围（删除 E10）；不采用像素哈希（删除 E14）；文件自动落盘默认关闭、单项 ≤ 8MB；macOS 剪贴板授权是否弹窗仍待 E7 实测。实验减为 13 项，M2 调为 4–6 周，总排期 16–23 周 |
+| — | 2026-11-30 | 归档 `ws-ui` 设计稿 v2.1（[`design/`](design/README.md)，六张画板 + PNG 基准）；按 AcpAgentClient 的 AI 自动化开发流程初始化开发规则与约束（[`AGENTS.md`](AGENTS.md)、[`ROUNDS.md`](ROUNDS.md)、`rounds/`、`iterations/`、独立审查），开发者 / 审查者的 agent 与模型留待开发阶段由所有者指定 |

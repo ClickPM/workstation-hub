@@ -38,3 +38,10 @@ Desktop.ini
 .env.*
 *.pem
 *.key
+*.p12
+
+# Independent review runs (instantiated prompts and outputs)
+.review/runs/
+
+# Claude Code local permissions
+.claude/settings.local.json

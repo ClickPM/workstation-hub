@@ -1,0 +1,72 @@
+{
+  "artboards": [
+    {
+      "file": "Main.dc.html",
+      "x": 0,
+      "y": 0,
+      "w": 1440,
+      "h": 900,
+      "title": "01 主窗口 · 主机概览（浅色）",
+      "expand": "fill"
+    },
+    {
+      "file": "MainDark.dc.html",
+      "x": 1520,
+      "y": 0,
+      "w": 1440,
+      "h": 900,
+      "title": "02 主窗口 · 主机概览（深色）",
+      "expand": "fill"
+    },
+    {
+      "file": "Switcher.dc.html",
+      "x": 0,
+      "y": 1020,
+      "w": 1440,
+      "h": 900,
+      "title": "03 快速切换浮层 Ctrl+K",
+      "expand": "fill"
+    },
+    {
+      "file": "AddHost.dc.html",
+      "x": 1520,
+      "y": 1020,
+      "w": 1440,
+      "h": 900,
+      "title": "04 添加主机 · SSH 引导（确认主机密钥）",
+      "expand": "fill"
+    },
+    {
+      "file": "AddHostDone.dc.html",
+      "x": 0,
+      "y": 2040,
+      "w": 1440,
+      "h": 900,
+      "title": "05 添加主机 · 现场清单与端点建议",
+      "expand": "fill"
+    },
+    {
+      "file": "Settings.dc.html",
+      "x": 1520,
+      "y": 2040,
+      "w": 1440,
+      "h": 900,
+      "title": "06 设置 · 剪贴板",
+      "expand": "fill"
+    }
+  ],
+  "annotations": [
+    {
+      "id": "title",
+      "x": 0,
+      "y": -260,
+      "w": 240,
+      "maxW": 2960,
+      "text": "Workstation Hub · ws-ui 设计稿（v2.1 · 参考 Windows Rex）",
+      "kind": "title1"
+    }
+  ],
+  "launch": {
+    "view": "canvas"
+  }
+}
