@@ -21,10 +21,19 @@ pub struct CaptureState {
     pub display_id: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmState {
+    /// 进程启动后尚未确认过任何状态。
+    Unknown,
+    Confirmed(CaptureState),
+    /// 上一次 ensure 失败；即使 conf 已在目标状态也必须重新 restart+confirm。
+    Dirty,
+}
+
 pub struct CaptureController<H: SunshineHost> {
     pub sunshine: Arc<Sunshine<H>>,
     pub op: tokio::sync::Mutex<()>,
-    confirmed: Mutex<Option<CaptureState>>,
+    confirm_state: Mutex<ConfirmState>,
 }
 
 #[derive(Debug, Error)]
@@ -50,23 +59,24 @@ pub enum CaptureError {
 fn virtual_needs_restart_and_confirm(
     created: bool,
     changed: bool,
-    confirmed: Option<CaptureState>,
+    state: ConfirmState,
     id: u32,
 ) -> bool {
     created
         || changed
-        || confirmed
-            != Some(CaptureState {
+        || state
+            != ConfirmState::Confirmed(CaptureState {
                 target: CaptureTarget::Virtual,
                 display_id: Some(id),
             })
 }
 
-fn physical_needs_restart_and_confirm(changed: bool, confirmed: Option<CaptureState>) -> bool {
+fn physical_needs_restart_and_confirm(changed: bool, state: ConfirmState) -> bool {
     changed
+        || state == ConfirmState::Dirty
         || matches!(
-            confirmed,
-            Some(CaptureState {
+            state,
+            ConfirmState::Confirmed(CaptureState {
                 target: CaptureTarget::Virtual,
                 ..
             })
@@ -78,7 +88,7 @@ impl<H: SunshineHost> CaptureController<H> {
         Self {
             sunshine,
             op: tokio::sync::Mutex::new(()),
-            confirmed: Mutex::new(None),
+            confirm_state: Mutex::new(ConfirmState::Unknown),
         }
     }
 
@@ -93,12 +103,13 @@ impl<H: SunshineHost> CaptureController<H> {
             CaptureTarget::Virtual => self.ensure_virtual(spec).await,
             CaptureTarget::Physical => self.ensure_physical().await,
         };
-        if result.is_err() {
-            *self
-                .confirmed
-                .lock()
-                .expect("capture confirmed mutex poisoned") = None;
-        }
+        *self
+            .confirm_state
+            .lock()
+            .expect("capture confirm-state mutex poisoned") = match &result {
+            Ok(state) => ConfirmState::Confirmed(*state),
+            Err(_) => ConfirmState::Dirty,
+        };
         result
     }
 
@@ -123,20 +134,16 @@ impl<H: SunshineHost> CaptureController<H> {
             display_id: Some(id),
         };
         let needs_confirm = {
-            let confirmed = self
-                .confirmed
+            let confirm_state = self
+                .confirm_state
                 .lock()
-                .expect("capture confirmed mutex poisoned");
-            virtual_needs_restart_and_confirm(created, changed, *confirmed, id)
+                .expect("capture confirm-state mutex poisoned");
+            virtual_needs_restart_and_confirm(created, changed, *confirm_state, id)
         };
         if needs_confirm {
             let run = self.sunshine.restart_and_wait().await?;
             sunshine::log::confirm_selected_display(&run, id)
                 .map_err(|e| CaptureError::Unconfirmed(format!("{e:?}")))?;
-            *self
-                .confirmed
-                .lock()
-                .expect("capture confirmed mutex poisoned") = Some(state);
         }
         Ok(state)
     }
@@ -158,20 +165,16 @@ impl<H: SunshineHost> CaptureController<H> {
             display_id: None,
         };
         let needs_confirm = {
-            let confirmed = self
-                .confirmed
+            let confirm_state = self
+                .confirm_state
                 .lock()
-                .expect("capture confirmed mutex poisoned");
-            physical_needs_restart_and_confirm(changed, *confirmed)
+                .expect("capture confirm-state mutex poisoned");
+            physical_needs_restart_and_confirm(changed, *confirm_state)
         };
         if needs_confirm {
             let run = self.sunshine.restart_and_wait().await?;
             sunshine::log::confirm_selected_display(&run, main)
                 .map_err(|e| CaptureError::Unconfirmed(format!("{e:?}")))?;
-            *self
-                .confirmed
-                .lock()
-                .expect("capture confirmed mutex poisoned") = Some(state);
         }
         Ok(state)
     }
@@ -188,58 +191,86 @@ mod tests {
         }
     }
 
+    fn physical_state() -> CaptureState {
+        CaptureState {
+            target: CaptureTarget::Physical,
+            display_id: None,
+        }
+    }
+
     #[test]
     fn virtual_confirmation_decision() {
         assert!(virtual_needs_restart_and_confirm(
             true,
             false,
-            Some(virtual_state(7)),
+            ConfirmState::Confirmed(virtual_state(7)),
             7
         ));
         assert!(virtual_needs_restart_and_confirm(
             false,
             true,
-            Some(virtual_state(7)),
-            7
-        ));
-        assert!(virtual_needs_restart_and_confirm(false, false, None, 7));
-        assert!(virtual_needs_restart_and_confirm(
-            false,
-            false,
-            Some(virtual_state(8)),
+            ConfirmState::Confirmed(virtual_state(7)),
             7
         ));
         assert!(virtual_needs_restart_and_confirm(
             false,
             false,
-            Some(CaptureState {
-                target: CaptureTarget::Physical,
-                display_id: None,
-            }),
+            ConfirmState::Unknown,
+            7
+        ));
+        assert!(virtual_needs_restart_and_confirm(
+            false,
+            false,
+            ConfirmState::Dirty,
+            7
+        ));
+        assert!(virtual_needs_restart_and_confirm(
+            false,
+            false,
+            ConfirmState::Confirmed(virtual_state(8)),
+            7
+        ));
+        assert!(virtual_needs_restart_and_confirm(
+            false,
+            false,
+            ConfirmState::Confirmed(physical_state()),
             7
         ));
         assert!(!virtual_needs_restart_and_confirm(
             false,
             false,
-            Some(virtual_state(7)),
+            ConfirmState::Confirmed(virtual_state(7)),
             7
         ));
     }
 
     #[test]
     fn physical_confirmation_decision() {
-        assert!(physical_needs_restart_and_confirm(true, None));
+        assert!(physical_needs_restart_and_confirm(
+            true,
+            ConfirmState::Unknown
+        ));
         assert!(physical_needs_restart_and_confirm(
             false,
-            Some(virtual_state(7))
+            ConfirmState::Confirmed(virtual_state(7))
         ));
-        assert!(!physical_needs_restart_and_confirm(false, None));
+        // 上次失败后即使 conf 已是目标状态（changed=false）也必须重新 restart+confirm。
+        assert!(physical_needs_restart_and_confirm(
+            false,
+            ConfirmState::Dirty
+        ));
+        assert!(physical_needs_restart_and_confirm(
+            true,
+            ConfirmState::Dirty
+        ));
+        // 新进程 + output_name 已缺省 → 物理默认即主屏，保持 no-op。
         assert!(!physical_needs_restart_and_confirm(
             false,
-            Some(CaptureState {
-                target: CaptureTarget::Physical,
-                display_id: None,
-            })
+            ConfirmState::Unknown
+        ));
+        assert!(!physical_needs_restart_and_confirm(
+            false,
+            ConfirmState::Confirmed(physical_state())
         ));
     }
 }

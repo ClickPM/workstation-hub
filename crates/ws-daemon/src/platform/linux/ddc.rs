@@ -83,6 +83,7 @@ type GetNonTableVcpValue =
 type SetNonTableVcpValue2 = unsafe extern "C" fn(*mut c_void, u8, u8, u8) -> c_int;
 type RcName = unsafe extern "C" fn(c_int) -> *const c_char;
 type VersionString = unsafe extern "C" fn() -> *const c_char;
+type RedetectDisplays = unsafe extern "C" fn() -> c_int;
 
 struct DdcutilApi {
     init2: Init2,
@@ -94,10 +95,24 @@ struct DdcutilApi {
     set_non_table_vcp_value2: SetNonTableVcpValue2,
     rc_name: RcName,
     version_string: VersionString,
+    redetect_displays: RedetectDisplays,
 }
 
 static API: OnceLock<Result<&'static DdcutilApi, String>> = OnceLock::new();
 static LIB_CALLS: Mutex<()> = Mutex::new(());
+/// 上一次 display detection 时的外接连接器签名；只在持有 LIB_CALLS 时访问。
+static LAST_DETECTION_SIGNATURE: Mutex<Option<ConnectorSignature>> = Mutex::new(None);
+
+/// 已连接外接连接器签名：排序后的 platform_id + edid_hash。
+type ConnectorSignature = Vec<(String, Option<String>)>;
+
+/// 只有在已经做过至少一次 detection（last 为 Some）且连接器集合变化时才 redetect。
+fn detection_needs_redetect(
+    last: Option<&ConnectorSignature>,
+    current: &ConnectorSignature,
+) -> bool {
+    last.is_some_and(|last| last != current)
+}
 
 unsafe fn load_symbol<T>(handle: *mut c_void, name: &'static CStr) -> Result<T, String>
 where
@@ -124,7 +139,8 @@ macro_rules! ddca_symbol {
 
 fn load_api_inner() -> Result<&'static DdcutilApi, String> {
     let mut errors = Vec::new();
-    for library in ["libddcutil.so.5\0", "libddcutil.so\0"] {
+    // 只加载 ABI 5：结构体布局按 libddcutil 5 断言，unversioned soname 可能是别的大版本。
+    for library in ["libddcutil.so.5\0"] {
         // SAFETY: library 是 NUL 结尾字符串；dlopen 不改变传入内存。
         let handle =
             unsafe { libc::dlopen(library.as_ptr().cast(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
@@ -171,6 +187,11 @@ fn load_api_inner() -> Result<&'static DdcutilApi, String> {
                     handle,
                     c"ddca_ddcutil_version_string",
                     VersionString
+                )?,
+                redetect_displays: ddca_symbol!(
+                    handle,
+                    c"ddca_redetect_displays",
+                    RedetectDisplays
                 )?,
             })
         })();
@@ -317,11 +338,6 @@ fn node_accessible(bus: i32) -> bool {
     unsafe { libc::access(node.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
 }
 
-fn lib_display_entries(api: &DdcutilApi) -> Result<Vec<DdcaDisplayInfo>, DdcError> {
-    let _guard = LIB_CALLS.lock().expect("libddcutil mutex poisoned");
-    lib_display_entries_locked(api)
-}
-
 fn scan_connectors() -> Result<Vec<ConnectorRecord>, DdcError> {
     let mut out = Vec::new();
     let entries = std::fs::read_dir("/sys/class/drm")
@@ -382,12 +398,44 @@ fn base_display_info(connector: &ConnectorRecord) -> DisplayInfo {
     }
 }
 
-fn enumerate_matches() -> Result<Vec<LinuxDisplayMatch>, DdcError> {
+fn connector_signature(connectors: &[ConnectorRecord]) -> ConnectorSignature {
+    connectors
+        .iter()
+        .map(|c| (c.platform_id.clone(), c.edid_hash.clone()))
+        .collect()
+}
+
+/// 在持有 LIB_CALLS 的前提下按签名决定是否 redetect，并记录本次 detection 签名。
+fn detect_displays_locked(
+    api: &DdcutilApi,
+    connectors: &[ConnectorRecord],
+) -> Result<(), DdcError> {
+    let current = connector_signature(connectors);
+    let mut last = LAST_DETECTION_SIGNATURE
+        .lock()
+        .expect("detection signature mutex poisoned");
+    if detection_needs_redetect(last.as_ref(), &current) {
+        // SAFETY: ddca_redetect_displays 无参数；调用已按 libddcutil 要求在进程内串行化。
+        // redetect 会使既有 DDCA_Display_Ref 失效——调用方不得在锁外持有任何 dref。
+        let rc = unsafe { (api.redetect_displays)() };
+        if rc != DDCRC_OK {
+            return Err(status_error(api, "ddca_redetect_displays", rc));
+        }
+    }
+    *last = Some(current);
+    Ok(())
+}
+
+/// 调用前必须持有 LIB_CALLS；返回的 dref 只在持锁期间有效。
+fn enumerate_matches_locked() -> Result<Vec<LinuxDisplayMatch>, DdcError> {
     let connectors = scan_connectors()?;
     if connectors.is_empty() {
         return Ok(Vec::new());
     }
-    let lib_result = api().and_then(|api| lib_display_entries(api).map(|entries| (api, entries)));
+    let lib_result = api().and_then(|api| {
+        detect_displays_locked(api, &connectors)?;
+        lib_display_entries_locked(api).map(|entries| (api, entries))
+    });
     let mut out = Vec::new();
     for connector in connectors {
         let mut info = base_display_info(&connector);
@@ -429,8 +477,14 @@ fn enumerate_matches() -> Result<Vec<LinuxDisplayMatch>, DdcError> {
     Ok(out)
 }
 
-fn find_display(edid_hash: &str) -> Result<LinuxDisplayMatch, DdcError> {
-    let matches = enumerate_matches()?
+fn enumerate_matches() -> Result<Vec<LinuxDisplayMatch>, DdcError> {
+    let _guard = LIB_CALLS.lock().expect("libddcutil mutex poisoned");
+    enumerate_matches_locked()
+}
+
+/// 调用前必须持有 LIB_CALLS；返回的 dref 只在持锁期间有效。
+fn find_display_locked(edid_hash: &str) -> Result<LinuxDisplayMatch, DdcError> {
+    let matches = enumerate_matches_locked()?
         .into_iter()
         .filter(|item| item.info.edid_hash.as_deref() == Some(edid_hash))
         .collect::<Vec<_>>();
@@ -441,12 +495,12 @@ fn find_display(edid_hash: &str) -> Result<LinuxDisplayMatch, DdcError> {
     }
 }
 
-fn with_open_display<T>(
+/// 调用前必须持有 LIB_CALLS：dref 在 redetect 后失效，锁必须覆盖 enumerate→open→op→close 全程。
+fn with_open_display_locked<T>(
     dref: *mut c_void,
     f: impl FnOnce(&DdcutilApi, *mut c_void) -> Result<T, DdcError>,
 ) -> Result<T, DdcError> {
     let api = api()?;
-    let _guard = LIB_CALLS.lock().expect("libddcutil mutex poisoned");
     let mut handle = std::ptr::null_mut();
     // SAFETY: dref 来自当前进程同一 libddcutil 实例的有效 display info；handle 输出指针有效。
     let rc = unsafe { (api.open_display2)(dref, false, &mut handle) };
@@ -514,7 +568,8 @@ impl DdcBackend for LinuxDdc {
     }
 
     fn read_vcp(&self, edid_hash: &str, code: u8) -> Result<VcpValue, DdcError> {
-        let display = find_display(edid_hash)?;
+        let _guard = LIB_CALLS.lock().expect("libddcutil mutex poisoned");
+        let display = find_display_locked(edid_hash)?;
         if !display.info.ddc_capable {
             return Err(DdcError::NotCapable(
                 display
@@ -526,7 +581,7 @@ impl DdcBackend for LinuxDdc {
         let dref = display.dref.ok_or_else(|| {
             DdcError::NotCapable("missing libddcutil display reference".to_owned())
         })?;
-        with_open_display(dref, |api, handle| {
+        with_open_display_locked(dref, |api, handle| {
             let mut value = DdcaNonTableVcpValue {
                 mh: 0,
                 ml: 0,
@@ -546,7 +601,8 @@ impl DdcBackend for LinuxDdc {
     }
 
     fn write_vcp(&self, edid_hash: &str, code: u8, value: u16) -> Result<(), DdcError> {
-        let display = find_display(edid_hash)?;
+        let _guard = LIB_CALLS.lock().expect("libddcutil mutex poisoned");
+        let display = find_display_locked(edid_hash)?;
         if !display.info.ddc_capable {
             return Err(DdcError::NotCapable(
                 display
@@ -559,7 +615,7 @@ impl DdcBackend for LinuxDdc {
             DdcError::NotCapable("missing libddcutil display reference".to_owned())
         })?;
         let [hi, lo] = value.to_be_bytes();
-        with_open_display(dref, |api, handle| {
+        with_open_display_locked(dref, |api, handle| {
             // SAFETY: handle 有效；hi/lo 是 set_non_table_vcp_value2 要求的单字节值。
             let rc = unsafe { (api.set_non_table_vcp_value2)(handle, code, hi, lo) };
             if rc != DDCRC_OK {
@@ -582,6 +638,29 @@ mod tests {
         assert_eq!(external_connector_name("card1-LVDS-1"), None);
         assert_eq!(external_connector_name("card1-DSI-1"), None);
         assert_eq!(external_connector_name("card1"), None);
+    }
+
+    #[test]
+    fn redetect_decision() {
+        let sig_a: ConnectorSignature = vec![
+            ("card1-HDMI-A-1".to_owned(), Some("hash-a".to_owned())),
+            ("card2-DP-1".to_owned(), Some("hash-b".to_owned())),
+        ];
+        let sig_b: ConnectorSignature =
+            vec![("card1-HDMI-A-1".to_owned(), Some("hash-a".to_owned()))];
+        // 首次 detection（无签名）不 redetect。
+        assert!(!detection_needs_redetect(None, &sig_a));
+        // 签名相同不 redetect。
+        assert!(!detection_needs_redetect(Some(&sig_a), &sig_a));
+        // 插拔导致签名变化 → redetect。
+        assert!(detection_needs_redetect(Some(&sig_a), &sig_b));
+        assert!(detection_needs_redetect(Some(&sig_b), &sig_a));
+        // edid_hash 变化（同 connector 换显示器）也 redetect。
+        let sig_c: ConnectorSignature = vec![
+            ("card1-HDMI-A-1".to_owned(), Some("hash-x".to_owned())),
+            ("card2-DP-1".to_owned(), Some("hash-b".to_owned())),
+        ];
+        assert!(detection_needs_redetect(Some(&sig_a), &sig_c));
     }
 
     #[test]
