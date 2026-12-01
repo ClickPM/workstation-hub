@@ -1300,3 +1300,151 @@ async fn response_write_failure_closes_connection() {
         .expect("server must close the connection within 2s");
     server.shutdown().await;
 }
+
+// #8: TLS 完成但 Hello 未到的连接，撤销信任 + disconnect_peer 后必须被关闭。
+#[tokio::test]
+async fn revoked_trust_closes_pending_hello_connection() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let trust = TrustStore::new([cid.host_id()]);
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.trust = trust.clone();
+    let (server, _) = start_with(config).await;
+    let addr = server.local_addrs()[0];
+    let opts = ConnectOptions::new(addr, cid.clone(), sid.host_id());
+    let q = ws_core::client::connect_quic(&opts, ws_core::ALPN_CONTROL)
+        .await
+        .unwrap();
+    wait_until(|| server.stats().connections_accepted >= 1).await;
+    trust.remove(&cid.host_id());
+    server.disconnect_peer(&cid.host_id());
+    // 不发 Hello：连接也必须被关闭（远短于 5s hello_timeout）。
+    tokio::time::timeout(Duration::from_secs(1), q.connection().closed())
+        .await
+        .expect("pending-hello connection must be closed within 1s");
+    server.shutdown().await;
+}
+
+// #9: 版本拒绝后服务端必须主动关连接。
+#[tokio::test]
+async fn hello_reject_server_closes_connection() {
+    use ws_proto::frame::{MAX_CONTROL_FRAME_LEN, encode_frame, parse_frame_header};
+    use ws_proto::wire::hello::ClientHello;
+    use ws_proto::wire::message::ControlMessage;
+
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let (server, _handler) = start_with(cfg(sid.clone(), cid.clone())).await;
+    let addr = server.local_addrs()[0];
+
+    let verifier = Arc::new(ws_core::tls::PinnedServerVerifier::new(
+        sid.host_id(),
+        ws_core::tls::ring_provider(),
+    ));
+    let tls = ws_core::tls::client_tls_config(&cid, verifier, ws_core::ALPN_CONTROL).unwrap();
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut cc = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut tc = quinn::TransportConfig::default();
+    tc.keep_alive_interval(Some(Duration::from_millis(200)));
+    cc.transport_config(Arc::new(tc));
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(cc);
+    let conn = ep.connect(addr, "workstation-hub").unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = ClientHello {
+        api_revision: 99,
+        api_min_revision: 99,
+        capabilities: vec![],
+        resume: None,
+    };
+    send.write_all(&encode_frame(&ControlMessage::ClientHello(hello)).unwrap())
+        .await
+        .unwrap();
+    let mut head = [0u8; 4];
+    recv.read_exact(&mut head).await.unwrap();
+    let len = parse_frame_header(head, MAX_CONTROL_FRAME_LEN).unwrap();
+    let mut body = vec![0u8; len];
+    recv.read_exact(&mut body).await.unwrap();
+    let msg = ws_proto::frame::decode_payload::<ControlMessage>(&body).unwrap();
+    assert!(
+        matches!(msg, ControlMessage::HelloReject(_)),
+        "must read the reject frame first: {msg:?}"
+    );
+    // 客户端不主动关：服务端必须在拒绝帧送达后关闭连接。
+    tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("server must close after reject within 3s");
+    wait_until(|| server.stats().live_connections == 0).await;
+    server.shutdown().await;
+}
+
+// #10: 关闭中的监听器上的连接仍计入总上限，直到排空后释放 socket。
+#[tokio::test]
+async fn closing_listener_connections_still_count_toward_cap() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let mut config = cfg(sid.clone(), cid.clone());
+    config.listen = vec![loopback(), loopback()];
+    config.limits.max_connections = 2;
+    let (server, _handler) = start_with(config).await;
+    let addrs = server.local_addrs();
+    let (l1, l2) = (addrs[0], addrs[1]);
+    // L1 前挂 250ms 延迟代理：服务端排空持续数秒。
+    // 代理只支持单客户端：每条连接一个代理。
+    let proxy1 = UdpProxy::new_with_delay(l1, Duration::from_millis(250)).await;
+    let proxy2 = UdpProxy::new_with_delay(l1, Duration::from_millis(250)).await;
+    let mut popts = ConnectOptions::new(proxy1.addr, cid.clone(), sid.host_id());
+    popts.connect_timeout = Duration::from_secs(8);
+    let c1 = ws_core::client::connect_control(popts).await.unwrap();
+    let mut popts2 = ConnectOptions::new(proxy2.addr, cid.clone(), sid.host_id());
+    popts2.connect_timeout = Duration::from_secs(8);
+    let c2 = ws_core::client::connect_control(popts2).await.unwrap();
+    assert!(server.close_listener(l1));
+    // 立即直连 L2：两条旧连接仍在排空，必须被拒绝。
+    let mut opts = ConnectOptions::new(l2, cid.clone(), sid.host_id());
+    opts.connect_timeout = Duration::from_millis(1500);
+    let third = ws_core::client::connect_control(opts).await;
+    assert!(
+        third.is_err(),
+        "third connection must be refused while draining"
+    );
+    // 排空完成后 L1 socket 释放。
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut bound = false;
+    while std::time::Instant::now() < deadline {
+        if std::net::UdpSocket::bind(l1).is_ok() {
+            bound = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(bound, "drained listener socket must be released within 15s");
+    // 客户端断开后新连接可以成功。
+    c1.close();
+    c2.close();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ok = connect(l2, cid.clone(), sid.host_id(), None).await;
+    ok.close();
+    server.shutdown().await;
+}
+
+// #15: 零容量配置必须拒绝。
+#[tokio::test]
+async fn serve_rejects_zero_capacity_limits() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    for f in 0..3 {
+        let mut config = cfg(sid.clone(), cid.clone());
+        match f {
+            0 => config.limits.event_queue_per_connection = 0,
+            1 => config.limits.response_queue_per_connection = 0,
+            _ => config.limits.max_inflight_per_session = 0,
+        }
+        let out = serve(config, Arc::new(TestHandler::default())).await;
+        assert!(
+            matches!(out, Err(ws_core::server::ServeError::Config(_))),
+            "field {f} zero must be rejected: {}",
+            out.is_ok()
+        );
+    }
+}

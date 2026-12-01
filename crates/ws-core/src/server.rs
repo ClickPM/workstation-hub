@@ -235,10 +235,36 @@ impl SessionState {
 struct Shared {
     cfg: ServerConfig,
     sessions: StdMutex<HashMap<SessionId, SessionState>>,
+    // TLS 已完成但 Hello 尚未挂接的控制连接：conn_id → (host, conn)。
+    // disconnect_peer 依赖它覆盖挂接前信任被撤销的窗口。
+    pending_hello: StdMutex<HashMap<u64, (HostId, quinn::Connection)>>,
     stats: StatsInner,
     next_conn: AtomicU64,
     instance_id: InstanceId,
     expire_notify: Notify,
+}
+
+/// 退出时移除 pending_hello 条目的守卫；挂接时条目已被移除，Drop 为无操作。
+struct PendingHelloGuard {
+    shared: Arc<Shared>,
+    conn_id: u64,
+}
+
+impl Drop for PendingHelloGuard {
+    fn drop(&mut self) {
+        self.shared
+            .pending_hello
+            .lock()
+            .expect("pending_hello")
+            .remove(&self.conn_id);
+    }
+}
+
+/// 监听端点注册表项：closed 的条目上的连接仍计入上限，排空后移除。
+struct Listener {
+    addr: SocketAddr,
+    ep: quinn::Endpoint,
+    closed: bool,
 }
 
 /// 服务端错误。
@@ -258,7 +284,7 @@ pub enum ServeError {
 /// 服务端句柄。
 pub struct ServerHandle {
     shared: Arc<Shared>,
-    endpoints: Arc<StdMutex<Vec<(SocketAddr, quinn::Endpoint)>>>,
+    endpoints: Arc<StdMutex<Vec<Listener>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -269,7 +295,8 @@ impl ServerHandle {
             .lock()
             .expect("endpoints")
             .iter()
-            .map(|(a, _)| *a)
+            .filter(|l| !l.closed)
+            .map(|l| l.addr)
             .collect()
     }
 
@@ -295,9 +322,12 @@ impl ServerHandle {
             .collect()
     }
 
-    /// 断开 peer 现有连接。撤销信任时先 `TrustStore::remove` 再调本方法。
+    /// 断开 peer 现有连接，含 TLS 已完成但 Hello 未到的挂接前连接。
+    /// 撤销信任时先 `TrustStore::remove` 再调本方法。
     pub fn disconnect_peer(&self, peer: &HostId) {
+        // 锁序：sessions → pending_hello。
         let sessions = self.shared.sessions.lock().expect("sessions");
+        let pending = self.shared.pending_hello.lock().expect("pending_hello");
         for conn in sessions
             .values()
             .filter(|s| s.host == *peer)
@@ -305,14 +335,17 @@ impl ServerHandle {
         {
             conn.close(0u32.into(), b"peer disconnected");
         }
+        for (_, conn) in pending.values().filter(|(h, _)| h == peer) {
+            conn.close(0u32.into(), b"peer disconnected");
+        }
     }
 
     /// 关闭监听地址。
     pub fn close_listener(&self, addr: SocketAddr) -> bool {
         let mut eps = self.endpoints.lock().expect("endpoints");
-        if let Some(i) = eps.iter().position(|(a, _)| *a == addr) {
-            let (_, ep) = eps.remove(i);
-            ep.close(0u32.into(), b"listener closed");
+        if let Some(l) = eps.iter_mut().find(|l| l.addr == addr && !l.closed) {
+            l.closed = true;
+            l.ep.close(0u32.into(), b"listener closed");
             true
         } else {
             false
@@ -335,8 +368,8 @@ impl ServerHandle {
 
     /// 关闭服务端。
     pub async fn shutdown(self) {
-        for (_, ep) in self.endpoints.lock().expect("endpoints").drain(..) {
-            ep.close(0u32.into(), b"shutdown");
+        for l in self.endpoints.lock().expect("endpoints").drain(..) {
+            l.ep.close(0u32.into(), b"shutdown");
         }
         // 显式关闭并清空全部会话：lease watchdog 等长睡眠任务持有 Shared，
         // 若会话（及其 conns / 事件发送端）滞留，连接对象被间接保活，
@@ -564,6 +597,26 @@ async fn handle_connection<H: ServiceHandler>(
         conn.close(0u32.into(), b"untrusted");
         return;
     };
+    // TLS 完成即登记：覆盖 Hello 到达前信任被撤销 / disconnect_peer 的窗口。
+    let conn_id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
+    shared
+        .pending_hello
+        .lock()
+        .expect("pending_hello")
+        .insert(conn_id, (host, conn.clone()));
+    let _pending_guard = PendingHelloGuard {
+        shared: shared.clone(),
+        conn_id,
+    };
+    // 登记后立刻复核信任：TLS 验证与登记之间信任可能已被撤销。
+    if !shared.cfg.trust.contains(&host) {
+        shared
+            .stats
+            .handshakes_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        conn.close(0u32.into(), b"untrusted");
+        return;
+    }
     let accepted = tokio::time::timeout(shared.cfg.session.hello_timeout, conn.accept_bi()).await;
     let Ok(Ok((send, mut recv))) = accepted else {
         shared
@@ -612,20 +665,20 @@ async fn handle_connection<H: ServiceHandler>(
             api_min_revision: API_MIN_REVISION,
             message: mismatch.to_string(),
         };
-        if write_frame(&mut send, &ControlMessage::HelloReject(reject))
-            .await
-            .is_ok()
-        {
-            let _ = send.finish();
-        }
-        // 保持连接直到对端读完拒绝帧后自行关闭，避免提前 close 冲掉拒绝帧。
-        tokio::spawn(async move {
-            let _ = conn.closed().await;
-        });
+        // 先确保拒绝帧送达（finish 后等对端 ack，受 hello_timeout 约束），
+        // 再主动关闭：不主动关的连接占着配额直到对端自己发现。
+        let reject = ControlMessage::HelloReject(reject);
+        let _ = tokio::time::timeout(shared.cfg.session.hello_timeout, async {
+            if write_frame(&mut send, &reject).await.is_ok() {
+                let _ = send.finish();
+                let _ = send.stopped().await;
+            }
+        })
+        .await;
+        conn.close(0u32.into(), b"version incompatible");
         return;
     }
 
-    let conn_id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
     let (event_tx, event_rx) = mpsc::channel(shared.cfg.limits.event_queue_per_connection);
     let (snapshot_tx, snapshot_rx) = oneshot::channel();
     let now = Instant::now();
@@ -710,6 +763,12 @@ async fn handle_connection<H: ServiceHandler>(
                 conn: conn.clone(),
             },
         );
+        // 已挂接：移出 pending_hello（锁序 sessions → pending_hello）。
+        shared
+            .pending_hello
+            .lock()
+            .expect("pending_hello")
+            .remove(&conn_id);
         (session_id, snapshot_needed, initial, current)
     };
     // 此后任何提前返回都必须脱附；guard 负责。
@@ -1166,6 +1225,26 @@ pub async fn serve<H: ServiceHandler>(
     {
         return Err(ServeError::Config("unspecified listen address".into()));
     }
+    for (name, value) in [
+        (
+            "event_queue_per_connection",
+            cfg.limits.event_queue_per_connection,
+        ),
+        (
+            "response_queue_per_connection",
+            cfg.limits.response_queue_per_connection,
+        ),
+        (
+            "max_inflight_per_session",
+            cfg.limits.max_inflight_per_session,
+        ),
+    ] {
+        if value == 0 || value > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(ServeError::Config(format!(
+                "{name} must be in 1..=Semaphore::MAX_PERMITS"
+            )));
+        }
+    }
     let tls = crate::tls::server_tls_config(&cfg.identity, cfg.trust.clone())
         .map_err(|e| ServeError::Tls(e.to_string()))?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
@@ -1179,19 +1258,20 @@ pub async fn serve<H: ServiceHandler>(
     let shared = Arc::new(Shared {
         cfg,
         sessions: StdMutex::new(HashMap::new()),
+        pending_hello: StdMutex::new(HashMap::new()),
         stats: StatsInner::default(),
         next_conn: AtomicU64::new(1),
         instance_id: InstanceId::from(rand::random::<[u8; 16]>()),
         expire_notify: Notify::new(),
     });
     // 先绑定全部监听地址，全部成功才启动任务；任一失败时关闭已创建的端点。
-    let mut bound: Vec<(std::net::SocketAddr, quinn::Endpoint)> = Vec::new();
+    let mut bound: Vec<Listener> = Vec::new();
     for addr in listen {
         let endpoint = match quinn::Endpoint::server(server_cfg.clone(), addr) {
             Ok(endpoint) => endpoint,
             Err(err) => {
-                for (_, ep) in &bound {
-                    ep.close(0u32.into(), b"partial bind failure");
+                for l in &bound {
+                    l.ep.close(0u32.into(), b"partial bind failure");
                 }
                 return Err(ServeError::Io(err.to_string()));
             }
@@ -1199,18 +1279,22 @@ pub async fn serve<H: ServiceHandler>(
         let local = endpoint
             .local_addr()
             .map_err(|e| ServeError::Io(e.to_string()))?;
-        bound.push((local, endpoint));
+        bound.push(Listener {
+            addr: local,
+            ep: endpoint,
+            closed: false,
+        });
     }
     let endpoints = Arc::new(StdMutex::new(bound));
     let mut tasks = Vec::new();
     tasks.push(tokio::spawn(expire_sessions(shared.clone())));
-    let listeners: Vec<quinn::Endpoint> = endpoints
+    let listeners: Vec<(SocketAddr, quinn::Endpoint)> = endpoints
         .lock()
         .expect("endpoints")
         .iter()
-        .map(|(_, ep)| ep.clone())
+        .map(|l| (l.addr, l.ep.clone()))
         .collect();
-    for endpoint in listeners {
+    for (listen_addr, endpoint) in listeners {
         let shared2 = shared.clone();
         let handler2 = handler.clone();
         let registry = endpoints.clone();
@@ -1221,7 +1305,8 @@ pub async fn serve<H: ServiceHandler>(
                 // 版本拒绝与 draining 连接的完整 QUIC 生命周期。
                 let connecting = {
                     let eps = registry.lock().expect("endpoints");
-                    let open: usize = eps.iter().map(|(_, ep)| ep.open_connections()).sum();
+                    // 计数含正在关闭的监听器：其上的连接在排空前仍占上限。
+                    let open: usize = eps.iter().map(|l| l.ep.open_connections()).sum();
                     if open >= shared2.cfg.limits.max_connections {
                         incoming.refuse();
                         continue;
@@ -1255,6 +1340,12 @@ pub async fn serve<H: ServiceHandler>(
                     }
                 }
             }
+            // accept 结束说明端点已关闭：等存量连接排空后移除注册表项，释放 socket。
+            endpoint.wait_idle().await;
+            registry
+                .lock()
+                .expect("endpoints")
+                .retain(|l| !(l.addr == listen_addr && l.closed));
         }));
     }
     Ok(ServerHandle {
@@ -1326,6 +1417,7 @@ mod tests {
         let shared = Shared {
             cfg,
             sessions: StdMutex::new(HashMap::new()),
+            pending_hello: StdMutex::new(HashMap::new()),
             stats: StatsInner::default(),
             next_conn: AtomicU64::new(1),
             instance_id: InstanceId::from(rand::random::<[u8; 16]>()),
