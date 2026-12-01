@@ -1,0 +1,81 @@
+# E3 stream runs 2026-12-01 (ROG moonlight-qt 6.2.0 -> Mac Sunshine v2026.914.233613, TB 10.0.0.2)
+
+## stream-e3
+00:00:03 - Qt Info: Launch response: "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"200\"><sessionUrl0>rtspenc://192.168.100.169:48010</sessionUrl0><gamesession>1</gamesession></root
+Global video stats
+------------------
+Incoming frame rate from network: 29.59 FPS
+Decoding frame rate: 29.59 FPS
+Rendering frame rate: 29.50 FPS
+Frames dropped by your network connection: 0.00%
+Frames dropped due to network jitter: 0.12%
+Average network latency: 1 ms (variance: 0 ms)
+Average decoding time: 0.81 ms
+Average frame queue delay: 0.02 ms
+Average rendering time (including monitor V-sync latency): 0.61 ms
+--
+Global video stats
+------------------
+Incoming frame rate from network: 29.55 FPS
+Decoding frame rate: 29.55 FPS
+Rendering frame rate: 29.45 FPS
+Frames dropped by your network connection: 0.00%
+Frames dropped due to network jitter: 0.37%
+Average network latency: 1 ms (variance: 0 ms)
+Average decoding time: 1.07 ms
+Average frame queue delay: 0.03 ms
+Average rendering time (including monitor V-sync latency): 0.57 ms
+
+## stream-e3-1080
+00:00:02 - Qt Info: Launch response: "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"200\"><sessionUrl0>rtspenc://192.168.100.169:48010</sessionUrl0><resume>1</resume></root>"
+Global video stats
+------------------
+Incoming frame rate from network: 55.53 FPS
+Decoding frame rate: 55.53 FPS
+Rendering frame rate: 55.48 FPS
+Frames dropped by your network connection: 0.00%
+Frames dropped due to network jitter: 0.05%
+Average network latency: 1 ms (variance: 3 ms)
+Average decoding time: 0.50 ms
+Average frame queue delay: 0.03 ms
+Average rendering time (including monitor V-sync latency): 0.69 ms
+
+## stream-e3-1080-sw
+00:00:02 - Qt Info: Launch response: "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"200\"><sessionUrl0>rtspenc://192.168.100.169:48010</sessionUrl0><gamesession>1</gamesession></root
+Global video stats
+------------------
+Incoming frame rate from network: 59.99 FPS
+Decoding frame rate: 59.99 FPS
+Rendering frame rate: 59.87 FPS
+Frames dropped by your network connection: 0.00%
+Frames dropped due to network jitter: 0.06%
+Average network latency: 1 ms (variance: 0 ms)
+Average decoding time: 0.66 ms
+Average frame queue delay: 0.03 ms
+Average rendering time (including monitor V-sync latency): 0.78 ms
+
+## stream-e3-4k-sw
+00:00:07 - Qt Info: "mac-mini-m4" is now offline
+
+## sunshine.log (Mac, filtered)
+[2026-11-30 21:06:08.195]: Info: config: 'sunshine_name' = mac-mini-m4
+[2026-11-30 21:06:08.195]: Info: config: 'encoder' = software
+[2026-11-30 21:06:08.195]: Info: config: 'lan_encryption_mode' = 2
+[2026-11-30 21:06:08.195]: Info: config: 'wan_encryption_mode' = 2
+[2026-11-30 21:06:08.195]: Info: config: 'origin_web_ui_allowed' = pc
+[2026-11-30 21:06:08.219]: Info: Trying encoder [software]
+[2026-11-30 21:06:08.224]: Info: Creating encoder [libx264]
+[2026-11-30 21:06:08.224]: Info: Streaming bitrate is 1000000
+[2026-11-30 21:06:08.350]: Info: Creating encoder [libx264]
+[2026-11-30 21:06:08.352]: Info: Found H.264 encoder: libx264 [software]
+[2026-11-30 21:06:24.657]: Info: Trying encoder [software]
+[2026-11-30 21:06:24.658]: Info: Creating encoder [libx264]
+[2026-11-30 21:06:24.658]: Info: Streaming bitrate is 1000000
+[2026-11-30 21:06:24.761]: Info: Creating encoder [libx264]
+[2026-11-30 21:06:24.763]: Info: Found H.264 encoder: libx264 [software]
+[2026-11-30 21:06:24.864]: Info: Video encryption enabled
+[2026-11-30 21:06:24.892]: Info: CLIENT CONNECTED
+[2026-11-30 21:06:24.894]: Info: Creating encoder [libx264]
+[2026-11-30 21:06:24.894]: Info: Streaming bitrate is 22988000
+[2026-11-30 21:06:24.898]: Info: Minimum FPS target set to ~30fps (33.3333ms)
+[2026-11-30 21:07:54.411]: Info: Main loop has exited

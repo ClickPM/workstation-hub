@@ -52,7 +52,7 @@ spike [`spikes/e15-spki-verifier`](spikes/e15-spki-verifier/)（rustls 0.23.46 +
 
 ### 待做
 
-- ④ `lan_encryption_mode=2` 下 moonlight-qt 能正常串流：等 Sunshine（Mac）与 moonlight-qt（ROG）安装。
+- ④ `lan_encryption_mode=2` 下 moonlight-qt 能正常串流：**通过**（2026-12-01，Mac Sunshine v2026.914 → ROG moonlight-qt 6.2.0，雷电）。Sunshine 日志 `Video encryption enabled`，moonlight `Launch response` 为 `rtspenc://192.168.100.169:48010`，1080p60 / 4K60 均出画面。见 [E3](E3-sunshine-stable.md)。
 - ⑤ pf 规则在 `en1` 上拦截 Sunshine 端口：等 Sunshine 安装；pf anchor 加载需所有者 sudo。
 
 <!-- 每步：命令原文 + 原始输出摘录 + 观察；带日期 -->
