@@ -298,6 +298,26 @@ auto_fetch_max_bytes = 8388608                        # 开启后单项上限 8M
 max_image_pixels = 100000000
 ```
 
+**信任库 `trust.toml`**（R2 裁定 3，2026-12-01）：服务端信任的客户端 SPKI 清单，§ 1.2 第 2 步「服务端比对自己的信任库」读的就是它。
+- **路径**：与 `daemon.toml` 同目录，即 01 § 五第 6 条的密钥目录——mac `~/Library/Application Support/WorkstationHub/trust.toml`，linux `$XDG_CONFIG_HOME/workstation-hub/trust.toml`（未设 `XDG_CONFIG_HOME` 时为 `~/.config/workstation-hub/`）。目录 `0700`，文件 `0600`（规则 8）。
+- **格式**：TOML，每个客户端一条 `[[clients]]`：
+
+```toml
+[[clients]]
+spki_sha256 = "3f1c…"                   # 64 位小写十六进制 = SHA-256(客户端证书 SPKI)，即该客户端的 host_id
+label = "ROG"                            # 只用于展示与 trust list，不参与身份判定（§ 1.2 第 4 条）
+added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
+```
+
+  - `spki_sha256` 在文件内唯一；同一 SPKI 再次 `add-client` 只更新 `label`，不新增条目，`added_at` 保持首次写入的值。
+  - 未知 key 忽略（与 § 1.1 一致，便于以后加字段）；`spki_sha256` 格式不合法的条目让整个文件校验失败。
+- **读取**：daemon 启动时加载；文件不存在 = 空信任库（拒绝所有客户端）；解析或校验失败 = 拒绝启动并报错，**不回退为空**，以免静默丢掉信任关系。
+- **单一写者**（规则 9）：
+  - daemon 运行期间独占持有同目录 `trust.toml.lock` 的排他文件锁（`flock`），是唯一写者；`ws-daemon trust add-client|remove` 与本地 UDS 的 `trust.add_client|remove`（§ 4.1）都由运行中的 daemon 执行写入，写完即生效，新连接按新信任库校验。
+  - CLI 子命令先以非阻塞方式尝试获取该锁：拿到即说明 daemon 未运行，由 CLI 持锁直接写；拿不到即说明 daemon 在运行，改经 UDS 交给 daemon 写。
+  - 每次写入都是「同目录临时文件（`0600`）+ fsync + rename」，不就地改写。
+  - `trust remove` 之后，该客户端已建立的控制连接与热备连接由 daemon 立即断开。
+
 ---
 
 ## 四、本地协议与 C-ABI
@@ -312,7 +332,7 @@ max_image_pixels = 100000000
   - 显示：`display.*`
   - 串流：`stream.pair|start|stop`
   - 剪贴板与策略：`clipboard.pull|cancel|settings`、`policy.list|reload`
-  - 信任：`trust.list|remove|pair_open`（**仅本地可用**）
+  - 信任：`trust.list|add_client|remove|pair_open`（**仅本地可用**；daemon 侧的写入语义见 § 3.4「信任库」）
   - 订阅：`state.subscribe { topics }`
 - **订阅语义（保证不静默丢状态）**：
   - 先推送 `state_snapshot { seq, hosts, channels, displays, transfers, health }`；五个状态节在 R3 定义前均为不透明 CBOR。之后推送 `state_delta { seq, ops }`，每条 op 为 `{ topic, op: upsert|remove, key, value? }`，其中 `value` 同样是不透明 CBOR；
