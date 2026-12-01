@@ -1,0 +1,239 @@
+//! `hosts.toml` Schema。
+
+use super::{ConfigError, invalid, parse_and_validate};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use std::collections::HashSet;
+use std::net::SocketAddr;
+
+/// SPKI SHA-256 指纹，TOML 中使用 64 位小写 hex。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SpkiSha256([u8; 32]);
+
+impl SpkiSha256 {
+    /// 返回指纹字节。
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl core::fmt::Debug for SpkiSha256 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "SpkiSha256({self})")
+    }
+}
+
+impl core::fmt::Display for SpkiSha256 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for b in self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for SpkiSha256 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for SpkiSha256 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.len() != 64
+            || !text
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(de::Error::custom(
+                "pinned_spki_sha256 must be 64 lowercase hex characters",
+            ));
+        }
+        let mut out = [0u8; 32];
+        let (chunks, _) = text.as_bytes().as_chunks::<2>();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let hex = core::str::from_utf8(chunk).expect("ascii hex");
+            out[i] = u8::from_str_radix(hex, 16).map_err(de::Error::custom)?;
+        }
+        Ok(Self(out))
+    }
+}
+
+/// 端点链路类型提示；运行时分类以本机出口网卡为准。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    /// USB4 / Thunderbolt 联网。
+    Usb4Tb,
+    /// 有线网络。
+    Wired,
+    /// Wi-Fi。
+    Wifi,
+}
+
+/// 主机操作系统。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Os {
+    /// macOS。
+    Macos,
+    /// Linux。
+    Linux,
+    /// Windows。
+    Windows,
+}
+
+/// 一个主机端点。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointConfig {
+    /// host 内唯一端点 id。
+    pub id: String,
+    /// host 内唯一优先级，数值越小越优。
+    pub priority: u32,
+    /// 显式 `IP:port` 监听/连接地址。
+    pub addr: SocketAddr,
+    /// 链路类型提示。
+    pub kind_hint: LinkKind,
+    /// 可选依赖中转主机 id。
+    #[serde(default)]
+    pub via_host: Option<String>,
+    /// 可选本机绑定地址。
+    #[serde(default)]
+    pub bind_local_ip: Option<std::net::IpAddr>,
+}
+
+/// 一台远端主机。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostConfig {
+    /// 全表唯一主机 id。
+    pub id: String,
+    /// 显示名。
+    pub label: String,
+    /// 操作系统。
+    pub os: Os,
+    /// 是否启用。
+    pub enabled: bool,
+    /// 锚定的 SPKI SHA-256（即 host_id）。
+    pub pinned_spki_sha256: SpkiSha256,
+    /// SSH 引导目标；不得以 `-` 开头。
+    pub ssh_bootstrap_target: String,
+    /// 端点列表。
+    #[serde(default)]
+    pub endpoints: Vec<EndpointConfig>,
+}
+
+/// `hosts.toml` 顶层结构。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostsFile {
+    /// 主机列表。
+    #[serde(default)]
+    pub hosts: Vec<HostConfig>,
+}
+
+impl HostsFile {
+    /// 解析并校验 TOML 文本。
+    pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
+        parse_and_validate(input, Self::validate)
+    }
+
+    /// 序列化为 TOML；`ws-agent` 是唯一写者。
+    pub fn to_toml_string(&self) -> Result<String, toml::ser::Error> {
+        toml::to_string_pretty(self)
+    }
+
+    pub(crate) fn validate(&self) -> Vec<ConfigError> {
+        let mut errors = Vec::new();
+        let mut host_ids = HashSet::new();
+        for (hi, host) in self.hosts.iter().enumerate() {
+            let hp = format!("hosts[{hi}]");
+            if !host_ids.insert(host.id.as_str()) {
+                errors.push(invalid(format!("{hp}.id"), "duplicate host id"));
+            }
+            if host.ssh_bootstrap_target.starts_with('-') {
+                errors.push(invalid(
+                    format!("{hp}.ssh_bootstrap_target"),
+                    "must not start with '-'",
+                ));
+            }
+            let mut endpoint_ids = HashSet::new();
+            let mut priorities = HashSet::new();
+            for (ei, ep) in host.endpoints.iter().enumerate() {
+                let ep_path = format!("{hp}.endpoints[{ei}]");
+                if !endpoint_ids.insert(ep.id.as_str()) {
+                    errors.push(invalid(
+                        format!("{ep_path}.id"),
+                        "duplicate endpoint id in host",
+                    ));
+                }
+                if !priorities.insert(ep.priority) {
+                    errors.push(invalid(
+                        format!("{ep_path}.priority"),
+                        "duplicate endpoint priority in host",
+                    ));
+                }
+                if ep.addr.port() == 0 {
+                    errors.push(invalid(format!("{ep_path}.addr"), "port must not be zero"));
+                }
+                if ep.addr.ip().is_unspecified() {
+                    errors.push(invalid(
+                        format!("{ep_path}.addr"),
+                        "unspecified address is not allowed",
+                    ));
+                }
+                if let Some(via) = &ep.via_host {
+                    if via == &host.id {
+                        errors.push(invalid(
+                            format!("{ep_path}.via_host"),
+                            "must point to another host",
+                        ));
+                    } else if !self.hosts.iter().any(|h| &h.id == via) {
+                        errors.push(invalid(
+                            format!("{ep_path}.via_host"),
+                            "referenced host does not exist",
+                        ));
+                    }
+                }
+            }
+        }
+        fn visit<'a>(
+            file: &'a HostsFile,
+            id: &'a str,
+            active: &mut HashSet<&'a str>,
+            done: &mut HashSet<&'a str>,
+            cycle: &mut bool,
+        ) {
+            if done.contains(id) || *cycle {
+                return;
+            }
+            if !active.insert(id) {
+                *cycle = true;
+                return;
+            }
+            if let Some(host) = file.hosts.iter().find(|h| h.id == id) {
+                for ep in &host.endpoints {
+                    if let Some(via) = &ep.via_host {
+                        visit(file, via, active, done, cycle);
+                    }
+                }
+            }
+            active.remove(id);
+            done.insert(id);
+        }
+        let mut active = HashSet::new();
+        let mut done = HashSet::new();
+        let mut cycle = false;
+        for host in &self.hosts {
+            visit(self, &host.id, &mut active, &mut done, &mut cycle);
+        }
+        if cycle {
+            errors.push(invalid(
+                "hosts.endpoints.via_host",
+                "dependency cycle detected",
+            ));
+        }
+        errors
+    }
+}
