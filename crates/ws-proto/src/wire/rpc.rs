@@ -277,7 +277,7 @@ wire_struct! {
     /// 远端显示器描述。
     pub struct DisplayInfo {
         req {
-            /// EDID 哈希。
+            /// EDID 标识。
             edid_hash: EdidHash = "edid_hash",
             /// 平台显示器 UUID 文本。
             uuid: String = "uuid",
@@ -309,7 +309,7 @@ wire_struct! {
     /// `display.read_vcp` 参数。
     pub struct ReadVcpParams {
         req {
-            /// 目标显示器 EDID 哈希。
+            /// 目标显示器 EDID 标识。
             edid_hash: EdidHash = "edid_hash",
             /// VCP feature code。
             code: u8 = "code",
@@ -335,17 +335,16 @@ wire_struct! {
     /// `display.set_vcp` 参数。
     pub struct SetVcpParams {
         req {
-            /// 目标显示器 EDID 哈希。
+            /// 目标显示器 EDID 标识。
             edid_hash: EdidHash = "edid_hash",
             /// VCP feature code。
             code: u8 = "code",
             /// 要写入的值。
             value: u16 = "value",
+            /// CAS 预期的当前 owner host id。
+            expected_owner: String = "expected_owner",
         }
-        opt {
-            /// CAS 预期的当前 owner；缺省或 `null` 表示未知。
-            expected_owner: Option<String> = "expected_owner",
-        }
+        opt {}
     }
 }
 

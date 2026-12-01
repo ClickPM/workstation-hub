@@ -46,7 +46,7 @@ wire_struct! {
     /// `owner_changed` 载荷。
     pub struct OwnerChanged {
         req {
-            /// 相关显示器 EDID 哈希。
+            /// 相关显示器 EDID 标识。
             edid_hash: EdidHash = "edid_hash",
         }
         opt {
@@ -67,6 +67,19 @@ wire_struct! {
             /// 可选说明。
             message: Option<String> = "message",
         }
+    }
+}
+
+wire_struct! {
+    /// Stream 1 上服务端推送的控制连接全量状态快照；`state` 内容由 R2 定义。
+    pub struct ControlStateSnapshot {
+        req {
+            /// 快照状态序号。
+            seq: u64 = "seq",
+            /// 不透明状态 CBOR。
+            state: RawCbor = "state",
+        }
+        opt {}
     }
 }
 

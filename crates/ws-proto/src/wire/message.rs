@@ -1,6 +1,6 @@
 //! 控制连接顶层消息类型判别。
 
-use crate::wire::event::Event;
+use crate::wire::event::{ControlStateSnapshot, Event};
 use crate::wire::hello::{ClientHello, HelloReject, ServerHello};
 use crate::wire::presence::PresenceLease;
 use crate::wire::rpc::{Request, Response};
@@ -44,6 +44,7 @@ impl_envelope!(HelloReject, "hello_reject");
 impl_envelope!(Request, "request");
 impl_envelope!(Response, "response");
 impl_envelope!(Event, "event");
+impl_envelope!(ControlStateSnapshot, "state_snapshot");
 impl_envelope!(PresenceLease, "presence_lease");
 
 /// 控制连接每个帧的顶层消息。
@@ -61,6 +62,8 @@ pub enum ControlMessage {
     Response(Response),
     /// 服务端事件（Stream 1）。
     Event(Event),
+    /// 服务端全量状态快照（Stream 1）。
+    StateSnapshot(ControlStateSnapshot),
     /// 客户端存在租约（Stream 2）。
     PresenceLease(PresenceLease),
     /// 未识别的 `type`。
@@ -115,6 +118,7 @@ impl<C> Encode<C> for ControlMessage {
             Self::Request(v) => encode_envelope(v, e, ctx),
             Self::Response(v) => encode_envelope(v, e, ctx),
             Self::Event(v) => encode_envelope(v, e, ctx),
+            Self::StateSnapshot(v) => encode_envelope(v, e, ctx),
             Self::PresenceLease(v) => encode_envelope(v, e, ctx),
             Self::Unknown => Err(encode::Error::message(
                 "cannot encode unknown control message",
@@ -133,6 +137,7 @@ impl<'b, C> Decode<'b, C> for ControlMessage {
             "request" => Self::Request(Request::decode(d, ctx)?),
             "response" => Self::Response(Response::decode(d, ctx)?),
             "event" => Self::Event(Event::decode(d, ctx)?),
+            "state_snapshot" => Self::StateSnapshot(ControlStateSnapshot::decode(d, ctx)?),
             "presence_lease" => Self::PresenceLease(PresenceLease::decode(d, ctx)?),
             _ => {
                 d.skip()?;

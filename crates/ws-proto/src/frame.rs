@@ -7,6 +7,9 @@ use thiserror::Error;
 /// 控制连接与 ws-local 的单帧 payload 上限（1 MiB）。
 pub const MAX_CONTROL_FRAME_LEN: usize = 1 << 20;
 
+/// CBOR 容器嵌套深度上限；超过即拒绝，防止递归解码器耗尽栈。
+pub const MAX_NESTING_DEPTH: usize = 32;
+
 /// 帧编码、解码或读写失败。
 #[derive(Debug, Error)]
 pub enum FrameError {
@@ -30,6 +33,110 @@ pub enum FrameError {
     /// CBOR 编码错误。
     #[error("CBOR encode error: {0}")]
     Encode(String),
+}
+
+fn cbor_err(message: &'static str) -> FrameError {
+    FrameError::Decode(minicbor::decode::Error::message(message))
+}
+
+fn read_cbor_argument(input: &[u8], pos: &mut usize, additional: u8) -> Result<u64, FrameError> {
+    match additional {
+        0..=23 => Ok(u64::from(additional)),
+        24..=27 => {
+            let width = 1usize << (additional - 24);
+            if input.len().saturating_sub(*pos) < width {
+                return Err(cbor_err("truncated CBOR argument"));
+            }
+            let mut value = 0u64;
+            for byte in &input[*pos..*pos + width] {
+                value = (value << 8) | u64::from(*byte);
+            }
+            *pos += width;
+            Ok(value)
+        }
+        _ => Err(cbor_err(
+            "indefinite or reserved CBOR items are not supported",
+        )),
+    }
+}
+
+/// 迭代式检查 payload 恰好包含一个格式良好、定长、深度受限的 CBOR 数据项。
+fn validate_cbor_wellformed(input: &[u8]) -> Result<(), FrameError> {
+    if input.is_empty() {
+        return Err(FrameError::Empty);
+    }
+
+    let mut pos = 0usize;
+    let mut open_items: Vec<u64> = Vec::new();
+    let mut root_complete = false;
+
+    while !root_complete {
+        if pos >= input.len() {
+            return Err(cbor_err("truncated CBOR item"));
+        }
+        let initial = input[pos];
+        pos += 1;
+        let major = initial >> 5;
+        let additional = initial & 0x1f;
+        let argument = read_cbor_argument(input, &mut pos, additional)?;
+
+        let mut completed = false;
+        match major {
+            0 | 1 | 7 => completed = true,
+            2 | 3 => {
+                let len =
+                    usize::try_from(argument).map_err(|_| cbor_err("CBOR length exceeds usize"))?;
+                if input.len().saturating_sub(pos) < len {
+                    return Err(cbor_err("truncated CBOR byte or text string"));
+                }
+                pos += len;
+                completed = true;
+            }
+            4..=6 => {
+                let depth = open_items.len() + 1;
+                if depth > MAX_NESTING_DEPTH {
+                    return Err(cbor_err("CBOR nesting depth exceeds 32"));
+                }
+                let children = match major {
+                    4 => argument,
+                    5 => argument
+                        .checked_mul(2)
+                        .ok_or_else(|| cbor_err("CBOR map length overflows"))?,
+                    _ => 1,
+                };
+                if children == 0 {
+                    completed = true;
+                } else {
+                    open_items.push(children);
+                }
+            }
+            _ => unreachable!("major type is three bits"),
+        }
+
+        if completed {
+            if open_items.is_empty() {
+                root_complete = true;
+            } else {
+                loop {
+                    let remaining = open_items.last_mut().expect("open item");
+                    *remaining -= 1;
+                    if *remaining != 0 {
+                        break;
+                    }
+                    open_items.pop();
+                    if open_items.is_empty() {
+                        root_complete = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if pos != input.len() {
+        return Err(cbor_err("trailing bytes after CBOR item"));
+    }
+    Ok(())
 }
 
 /// 把值编码为带 4 字节大端长度头的完整帧。
@@ -91,6 +198,7 @@ pub fn decode_payload<T>(payload: &[u8]) -> Result<T, FrameError>
 where
     T: for<'b> Decode<'b, ()>,
 {
+    validate_cbor_wellformed(payload)?;
     if payload.first().is_none_or(|first| first & 0xe0 != 0xa0) {
         return Err(FrameError::Decode(minicbor::decode::Error::message(
             "top-level payload must be a CBOR map",

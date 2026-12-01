@@ -35,7 +35,7 @@ fn empty_raw() -> RawCbor {
 
 fn sample_display() -> DisplayInfo {
     DisplayInfo {
-        edid_hash: EdidHash::from([7; 32]),
+        edid_hash: EdidHash::from("xmi27a1-example"),
         uuid: "display-uuid".into(),
         connector: "HDMI-1".into(),
         hpd: true,
@@ -205,6 +205,76 @@ fn frame_encode_rejects_oversize() {
     ));
 }
 
+fn push_cbor_text(out: &mut Vec<u8>, text: &str) {
+    assert!(text.len() < 24);
+    out.push(0x60 + text.len() as u8);
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn client_hello_payload_with_unknown_value(value: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut out = vec![0xa5];
+    push_cbor_text(&mut out, "type");
+    push_cbor_text(&mut out, "client_hello");
+    push_cbor_text(&mut out, "api_revision");
+    out.push(0x01);
+    push_cbor_text(&mut out, "api_min_revision");
+    out.push(0x01);
+    push_cbor_text(&mut out, "capabilities");
+    out.push(0x80);
+    push_cbor_text(&mut out, "x");
+    value(&mut out);
+    out
+}
+
+#[test]
+fn deeply_nested_payload_is_rejected() {
+    let payload = client_hello_payload_with_unknown_value(|out| {
+        out.extend(std::iter::repeat_n(0x81, 500_000));
+        out.push(0x00);
+    });
+    assert!(payload.len() < MAX_CONTROL_FRAME_LEN);
+    let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    let mut cursor = std::io::Cursor::new(frame);
+    let payload = read_frame(&mut cursor, MAX_CONTROL_FRAME_LEN).unwrap();
+    let result = decode_payload::<ControlMessage>(&payload);
+    assert!(result.is_err());
+}
+
+#[test]
+fn nesting_at_limit_ok() {
+    // 顶层 map 深度为 1；再放 31 层数组，最深容器正好为 32。
+    let payload = client_hello_payload_with_unknown_value(|out| {
+        out.extend(std::iter::repeat_n(0x81, 31));
+        out.push(0x00);
+    });
+    let decoded: ControlMessage = decode_payload(&payload).unwrap();
+    assert!(matches!(decoded, ControlMessage::ClientHello(_)));
+}
+
+#[test]
+fn set_vcp_requires_expected_owner() {
+    let mut out = Vec::new();
+    let mut e = Encoder::new(&mut out);
+    e.map(3).unwrap();
+    e.str("edid_hash").unwrap().str("xmi27a1").unwrap();
+    e.str("code").unwrap().u8(0x60).unwrap();
+    e.str("value").unwrap().u16(16).unwrap();
+    let mut d = minicbor::Decoder::new(&out);
+    let err = SetVcpParams::decode(&mut d, &mut ()).unwrap_err();
+    assert!(err.to_string().contains("expected_owner"), "{err}");
+}
+
+#[test]
+fn control_state_snapshot_roundtrip() {
+    let snapshot = ControlStateSnapshot {
+        seq: 42,
+        state: empty_raw(),
+    };
+    let decoded = roundtrip_message(&ControlMessage::StateSnapshot(snapshot.clone()));
+    assert_eq!(decoded, ControlMessage::StateSnapshot(snapshot));
+}
+
 #[test]
 fn hostile_array_length_does_not_preallocate() {
     let bytes = [0x9a, 0xff, 0xff, 0xff, 0xff];
@@ -254,7 +324,7 @@ fn version_negotiates_min_revision() {
 
 fn request_cases() -> Vec<Request> {
     let id = RequestId::from([1; 16]);
-    let edid = EdidHash::from([7; 32]);
+    let edid = EdidHash::from("xmi27a1-example");
     let empty = vec![
         RpcCall::HostInfo(HostInfoParams {}),
         RpcCall::HostPrivacyStatus(HostPrivacyStatusParams {}),
@@ -274,7 +344,7 @@ fn request_cases() -> Vec<Request> {
             request_id: id,
             delivery: Delivery::AtLeastOnce,
             call: RpcCall::DisplayReadVcp(ReadVcpParams {
-                edid_hash: edid,
+                edid_hash: edid.clone(),
                 code: 0x60,
             }),
         },
@@ -285,7 +355,7 @@ fn request_cases() -> Vec<Request> {
                 edid_hash: edid,
                 code: 0x60,
                 value: 16,
-                expected_owner: Some("master".into()),
+                expected_owner: "master".into(),
             }),
         },
         Request {
@@ -380,7 +450,7 @@ fn event_roundtrip_all_events() {
             displays: vec![sample_display()],
         }),
         EventBody::OwnerChanged(OwnerChanged {
-            edid_hash: EdidHash::from([7; 32]),
+            edid_hash: EdidHash::from("xmi27a1-example"),
             owner: Some("master".into()),
         }),
         EventBody::HealthChanged(HealthChanged {

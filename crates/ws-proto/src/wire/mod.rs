@@ -7,7 +7,7 @@ pub mod message;
 pub mod presence;
 pub mod rpc;
 
-pub use event::{Event, EventBody};
+pub use event::{ControlStateSnapshot, Event, EventBody};
 pub use hello::{Capability, ClientHello, HelloReject, Resume, ResumeResult, ServerHello};
 pub use ids::{EdidHash, InstanceId, OfferId, RequestId, SessionId};
 pub use message::ControlMessage;

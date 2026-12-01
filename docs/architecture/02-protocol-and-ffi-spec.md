@@ -19,9 +19,9 @@
 | **数据连接** | `wsh-data/1` | 按需建立，走当前 Active 端点，空闲 30s 关闭 | 每个传输一条双向流：`[TicketHeader][Chunk…]`，支持 `offset` 断点续传 |
 
 - **把数据连接单独拆出来**，是为了让大文件使用自己的拥塞窗口，不挤压控制连接的心跳与 RPC 排队时延（审计 C3）。Wi‑Fi 档位可以配置限速。
-- **帧格式**：`[u32 长度，大端][CBOR map]`。控制连接单帧上限为 **1 MiB（1,048,576 字节）**；读到 4 字节头时若长度为 0 或超过上限，立即拒绝并关闭/丢弃该帧，**不读 body、不按声明长度分配**。使用 `minicbor`；未知 key 忽略，未知枚举值映射为 `Unknown`。**不使用 Postcard**，因为它不支持跳过未知字段。
-- **CBOR 编码约定**：map key 一律为文本，并等于本文中的字段名（snake_case）；方法名、事件名、枚举值、错误码也编码为文本。`Option` 字段为 `None` 时不写 key。128 位 id（`request_id` / `session_id` / `instance_id` / `offer_id`）与哈希编码为定长 CBOR byte string，长度不符即解码错误。解码器不得按对端声明的数组 / 文本 / bytes 长度预分配。
-- **顶层 `type` 判别**：控制连接每个 payload 都是 map，并含文本 key `type`：`client_hello` / `server_hello` / `hello_reject` / `request` / `response`（Stream 0）、`event`（Stream 1）、`presence_lease`（Stream 2）。未知 `type` 映射为 `Unknown`；其余字段随对应消息解码，未知 key 忽略。
+- **帧格式**：`[u32 长度，大端][CBOR map]`。控制连接单帧上限为 **1 MiB（1,048,576 字节）**；读到 4 字节头时若长度为 0 或超过上限，立即拒绝并关闭/丢弃该帧，**不读 body、不按声明长度分配**。CBOR 容器嵌套深度上限为 32；不支持 indefinite 长度 map / array / 字符串，截断或深度超限均在类型化解码前拒绝。使用 `minicbor`；未知 key 忽略，未知枚举值映射为 `Unknown`。**不使用 Postcard**，因为它不支持跳过未知字段。
+- **CBOR 编码约定**：map key 一律为文本，并等于本文中的字段名（snake_case）；方法名、事件名、枚举值、错误码也编码为文本。`Option` 字段为 `None` 时不写 key。128 位 id（`request_id` / `session_id` / `instance_id` / `offer_id`）编码为定长 CBOR byte string，长度不符即解码错误；`edid_hash` 是文本标识，与 `displays.toml` 同值，具体格式由 R2 `ws-daemon` 定义并回填本文。解码器不得按对端声明的数组 / 文本 / bytes 长度预分配。
+- **顶层 `type` 判别**：控制连接每个 payload 都是 map，并含文本 key `type`：`client_hello` / `server_hello` / `hello_reject` / `request` / `response`（Stream 0）、`event` / `state_snapshot`（Stream 1）、`presence_lease`（Stream 2）。未知 `type` 映射为 `Unknown`；其余字段随对应消息解码，未知 key 忽略。
 - **QUIC 参数**：保留 quinn 默认的 PMTUD；控制连接 `keep_alive_interval = 1000ms`；Windows 的 USO/URO 行为由 Phase 0 E1/E12 实测后决定是否关闭。
 
 ### 1.2 握手与身份
@@ -58,7 +58,7 @@
 
 ### 1.4 会话、顺序与幂等（审计 C1）
 - **会话**：首次连接时服务端分配一个 128 位 `session_id`；断线后保留 10 分钟，期间换任何端点重连都能恢复同一会话。
-- **事件序号**：服务端事件带会话内单调递增的 `seq`；服务端保留重放环（最近 1024 条或 120 秒）。客户端重连时携带 `last_event_seq`：在环内就补发缺失事件；超出范围就返回 `snapshot_required`，并推送全量 `state.snapshot`。
+- **事件序号**：服务端事件带会话内单调递增的 `seq`；服务端保留重放环（最近 1024 条或 120 秒）。客户端重连时携带 `last_event_seq`：在环内就补发缺失事件；超出范围就返回 `snapshot_required`，并推送全量 `state_snapshot`。
 - **RPC 幂等**：每个请求带 128 位随机 `request_id`。服务端去重缓存保存“请求 → 结果”（最多 4096 条，保留 10 分钟），重复请求直接返回缓存结果。
 - **两类投递语义**：
   - 默认 `at_least_once`：方法本身必须幂等，如 `set_vcp`（带 CAS）、`display_wake`、`display_sleep`；
@@ -77,7 +77,7 @@
 | `host.network_interfaces` | `{}` | `{ interfaces: [{ name, addrs, kind, bridge_members, listening? }] }` |
 | `display.list` | `{}` | `{ displays: [{ edid_hash, uuid, connector, hpd, ddc_capable, is_virtual }] }` |
 | `display.read_vcp` | `{ edid_hash, code }` | `{ value, max }` |
-| `display.set_vcp` | `{ edid_hash, code, value, expected_owner? }` | `{}` |
+| `display.set_vcp` | `{ edid_hash, code, value, expected_owner }` | `{}` |
 | `display.ensure_capture_target` | `{ target: physical\|virtual }` | `{ target, display_id }` |
 | `policy.report_master_state` | `{ state: awake\|idle\|sleeping\|lid_closed }` | `{}` |
 | `policy.exec_action` | `{ action: display_wake\|display_sleep\|custom_hook, hook_name? }` | `{}` |
@@ -88,7 +88,7 @@
 | `clipboard.offer` | `{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name,size,mtime}], image?{w,h} }` | `{}` |
 | `clipboard.pull` | `{ offer_id }` | `{ ticket, expires_in_s }` |
 
-事件 payload 编码为 `event { seq, event, data }`；`event` 文本不带 `event.` 前缀：`display_changed` 的 data 为 `{ displays }`，`owner_changed` 为 `{ edid_hash, owner? }`，`health_changed` 为 `{ status, message? }`，`clip_offer` 为 `clipboard.offer` 的 params。`presence_lease` 的 payload 为 `{ ttl_ms }`；续租间隔由信道参数表的 `lease_renew_s` 决定。
+事件 payload 编码为 `event { seq, event, data }`；`event` 文本不带 `event.` 前缀：`display_changed` 的 data 为 `{ displays }`，`owner_changed` 为 `{ edid_hash, owner? }`，`health_changed` 为 `{ status, message? }`，`clip_offer` 为 `clipboard.offer` 的 params。控制连接的 `state_snapshot` payload 为 `{ seq, state }`，其中 `state` 是不透明 CBOR，内容由 R2 定义并回填本文。`presence_lease` 的 payload 为 `{ ttl_ms }`；续租间隔由信道参数表的 `lease_renew_s` 决定。
 
 ### 1.6 错误码目录
 

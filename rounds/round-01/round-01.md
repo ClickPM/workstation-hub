@@ -248,5 +248,9 @@
   - `host.info`、`host.network_interfaces`、`health_changed` 的细字段在 02 原文不完整；按已有语义补最小结构。
   - `PresenceLease` 线上最小字段为 `{ ttl_ms }`；续租间隔仍由信道参数表控制。
   - ws-local 的 `display.*` 在实现中展开为 `display.list/read_vcp/set_vcp/ensure_capture_target`。
-  - `displays.toml` 的 `edid_hash` 仍按 02 示例作为人类可读字符串；线协议中的 `EdidHash` 是 32 字节 byte string。
   - `Trigger` 只列 02/03 出现的 `master_usb_arrived`、`master_display_off`、`master_session_unlocked`、`master_session_locked`；`master_lost/returned` 目前只在 01/research 概念描述中出现，未加入配置枚举。
+- 审查前自查整改：
+  1. `edid_hash` 改为线上 / 配置共用的文本 newtype `EdidHash`；02 § 1.1 同步注明其格式由 R2 回填。
+  2. `display.set_vcp` 的 `expected_owner` 改为必填 CAS owner；02 § 1.5 同步去掉可选标记，并新增缺失 key 解码测试。
+  3. 控制连接新增 Stream 1 `state_snapshot { seq, state }`；02 § 1.1 / § 1.4 / § 1.5 同步，`state` 暂为 R2 定义的不透明 CBOR。
+  4. `decode_payload` 在类型化解码前增加迭代式 CBOR well-formedness 预检：深度上限 32、拒绝 indefinite / 截断项；02 § 1.1 同步。

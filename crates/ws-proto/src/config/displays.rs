@@ -1,6 +1,7 @@
 //! `displays.toml` Schema。
 
 use super::{ConfigError, invalid, parse_and_validate};
+use crate::wire::ids::EdidHash;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -64,8 +65,8 @@ pub struct MonitorConfig {
     pub label: String,
     /// 接入模式。
     pub mode: MonitorMode,
-    /// EDID 哈希或运维标识文本（TOML 配置为人类可读字符串）。
-    pub edid_hash: String,
+    /// EDID 文本标识；与线协议 `EdidHash` 同值。
+    pub edid_hash: EdidHash,
     /// 内置 USB Hub 的 VID/PID 文本。
     #[serde(default)]
     pub usb_hub_vid_pid: Option<String>,
