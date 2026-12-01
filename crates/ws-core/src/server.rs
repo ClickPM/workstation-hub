@@ -131,7 +131,8 @@ pub trait ServiceHandler: Send + Sync + 'static {
     fn on_disconnected(&self, _peer: &PeerInfo) {}
     /// 租约回调。
     fn on_lease(&self, _peer: &PeerInfo, _ttl: Duration) {}
-    /// 租约过期回调。
+    /// 租约到期，或租约有效期内所属会话被删除（淘汰 / 服务端关闭）时调用；
+    /// 每次 `on_lease` 之后必有续租或恰好一次 `on_lease_expired`。
     fn on_lease_expired(&self, _peer: &PeerInfo) {}
     /// 数据连接回调；host_id 由已认证证书推导。
     fn on_data_connection(
@@ -855,7 +856,6 @@ async fn lease_reader<H: ServiceHandler>(
                 let (tx, rx) = watch::channel(None::<Instant>);
                 sess.lease_tx = Some(tx);
                 tokio::spawn(lease_watchdog(
-                    shared.clone(),
                     handler.clone(),
                     peer.clone(),
                     rx,
@@ -868,24 +868,52 @@ async fn lease_reader<H: ServiceHandler>(
             )
         };
         let _g = serial.lock().await;
+        // 串行锁等待期间会话可能已被淘汰：不再发布续租。
+        if !shared
+            .sessions
+            .lock()
+            .expect("sessions")
+            .contains_key(&peer.session_id)
+        {
+            continue;
+        }
         tx.send_replace(Some(deadline));
         handler.on_lease(&peer, ttl);
     }
 }
 
 async fn lease_watchdog<H: ServiceHandler>(
-    shared: Arc<Shared>,
     handler: Arc<H>,
     peer: PeerInfo,
     mut rx: watch::Receiver<Option<Instant>>,
     serial: Arc<Mutex<()>>,
 ) {
     let mut fired_for: Option<Instant> = None;
+    // 配对不变量：会话删除也算到期——发送端全部丢弃（会话状态销毁）时，
+    // 最后一个未结清的租约必须恰好补发一次 on_lease_expired。
+    async fn fire_once_on_drop<H: ServiceHandler>(
+        handler: &Arc<H>,
+        peer: &PeerInfo,
+        rx: &watch::Receiver<Option<Instant>>,
+        fired_for: Option<Instant>,
+        serial: &Arc<Mutex<()>>,
+    ) -> bool {
+        let last = *rx.borrow();
+        if let Some(d) = last
+            && fired_for != Some(d)
+        {
+            let _g = serial.lock().await;
+            handler.on_lease_expired(peer);
+            return true;
+        }
+        false
+    }
     loop {
         let deadline = *rx.borrow();
         match deadline {
             None => {
                 if rx.changed().await.is_err() {
+                    fire_once_on_drop(&handler, &peer, &rx, fired_for, &serial).await;
                     return;
                 }
             }
@@ -902,15 +930,13 @@ async fn lease_watchdog<H: ServiceHandler>(
                         let _g = serial.lock().await;
                         if rx.borrow().as_ref() == Some(&d) {
                             fired_for = Some(d);
-                            // 会话已删除则不再回调。
-                            let alive = shared.sessions.lock().expect("sessions").contains_key(&peer.session_id);
-                            if alive {
-                                handler.on_lease_expired(&peer);
-                            }
+                            // 会话删除同样算到期（配对不变量），照常回调。
+                            handler.on_lease_expired(&peer);
                         }
                     }
                     changed = rx.changed() => {
                         if changed.is_err() {
+                            fire_once_on_drop(&handler, &peer, &rx, fired_for, &serial).await;
                             return;
                         }
                     }
@@ -950,6 +976,7 @@ async fn process_request<H: ServiceHandler>(
     }
 
     let now = Instant::now();
+    let mut own_pending: Option<Arc<Pending>> = None;
     let pending_for_wait = {
         let mut sessions = shared.sessions.lock().expect("sessions");
         let Some(sess) = sessions.get_mut(&peer.session_id) else {
@@ -988,9 +1015,10 @@ async fn process_request<H: ServiceHandler>(
             }
             return response;
         } else {
-            sess.pending
-                .insert(req.request_id, (method, Arc::new(Pending::new())));
+            let own = Arc::new(Pending::new());
+            sess.pending.insert(req.request_id, (method, own.clone()));
             sess.dedup.insert(req.request_id, now, DedupState::Pending);
+            own_pending = Some(own);
             None
         }
     };
@@ -1029,22 +1057,21 @@ async fn process_request<H: ServiceHandler>(
         outcome,
     };
 
-    let pending = {
+    // 会话存在与否只决定去重缓存的写入；自己在插入时保留的 Pending 必须总是完成，
+    // 否则会话在处理器执行期间被淘汰时等待者永远挂起。
+    {
         let mut sessions = shared.sessions.lock().expect("sessions");
         if let Some(sess) = sessions.get_mut(&peer.session_id) {
-            let old = sess.pending.remove(&req.request_id);
+            sess.pending.remove(&req.request_id);
             sess.dedup.insert(
                 req.request_id,
                 Instant::now(),
                 DedupState::Done((method, response.clone())),
             );
-            old.map(|(_, p)| p)
-        } else {
-            None
         }
-    };
-    if let Some(pending) = pending {
-        pending.complete(response.clone());
+    }
+    if let Some(own) = own_pending {
+        own.complete(response.clone());
     }
     response
 }
@@ -1222,5 +1249,117 @@ mod tests {
             .await
             .expect("wait must not hang");
         assert_eq!(got, Some(response));
+    }
+
+    struct GateHandler {
+        gate: Arc<Semaphore>,
+        entered: AtomicU64,
+    }
+
+    impl ServiceHandler for GateHandler {
+        async fn handle(&self, _peer: &PeerInfo, call: RpcCall) -> Result<RpcResult, WireError> {
+            self.entered.fetch_add(1, Ordering::Relaxed);
+            let _permit = self.gate.acquire().await.expect("gate");
+            match call {
+                RpcCall::HostInfo(_) => {
+                    Ok(RpcResult::HostInfo(ws_proto::wire::rpc::HostInfoResult {
+                        os: "test".into(),
+                        os_version: "test".into(),
+                        arch: "test".into(),
+                        hostname: "test".into(),
+                        sunshine: None,
+                    }))
+                }
+                _ => Err(wire_error(ErrorCode::UnknownMethod, "nope")),
+            }
+        }
+        async fn state_snapshot(&self, _peer: &PeerInfo) -> RawCbor {
+            RawCbor::from_bytes(vec![0xf6]).expect("null")
+        }
+    }
+
+    #[tokio::test]
+    async fn dedup_waiter_completes_after_session_evicted() {
+        let server_id = crate::identity::Identity::generate().unwrap();
+        let client_id = crate::identity::Identity::generate().unwrap();
+        let cfg = ServerConfig {
+            listen: vec![],
+            identity: server_id,
+            trust: crate::tls::TrustStore::new([client_id.host_id()]),
+            capabilities: vec![],
+            session: Default::default(),
+            limits: Default::default(),
+        };
+        let shared = Shared {
+            cfg,
+            sessions: StdMutex::new(HashMap::new()),
+            stats: StatsInner::default(),
+            next_conn: AtomicU64::new(1),
+            instance_id: InstanceId::from(rand::random::<[u8; 16]>()),
+            expire_notify: Notify::new(),
+        };
+        let session_id = SessionId::from(rand::random::<[u8; 16]>());
+        let host = client_id.host_id();
+        shared
+            .sessions
+            .lock()
+            .expect("sessions")
+            .insert(session_id, SessionState::new(host, &shared.cfg));
+        let shared = Arc::new(shared);
+        let peer = PeerInfo {
+            host_id: host,
+            remote_addr: "127.0.0.1:1".parse().unwrap(),
+            session_id,
+            connection_id: 1,
+        };
+        let gate = Arc::new(Semaphore::new(0));
+        let handler = Arc::new(GateHandler {
+            gate: gate.clone(),
+            entered: AtomicU64::new(0),
+        });
+        let req = Request {
+            request_id: RequestId::from(rand::random::<[u8; 16]>()),
+            delivery: ws_proto::wire::rpc::Delivery::AtLeastOnce,
+            call: RpcCall::HostInfo(ws_proto::wire::rpc::HostInfoParams {}),
+        };
+        // 原请求进入处理器并卡住。
+        let h1 = handler.clone();
+        let sh1 = shared.clone();
+        let p1 = peer.clone();
+        let r1 = req.clone();
+        let original = tokio::spawn(async move { process_request(&sh1, h1, &p1, r1).await });
+        let spin = std::time::Instant::now();
+        while handler.entered.load(Ordering::Relaxed) == 0 {
+            assert!(
+                spin.elapsed() < Duration::from_secs(2),
+                "handler not entered"
+            );
+            tokio::task::yield_now().await;
+        }
+        // 重复请求拿到同一个 Pending。
+        let h2 = handler.clone();
+        let sh2 = shared.clone();
+        let p2 = peer.clone();
+        let r2 = req.clone();
+        let duplicate = tokio::spawn(async move { process_request(&sh2, h2, &p2, r2).await });
+        let spin = std::time::Instant::now();
+        while shared.stats.dedup_hits.load(Ordering::Relaxed) == 0 {
+            assert!(spin.elapsed() < Duration::from_secs(2), "no dedup hit");
+            tokio::task::yield_now().await;
+        }
+        // 会话被淘汰后处理器才返回：等待者仍须拿到响应。
+        shared
+            .sessions
+            .lock()
+            .expect("sessions")
+            .remove(&session_id);
+        gate.add_permits(1);
+        let (orig, dup) = tokio::time::timeout(Duration::from_secs(1), async {
+            (original.await.unwrap(), duplicate.await.unwrap())
+        })
+        .await
+        .expect("both futures must finish within 1s");
+        assert_eq!(orig, dup);
+        assert!(orig.outcome.is_ok());
     }
 }

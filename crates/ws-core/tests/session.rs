@@ -817,6 +817,7 @@ async fn untrusted_midhandshake_connection_is_closed() {
     server.shutdown().await;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LeaseState {
     None,
     Leased,
@@ -1007,5 +1008,102 @@ async fn cancelled_send_request_keeps_permit_until_response() {
         "fresh request must succeed after gate release: {out:?}"
     );
     client.close();
+    server.shutdown().await;
+}
+
+// #11: 被淘汰会话的滞留续租不得把端点留在 Leased。
+struct LeaseMapHandler {
+    inner: TestHandler,
+    entered: std::sync::atomic::AtomicBool,
+    release: std::sync::atomic::AtomicBool,
+    states: std::sync::Mutex<std::collections::HashMap<ws_proto::wire::ids::SessionId, LeaseState>>,
+}
+impl ws_core::server::ServiceHandler for LeaseMapHandler {
+    async fn handle(
+        &self,
+        peer: &ws_core::server::PeerInfo,
+        call: RpcCall,
+    ) -> Result<ws_proto::wire::rpc::RpcResult, ws_proto::wire::rpc::WireError> {
+        self.inner.handle(peer, call).await
+    }
+    async fn state_snapshot(&self, peer: &ws_core::server::PeerInfo) -> ws_proto::RawCbor {
+        self.inner.state_snapshot(peer).await
+    }
+    fn on_lease(&self, peer: &ws_core::server::PeerInfo, _ttl: Duration) {
+        self.states
+            .lock()
+            .expect("states")
+            .insert(peer.session_id, LeaseState::Leased);
+    }
+    fn on_lease_expired(&self, peer: &ws_core::server::PeerInfo) {
+        if !self
+            .entered
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            // 首次回调：短暂阻塞，让续租在串行锁上排队。
+            let start = std::time::Instant::now();
+            while !self.release.load(std::sync::atomic::Ordering::Relaxed)
+                && start.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.states
+            .lock()
+            .expect("states")
+            .insert(peer.session_id, LeaseState::Expired);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_lease_after_session_eviction_is_not_left_online() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let handler = Arc::new(LeaseMapHandler {
+        inner: TestHandler::default(),
+        entered: std::sync::atomic::AtomicBool::new(false),
+        release: std::sync::atomic::AtomicBool::new(false),
+        states: std::sync::Mutex::new(std::collections::HashMap::new()),
+    });
+    let mut cfg = cfg(sid.clone(), cid.clone());
+    cfg.limits.max_sessions_per_peer = 1;
+    let server = serve(cfg, handler.clone()).await.unwrap();
+    let addr = server.local_addrs()[0];
+    let c1 = connect(addr, cid.clone(), sid.host_id(), None).await;
+    let s1 = c1.server_hello().session_id;
+    c1.send_lease(Duration::from_millis(150)).await.unwrap();
+    // 等到期回调进入并阻塞。
+    let spin = std::time::Instant::now();
+    while !handler.entered.load(std::sync::atomic::Ordering::Relaxed)
+        && spin.elapsed() < Duration::from_secs(2)
+    {
+        tokio::task::yield_now().await;
+    }
+    assert!(handler.entered.load(std::sync::atomic::Ordering::Relaxed));
+    // 续租在服务端 lease_reader 的串行锁上排队。
+    c1.send_lease(Duration::from_secs(10)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    c1.close();
+    wait_until(|| server.stats().live_connections == 0).await;
+    // c2 全新握手：cap 1 淘汰已分离的 S1。
+    let c2 = connect(addr, cid.clone(), sid.host_id(), None).await;
+    assert_ne!(c2.server_hello().session_id, s1);
+    assert_eq!(server.stats().sessions, 1);
+    handler
+        .release
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let state = handler
+        .states
+        .lock()
+        .expect("states")
+        .get(&s1)
+        .copied()
+        .unwrap_or(LeaseState::None);
+    assert!(
+        matches!(state, LeaseState::Expired),
+        "evicted session must end Expired, got {state:?}"
+    );
+    c2.close();
     server.shutdown().await;
 }
