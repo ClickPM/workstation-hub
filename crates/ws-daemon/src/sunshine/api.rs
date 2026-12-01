@@ -32,6 +32,8 @@ pub enum ApiError {
     Connect(#[source] io::Error),
     #[error("TLS error")]
     Tls(String),
+    #[error("HTTP transport error: {0}")]
+    Transport(String),
     #[error("unauthorized")]
     Unauthorized,
     #[error("HTTP status {0}")]
@@ -129,10 +131,7 @@ impl SunshineApi {
         let io = TokioIo::new(tls);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
-            .map_err(|e| ApiError::Tls(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+            .map_err(|e| ApiError::Transport(e.to_string()))?;
 
         let mut builder = Request::builder()
             .method(method)
@@ -146,18 +145,29 @@ impl SunshineApi {
         let request = builder
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|e| ApiError::Decode(e.to_string()))?;
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|e| ApiError::Decode(e.to_string()))?;
-        let status = response.status();
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(ApiError::Unauthorized);
+        let request_half = async move {
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|e| ApiError::Transport(e.to_string()))?;
+            let status = response.status();
+            if status == StatusCode::UNAUTHORIZED {
+                return Err(ApiError::Unauthorized);
+            }
+            if !status.is_success() {
+                return Err(ApiError::Status(status.as_u16()));
+            }
+            collect_body(response.into_body()).await
+        };
+        tokio::pin!(request_half);
+        tokio::pin!(conn);
+        tokio::select! {
+            result = &mut request_half => result,
+            result = &mut conn => Err(ApiError::Transport(format!(
+                "connection ended before response: {}",
+                result.map(|_| "closed cleanly".to_owned()).unwrap_or_else(|e| e.to_string())
+            ))),
         }
-        if !status.is_success() {
-            return Err(ApiError::Status(status.as_u16()));
-        }
-        collect_body(response.into_body()).await
     }
 
     /// POST JSON；错误不含请求体。
@@ -458,6 +468,54 @@ mod tests {
             api.get_config().await,
             Err(ApiError::Unauthorized)
         ));
+    }
+
+    #[tokio::test]
+    async fn timeout_drops_connection_promptly() {
+        let key_pair = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .self_signed(&key_pair)
+            .unwrap();
+        let pinned = cert.der().clone();
+        let key = PrivateKeyDer::from_pem_slice(key_pair.serialize_pem().as_bytes()).unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 1024];
+                loop {
+                    match tls.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                let _ = closed_tx.send(());
+            });
+        });
+
+        let creds = AdminCredentials::for_test("ws-admin", "test-pass");
+        let api = SunshineApi::new(pinned, &creds)
+            .with_addr(addr)
+            .with_timeout(Duration::from_millis(200));
+        assert!(matches!(api.get_config().await, Err(ApiError::Timeout)));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), closed_rx)
+                .await
+                .is_ok(),
+            "server did not observe connection close"
+        );
     }
 
     #[test]

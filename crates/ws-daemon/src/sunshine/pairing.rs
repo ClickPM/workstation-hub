@@ -182,6 +182,19 @@ pub enum PairError {
     Api(#[from] ApiError),
 }
 
+struct InflightGuard<'a> {
+    inflight: &'a Mutex<Option<watch::Sender<bool>>>,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        *self
+            .inflight
+            .lock()
+            .expect("pairing inflight mutex poisoned") = None;
+    }
+}
+
 /// 单实例 pairing 协调器。
 pub struct PairingCoordinator {
     inflight: Mutex<Option<watch::Sender<bool>>>,
@@ -223,6 +236,10 @@ impl PairingCoordinator {
     }
 
     /// 执行 pairing。错误路径的 DELETE 清理结果放入 `PairFailure.cleanup`。
+    ///
+    /// 调用方必须在独立任务中把返回 future 驱动到完成：DELETE 清理是异步操作，
+    /// 无法在 future 被丢弃时同步执行。丢弃 future 会通过 RAII 释放在途槽位，
+    /// 但不再保证 Sunshine 侧会话已被 DELETE。
     pub async fn pair_begin<A: PinApi>(
         &self,
         api: &A,
@@ -248,12 +265,10 @@ impl PairingCoordinator {
             }
             *guard = Some(cancel_tx);
         }
-        let result = self.pair_inner(api, &req, &mut cancel_rx).await;
-        *self
-            .inflight
-            .lock()
-            .expect("pairing inflight mutex poisoned") = None;
-        result
+        let _slot = InflightGuard {
+            inflight: &self.inflight,
+        };
+        self.pair_inner(api, &req, &mut cancel_rx).await
     }
 
     async fn pair_inner<A: PinApi>(
@@ -265,7 +280,17 @@ impl PairingCoordinator {
         let start = Instant::now();
         let deadline = start + req.timeout;
         let matched = loop {
-            let pending = match api.pending_pairings().await {
+            let pending_result = tokio::select! {
+                biased;
+                changed = cancel_rx.changed() => {
+                    if changed.is_ok() && *cancel_rx.borrow() {
+                        return Err(failure(PairError::Cancelled, Cleanup::NotNeeded));
+                    }
+                    continue;
+                }
+                result = api.pending_pairings() => result,
+            };
+            let pending = match pending_result {
                 Ok(p) => p,
                 Err(e) => return Err(failure(PairError::Api(e), Cleanup::NotNeeded)),
             };
@@ -414,6 +439,7 @@ mod tests {
         calls: StdMutex<Vec<&'static str>>,
         submit_result: StdMutex<VecDeque<Result<bool, ApiError>>>,
         submit_delay: StdMutex<Option<Duration>>,
+        pending_delay: StdMutex<Option<Duration>>,
         delete_fails: StdMutex<bool>,
     }
 
@@ -430,6 +456,10 @@ mod tests {
     impl PinApi for MockPinApi {
         async fn pending_pairings(&self) -> Result<Vec<PendingPairing>, ApiError> {
             self.calls.lock().unwrap().push("pending");
+            let delay = *self.pending_delay.lock().unwrap();
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
             Ok(self.pending.lock().unwrap().clone())
         }
 
@@ -678,6 +708,44 @@ mod tests {
         assert!(matches!(err.error, PairError::PinRejected));
         assert!(matches!(err.cleanup, Cleanup::Failed(_)));
         assert!(peer_left(&api));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_pair_begin_releases_inflight_slot() {
+        let api = MockPinApi::default();
+        let c = coordinator();
+        {
+            let mut first = Box::pin(c.pair_begin(&api, req()));
+            tokio::select! {
+                result = &mut first => panic!("first pairing unexpectedly completed: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            drop(first);
+        }
+        let err = c.pair_begin(&api, req()).await.unwrap_err();
+        assert!(!matches!(err.error, PairError::Busy));
+    }
+
+    #[tokio::test]
+    async fn cancel_during_slow_pending_list_returns_promptly() {
+        let api = Arc::new(MockPinApi::default());
+        *api.pending_delay.lock().unwrap() = Some(Duration::from_millis(500));
+        let c = Arc::new(coordinator());
+        let c2 = Arc::clone(&c);
+        let api2 = Arc::clone(&api);
+        let task = tokio::spawn(async move { c2.pair_begin(&api2, req()).await });
+        while !api.calls.lock().unwrap().contains(&"pending") {
+            tokio::task::yield_now().await;
+        }
+        let start = std::time::Instant::now();
+        assert!(c.pair_cancel());
+        let err = task.await.unwrap().unwrap_err();
+        assert!(matches!(err.error, PairError::Cancelled));
+        assert!(matches!(err.cleanup, Cleanup::NotNeeded));
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "cancel waited for the pending list call"
+        );
     }
 
     #[test]

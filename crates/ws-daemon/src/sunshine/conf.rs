@@ -33,129 +33,226 @@ pub enum ConfError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Line {
     Raw(String),
-    Key { key: String, value: String },
+    Key {
+        key: String,
+        value: String,
+        raw: String,
+        ending: String,
+        modified: bool,
+    },
     ListContinuation(String),
 }
 
-/// 保留原始行的 sunshine.conf 表示；渲染不改变未触碰内容。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SunshineConf {
-    lines: Vec<Line>,
-    trailing_newline: bool,
-}
-
-impl Default for SunshineConf {
-    fn default() -> Self {
-        Self {
-            lines: Vec::new(),
-            trailing_newline: true,
+impl Line {
+    fn raw_content(raw: &str) -> (&str, &str) {
+        if let Some(body) = raw.strip_suffix("\r\n") {
+            (body, "\r\n")
+        } else if let Some(body) = raw.strip_suffix('\n') {
+            (body, "\n")
+        } else {
+            (raw, "")
         }
     }
+}
+
+/// 保留原始字节的 sunshine.conf 表示；未修改的行按原字节渲染。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SunshineConf {
+    lines: Vec<Line>,
+}
+
+fn split_line_ending(raw: &str) -> (&str, &str) {
+    Line::raw_content(raw)
+}
+
+fn bracket_delta(value: &str) -> i32 {
+    let mut delta = 0i32;
+    for b in value.bytes() {
+        if b == b'[' {
+            delta += 1;
+        } else if b == b']' {
+            delta -= 1;
+        }
+    }
+    delta
+}
+
+fn parse_key_line(raw: &str) -> Option<(String, String, String)> {
+    let (content, ending) = split_line_ending(raw);
+    let trimmed_start = content.trim_start_matches([' ', '\t']);
+    if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+        return None;
+    }
+    let (key_part, value_part) = trimmed_start.split_once('=')?;
+    let key = key_part.trim_end_matches([' ', '\t']);
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let after_eq = value_part.trim_start_matches([' ', '\t']);
+    let comment = after_eq.find('#');
+    let value = match comment {
+        Some(pos) => &after_eq[..pos],
+        None => after_eq,
+    };
+    if value.is_empty() && comment.is_none() {
+        return None;
+    }
+    Some((key.to_owned(), value.to_owned(), ending.to_owned()))
 }
 
 impl SunshineConf {
     /// 解析配置文本。first occurrence wins；多行 `[` 值内不识别 key。
     pub fn parse(input: &str) -> Self {
-        let trailing_newline = input.ends_with('\n') || input.is_empty();
         let mut lines = Vec::new();
-        let mut in_list = false;
-        for raw in input.lines() {
-            if in_list {
-                if raw.contains(']') {
-                    in_list = false;
-                }
+        let mut list_depth = 0i32;
+        for raw in input.split_inclusive('\n') {
+            if list_depth > 0 {
+                let (content, _) = split_line_ending(raw);
+                list_depth += bracket_delta(content);
                 lines.push(Line::ListContinuation(raw.to_owned()));
                 continue;
             }
-            let trimmed = raw.trim_start_matches([' ', '\t']);
-            let key_line = if trimmed.is_empty() || trimmed.starts_with('#') {
-                None
-            } else {
-                trimmed.split_once('=').and_then(|(k, _)| {
-                    let key = k.trim_end_matches([' ', '\t']);
-                    (!key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-                        .then_some(key.to_owned())
-                })
-            };
-            if let Some(key) = key_line {
-                let (_, value_part) = trimmed.split_once('=').expect("key line contains equals");
-                let value = strip_comment(value_part)
-                    .trim_matches([' ', '\t'])
-                    .to_owned();
-                if value.starts_with('[') && !value.contains(']') {
-                    in_list = true;
+            if let Some((key, value, ending)) = parse_key_line(raw) {
+                if value.starts_with('[') {
+                    list_depth = bracket_delta(&value).max(0);
                 }
-                lines.push(Line::Key { key, value });
+                lines.push(Line::Key {
+                    key,
+                    value,
+                    raw: raw.to_owned(),
+                    ending,
+                    modified: false,
+                });
             } else {
                 lines.push(Line::Raw(raw.to_owned()));
             }
         }
-        Self {
-            lines,
-            trailing_newline,
+        if !input.is_empty() && !input.ends_with('\n') {
+            // split_inclusive 已经把最后无换行片段包含进来，这里无需补行。
         }
+        Self { lines }
     }
 
     pub fn read(path: &PathBuf) -> io::Result<Self> {
         Ok(Self::parse(&fs::read_to_string(path)?))
     }
 
-    /// 第一个出现的 key 的有效值。
+    /// 第一个有效 key 的 Sunshine 语义值：去掉 `=` 后前导空白，不前 trim 尾部空白。
     pub fn get(&self, key: &str) -> Option<&str> {
         self.lines.iter().find_map(|line| match line {
-            Line::Key { key: k, value } if k == key => Some(value.as_str()),
+            Line::Key { key: k, value, .. } if k == key => Some(value.as_str()),
             _ => None,
         })
     }
 
-    /// 替换第一个出现；不存在则追加。
+    fn default_ending(&self) -> &'static str {
+        for line in &self.lines {
+            let raw = match line {
+                Line::Raw(raw) | Line::ListContinuation(raw) => raw,
+                Line::Key { raw, .. } => raw,
+            };
+            if raw.ends_with("\r\n") {
+                return "\r\n";
+            }
+            if raw.ends_with('\n') {
+                return "\n";
+            }
+        }
+        "\n"
+    }
+
+    /// 替换第一个有效出现；不存在则追加。修改行规范化为 `key = value`，保留原行尾风格。
     pub fn set(&mut self, key: &str, value: &str) {
         for line in &mut self.lines {
             if matches!(line, Line::Key { key: k, .. } if k == key) {
-                *line = Line::Key {
-                    key: key.to_owned(),
-                    value: value.to_owned(),
-                };
+                if let Line::Key {
+                    key: k,
+                    value: v,
+                    modified,
+                    ..
+                } = line
+                {
+                    *k = key.to_owned();
+                    *v = value.to_owned();
+                    *modified = true;
+                }
                 return;
             }
+        }
+        let ending = self.default_ending().to_owned();
+        if matches!(self.lines.last(), Some(Line::Raw(raw) | Line::ListContinuation(raw)) if !raw.ends_with('\n'))
+            || matches!(self.lines.last(), Some(Line::Key { raw, .. }) if !raw.ends_with('\n'))
+        {
+            self.lines.push(Line::Raw(ending.clone()));
         }
         self.lines.push(Line::Key {
             key: key.to_owned(),
             value: value.to_owned(),
+            raw: String::new(),
+            ending,
+            modified: true,
         });
     }
 
-    /// 删除所有出现。
+    /// rollback 专用：把第一个出现替换为记录下来的原始行内容，保留该行行尾。
+    fn set_raw(&mut self, key: &str, raw_content: &str) {
+        for line in &mut self.lines {
+            if matches!(line, Line::Key { key: k, .. } if k == key) {
+                let ending = match line {
+                    Line::Key { ending, .. } => ending.clone(),
+                    _ => unreachable!(),
+                };
+                *line = Line::Raw(format!("{raw_content}{ending}"));
+                return;
+            }
+        }
+        let ending = self.default_ending().to_owned();
+        if matches!(self.lines.last(), Some(Line::Raw(raw) | Line::ListContinuation(raw)) if !raw.ends_with('\n'))
+            || matches!(self.lines.last(), Some(Line::Key { raw, .. }) if !raw.ends_with('\n'))
+        {
+            self.lines.push(Line::Raw(ending.clone()));
+        }
+        self.lines.push(Line::Raw(format!("{raw_content}{ending}")));
+    }
+
+    fn first_raw_line(&self, key: &str) -> Option<String> {
+        self.lines.iter().find_map(|line| match line {
+            Line::Key { key: k, raw, .. } if k == key => Some(split_line_ending(raw).0.to_owned()),
+            _ => None,
+        })
+    }
+
+    /// 删除所有有效出现。
     pub fn remove(&mut self, key: &str) {
         self.lines
             .retain(|line| !matches!(line, Line::Key { key: k, .. } if k == key));
     }
 
-    /// 保形渲染。
+    /// 渲染；未触碰行逐字节保持输入。
     pub fn render(&self) -> String {
         let mut out = String::new();
         for line in &self.lines {
             match line {
-                Line::Raw(s) | Line::ListContinuation(s) => out.push_str(s),
-                Line::Key { key, value } => {
-                    out.push_str(key);
-                    out.push_str(" = ");
-                    out.push_str(value);
+                Line::Raw(raw) | Line::ListContinuation(raw) => out.push_str(raw),
+                Line::Key {
+                    key,
+                    value,
+                    raw,
+                    ending,
+                    modified,
+                } => {
+                    if *modified {
+                        out.push_str(key);
+                        out.push_str(" = ");
+                        out.push_str(value);
+                        out.push_str(ending);
+                    } else {
+                        out.push_str(raw);
+                    }
                 }
             }
-            out.push('\n');
-        }
-        if !self.trailing_newline && out.ends_with('\n') {
-            out.pop();
         }
         out
-    }
-}
-
-fn strip_comment(value: &str) -> &str {
-    match value.find('#') {
-        Some(i) => &value[..i],
-        None => value,
     }
 }
 
@@ -170,6 +267,8 @@ struct OriginalValue {
     present: bool,
     #[serde(default)]
     value: String,
+    #[serde(default)]
+    line: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -206,7 +305,7 @@ fn write_record(path: &Path, record: &RollbackRecord) -> Result<(), ConfError> {
     Ok(())
 }
 
-/// 强制三项安全键；完全满足时什么都不写。
+/// 强制三项安全键；完全满足时什么都不写，只改写值不同的键行。
 pub fn enforce(paths: &SunshinePaths) -> Result<EnforceOutcome, ConfError> {
     let (mut conf, created_file) = read_conf_or_empty(&paths.conf_file)?;
     let changed_keys: Vec<&'static str> = ENFORCED
@@ -229,17 +328,19 @@ pub fn enforce(paths: &SunshinePaths) -> Result<EnforceOutcome, ConfError> {
                 Some(v) => OriginalValue {
                     present: true,
                     value: v.to_owned(),
+                    line: conf.first_raw_line(key).unwrap_or_default(),
                 },
                 None => OriginalValue {
                     present: false,
                     value: String::new(),
+                    line: String::new(),
                 },
             });
     }
     write_record(&paths.enforce_record, &record)?;
 
     let mode = fsutil::file_mode(&paths.conf_file).unwrap_or(0o600) & 0o7777;
-    for (key, value) in ENFORCED {
+    for (key, value) in ENFORCED.iter().filter(|(k, _)| changed_keys.contains(k)) {
         conf.set(key, value);
     }
     if let Some(parent) = paths.conf_file.parent() {
@@ -262,7 +363,11 @@ pub fn rollback(paths: &SunshinePaths) -> Result<(), ConfError> {
     let before = conf.render();
     for (key, original) in &record.keys {
         if original.present {
-            conf.set(key, &original.value);
+            if original.line.is_empty() {
+                conf.set(key, &original.value);
+            } else {
+                conf.set_raw(key, &original.line);
+            }
         } else {
             conf.remove(key);
         }
@@ -300,6 +405,9 @@ pub fn set_output_name(paths: &SunshinePaths, value: Option<&str>) -> Result<boo
     if before == after {
         return Ok(false);
     }
+    if let Some(parent) = paths.conf_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let mode = fsutil::file_mode(&paths.conf_file).unwrap_or(0o600) & 0o7777;
     fsutil::atomic_write(&paths.conf_file, after.as_bytes(), mode)?;
     Ok(true)
@@ -313,7 +421,7 @@ pub fn read_output_name(paths: &SunshinePaths) -> Result<Option<String>, ConfErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     fn paths() -> (tempfile::TempDir, SunshinePaths) {
         let d = tempfile::tempdir().unwrap();
@@ -322,22 +430,53 @@ mod tests {
     }
 
     #[test]
+    fn parse_render_is_byte_preserving() {
+        for input in [
+            "# hi\r\na\t= 1   # keep\r\n\r\nlist = [\r\nnokey = bad\r\n x\r\n]\r\nlast = no-newline",
+            "a=1\nraw line",
+            "\t# only tabs and comment\n\n",
+            "crlf = x\r\nnext = y\r\n",
+            "",
+        ] {
+            assert_eq!(SunshineConf::parse(input).render(), input);
+        }
+    }
+
+    #[test]
     fn first_wins_comments_and_multiline_lists() {
         let c = SunshineConf::parse("a = 1 # x\na = 2\nlist = [\nnokey = bad\n  x\n]\n# a = 9\n");
-        assert_eq!(c.get("a"), Some("1"));
+        assert_eq!(c.get("a"), Some("1 "));
         assert_eq!(c.get("nokey"), None);
         assert_eq!(c.get("list"), Some("["));
     }
 
     #[test]
-    fn set_remove_render_preserves_lines_and_newline() {
-        let mut c = SunshineConf::parse("# hi\na=1\nraw line");
+    fn sunshine_value_semantics_keep_trailing_space() {
+        let c = SunshineConf::parse("origin_web_ui_allowed = pc # x\nspaced\t=\t2  \n");
+        assert_eq!(c.get("origin_web_ui_allowed"), Some("pc "));
+        assert_eq!(c.get("spaced"), Some("2  "));
+    }
+
+    #[test]
+    fn empty_value_without_comment_is_not_an_entry() {
+        let c = SunshineConf::parse("a =\na = 2\nempty_comment = # x\n");
+        assert_eq!(c.get("a"), Some("2"));
+        assert_eq!(c.get("empty_comment"), Some(""));
+    }
+
+    #[test]
+    fn set_modified_line_preserves_ending_and_untouched_bytes() {
+        let mut c = SunshineConf::parse("# hi\r\na=1   # note\r\nraw line\r\n");
         c.set("a", "2");
+        assert_eq!(c.render(), "# hi\r\na = 2\r\nraw line\r\n");
+    }
+
+    #[test]
+    fn remove_and_append_render() {
+        let mut c = SunshineConf::parse("a=1\nraw line\n");
         c.set("b", "x");
-        c.remove("missing");
-        assert!(c.render().starts_with("# hi\na = 2\nraw line\nb = x"));
-        c.remove("b");
-        assert!(!c.render().ends_with('\n'));
+        c.remove("a");
+        assert_eq!(c.render(), "raw line\nb = x\n");
     }
 
     #[test]
@@ -359,10 +498,26 @@ mod tests {
     }
 
     #[test]
-    fn enforce_records_original_once_and_rollback_restores_exact_text() {
+    fn enforce_rewrites_trailing_space_value_as_not_enforced() {
         let (_d, p) = paths();
         fs::create_dir_all(&p.config_dir).unwrap();
-        let original = "# c\nlan_encryption_mode = 1\nwan_encryption_mode = 0\n";
+        let text =
+            "origin_web_ui_allowed = pc # x\nlan_encryption_mode = 2\nwan_encryption_mode = 2\n";
+        fsutil::atomic_write(&p.conf_file, text.as_bytes(), 0o600).unwrap();
+        let out = enforce(&p).unwrap();
+        assert_eq!(out.changed_keys, vec!["origin_web_ui_allowed"]);
+        assert!(
+            fs::read_to_string(&p.conf_file)
+                .unwrap()
+                .contains("origin_web_ui_allowed = pc\n")
+        );
+    }
+
+    #[test]
+    fn enforce_records_original_once_and_rollback_restores_exact_bytes() {
+        let (_d, p) = paths();
+        fs::create_dir_all(&p.config_dir).unwrap();
+        let original = "# c\r\nlan_encryption_mode=1   # note\r\nwan_encryption_mode = 0\r\n";
         fsutil::atomic_write(&p.conf_file, original.as_bytes(), 0o640).unwrap();
         let out = enforce(&p).unwrap();
         assert_eq!(
@@ -375,20 +530,17 @@ mod tests {
         );
         assert!(p.enforce_record.exists());
         let rec1 = fs::read(&p.enforce_record).unwrap();
-        fsutil::atomic_write(&p.conf_file, b"lan_encryption_mode = 9\n", 0o600).unwrap();
+        let enforced_text = fs::read_to_string(&p.conf_file)
+            .unwrap()
+            .replace("lan_encryption_mode = 2", "lan_encryption_mode = 9");
+        fsutil::atomic_write(&p.conf_file, enforced_text.as_bytes(), 0o600).unwrap();
         let out2 = enforce(&p).unwrap();
         assert!(!out2.changed_keys.is_empty());
         assert_eq!(fs::read(&p.enforce_record).unwrap(), rec1);
         rollback(&p).unwrap();
-        let rolled = fs::read_to_string(&p.conf_file).unwrap();
-        assert!(rolled.contains("lan_encryption_mode = 1"));
-        assert!(rolled.contains("wan_encryption_mode = 0"));
-        assert!(!rolled.contains("origin_web_ui_allowed = pc"));
+        let rolled = fs::read(&p.conf_file).unwrap();
+        assert_eq!(rolled, original.as_bytes());
         assert!(!p.enforce_record.exists());
-        assert_eq!(
-            fsutil::file_mode(&p.enforce_record).err().unwrap().kind(),
-            io::ErrorKind::NotFound
-        );
     }
 
     #[test]
@@ -430,10 +582,5 @@ mod tests {
     #[test]
     fn parse_empty() {
         assert_eq!(SunshineConf::parse("").render(), "");
-    }
-
-    #[test]
-    fn system_time_sanity_for_mtime_test() {
-        assert!(SystemTime::now() > SystemTime::UNIX_EPOCH);
     }
 }

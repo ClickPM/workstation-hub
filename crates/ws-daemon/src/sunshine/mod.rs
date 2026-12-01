@@ -100,6 +100,8 @@ pub enum SunshineError {
     Host(#[from] HostError),
     #[error("Sunshine admin API unavailable")]
     SunshineUnavailable,
+    #[error("Sunshine admin credentials unavailable or insecure")]
+    CredentialsUnavailable,
     #[error("restart timed out")]
     RestartTimeout,
     #[error("I/O error: {0}")]
@@ -209,7 +211,7 @@ impl<H: SunshineHost> Sunshine<H> {
         let creds = match loaded {
             CredsLoad::Ok(c) => c,
             CredsLoad::Missing | CredsLoad::Insecure { .. } => {
-                return Err(SunshineError::SunshineUnavailable);
+                return Err(SunshineError::CredentialsUnavailable);
             }
         };
         let conf = SunshineConf::read(&self.paths.conf_file)?;
@@ -245,9 +247,17 @@ impl<H: SunshineHost> Sunshine<H> {
 
     /// 尽力而为的 Sunshine 状态摘要，永不返回 Err。
     pub async fn status(&self) -> SunshineStatus {
-        let install = match self.verify_install() {
-            Ok(i) => Ok(i),
-            Err(e) => Err(e.to_string()),
+        let host = Arc::clone(&self.host);
+        let install = match tokio::task::spawn_blocking(move || {
+            let installed = host.verify_install()?;
+            install::check_version(&installed.version, &install::pinned()?)?;
+            Ok::<_, SunshineError>(installed)
+        })
+        .await
+        {
+            Ok(Ok(i)) => Ok(i),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(format!("install verification task failed: {e}")),
         };
         let conf = SunshineConf::read(&self.paths.conf_file).unwrap_or_default();
         let conf_enforced = conf::ENFORCED.iter().all(|(k, v)| conf.get(k) == Some(*v));

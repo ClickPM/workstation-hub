@@ -138,11 +138,14 @@ pub fn store(path: &Path, credentials: &AdminCredentials) -> Result<(), CredsErr
 
 /// 加载并检查安全性：常规文件、当前 uid 拥有、权限不宽于 0600。
 pub fn load(path: &Path) -> Result<CredsLoad, CredsError> {
-    let metadata = match fs::metadata(path) {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(CredsLoad::Missing),
         Err(e) => return Err(e.into()),
     };
+    if metadata.file_type().is_symlink() {
+        return Ok(CredsLoad::Insecure { reason: "symlink" });
+    }
     if !metadata.is_file() {
         return Ok(CredsLoad::Insecure {
             reason: "not a regular file",
@@ -263,6 +266,21 @@ mod tests {
         perms.set_mode(0o644);
         fs::set_permissions(&p, perms).unwrap();
         assert!(matches!(load(&p).unwrap(), CredsLoad::Insecure { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_is_insecure() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("target");
+        let link = d.path().join("cred");
+        let c = AdminCredentials::generate().unwrap();
+        store(&target, &c).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            load(&link).unwrap(),
+            CredsLoad::Insecure { reason: "symlink" }
+        );
     }
 
     #[test]
