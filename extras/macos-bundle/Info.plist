@@ -20,5 +20,7 @@
     <true/>
     <key>LSMinimumSystemVersion</key>
     <string>15.4</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>WorkStationDaemon answers control connections from your Workstation Hub controller on the local network.</string>
 </dict>
 </plist>
