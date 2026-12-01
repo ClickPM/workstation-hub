@@ -55,7 +55,7 @@
 | 会话 | `session.ping` | C→S | `{}` → `{}`；由 `ws-core` 框架直接应答，不进去重缓存、不交给业务处理器；用于升档探测与被提升 Standby 的 Active 保活 |
 | 剪贴板 | `clipboard.offer` | 双向（仅 Win ↔ Mac） | 只含元数据：`{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name, size, mtime}], image?{w, h} }`；**不预先计算内容哈希** |
 | 剪贴板 | `clipboard.pull` | C↔S | 申请一次性 `ticket`（TTL 60s，绑定 `offer_id` 与对端身份）→ 在数据连接上传输，按分片用 BLAKE3 校验 |
-| 事件 | `event.display_changed` / `event.owner_changed` / `event.health_changed` / `event.clip_offer` | S→C | 带会话序号 `seq`，可重放。`owner_changed`：服务端不推导 owner（Mac 读回为 `unreliable`），只在某 `edid_hash` 出现、消失、HPD 变化，或本机实际写了 `0x60` 时发 `{ edid_hash }`，省略 `owner` 表示请主控端重新推导。`health_changed` 表示服务端整体健康：任一主控端（按 `host_id`，以它最近续租的会话为准，旧会话的到期不计）的 `presence_lease` 过期即 `degraded`（`message = "presence lease expired"`），全部恢复即 `healthy`（`message = "presence lease renewed"`）；只在整体状态翻转时发 |
+| 事件 | `event.display_changed` / `event.owner_changed` / `event.health_changed` / `event.clip_offer` | S→C | 带会话序号 `seq`，可重放。`owner_changed`：服务端不推导 owner（Mac 读回为 `unreliable`），只在某 `edid_hash` 出现、消失、HPD 变化，或本机实际写了 `0x60` 时发 `{ edid_hash }`，省略 `owner` 表示请主控端重新推导。`health_changed` 表示服务端整体健康：任一主控端（按 `host_id`，以它最近续租的会话为准，旧会话的到期不计）的 `presence_lease` 过期即 `degraded`（`message = "presence lease expired"`），全部恢复即 `healthy`（`message = "presence lease renewed"`）；撤销某主控端的信任（`trust remove`）时移除它的租约与主控状态记录，此后它的续租与到期都不再计入，移除后整体恢复即 `healthy`（`message = "presence lease removed"`）；只在整体状态翻转时发 |
 | 本地 | `event.hosts_changed` | agent 内部 | 注册表变更后通知 Host Actor 做差量协调 |
 
 ### 1.4 会话、顺序与幂等（审计 C1）
