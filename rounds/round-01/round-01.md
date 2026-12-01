@@ -161,6 +161,7 @@
     21. [high] TLS 换钥负例未覆盖「锚定证书匹配但握手签名错误」（`tests/tls.rs:228`）→ 采纳（生产校验器已调用 `verify_tls13_signature`，缺的是能抓回归的测试）→ 客户端、服务端各补一个签名失败负例。
     22. [P2] 「响应丢失」测试在请求发出前就断链，允许假通过（`tests/failover.rs:445`）→ 采纳 → 确认进入 handler 后只断返回方向，断言 `UnknownOutcome` 且执行次数恰好 +1。
     23. [P2] `response_queue_per_connection` 配置未生效（`server.rs:73`）→ 采纳 → 删除该配置项并写明实际约束。
+       - 整改时改判（2026-12-01）：第 10 条把执行许可提前到「响应进入发送阶段」释放后，等待写回的任务失去上限，删掉该项会违反规则 12「通道一律有界」。改为**让该项生效**，作为每连接发送阶段的上限（开发者提出，总监督采纳；测试 `response_send_queue_bounds_pending_writes`）。
     24. [P2] Windows 上 `--all-targets` 会编译仅 Unix 可用的 `handshake` 示例（`examples/handshake.rs:73`）→ 采纳 → 示例按平台条件编译，非 Unix 给可编译入口。
 - 结论：
 
