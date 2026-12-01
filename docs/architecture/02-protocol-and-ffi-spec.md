@@ -19,9 +19,9 @@
 | **数据连接** | `wsh-data/1` | 按需建立，走当前 Active 端点，空闲 30s 关闭 | 每个传输一条双向流：`[TicketHeader][Chunk…]`，支持 `offset` 断点续传 |
 
 - **把数据连接单独拆出来**，是为了让大文件使用自己的拥塞窗口，不挤压控制连接的心跳与 RPC 排队时延（审计 C3）。Wi‑Fi 档位可以配置限速。
-- **帧格式**：`[u32 长度，大端][CBOR map]`。控制连接单帧上限为 **1 MiB（1,048,576 字节）**；读到 4 字节头时若长度为 0 或超过上限，立即拒绝并关闭/丢弃该帧，**不读 body、不按声明长度分配**。CBOR 容器嵌套深度上限为 32；不支持 indefinite 长度 map / array / 字符串，截断或深度超限均在类型化解码前拒绝。使用 `minicbor`；未知 key 忽略，未知枚举值映射为 `Unknown`。**不使用 Postcard**，因为它不支持跳过未知字段。
+- **帧格式**：`[u32 长度，大端][CBOR map]`。控制连接单帧上限为 **1 MiB（1,048,576 字节）**；读到 4 字节头时若长度为 0 或超过上限，立即拒绝并关闭/丢弃该帧，**不读 body、不按声明长度分配**。CBOR 容器嵌套深度上限为 32；不支持 indefinite 长度 map / array / 字符串，截断或深度超限均在类型化解码前拒绝；发送方出帧前做同样的校验（顶层 map、定长、深度），不合法的出站数据在本端返回编码错误、不发出。使用 `minicbor`；未知 key 忽略，未知枚举值映射为 `Unknown`。**不使用 Postcard**，因为它不支持跳过未知字段。
 - **CBOR 编码约定**：map key 一律为文本，并等于本文中的字段名（snake_case）；方法名、事件名、枚举值、错误码也编码为文本。`Option` 字段为 `None` 时不写 key。128 位 id（`request_id` / `session_id` / `instance_id` / `offer_id`）编码为定长 CBOR byte string，长度不符即解码错误；`edid_hash` 是文本标识，与 `displays.toml` 同值，格式见 § 3.2「`edid_hash` 定义」。解码器不得按对端声明的数组 / 文本 / bytes 长度预分配。
-- **流的逻辑编号**：Stream 0 = 客户端发起的第一条双向流；Stream 1 = 服务端在发出 `server_hello` 后打开的第一条单向流；Stream 2 = 客户端发起的第一条单向流（仅 Active，承载 `presence_lease`）。Stream 0 第一帧必须是 `client_hello`，服务端回 `server_hello` 或 `hello_reject`（随后关闭）；Hello 前收到其他帧或控制连接出现多余流即关闭连接。
+- **流的逻辑编号**：Stream 0 = 客户端发起的第一条双向流；Stream 1 = 服务端在发出 `server_hello` 后打开的第一条单向流；Stream 2 = 客户端发起的第一条单向流（仅 Active，承载 `presence_lease`）。Stream 0 第一帧必须是 `client_hello`，服务端回 `server_hello` 或 `hello_reject`（随后关闭）；Hello 前收到其他帧或控制连接出现多余流即关闭连接。Stream 0 / Stream 1 异常结束（EOF、流复位、帧格式或信封解码错误）都视为该控制连接失效：发现的一方关闭整条连接，客户端按 § 2.2 降档或重连；`params` 不合法只回 `invalid_params`，不在此列（§ 1.5）。
 - **顶层 `type` 判别**：控制连接每个 payload 都是 map，并含文本 key `type`：`client_hello` / `server_hello` / `hello_reject` / `request` / `response`（Stream 0）、`event` / `state_snapshot`（Stream 1）、`presence_lease`（Stream 2）。未知 `type` 映射为 `Unknown`；其余字段随对应消息解码，未知 key 忽略。
 - **QUIC 参数**：保留 quinn 默认的 PMTUD；控制连接 `keep_alive_interval = 1000ms`；Windows 的 USO/URO 行为由 Phase 0 E1/E12 实测后决定是否关闭。
 
@@ -59,18 +59,18 @@
 | 本地 | `event.hosts_changed` | agent 内部 | 注册表变更后通知 Host Actor 做差量协调 |
 
 ### 1.4 会话、顺序与幂等（审计 C1）
-- **会话**：首次连接时服务端分配一个 128 位 `session_id`；断线后保留 10 分钟，期间换任何端点重连都能恢复同一会话。`session_id` 只对同一已认证 `host_id` 有效；无 `resume`、会话未知 / 过期 / 属于其他 host_id → 新建会话，`resume_result = snapshot_required` 并先推 `state_snapshot`。有效 `resume` 且缺失区间 `(last_event_seq, 当前 seq]` 为空或全部在环内 → `replayed` 并按序补发；否则（含 `last_event_seq > 当前 seq`）→ `snapshot_required` + `state_snapshot`。`state_snapshot.seq` 为推送时当前 seq，之后只发更大 seq。只有首条连接可以不带 `resume` 发 Hello；同一 Channel 的其他连接等拿到 `session_id` 后再 Hello。Standby 也完成 Hello 并挂接同一会话；事件发往全部挂接连接，客户端按 seq 去重；RPC（`session.ping` 除外）与 `presence_lease` 只走 Active。
+- **会话**：首次连接时服务端分配一个 128 位 `session_id`；断线后保留 10 分钟，期间换任何端点重连都能恢复同一会话。`session_id` 只对同一已认证 `host_id` 有效；无 `resume`、会话未知 / 过期 / 属于其他 host_id → 新建会话，`resume_result = snapshot_required` 并先推 `state_snapshot`。有效 `resume` 且缺失区间 `(last_event_seq, 当前 seq]` 为空或全部在环内 → `replayed` 并按序补发；否则（含 `last_event_seq > 当前 seq`）→ `snapshot_required` + `state_snapshot`。`state_snapshot.seq` 为推送时当前 seq，之后只发更大 seq。只有首条连接可以不带 `resume` 发 Hello；同一 Channel 的其他连接要等拿到 `session_id`、并且首份 `state_snapshot`（基线）已经送达后再 Hello。基线送达前，客户端不交付事件、不推进 `last_event_seq`；首条连接在送达基线前失效时，客户端丢弃该 `session_id`，下一条连接不带 `resume` 重新 Hello（新会话，服务端先推 `state_snapshot`）。Standby 也完成 Hello 并挂接同一会话；事件发往全部挂接连接，客户端按 seq 去重；RPC（`session.ping` 除外）与 `presence_lease` 只走 Active。
 - **事件序号**：服务端事件带会话内单调递增的 `seq`；服务端保留重放环（最近 1024 条或 120 秒）。客户端重连时携带 `last_event_seq`：在环内就补发缺失事件；超出范围就返回 `snapshot_required`，并推送全量 `state_snapshot`。
 - **RPC 幂等**：每个请求带 128 位随机 `request_id`。服务端去重缓存按会话隔离，保存“请求 → 结果”（最多 4096 条，保留 10 分钟）。重复 `request_id` 在原请求仍执行中时等待同一结果，不再执行；同一 `request_id` 换 method → `invalid_params`。处理器执行不随连接断开而取消。
 - **两类投递语义**：
   - 默认 `at_least_once`：方法本身必须幂等，如 `set_vcp`（带 CAS）、`display_wake`、`display_sleep`；
   - `at_most_once`：用于 `custom_hook` 这类不可重复执行的操作。服务端执行前先落账；若响应丢失，客户端得到 `unknown_outcome`，由 UI 提示用户，**不会自动重试**。
-- **切换连接时**：Active **失效**导致的切换，`at_least_once` 在途请求用原 `request_id` 在新 Active 重发；`at_most_once` 在途请求本地立即以 `unknown_outcome` 结束且不重发。**升档**（原 Active 仍健康、转为 Standby）时，已发出的请求继续在原连接上等响应，不按失效处理。
+- **切换连接时**：Active **失效**导致的切换，`at_least_once` 在途请求用原 `request_id` 在新 Active 重发；`at_most_once` 在途请求本地立即以 `unknown_outcome` 结束且不重发。**升档**（原 Active 仍健康、转为 Standby）时，已发出的请求继续在原连接上等响应，不按失效处理；该连接之后若关闭，其上仍在等待的请求同样按失效处理（`at_least_once` 用原 `request_id` 在当前 Active 重发，`at_most_once` 以 `unknown_outcome` 结束）。
 
 
 ### 1.5 载荷字段
 
-`request` 信封字段为 `request_id`（16 字节）、`delivery`（`at_least_once` 缺省 / `at_most_once`）、`method`、`params`；`request_id` 与 `delivery` 不重复出现在 params 中。`response` 信封字段为 `request_id`、`method`，且 `result` 与 `error` 恰有一个。`error` 形状为 `{ code, message }`。
+`request` 信封字段为 `request_id`（16 字节）、`delivery`（`at_least_once` 缺省 / `at_most_once`）、`method`、`params`；`request_id` 与 `delivery` 不重复出现在 params 中。`response` 信封字段为 `request_id`、`method`，且 `result` 与 `error` 恰有一个。`error` 形状为 `{ code, message }`。服务端能解析出信封的 `request_id` 与 `method`、但 `params` 缺失或类型 / 取值不合法时，回 `invalid_params`，Stream 0 继续读下一帧；信封本身无法解析（缺 `request_id` / `method`，或字段类型错误）按 § 1.1 关闭连接。
 
 | 方法 | params | result |
 |---|---|---|
@@ -157,7 +157,7 @@ stateDiagram-v2
 
 - **Active**：优先级最高的健康端点，承载全部 RPC 与事件。
 - **Standby**：次优健康端点上的一条预先建好的连接，每 5s 保活，不承载流量。降档就是把它直接升为 Active（只是切换一个指针，无需握手），随后在后台为下一个端点补建 Standby。
-- **存活判定**：看该连接 UDP socket 最后一次收到数据报的时刻（任何包，包括 ACK）；`now − last_rx ≥ liveness_timeout_ms` 即降档。连接建立时记下出口网卡；之后出口变为 `not_reachable_from_here`，或出口网卡变化，都按「出口网卡下线」立即降档。Standby 槽位 = 已连接的、优先级最高的非 Active 端点；更高优先级端点恢复后接替低优先级 Standby，后者关闭。只有 Standby 优先级高于 Active 时才每 `probe_interval_ms` 发 `session.ping` 探测，单次超时同为 `probe_interval_ms`；连续 K 次成功且距上次切换（含首次进入 Active）≥ `promote_cooldown_s` 才升档，任一次失败计数清零。探测串行：上一次探测完成（成功或超时）后再隔 `probe_interval` 发下一次，同一时刻至多一个在途探测。失效降档不受 K / 冷却限制。
+- **存活判定**：看该连接 UDP socket 最后一次收到数据报的时刻（任何包，包括 ACK）；`now − last_rx ≥ liveness_timeout_ms` 即降档。Standby 接任 Active 时，存活窗口从接任时刻起算（取 `last_rx` 与接任时刻中较晚者），并立即发一次 `session.ping`：Standby 按 5s 保活，接任时 `last_rx` 可能早已超过 3s。连接建立时记下出口网卡；之后出口变为 `not_reachable_from_here`，或出口网卡变化，都按「出口网卡下线」立即降档；只是换了出口网卡、目标仍可达且依赖可用的端点，旧连接关闭后立即重连，不按不可达跳过。Standby 槽位 = 已连接的、优先级最高的非 Active 端点；更高优先级端点恢复后接替低优先级 Standby，后者关闭。只有 Standby 优先级高于 Active 时才每 `probe_interval_ms` 发 `session.ping` 探测，单次超时同为 `probe_interval_ms`；连续 K 次成功且距上次切换（含首次进入 Active）≥ `promote_cooldown_s` 才升档，任一次失败计数清零。探测串行：上一次探测完成（成功或超时）后再隔 `probe_interval` 发下一次，同一时刻至多一个在途探测。失效降档不受 K / 冷却限制。
 
 ### 2.3 默认参数
 
@@ -182,7 +182,7 @@ stateDiagram-v2
 
 ## 三、本地配置 Schema
 
-配置文件与线协议相反：**拒绝未知字段与未知枚举值**（避免拼写错误被静默忽略）。除 `daemon.toml` 的 `[network]` 外，省略的配置节取保守缺省：功能关闭、`allow_remote_display_sleep = false`、`auto_fetch_files = false`、`auto_fetch_max_bytes = 8388608`；省略的字段：`displays.toml` 的 `switch_cooldown_s` 缺省 4（与 `display.set_vcp` 一致），`daemon.toml` `[display] virtual` 的 `hidpi` 缺省 true。校验规则包括：host / monitor / rule / endpoint id 与 priority 唯一；`via_host` 必须存在、指向另一台主机且无环；`ssh_bootstrap_target` 不得以 `-` 开头；socket 地址端口非 0、不得为未指定地址；`daemon.toml` 的 `listen` 非空且无重复项；Sunshine enforce 三项必须精确等于本文安全值；`admin_url` 必须是回环地址的 HTTPS URL；`custom_hook` 的 delivery 必须为 `at_most_once`；`[display] virtual` 在 `hidpi = true` 时 `width` / `height` 必须为偶数；`trust.toml` 的 `spki_sha256` 必须是 64 位小写十六进制且在文件内唯一，`added_at` 必须是带时区的日期时间。
+配置文件与线协议相反：**拒绝未知字段与未知枚举值**（避免拼写错误被静默忽略）。除 `daemon.toml` 的 `[network]` 外，省略的配置节取保守缺省：功能关闭、`allow_remote_display_sleep = false`、`auto_fetch_files = false`、`auto_fetch_max_bytes = 8388608`；省略的字段：`displays.toml` 的 `switch_cooldown_s` 缺省 4（与 `display.set_vcp` 一致），`daemon.toml` `[display] virtual` 的 `hidpi` 缺省 true。校验规则包括：host / monitor / rule / endpoint id 与 priority 唯一；`via_host` 必须存在、指向另一台主机且无环；`ssh_bootstrap_target` 不得以 `-` 开头；socket 地址端口非 0、不得为未指定地址；`daemon.toml` 的 `listen` 非空且无重复项；Sunshine enforce 三项必须精确等于本文安全值；`admin_url` 必须是回环地址的 HTTPS URL，authority 不得含用户信息（`user@` / `user:pass@`）；`custom_hook` 的 delivery 必须为 `at_most_once`；`[display] virtual` 在 `hidpi = true` 时 `width` / `height` 必须为偶数；`trust.toml` 的 `spki_sha256` 必须是 64 位小写十六进制且在文件内唯一，`added_at` 必须是带时区的日期时间。
 
 ### 3.1 `hosts.toml`（主控端，`%APPDATA%\workstation-hub\`，唯一写者为 `ws-agent`）
 手工修改由 agent 的文件监视发现，先做 Schema 校验：通过则热生效，失败则回滚并发出通知。
@@ -331,7 +331,7 @@ added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
   - daemon 运行期间独占持有同目录 `trust.toml.lock` 的排他文件锁（`flock`），是唯一写者；`ws-daemon trust add-client|remove` 与本地 UDS 的 `trust.add_client|remove`（§ 4.1）都由运行中的 daemon 执行写入，写完即生效，新连接按新信任库校验。
   - CLI 子命令先以非阻塞方式尝试获取该锁：拿到即说明 daemon 未运行，由 CLI 持锁直接写；拿不到即说明 daemon 在运行，改经 UDS 交给 daemon 写。
   - 每次写入都是「同目录临时文件（`0600`）+ fsync + rename」，不就地改写。
-  - `trust remove` 之后，该客户端已建立的控制连接与热备连接由 daemon 立即断开。
+  - `trust remove` 之后，该客户端已建立的控制连接与热备连接由 daemon 立即断开（含已完成 TLS 握手、尚未完成 Hello 的连接：挂接会话前再查一次信任库）。
 
 ---
 
