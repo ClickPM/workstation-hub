@@ -926,3 +926,84 @@ async fn malformed_params_rpc_returns_invalid_params() {
     assert!(ok.is_ok(), "stream 0 must stay usable after invalid_params");
     server.shutdown().await;
 }
+
+// #8b: 发送后被取消的 send_request，permit 保留到响应到达。
+#[tokio::test]
+async fn cancelled_send_request_keeps_permit_until_response() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let mut cfg = cfg(server_id.clone(), client_id.clone());
+    cfg.limits.max_inflight_per_session = 64;
+    let handler = Arc::new(TestHandler {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let server = serve(cfg, handler.clone()).await.unwrap();
+    let client = connect(
+        server.local_addrs()[0],
+        client_id,
+        server_id.host_id(),
+        None,
+    )
+    .await;
+    // 32 个请求：发送后被 timeout 取消。
+    for _ in 0..32 {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            client.send_request(Request {
+                request_id: RequestId::from(rand::random::<[u8; 16]>()),
+                delivery: Delivery::AtLeastOnce,
+                call: RpcCall::DisplaySetVcp(ws_proto::wire::rpc::SetVcpParams {
+                    edid_hash: "x".into(),
+                    code: 0x10,
+                    value: 50,
+                    expected_owner: "owner".into(),
+                    switch_cooldown_s: None,
+                }),
+            }),
+        )
+        .await;
+    }
+    // 第 33 个：permit 全被占着，拿不到。
+    let r33 = tokio::time::timeout(
+        Duration::from_millis(500),
+        client.send_request(Request {
+            request_id: RequestId::from(rand::random::<[u8; 16]>()),
+            delivery: Delivery::AtLeastOnce,
+            call: RpcCall::DisplaySetVcp(ws_proto::wire::rpc::SetVcpParams {
+                edid_hash: "x".into(),
+                code: 0x10,
+                value: 50,
+                expected_owner: "owner".into(),
+                switch_cooldown_s: None,
+            }),
+        }),
+    )
+    .await;
+    assert!(r33.is_err(), "33rd must time out waiting for a permit");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let executions = handler
+        .executions
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        executions, 32,
+        "stale permit release sent the 33rd: {executions}"
+    );
+    gate.add_permits(64);
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.send_request(Request {
+            request_id: RequestId::from(rand::random::<[u8; 16]>()),
+            delivery: Delivery::AtLeastOnce,
+            call: RpcCall::HostInfo(HostInfoParams {}),
+        }),
+    )
+    .await;
+    assert!(
+        matches!(out, Ok(Ok(_))),
+        "fresh request must succeed after gate release: {out:?}"
+    );
+    client.close();
+    server.shutdown().await;
+}

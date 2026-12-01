@@ -426,7 +426,7 @@ impl QuicConnection {
             alive: true,
             map: HashMap::new(),
         }));
-        tokio::spawn(stream0_writer(send, write_rx));
+        tokio::spawn(stream0_writer(send, write_rx, conn.clone()));
         tokio::spawn(stream0_reader(recv, pending.clone(), conn.clone()));
 
         // Stream 1 读任务进有界 mpsc。
@@ -448,18 +448,31 @@ impl QuicConnection {
     }
 }
 
-async fn stream0_writer(mut send: quinn::SendStream, mut rx: mpsc::Receiver<ControlMessage>) {
+async fn stream0_writer(
+    mut send: quinn::SendStream,
+    mut rx: mpsc::Receiver<ControlMessage>,
+    conn: quinn::Connection,
+) {
     while let Some(msg) = rx.recv().await {
         if write_frame(&mut send, &msg).await.is_err() {
+            conn.close(0u32.into(), b"stream0 ended");
             return;
         }
     }
+    // 接收端关闭意味着 ControlClient 已 drop；连接不应残留。
+    conn.close(0u32.into(), b"stream0 ended");
+}
+
+struct PendingEntry {
+    tx: Option<oneshot::Sender<Response>>,
+    /// 许可随实际在途的请求持有：响应到达或表清理时才释放。
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 #[derive(Default)]
 struct PendingTable {
     alive: bool,
-    map: HashMap<RequestId, oneshot::Sender<Response>>,
+    map: HashMap<RequestId, PendingEntry>,
 }
 
 async fn stream0_reader(
@@ -477,18 +490,21 @@ async fn stream0_reader(
             Err(_) => break,
         };
         if let ControlMessage::Response(resp) = msg {
-            let tx = pending
+            let entry = pending
                 .lock()
                 .expect("pending")
                 .map
                 .remove(&resp.request_id);
-            if let Some(tx) = tx {
+            if let Some(mut entry) = entry
+                && let Some(tx) = entry.tx.take()
+            {
                 let _ = tx.send(resp);
             }
         }
     }
     // 连接读侧结束：所有 pending 立即失败；之后的新插入直接拒绝。
-    let _ = conn;
+    // 控制流终结后连接不再可用，主动关闭避免残留半开连接。
+    conn.close(0u32.into(), b"stream0 ended");
     let mut table = pending.lock().expect("pending");
     table.alive = false;
     table.map.clear();
@@ -502,18 +518,24 @@ async fn stream1_reader(conn: quinn::Connection, tx: mpsc::Sender<Stream1Message
     loop {
         let body = match read_frame(&mut recv).await {
             Ok(body) => body,
-            Err(_) => return,
+            Err(_) => {
+                conn.close(0u32.into(), b"stream1 ended");
+                return;
+            }
         };
         let msg = match decode_payload::<ControlMessage>(&body) {
             Ok(msg) => msg,
-            Err(_) => return,
+            Err(_) => {
+                conn.close(0u32.into(), b"stream1 ended");
+                return;
+            }
         };
         let out = match msg {
             ControlMessage::Event(e) => Stream1Message::Event(e),
             ControlMessage::StateSnapshot(s) => Stream1Message::Snapshot(s),
             _ => continue,
         };
-        // 队列满即停止读取（QUIC 流控背压）。
+        // 队列满即停止读取（QUIC 流控背压）；消费端离去不算连接失效。
         if tx.send(out).await.is_err() {
             return;
         }
@@ -593,26 +615,49 @@ impl ControlClient {
             if !table.alive {
                 return Err(CallError::Closed);
             }
-            table.map.insert(req.request_id, tx);
+            table.map.insert(
+                req.request_id,
+                PendingEntry {
+                    tx: Some(tx),
+                    _permit: permit,
+                },
+            );
         }
+        // 取消守卫：写入前取消 → 移除条目释放许可；写入后取消 → 仅放弃响应，
+        // 条目与许可保留到响应到达或连接读侧清理（服务器仍可能正在执行）。
+        struct SendGuard<'a> {
+            pending: &'a StdMutex<PendingTable>,
+            id: RequestId,
+            sent: bool,
+        }
+        impl Drop for SendGuard<'_> {
+            fn drop(&mut self) {
+                let mut table = self.pending.lock().expect("pending");
+                if self.sent {
+                    if let Some(entry) = table.map.get_mut(&self.id) {
+                        entry.tx = None;
+                    }
+                } else {
+                    table.map.remove(&self.id);
+                }
+            }
+        }
+        let mut guard = SendGuard {
+            pending: &self.pending,
+            id: req.request_id,
+            sent: false,
+        };
         if self
             .write_tx
             .send(ControlMessage::Request(req.clone()))
             .await
             .is_err()
         {
-            self.pending
-                .lock()
-                .expect("pending")
-                .map
-                .remove(&req.request_id);
             return Err(CallError::Closed);
         }
+        guard.sent = true;
         match rx.await {
-            Ok(resp) => {
-                drop(permit);
-                Ok(resp)
-            }
+            Ok(resp) => Ok(resp),
             Err(_) => Err(CallError::Closed),
         }
     }

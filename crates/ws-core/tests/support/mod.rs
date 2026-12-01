@@ -16,6 +16,10 @@ pub struct TestHandler {
     pub lease_expired: AtomicUsize,
     pub leases: AtomicUsize,
     pub delay: Duration,
+    pub first_snapshot_delay: Duration,
+    pub first_snapshot_invalid: bool,
+    pub snapshot_calls: AtomicUsize,
+    pub gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Default for TestHandler {
@@ -26,6 +30,10 @@ impl Default for TestHandler {
             lease_expired: AtomicUsize::new(0),
             leases: AtomicUsize::new(0),
             delay: Duration::ZERO,
+            first_snapshot_delay: Duration::ZERO,
+            first_snapshot_invalid: false,
+            snapshot_calls: AtomicUsize::new(0),
+            gate: None,
         }
     }
 }
@@ -46,6 +54,11 @@ impl ServiceHandler for TestHandler {
                 sunshine: None,
             }),
             RpcCall::DisplaySetVcp(_) => {
+                if let Some(gate) = &self.gate
+                    && let Ok(permit) = gate.clone().acquire_owned().await
+                {
+                    permit.forget();
+                }
                 if self.delay != Duration::ZERO {
                     tokio::time::sleep(self.delay).await;
                 }
@@ -60,6 +73,14 @@ impl ServiceHandler for TestHandler {
         })
     }
     async fn state_snapshot(&self, _peer: &ws_core::server::PeerInfo) -> RawCbor {
+        if self.snapshot_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            if self.first_snapshot_delay != Duration::ZERO {
+                tokio::time::sleep(self.first_snapshot_delay).await;
+            }
+            if self.first_snapshot_invalid {
+                return RawCbor::from_bytes(vec![0xbf, 0xff]).expect("indefinite map");
+            }
+        }
         RawCbor::from_bytes(vec![0xf6]).expect("valid null CBOR")
     }
     fn on_connected(&self, _peer: &ws_core::server::PeerInfo) {

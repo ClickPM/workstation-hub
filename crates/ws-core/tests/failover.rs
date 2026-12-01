@@ -922,3 +922,476 @@ async fn reconnects_after_session_expired() {
     handle.shutdown().await;
     server.shutdown().await;
 }
+
+// ---- review-1 #2-#8 channel/client tests ----
+
+fn set_vcp() -> RpcCall {
+    RpcCall::DisplaySetVcp(SetVcpParams {
+        edid_hash: "x".into(),
+        code: 0x10,
+        value: 50,
+        expected_owner: "owner".into(),
+        switch_cooldown_s: None,
+    })
+}
+
+async fn fixture_with(handler: Arc<TestHandler>) -> Fixture {
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let cfg = ServerConfig {
+        listen: vec![loopback(), loopback(), loopback()],
+        identity: server_id.clone(),
+        trust: TrustStore::new([client_id.host_id()]),
+        capabilities: vec![],
+        session: Default::default(),
+        limits: Default::default(),
+    };
+    let server = serve(cfg, handler.clone()).await.unwrap();
+    let mut proxies = Vec::new();
+    for addr in server.local_addrs() {
+        proxies.push(UdpProxy::new(addr).await);
+    }
+    Fixture {
+        server,
+        handler,
+        proxies,
+        env: Arc::new(ManualEnvironment::new()),
+        client_id,
+        server_id,
+    }
+}
+
+fn channel_params(
+    f: &Fixture,
+    params: ChannelParams,
+    endpoints: Vec<EndpointSpec>,
+) -> (
+    ws_core::channel::ChannelHandle,
+    tokio::sync::mpsc::Receiver<ws_core::channel::ChannelEvent>,
+) {
+    spawn_channel(ChannelConfig {
+        identity: f.client_id.clone(),
+        peer: f.server_id.host_id(),
+        endpoints,
+        capabilities: vec![],
+        params,
+        env: f.env.clone(),
+    })
+}
+
+fn default_endpoints(f: &Fixture) -> Vec<EndpointSpec> {
+    f.proxies
+        .iter()
+        .enumerate()
+        .map(|(i, p)| EndpointSpec {
+            id: format!("ep{i}"),
+            priority: i as u32,
+            addr: p.addr,
+            via_host: (i == 0).then(|| "dep".to_owned()),
+            bind: None,
+        })
+        .collect()
+}
+
+async fn wait_active(handle: &ws_core::channel::ChannelHandle, active: usize) {
+    let mut rx = handle.status();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if rx.borrow().active == Some(active) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no active {active}: {:?}",
+            rx.borrow()
+        );
+        tokio::time::timeout(Duration::from_millis(100), rx.changed())
+            .await
+            .ok();
+    }
+}
+
+#[tokio::test]
+async fn standby_inflight_resent_after_promoted_conn_closes() {
+    for delivery in [Delivery::AtLeastOnce, Delivery::AtMostOnce] {
+        let handler = Arc::new(TestHandler {
+            delay: Duration::from_secs(4),
+            ..Default::default()
+        });
+        let f = fixture_with(handler.clone()).await;
+        let params = ChannelParams {
+            probe_interval: Duration::from_millis(200),
+            promote_cooldown: Duration::from_secs(1),
+            ..Default::default()
+        };
+        let eps = default_endpoints(&f);
+        // ep0 先不可达：ep1 成为 Active。
+        f.env
+            .set_egress(eps[0].addr, ws_core::channel::Egress::NotReachableFromHere);
+        let (handle, _events) = channel_params(&f, params, eps);
+        wait_active(&handle, 1).await;
+        // 在 ep1 上发起调用（已进入 handler，延迟 4s）。
+        let h2 = handle.clone();
+        let call = tokio::spawn(async move { h2.call(set_vcp(), delivery).await });
+        wait_until(|| {
+            handler
+                .executions
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 1
+        })
+        .await;
+        // ep0 恢复可达，等待升档到 ep0。
+        f.env.set_egress(
+            f.proxies[0].addr,
+            ws_core::channel::Egress::Interface {
+                name: "manual".into(),
+                kind: ws_proto::config::hosts::LinkKind::Wired,
+            },
+        );
+        let (reason, _, _) = wait_switch(&handle, 0).await;
+        assert_eq!(reason, SwitchReason::Promote);
+        // 关闭旧连接（ep1，现为 Standby）的服务端监听。
+        assert!(f.server.close_listener(f.server.local_addrs()[1]));
+        let out = tokio::time::timeout(Duration::from_secs(8), call)
+            .await
+            .expect("call within 8s")
+            .expect("call task");
+        match delivery {
+            Delivery::AtLeastOnce => {
+                assert!(
+                    out.is_ok(),
+                    "at_least_once must be resent and succeed: {out:?}"
+                );
+                assert_eq!(
+                    handler
+                        .executions
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    1,
+                    "server dedup: exactly one execution"
+                );
+            }
+            _ => {
+                assert!(
+                    matches!(out, Err(ws_core::client::CallError::UnknownOutcome)),
+                    "at_most_once must end UnknownOutcome: {out:?}"
+                );
+            }
+        }
+        handle.shutdown().await;
+        f.server.shutdown().await;
+    }
+}
+
+// #3a: 基线快照之前，Standby 的事件不得抢先交付。
+#[tokio::test]
+async fn standby_events_not_delivered_before_baseline_snapshot() {
+    let handler = Arc::new(TestHandler {
+        first_snapshot_delay: Duration::from_millis(1500),
+        ..Default::default()
+    });
+    let f = fixture_with(handler).await;
+    let (handle, mut events) = channel(&f);
+    // 等会话建立（Hello 完成但快照未生成）。
+    wait_until(|| f.server.stats().sessions == 1).await;
+    use ws_proto::wire::event::{EventBody, HealthChanged, HealthStatus};
+    f.server.publish(EventBody::HealthChanged(HealthChanged {
+        status: HealthStatus::Healthy,
+        message: None,
+    }));
+    let first = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("first event within 5s")
+        .expect("channel open");
+    assert!(
+        matches!(first, ws_core::channel::ChannelEvent::Snapshot(_)),
+        "first delivery must be the snapshot, got {first:?}"
+    );
+    let second = tokio::time::timeout(Duration::from_secs(3), events.recv())
+        .await
+        .expect("second event within 3s")
+        .expect("channel open");
+    match second {
+        ws_core::channel::ChannelEvent::Event(e) => assert_eq!(e.seq, 1),
+        other => panic!("expected Event seq 1, got {other:?}"),
+    }
+    // Standby 最终挂接。
+    let mut rx = handle.status();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if rx.borrow().standby.is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no standby attached");
+        tokio::time::timeout(Duration::from_millis(100), rx.changed())
+            .await
+            .ok();
+    }
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+// #3b: 基线前首连接断开：不得用 (S,0) 恢复，必须重新拿快照。
+#[tokio::test]
+async fn first_conn_lost_before_baseline_gets_fresh_snapshot() {
+    let handler = Arc::new(TestHandler {
+        first_snapshot_delay: Duration::from_secs(2),
+        ..Default::default()
+    });
+    let f = fixture_with(handler).await;
+    let (handle, mut events) = channel(&f);
+    wait_until(|| f.server.stats().sessions == 1).await;
+    f.server.disconnect_peer(&f.client_id.host_id());
+    let first = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("snapshot within 5s")
+        .expect("channel open");
+    assert!(
+        matches!(first, ws_core::channel::ChannelEvent::Snapshot(_)),
+        "must get fresh snapshot, got {first:?}"
+    );
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+// #4: Stream 1 异常结束按连接失效处理，触发重连与重同步。
+#[tokio::test]
+async fn stream1_failure_reconnects_and_resyncs() {
+    let handler = Arc::new(TestHandler {
+        first_snapshot_invalid: true,
+        ..Default::default()
+    });
+    let f = fixture_with(handler).await;
+    let (handle, mut events) = channel(&f);
+    let first = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("valid snapshot within 5s")
+        .expect("channel open");
+    assert!(
+        matches!(first, ws_core::channel::ChannelEvent::Snapshot(_)),
+        "must eventually get valid snapshot, got {first:?}"
+    );
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+// #5: 接任 Active 的 Standby 不得按旧 last_rx 立即判死。
+#[tokio::test]
+async fn promoted_standby_not_killed_by_stale_last_rx() {
+    let f = fixture(Duration::ZERO).await;
+    let (handle, _events) = channel(&f);
+    wait_active_standby(&handle, 0, 1).await;
+    // Standby keep-alive 5s：睡 3.5s 后其 last_rx 约 3.5s 前。
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    f.env.set_egress(
+        f.proxies[0].addr,
+        ws_core::channel::Egress::NotReachableFromHere,
+    );
+    let (reason, _, _) = wait_switch(&handle, 1).await;
+    assert_eq!(reason, SwitchReason::EgressDown);
+    let switches = handle.status().borrow().switches;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let s = handle.status().borrow().clone();
+    assert_eq!(
+        s.switches, switches,
+        "no further switch: {:?}",
+        s.last_switch
+    );
+    assert_eq!(s.active, Some(1));
+    assert_eq!(
+        s.last_switch.map(|sw| sw.reason),
+        Some(SwitchReason::EgressDown)
+    );
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+// #6: 仅网卡名变化（仍可达）：关闭旧连接后按 Idle 立即重连。
+#[tokio::test]
+async fn egress_interface_change_reconnects_single_endpoint() {
+    let f = fixture(Duration::ZERO).await;
+    let eps = vec![EndpointSpec {
+        id: "ep0".into(),
+        priority: 0,
+        addr: f.proxies[0].addr,
+        via_host: None,
+        bind: None,
+    }];
+    let (handle, _events) = channel_params(&f, ChannelParams::default(), eps);
+    wait_active(&handle, 0).await;
+    f.env.set_egress(
+        f.proxies[0].addr,
+        ws_core::channel::Egress::Interface {
+            name: "other".into(),
+            kind: ws_proto::config::hosts::LinkKind::Wired,
+        },
+    );
+    wait_active(&handle, 0).await;
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        handle.call(
+            RpcCall::HostInfo(ws_proto::wire::rpc::HostInfoParams {}),
+            Delivery::AtLeastOnce,
+        ),
+    )
+    .await
+    .expect("call within 5s");
+    assert!(out.is_ok(), "call must succeed after reconnect: {out:?}");
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+// #7: 无消费者的 deadline 不得让 actor 忙转。
+struct CountLayer {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl<S> tracing_subscriber::layer::Layer<S> for CountLayer
+where
+    S: tracing::Subscriber,
+{
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() == "ws_core::channel::timer" {
+            self.count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn idle_timer_does_not_spin() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let layer = CountLayer {
+        count: count.clone(),
+    };
+    let subscriber = tracing_subscriber::registry().with(layer);
+    // 场景 a：死端点（socket 绑定但不读）+ 一个活端点。
+    let f = fixture(Duration::ZERO).await;
+    let dead_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_sock.local_addr().unwrap();
+    let params = ChannelParams {
+        connect_timeout: Duration::from_millis(500),
+        ..Default::default()
+    };
+    let eps = vec![
+        EndpointSpec {
+            id: "ep0".into(),
+            priority: 0,
+            addr: dead_addr,
+            via_host: None,
+            bind: None,
+        },
+        EndpointSpec {
+            id: "ep1".into(),
+            priority: 1,
+            addr: f.proxies[0].addr,
+            via_host: None,
+            bind: None,
+        },
+    ];
+    let handle;
+    {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (h, _e) = channel_params(&f, params.clone(), eps);
+        handle = h;
+        wait_active(&handle, 1).await;
+        // 等 ep0 出现连接超时错误，再标记不可达留下 stale next_attempt。
+        wait_until(|| handle.status().borrow().endpoints[0].last_error.is_some()).await;
+        f.env
+            .set_egress(dead_addr, ws_core::channel::Egress::NotReachableFromHere);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        count.store(0, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let a = count.load(std::sync::atomic::Ordering::Relaxed);
+        println!("timer wakeups scenario a: {a}");
+        assert!(a <= 30, "timer spun: {a} wakeups in 3s");
+        handle.shutdown().await;
+        drop(dead_sock);
+    }
+
+    // 场景 b：更好的 Standby 探测超时后无 deadline。
+    let count2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let layer2 = CountLayer {
+        count: count2.clone(),
+    };
+    let subscriber2 = tracing_subscriber::registry().with(layer2);
+    {
+        let _guard = tracing::subscriber::set_default(subscriber2);
+        let f2 = fixture(Duration::ZERO).await;
+        let eps2 = default_endpoints(&f2);
+        f2.env
+            .set_egress(eps2[0].addr, ws_core::channel::Egress::NotReachableFromHere);
+        let (h2, _e2) = channel_params(&f2, params, eps2);
+        wait_active(&h2, 1).await;
+        f2.env.set_egress(
+            f2.proxies[0].addr,
+            ws_core::channel::Egress::Interface {
+                name: "manual".into(),
+                kind: ws_proto::config::hosts::LinkKind::Wired,
+            },
+        );
+        wait_active_standby(&h2, 1, 0).await;
+        f2.proxies[0].drop_packets();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        count2.store(0, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let b = count2.load(std::sync::atomic::Ordering::Relaxed);
+        println!("timer wakeups scenario b: {b}");
+        assert!(b <= 30, "timer spun: {b} wakeups in 3s");
+        h2.shutdown().await;
+        f2.server.shutdown().await;
+    }
+    f.server.shutdown().await;
+}
+
+// #8a: 超时的调用不得之后再发送；permit 随实际在途工作走。
+#[tokio::test]
+async fn timed_out_calls_are_not_sent_later() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let handler = Arc::new(TestHandler {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let f = fixture_with(handler.clone()).await;
+    let params = ChannelParams {
+        rpc_timeout: Duration::from_millis(500),
+        ..Default::default()
+    };
+    let eps = default_endpoints(&f);
+    let (handle, _e) = channel_params(&f, params, eps);
+    wait_active(&handle, 0).await;
+    // 32 个并发 AtLeastOnce：占满 channel 在途上限，全部超时。
+    let mut first = Vec::new();
+    for _ in 0..32 {
+        let h = handle.clone();
+        first.push(tokio::spawn(async move {
+            h.call(set_vcp(), Delivery::AtLeastOnce).await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    // 8 个后续：拿不到 channel permit，排队等待后超时。
+    let mut second = Vec::new();
+    for _ in 0..8 {
+        let h = handle.clone();
+        second.push(tokio::spawn(async move {
+            h.call(set_vcp(), Delivery::AtLeastOnce).await
+        }));
+    }
+    for t in first {
+        let _ = t.await;
+    }
+    for t in second {
+        let _ = t.await;
+    }
+    gate.add_permits(64);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let executions = handler
+        .executions
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(executions, 32, "stale tasks must not send: {executions}");
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
