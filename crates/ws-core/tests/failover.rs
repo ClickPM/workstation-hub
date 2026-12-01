@@ -1296,6 +1296,7 @@ async fn egress_interface_change_reconnects_single_endpoint() {
 // #7: 无消费者的 deadline 不得让 actor 忙转。
 struct CountLayer {
     count: Arc<std::sync::atomic::AtomicUsize>,
+    target: &'static str,
 }
 impl<S> tracing_subscriber::layer::Layer<S> for CountLayer
 where
@@ -1306,7 +1307,7 @@ where
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        if event.metadata().target() == "ws_core::channel::timer" {
+        if event.metadata().target() == self.target {
             self.count
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1319,6 +1320,7 @@ async fn idle_timer_does_not_spin() {
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let layer = CountLayer {
         count: count.clone(),
+        target: "ws_core::channel::timer",
     };
     let subscriber = tracing_subscriber::registry().with(layer);
     // 场景 a：死端点（socket 绑定但不读）+ 一个活端点。
@@ -1369,6 +1371,7 @@ async fn idle_timer_does_not_spin() {
     let count2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let layer2 = CountLayer {
         count: count2.clone(),
+        target: "ws_core::channel::timer",
     };
     let subscriber2 = tracing_subscriber::registry().with(layer2);
     {
@@ -1446,5 +1449,202 @@ async fn timed_out_calls_are_not_sent_later() {
         .load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(executions, 32, "stale tasks must not send: {executions}");
     handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+// #1: 挂接前被放弃的握手不得楔死会话（baseline 永不到达）。
+#[tokio::test]
+async fn abandoned_hello_does_not_wedge_session() {
+    use support::FakeServer;
+    use ws_core::channel::Egress;
+    use ws_proto::wire::ids::SessionId;
+
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let mut fake = FakeServer::start(&server_id, client_id.host_id(), None).await;
+    let env = Arc::new(ManualEnvironment::new());
+    let endpoints = vec![EndpointSpec {
+        id: "ep0".into(),
+        priority: 0,
+        addr: fake.addr,
+        via_host: None,
+        bind: None,
+    }];
+    let (handle, mut events) = spawn_channel(ChannelConfig {
+        identity: client_id.clone(),
+        peer: server_id.host_id(),
+        endpoints,
+        capabilities: vec![],
+        params: ChannelParams::default(),
+        env: env.clone(),
+    });
+    // 第一次尝试：Hello 到了但不回复；出口断开使 actor 跳过该槽位。
+    let mut c1 = fake
+        .next(Duration::from_secs(5))
+        .await
+        .expect("first hello");
+    env.set_egress(fake.addr, Egress::NotReachableFromHere);
+    wait_until(|| handle.status().borrow().endpoints[0].not_reachable_from_here).await;
+    // Hello 此刻才成功：actor 应丢弃这条 stale 连接并解除会话楔死。
+    c1.reply_hello(SessionId::from(rand::random::<[u8; 16]>()))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), c1.conn.closed())
+        .await
+        .expect("stale client must be closed within 2s");
+    env.set_egress(
+        fake.addr,
+        Egress::Interface {
+            name: "manual".into(),
+            kind: ws_proto::config::hosts::LinkKind::Wired,
+        },
+    );
+    // 第二次尝试必须是全新 Hello（无 resume），回复后信道必须激活并交付快照。
+    let mut c2 = fake
+        .next(Duration::from_secs(5))
+        .await
+        .expect("second hello must arrive");
+    assert!(
+        c2.hello.resume.is_none(),
+        "second hello must not carry resume"
+    );
+    c2.reply_hello(SessionId::from(rand::random::<[u8; 16]>()))
+        .await;
+    wait_active(&handle, 0).await;
+    let snap = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match events.recv().await {
+                Some(ws_core::channel::ChannelEvent::Snapshot(s)) => break s,
+                Some(_) => continue,
+                None => panic!("event channel closed"),
+            }
+        }
+    })
+    .await;
+    assert!(snap.is_ok(), "snapshot must be delivered within 3s");
+    handle.shutdown().await;
+}
+
+// #3: 无 Active 期间被取消的调用不得在恢复后补发执行。
+#[tokio::test]
+async fn cancelled_channel_calls_are_not_executed_later() {
+    use ws_core::channel::Egress;
+
+    let f = fixture(Duration::ZERO).await;
+    // 先把全部出口标记不可达，再建信道。
+    for p in &f.proxies {
+        f.env.set_egress(p.addr, Egress::NotReachableFromHere);
+    }
+    let (handle, _events) = channel(&f);
+    for _ in 0..40 {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(20),
+            handle.call(
+                RpcCall::DisplaySetVcp(SetVcpParams {
+                    edid_hash: "x".into(),
+                    code: 0x10,
+                    value: 50,
+                    expected_owner: "owner".into(),
+                    switch_cooldown_s: None,
+                }),
+                Delivery::AtLeastOnce,
+            ),
+        )
+        .await;
+    }
+    // 恢复 ep0 出口，等激活。
+    f.env.set_egress(
+        f.proxies[0].addr,
+        Egress::Interface {
+            name: "manual".into(),
+            kind: ws_proto::config::hosts::LinkKind::Wired,
+        },
+    );
+    wait_active(&handle, 0).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        f.handler
+            .executions
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "cancelled calls must never execute"
+    );
+    // 剪除的条目必须归还许可：新调用能成功。
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        handle.call(
+            RpcCall::DisplaySetVcp(SetVcpParams {
+                edid_hash: "x".into(),
+                code: 0x10,
+                value: 50,
+                expected_owner: "owner".into(),
+                switch_cooldown_s: None,
+            }),
+            Delivery::AtLeastOnce,
+        ),
+    )
+    .await;
+    assert!(matches!(out, Ok(Ok(_))), "fresh call must succeed: {out:?}");
+    handle.shutdown().await;
+    f.server.shutdown().await;
+}
+
+// #13: 环境 watch 关闭后 actor 不得忙转。
+struct ClosedWatchEnv;
+
+impl ws_core::channel::NetEnvironment for ClosedWatchEnv {
+    fn egress(&self, _remote: SocketAddr) -> ws_core::channel::Egress {
+        ws_core::channel::Egress::Interface {
+            name: "manual".into(),
+            kind: ws_proto::config::hosts::LinkKind::Wired,
+        }
+    }
+    fn host_up(&self, _host: &str) -> bool {
+        true
+    }
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        drop(tx);
+        rx
+    }
+}
+
+#[tokio::test]
+async fn closed_env_watch_does_not_spin() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let layer = CountLayer {
+        count: count.clone(),
+        target: "ws_core::channel::loop",
+    };
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let f = fixture(Duration::ZERO).await;
+    let endpoints = vec![EndpointSpec {
+        id: "ep0".into(),
+        priority: 0,
+        addr: f.proxies[0].addr,
+        via_host: None,
+        bind: None,
+    }];
+    let handle;
+    {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (h, _e) = spawn_channel(ChannelConfig {
+            identity: f.client_id.clone(),
+            peer: f.server_id.host_id(),
+            endpoints,
+            capabilities: vec![],
+            params: ChannelParams::default(),
+            env: Arc::new(ClosedWatchEnv),
+        });
+        handle = h;
+        wait_active(&handle, 0).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        count.store(0, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let n = count.load(std::sync::atomic::Ordering::Relaxed);
+        println!("actor wakeups with closed env watch: {n}");
+        assert!(n <= 50, "actor must not spin on closed env watch: {n}");
+        handle.shutdown().await;
+    }
     f.server.shutdown().await;
 }

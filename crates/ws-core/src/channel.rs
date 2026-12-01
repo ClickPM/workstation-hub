@@ -323,6 +323,7 @@ enum Command {
 struct CallJob {
     req: Request,
     tx: oneshot::Sender<Result<RpcResult, CallError>>,
+    permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 enum Internal {
@@ -387,6 +388,8 @@ struct Inflight {
     attempt_conn_id: Option<u64>,
     task: Option<tokio::task::AbortHandle>,
     deadline: Instant,
+    /// 信道在途许可随条目持有：响应、UnknownOutcome、超时或关停移除条目时释放。
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// 会话共享状态：actor、连接尝试与排序器共用。
@@ -426,12 +429,10 @@ impl ChannelHandle {
         };
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(Command::Call(CallJob { req, tx }))
+            .send(Command::Call(CallJob { req, tx, permit }))
             .await
             .map_err(|_| CallError::Closed)?;
-        let out = rx.await.map_err(|_| CallError::Closed)?;
-        drop(permit);
-        out
+        rx.await.map_err(|_| CallError::Closed)?
     }
     /// 状态订阅。
     pub fn status(&self) -> watch::Receiver<ChannelStatus> {
@@ -887,11 +888,21 @@ impl Actor {
         let cid = self.slots[ai].conn_id.unwrap_or(0);
         let ids: Vec<RequestId> = self.inflight.keys().copied().collect();
         for id in ids {
-            let pending = self
+            let unsent = self
                 .inflight
                 .get(&id)
                 .is_some_and(|i| i.attempt_conn_id.is_none());
-            if !pending {
+            if !unsent {
+                continue;
+            }
+            // 未发出的条目若调用方已取消（tx 被取走或已关闭）：移除而非发出，
+            // 条目移除即归还许可；已发出的保留到结果或截止。
+            let cancelled = self
+                .inflight
+                .get(&id)
+                .is_none_or(|i| i.tx.as_ref().is_none_or(|tx| tx.is_closed()));
+            if cancelled {
+                self.inflight.remove(&id);
                 continue;
             }
             if let Some(infl) = self.inflight.get_mut(&id) {
@@ -993,6 +1004,16 @@ impl Actor {
         self.publish();
     }
 
+    /// 丢弃建连成功的 client 前解除会话楔死：基线未齐时只有创建该会话的
+    /// 尝试可能持有它，丢弃即无人交付基线，必须清会话让下次全新握手。
+    fn release_owned_session(&self, client: &ControlClient) {
+        let mut shared = self.shared_session.lock().expect("session");
+        if !shared.baseline && shared.session == Some(client.server_hello().session_id) {
+            shared.session = None;
+            shared.last_seq = 0;
+        }
+    }
+
     fn on_connected(
         &mut self,
         index: usize,
@@ -1004,6 +1025,7 @@ impl Actor {
             || self.slots[index].kind != SlotKind::Connecting
         {
             if let Ok(client) = result {
+                self.release_owned_session(&client);
                 client.close();
             }
             return;
@@ -1065,6 +1087,7 @@ impl Actor {
                         self.next_probe = Some(now + self.cfg.params.probe_interval);
                         self.rebuild_standby(now);
                     } else {
+                        self.release_owned_session(&client);
                         client.close();
                         self.slots[index].kind = SlotKind::Idle;
                         self.slots[index].client = None;
@@ -1154,6 +1177,10 @@ impl Actor {
     }
 
     fn on_call(&mut self, job: CallJob, now: Instant) {
+        // 调用方已取消（超时放弃）：直接丢弃，许可随 job 归还。
+        if job.tx.is_closed() {
+            return;
+        }
         let id = job.req.request_id;
         let deadline = now + self.cfg.params.rpc_timeout;
         self.inflight.insert(
@@ -1164,6 +1191,7 @@ impl Actor {
                 attempt_conn_id: None,
                 task: None,
                 deadline,
+                _permit: job.permit,
             },
         );
         if let Some(ai) = self.active
@@ -1501,9 +1529,11 @@ pub fn spawn_channel(cfg: ChannelConfig) -> (ChannelHandle, mpsc::Receiver<Chann
             tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_secs(3600));
         tokio::pin!(timer);
         let mut env_changes = actor.cfg.env.changes();
+        let mut env_open = true;
         let mut shutdown = false;
 
         while !shutdown {
+            tracing::trace!(target: "ws_core::channel::loop", "actor wake");
             match actor.nearest_deadline() {
                 Some(t) => {
                     let t2 = tokio::time::Instant::from_std(t);
@@ -1529,9 +1559,13 @@ pub fn spawn_channel(cfg: ChannelConfig) -> (ChannelHandle, mpsc::Receiver<Chann
                     Some(Internal::CallDone { id, conn_id, result }) => actor.on_call_done(id, conn_id, result),
                     None => break,
                 },
-                changed = env_changes.changed() => {
+                changed = env_changes.changed(), if env_open => {
                     if changed.is_ok() {
                         actor.on_env_changed(Instant::now());
+                    } else {
+                        // 发送端全部析构后 changed() 立即就绪返回 Err，
+                        // 不摘掉分支会让 select 忙转。
+                        env_open = false;
                     }
                 }
                 _ = &mut timer => {
