@@ -1,6 +1,6 @@
 # Round 01 — 工程骨架 + `ws-proto` / `ws-core`
 
-> 状态：已完成（2026-12-01，审查第 5 轮收口，经 PR #1 `--merge` 合入 `main`）　里程碑：M1-①　分支：`round-01`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-dfb68cd0-45bc55f4e4bcb8ce`）　基线：`main` = `df6bcfb`　骨架提交（R2 分支点）= `82f40f5`（CI 三平台全绿于 `0c794d4`，2026-12-01）　PR：[#1](https://github.com/ClickPM/workstation-hub/pull/1)
+> 状态：收尾中（2026-12-01，Codex 第 5 轮 0 high；合并前 PR 自动审查发现 1 条 high，整改中）　里程碑：M1-①　分支：`round-01`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-dfb68cd0-45bc55f4e4bcb8ce`）　基线：`main` = `df6bcfb`　骨架提交（R2 分支点）= `82f40f5`（CI 三平台全绿于 `0c794d4`，2026-12-01）　PR：[#1](https://github.com/ClickPM/workstation-hub/pull/1)
 
 ## 角色（由所有者指定；空着就先问，不自选）
 
@@ -205,7 +205,10 @@
   - **第 5 轮**（2026-12-01，`--scope since --base 910e529`，`910e529..7a5ecc8`，代码 2 个文件 +34/−10；产物 `.review/runs/20261201-130825-37509-review.out.md`；审查前后 `git status --porcelain` 一致）：`findings: 2（high 0 / P2 2 / P3 0）`，并确认第 4 轮 #3 的整改有效。判定：两条都不在本轮修，记 BACKLOG。
     1. [P2] 两个同 ID 的调用都通过了提前查重，随后连接被并发关闭；读任务清表前，后拿到表锁的那个调用返回 `DuplicateRequestId`，而不是 `Closed`（`client.rs:646`）→ **记 BACKLOG，本轮不改**。它只影响错误分类：两种返回值都是本地失败，不会重发，也不会丢数据；而且只有调用方违规地并发复用同一 ID 才会触发。`send_request` 的错误分类在第 3 轮 #8、第 4 轮 #2 和本条连续三轮被报，按防循环规则停在这里。
     2. [P2] `closed_client_duplicate_id_returns_closed` 用 500 ms 超时，若实现回归成「先等许可」，读任务清表后仍能在时限内返回 `Closed`，测试会假通过（`tests/session.rs:1928`）→ **记 BACKLOG，本轮不改**。这是测试强度问题，修法是在 `close()` 后只 poll 一次、断言立即 `Ready(Err(Closed))`。产品代码由第 4 轮 #2 的整改和本轮审查共同确认正确。
-- 结论：**收口**（2026-12-01）。共审查 5 轮，findings 依次为 24 → 19 → 9 → 3 → 2，最新一轮 high 为 0。
+  - **PR 自动审查**（2026-12-01，Devin Review 在 PR #1 `0b75153` 上自动发了 2 条评论；不是所有者指定的审查者，但结论照样逐条判定）：
+    1. [high] Active 和 Standby 都经同一个 `via_host`，该主机下线时两者同时被移除；`fail_active` 之后 `rebuild_standby` 在没有 Active 时直接返回，从未保留过连接的第三个端点没有 `next_attempt`，`on_timer` 不会去连它，信道一直离线（`channel.rs:792`）→ **采纳**。总监督核对了代码：`rebuild_standby` 开头就是 `if self.active.is_none() { return; }`，而 `on_connected` 关掉不够优先的连接时不设 `next_attempt`，前提成立。这正是 E1 的场景（Mac 网桥下线），验收 7 的 `via_host` 用例没有覆盖「主备共用同一中转主机」的拓扑。最小修复：没有 Active 时，也给可达、未被阻断、且没有 `next_attempt` 的 Idle 端点安排立即重连，已有的退避时间保留；补一个三端点回归测试（A、B 经同一 `via_host`，C 独立；一次 `set_host_up(false)` 让主备同时失效，断言 C 接任并完成 RPC）。
+    2. [中] 存活判定按 socket 收到的任意数据报计时，未经认证的数据报也算在内，伪造的流量能拖延 3 s 存活检查，切换只能等 QUIC 判定连接关闭（`client.rs:229`）→ **审查越界，本轮不采纳，记 BACKLOG**。存活数据源「socket 最后一次收到数据报」是 R1-C 写进 02 § 2.2 的设计；改成按已认证的包计时（例如 quinn 每连接的收包统计）要改 02 的数据源，属于机制改动。后果是切换退化到 QUIC 空闲超时，不会永久挂起；而且前提是攻击者在本机局域网里伪造对端地址和端口。
+- 结论：**撤回收口，待 PR 自动审查第 1 条整改并复审**（2026-12-01）。原收口记录：共审查 5 轮，findings 依次为 24 → 19 → 9 → 3 → 2，最新一轮 high 为 0。
   - 采纳并整改的条目，全部经过下一轮复审。
   - 不采纳的 4 条都写了理由：第 1 轮 #11、第 3 轮 #2、第 4 轮 #1 是前提不成立或审查越界；第 3 轮 #4 降为 P3。
   - 第 3 轮 #4、第 4 轮 #1、第 5 轮两条 P2，以及既有的 Windows `--all-targets` 问题，都已记入 BACKLOG。

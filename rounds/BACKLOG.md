@@ -4,7 +4,7 @@
 
 **本文只留未关闭条目。** 已处理的连同结论压成一行移到 [`BACKLOG-CLOSED.md`](BACKLOG-CLOSED.md)；
 实现与画板不一致的地方收在 [`design/DIVERGENCE.md`](../design/DIVERGENCE.md)，本文不重备一份（AGENTS.md 规则 3）。
-当前 **14 条未关闭项**。
+当前 **15 条未关闭项**。
 
 ## 怎么读这份表
 
@@ -21,8 +21,8 @@
 | **P2 功能缺口** | 0 | 该有没有的能力。**全部需所有者裁定**，界面类还要先补画板（规则 3）。 |
 | **P3 设计稿欠账** | — | 不用：实现与画板的偏离记 `design/DIVERGENCE.md`。 |
 | **P4 平台与分发** | 4 | 安装、签名、打包、三平台构建链、现场清单。 |
-| **P5 内部工程与验收** | 8 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
-| | **14** | |
+| **P5 内部工程与验收** | 9 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
+| | **15** | |
 
 **新增条目**：挑一档追在该档末尾，照同样的三行格式写；不新开档位，一条只进一档。
 **只收本项目自己的问题**：出在上游（Sunshine、moonlight-qt、Dear ImGui、OS）的不进本表；实现因此与画板对不上的，记 `design/DIVERGENCE.md`。
@@ -57,7 +57,7 @@
   - **产品**：无感。R3 开始在 Windows 上开发 `ws-agent` 时，按 AGENTS.md 本地门禁跑 `--all-targets` 会先撞上这里。
   - **技术**：`crates/ws-core/tests/unit.rs` 第 101、116、125 行的三个身份测试直接调用只在 Unix 上编译的 `Identity::load_or_create`，没加 `#[cfg(unix)]`。CI 的 Windows job 只跑 `cargo build --workspace`，所以没暴露。最小修法是给这三个测试加 `#[cfg(unix)]`，并在 CI 的 Windows job 补一步 `--all-targets` 的 check。R1 起就存在，审查第 3 轮整改时开发者发现。（R1，2026-12-01）
 
-## P5 · 内部工程与验收（8）
+## P5 · 内部工程与验收（9）
 
 - **标题**：Sunshine 长时间压测
   - **产品**：长时间 4K60 串流是否稳定（掉帧、编码器异常、内存）还没有数据。
@@ -83,3 +83,6 @@
 - **标题**：`ControlClient::send_request` 在并发关闭时的错误分类，以及对应测试的强度
   - **产品**：无感。调用方违规并发复用同一请求 ID、且连接恰好在这时关闭，可能拿到 `DuplicateRequestId`（映射为 `invalid_params`），而不是 `Closed`。两种都是本地失败，不会重发，也不会丢数据。
   - **技术**：最小修法是：两个查重分支确认 ID 已存在后，再复查一次 `close_reason()`；拿到许可后的插入前检查也纳入关闭状态。测试 `closed_client_duplicate_id_returns_closed` 改为在 `close()` 之后只 poll 一次，断言立即得到 `Ready(Err(Closed))`。R1 审查第 5 轮两条 P2；同一处已连续三轮被报，按防循环规则不再在 R1 修。（R1，2026-12-01）
+- **标题**：信道存活判定会被未认证的数据报续命
+  - **产品**：局域网里有人伪造对端地址、往客户端端口持续发包时，Active 链路实际失效后不会在 3 s 内降档，而要等 QUIC 空闲超时。
+  - **技术**：`ws-core` 的 `TimestampedSocket::poll_recv` 只要 socket 收到数据报就刷新时间，包括没通过 QUIC 认证的包，这是 02 § 2.2 定下的数据源。改为按已认证的包计时（例如 quinn 每连接的收包统计）要同步改 02 § 2.2。来自 PR #1 的 Devin Review 自动评论。（R1，2026-12-01）
