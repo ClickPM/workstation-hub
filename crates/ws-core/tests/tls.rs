@@ -633,3 +633,301 @@ fn server_verifier_mismatch_is_pinned_key_mismatch() {
         "unexpected error: {msg}"
     );
 }
+
+// ---- #21 TLS1.3 签名失败负例：锚定证书通过、握手签名错误 ----
+
+fn any_cert_verifier() -> Arc<dyn rustls::client::danger::ServerCertVerifier> {
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    #[derive(Debug)]
+    struct Any;
+    impl ServerCertVerifier for Any {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            vec![rustls::SignatureScheme::ED25519]
+        }
+    }
+    Arc::new(Any)
+}
+
+#[derive(Debug)]
+struct FixedServerResolver {
+    key: Arc<rustls::sign::CertifiedKey>,
+}
+impl rustls::server::ResolvesServerCert for FixedServerResolver {
+    fn resolve(
+        &self,
+        _: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.key.clone())
+    }
+}
+
+#[derive(Debug)]
+struct FixedClientResolver {
+    key: Arc<rustls::sign::CertifiedKey>,
+}
+impl rustls::client::ResolvesClientCert for FixedClientResolver {
+    fn resolve(
+        &self,
+        _: &[&[u8]],
+        _: &[rustls::SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.key.clone())
+    }
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// 出示 `cert_id` 的证书、却用 `key_id` 的私钥签名的 TLS1.3 服务端配置。
+fn swapped_key_server_config(cert_id: &Identity, key_id: &Identity) -> rustls::ServerConfig {
+    let signing =
+        rustls::crypto::ring::sign::any_supported_type(&key_id.private_key_der()).unwrap();
+    let certified = rustls::sign::CertifiedKey::new(cert_id.certificate_chain(), signing);
+    rustls::ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(FixedServerResolver {
+            key: Arc::new(certified),
+        }))
+}
+
+/// 出示 `cert_id` 的证书、却用 `key_id` 的私钥签名的 TLS1.3 客户端配置（不验服务端）。
+fn swapped_key_client_config(cert_id: &Identity, key_id: &Identity) -> rustls::ClientConfig {
+    let signing =
+        rustls::crypto::ring::sign::any_supported_type(&key_id.private_key_der()).unwrap();
+    let certified = rustls::sign::CertifiedKey::new(cert_id.certificate_chain(), signing);
+    rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(any_cert_verifier())
+        .with_client_cert_resolver(Arc::new(FixedClientResolver {
+            key: Arc::new(certified),
+        }))
+}
+
+fn connect_pair(
+    client_cfg: rustls::ClientConfig,
+    server_cfg: rustls::ServerConfig,
+) -> (rustls::ClientConnection, rustls::ServerConnection) {
+    let client = rustls::ClientConnection::new(
+        Arc::new(client_cfg),
+        rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    let server = rustls::ServerConnection::new(Arc::new(server_cfg)).unwrap();
+    (client, server)
+}
+
+/// 证书校验委托生产校验器、但 verify_tls13_signature 直接断言通过的包装。
+#[derive(Debug)]
+struct AssertingServerSigVerifier {
+    inner: Arc<ws_core::tls::PinnedServerVerifier>,
+}
+impl rustls::client::danger::ServerCertVerifier for AssertingServerSigVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("tls12".into()))
+    }
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![rustls::SignatureScheme::ED25519]
+    }
+}
+
+#[derive(Debug)]
+struct AssertingClientSigVerifier {
+    inner: ws_core::tls::PinnedClientVerifier,
+}
+impl rustls::server::danger::ClientCertVerifier for AssertingClientSigVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        self.inner
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("tls12".into()))
+    }
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![rustls::SignatureScheme::ED25519]
+    }
+}
+
+fn server_config_with_client_verifier(
+    verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+) -> rustls::ServerConfig {
+    let id = Identity::generate().unwrap();
+    rustls::ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(id.certificate_chain(), id.private_key_der())
+        .unwrap()
+}
+
+#[test]
+fn tls13_signature_failure_rejected_client_side() {
+    use rustls::client::danger::ServerCertVerifier as _;
+    let (server_id, client_id) = ids();
+    let other = Identity::generate().unwrap();
+    let verifier = Arc::new(ws_core::tls::PinnedServerVerifier::new(
+        server_id.host_id(),
+        rustls::crypto::ring::default_provider().into(),
+    ));
+    let client_cfg =
+        ws_core::tls::client_tls_config(&client_id, verifier.clone(), b"ws/test").unwrap();
+    let server_cfg = swapped_key_server_config(&server_id, &other);
+    let (mut client, mut server) = connect_pair(client_cfg, server_cfg);
+    let out = pump_handshake(&mut client, &mut server);
+    let msg = format!("{out:?}");
+    assert!(
+        out.is_err(),
+        "swapped-key server must not complete handshake"
+    );
+    assert!(
+        !msg.contains("PinnedKeyMismatch") && !msg.contains("mismatch"),
+        "failure must be a signature error, not pin mismatch: {msg}"
+    );
+    // 钉检查已通过（证书就是锚定的那张），失败发生在签名验证。
+    assert!(verifier.last_failure().is_none());
+}
+
+#[test]
+fn tls13_signature_failure_accepted_when_signature_check_asserted_client_side() {
+    // 灵敏度：同样的换钥签名，若 verify_tls13_signature 退化为断言通过，握手会成功。
+    let (server_id, client_id) = ids();
+    let other = Identity::generate().unwrap();
+    let inner = Arc::new(ws_core::tls::PinnedServerVerifier::new(
+        server_id.host_id(),
+        rustls::crypto::ring::default_provider().into(),
+    ));
+    let verifier = Arc::new(AssertingServerSigVerifier { inner });
+    // 与生产 client_tls_config 相同的 TLS1.3-only 客户端配置，只换校验器。
+    let base = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(verifier)
+    .with_client_auth_cert(client_id.certificate_chain(), client_id.private_key_der())
+    .unwrap();
+    let (mut client, mut server) =
+        connect_pair(base, swapped_key_server_config(&server_id, &other));
+    let out = pump_handshake(&mut client, &mut server);
+    assert!(out.is_ok(), "asserting verifier must accept: {out:?}");
+}
+
+#[test]
+fn tls13_signature_failure_rejected_server_side() {
+    let (server_id, client_id) = ids();
+    let other = Identity::generate().unwrap();
+    let server_cfg =
+        ws_core::tls::server_tls_config(&server_id, TrustStore::new([client_id.host_id()]))
+            .unwrap();
+    let client_cfg = swapped_key_client_config(&client_id, &other);
+    let (mut client, mut server) = connect_pair(client_cfg, server_cfg);
+    let out = pump_handshake(&mut client, &mut server);
+    let msg = format!("{out:?}");
+    assert!(
+        out.is_err(),
+        "swapped-key client must not complete handshake"
+    );
+    assert!(
+        !msg.contains("PinnedKeyMismatch") && !msg.contains("mismatch"),
+        "failure must be a signature error, not pin mismatch: {msg}"
+    );
+}
+
+#[test]
+fn tls13_signature_failure_accepted_when_signature_check_asserted_server_side() {
+    let (server_id, client_id) = ids();
+    let other = Identity::generate().unwrap();
+    let inner = ws_core::tls::PinnedClientVerifier::new(
+        TrustStore::new([client_id.host_id()]),
+        rustls::crypto::ring::default_provider().into(),
+    );
+    let verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
+        Arc::new(AssertingClientSigVerifier { inner });
+    let server_cfg = server_config_with_client_verifier(verifier);
+    let (mut client, mut server) =
+        connect_pair(swapped_key_client_config(&client_id, &other), server_cfg);
+    let out = pump_handshake(&mut client, &mut server);
+    assert!(out.is_ok(), "asserting verifier must accept: {out:?}");
+    let _ = server_id;
+}
