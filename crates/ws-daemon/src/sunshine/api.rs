@@ -254,6 +254,44 @@ impl SunshineApi {
             .unwrap_or(false))
     }
 
+    /// GET /api/clients/list：返回 (name, uuid) 列表。
+    pub async fn clients_list(&self) -> Result<Vec<(String, String)>, ApiError> {
+        let bytes = self
+            .exchange(Method::GET, "/api/clients/list", None, true)
+            .await?;
+        let json = Self::decode_json(&bytes)?;
+        let mut out = Vec::new();
+        let items = json
+            .get("named_certs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for item in items {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let uuid = item
+                .get("uuid")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            out.push((name, uuid));
+        }
+        Ok(out)
+    }
+
+    /// POST /api/clients/unpair。
+    pub async fn unpair(&self, uuid: &str) -> Result<bool, ApiError> {
+        let body = serde_json::json!({ "uuid": uuid }).to_string();
+        let bytes = self.post_json("/api/clients/unpair", body).await?;
+        Ok(Self::decode_json(&bytes)?
+            .get("status")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
     pub async fn permissions(&self) -> Result<Vec<SunshinePermission>, ApiError> {
         let bytes = self
             .exchange(Method::GET, "/api/permissions", None, true)

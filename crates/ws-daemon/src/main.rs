@@ -1,16 +1,29 @@
-//! macOS / Linux 协作服务端占位入口；运行单元、身份与信任建立随网络层落地。
+//! macOS / Linux 协作服务端入口。
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        println!(
-            "ws-daemon {}: run / identity / trust land with the network layer",
-            env!("CARGO_PKG_VERSION")
-        );
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        eprintln!("ws-daemon: unsupported operating system");
-    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = match ws_daemon::cli::parse_args(&args) {
+        Ok(cmd) => cmd,
+        Err(usage) => {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        }
+    };
+    let code = match command {
+        ws_daemon::cli::Command::Run => ws_daemon::run::run(),
+        ws_daemon::cli::Command::IdentityShow => ws_daemon::cli::identity_show(),
+        ws_daemon::cli::Command::TrustAddClient { label } => {
+            ws_daemon::cli::trust_add_client(&label)
+        }
+        ws_daemon::cli::Command::TrustList => ws_daemon::cli::trust_list(),
+        ws_daemon::cli::Command::TrustRemove { spki } => ws_daemon::cli::trust_remove(&spki),
+    };
+    std::process::exit(code);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn main() {
+    eprintln!("ws-daemon: unsupported operating system");
     std::process::exit(2);
 }

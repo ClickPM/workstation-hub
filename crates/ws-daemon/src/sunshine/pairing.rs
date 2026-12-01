@@ -92,7 +92,8 @@ pub struct PendingPairing {
 pub struct PairRequest {
     pub pin: Pin,
     pub client_name: String,
-    pub peer: IpAddr,
+    /// 对端可能使用的源 IP 集合（peer 全部连接地址 ∪ 当前连接地址，v4-mapped 归一）。
+    pub peers: Vec<IpAddr>,
     pub timeout: Duration,
 }
 
@@ -296,7 +297,10 @@ impl PairingCoordinator {
             };
             let matches: Vec<_> = pending
                 .iter()
-                .filter(|p| parse_session_ip(&p.address) == Some(normalize_ip(req.peer)))
+                .filter(|p| {
+                    parse_session_ip(&p.address)
+                        .is_some_and(|ip| req.peers.iter().any(|peer| normalize_ip(*peer) == ip))
+                })
                 .cloned()
                 .collect();
             match matches.len() {
@@ -327,7 +331,7 @@ impl PairingCoordinator {
             }
         };
         let tag = matched.id.tag();
-        tracing::info!(pairing_tag = %tag, peer = %req.peer, "submitting sunshine pairing PIN");
+        tracing::info!(pairing_tag = %tag, "submitting sunshine pairing PIN");
         let post_deadline = std::cmp::max(deadline, Instant::now() + self.post_grace);
         let mut submit = Box::pin(api.submit_pin(&matched.id, &req.pin, &req.client_name));
         let outcome = tokio::select! {
@@ -339,7 +343,7 @@ impl PairingCoordinator {
         match outcome {
             SubmitOutcome::Done(Ok(true)) => {
                 let elapsed = start.elapsed();
-                tracing::info!(pairing_tag = %tag, peer = %req.peer, elapsed_ms = elapsed.as_millis(), "sunshine pairing succeeded");
+                tracing::info!(pairing_tag = %tag, elapsed_ms = elapsed.as_millis(), "sunshine pairing succeeded");
                 Ok(PairSuccess {
                     pairing_tag: tag,
                     elapsed,
@@ -499,7 +503,7 @@ mod tests {
         PairRequest {
             pin: Pin::new("1234").unwrap(),
             client_name: "client".to_owned(),
-            peer: "192.0.2.10".parse().unwrap(),
+            peers: vec!["192.0.2.10".parse().unwrap()],
             timeout: Duration::from_secs(2),
         }
     }
@@ -650,7 +654,7 @@ mod tests {
         let api = MockPinApi::default();
         api.add(&id(1), "192.0.2.10");
         let mut r = req();
-        r.peer = "::ffff:192.0.2.10".parse().unwrap();
+        r.peers = vec!["::ffff:192.0.2.10".parse().unwrap()];
         assert!(coordinator().pair_begin(&api, r).await.is_ok());
     }
 
@@ -757,5 +761,17 @@ mod tests {
         let pid = PairingId::new(&id(1)).unwrap();
         assert_eq!(pid.tag().len(), 8);
         assert!(!format!("{pid:?}").contains(&id(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn multi_peer_matching() {
+        let api = MockPinApi::default();
+        api.add(&id(1), "192.0.2.99");
+        *api.submit_result.lock().unwrap() = VecDeque::from([Ok(true)]);
+        let c = coordinator();
+        let mut r = req();
+        r.peers = vec!["192.0.2.10".parse().unwrap(), "192.0.2.99".parse().unwrap()];
+        let result = c.pair_begin(&api, r).await;
+        assert!(result.is_ok());
     }
 }

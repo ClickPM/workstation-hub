@@ -17,7 +17,11 @@ workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 ws-proto = { path = "../ws-proto", version = "0.1.0" }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+ws-core = { path = "../ws-core", version = "0.1.0" }
+minicbor = { workspace = true }
+rand = { workspace = true }
+tracing-subscriber = { workspace = true }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
 rustls-pki-types = { version = "1.16", features = ["std"] }

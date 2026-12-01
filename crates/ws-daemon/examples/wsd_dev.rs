@@ -17,7 +17,7 @@ mod imp {
 
     pub fn print_usage() {
         eprintln!(
-            "usage: wsd_dev sunshine <verify-install|enforce|rollback|ensure-creds|restart|status|permissions|pending>\n\
+            "usage: wsd_dev sunshine <verify-install|enforce|rollback|ensure-creds|restart|status|permissions|pending|clients|unpair <uuid>>\n\
              usage: wsd_dev ddc <list|probe-lib|read <edid_hash> <code>|rewrite-same <edid_hash> <code>>\n\
              usage: wsd_dev privacy\n\
              usage: wsd_dev power state                                                        (Linux, read-only)\n\
@@ -135,6 +135,19 @@ mod imp {
                     },
                     Err(e) => Err(e),
                 }
+            }
+            "clients" => {
+                let s = sunshine()?;
+                let api = s.api().map_err(|e| e.to_string())?;
+                let clients = api.clients_list().await.map_err(|e| e.to_string())?;
+                println!("clients: {}", clients.len());
+                for (name, uuid) in &clients {
+                    println!("  {} {}", name, uuid.chars().take(8).collect::<String>());
+                }
+                Ok(())
+            }
+            _ if command.starts_with("unpair") => {
+                Err("use: wsd_dev sunshine unpair <uuid>".to_owned())
             }
             _ => Err("unknown sunshine subcommand".to_owned()),
         }
@@ -735,6 +748,30 @@ mod imp {
             return 2;
         }
         let result = match args[1].as_str() {
+            "sunshine" if args.len() == 4 && args[2] == "unpair" => {
+                (async {
+                    let s = sunshine()?;
+                    let api = s.api().map_err(|e| e.to_string())?;
+                    // unpair 接受前缀：经 clients_list 解析，必须恰好一个匹配，避免打印完整 uuid。
+                    let clients = api.clients_list().await.map_err(|e| e.to_string())?;
+                    let matches: Vec<_> = clients
+                        .iter()
+                        .filter(|(_, uuid)| uuid.starts_with(&args[3]))
+                        .collect();
+                    let uuid = match matches.len() {
+                        1 => matches[0].1.clone(),
+                        n => {
+                            return Err(format!(
+                                "unpair prefix matches {n} clients, need exactly 1"
+                            ));
+                        }
+                    };
+                    let ok = api.unpair(&uuid).await.map_err(|e| e.to_string())?;
+                    println!("unpair status: {ok}");
+                    Ok(())
+                })
+                .await
+            }
             "sunshine" if args.len() == 3 => sunshine_command(&args[2]).await,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             "ddc" => ddc_command(&args),

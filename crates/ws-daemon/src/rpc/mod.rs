@@ -4,6 +4,7 @@ pub mod display;
 pub mod host;
 pub mod sunshine;
 pub mod types;
+pub mod wire;
 
 use crate::display::DdcError;
 

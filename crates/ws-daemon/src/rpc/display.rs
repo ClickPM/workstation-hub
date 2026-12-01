@@ -37,6 +37,22 @@ fn err(code: ws_proto::error_code::ErrorCode, message: impl Into<String>) -> Rpc
     }
 }
 
+/// set_vcp 写入结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetVcpWrite {
+    /// 实际写入了总线。
+    Written,
+    /// 目标值已生效，未写。
+    AlreadyAtTarget,
+}
+
+/// set_vcp 内部结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetVcpOutcome {
+    pub result: SetVcpResult,
+    pub write: SetVcpWrite,
+}
+
 pub struct DisplayService {
     backend: Arc<dyn DdcBackend>,
     self_host_id: String,
@@ -111,7 +127,8 @@ impl DisplayService {
     }
 
     /// display.set_vcp：CAS + 冷却；整个调用持有 last_switch 锁串行化。
-    pub fn set_vcp(&self, p: &SetVcpParams) -> Result<SetVcpResult, RpcError> {
+    /// 返回是否真正写入总线（Written）或目标值已生效（AlreadyAtTarget）。
+    pub fn set_vcp(&self, p: &SetVcpParams) -> Result<SetVcpOutcome, RpcError> {
         use ws_proto::error_code::ErrorCode;
         let mut last_switch = self
             .last_switch
@@ -141,7 +158,10 @@ impl DisplayService {
         match self.backend.read_vcp(hash, p.code) {
             Ok(current) if current.value == p.value => {
                 // 目标值已生效：直接成功，不写、不启动冷却。
-                return Ok(SetVcpResult {});
+                return Ok(SetVcpOutcome {
+                    result: SetVcpResult {},
+                    write: SetVcpWrite::AlreadyAtTarget,
+                });
             }
             Ok(_) => {}
             Err(
@@ -159,7 +179,10 @@ impl DisplayService {
             .write_vcp(hash, p.code, p.value)
             .map_err(RpcError::from)?;
         last_switch.insert(hash.to_owned(), self.clock.now());
-        Ok(SetVcpResult {})
+        Ok(SetVcpOutcome {
+            result: SetVcpResult {},
+            write: SetVcpWrite::Written,
+        })
     }
 }
 
