@@ -47,15 +47,15 @@
 | 显示 | `display.set_vcp` | C→S | `{ edid_hash, code, value, expected_owner, switch_cooldown_s? }`。`expected_owner` 是客户端推导出的当前视频源主机的 `host_id`（SPKI 哈希的 64 位小写十六进制，规则 4；不是 `hosts.toml` 的 `id`）。服务端先比较再设置：只在 `expected_owner` 等于本机 `host_id` 时继续，否则返回 `cas_mismatch`、不碰总线；再执行冷却时间，时长取请求里的 `switch_cooldown_s`（客户端从 `displays.toml` 对应 monitor 带上），省略为 4 s；**幂等**。**写入返回成功不代表生效**（E13：非当前源的 `SetVCPFeature` 返回成功、被显示器静默丢弃），切换结果以 `active_only` 输入的读回确认 |
 | 显示 | `display.ensure_capture_target` | C→S | mac：`{ target: physical\|virtual }`，**幂等**。`physical`（默认）：确保没有本项目创建的虚拟屏、Sunshine 不设 `output_name`；`virtual`（仅当该输入 `hpd_on_switch_away = "dropped"`）：确保虚拟屏存在（**不设为主显示器**），把它当前的 `CGDirectDisplayID` 写入 `output_name` 并重启 Sunshine，再从 Sunshine 日志确认选中的就是该编号（指向不存在的编号时 Sunshine 静默改采物理屏，E2）。返回 `{ target, display_id }` |
 | 电源 | `policy.report_master_state` | C→S | `{ state: awake\|idle\|sleeping\|lid_closed }`；只能尽力投递，以租约过期为准 |
-| 电源 | `policy.exec_action` | C→S | `{ action: display_wake\|display_sleep\|custom_hook, hook_name? }`；`custom_hook` 必须为 `at_most_once` |
+| 电源 | `policy.exec_action` | C→S | `{ action: display_wake\|display_sleep\|custom_hook, hook_name? }`；`custom_hook` 必须为 `at_most_once`。`display_sleep` 仅当服务端 `daemon.toml` 的 `power.allow_remote_display_sleep = true` 时执行，否则返回 `not_supported`、不碰电源；`display_wake` 不受该开关约束（唤醒没有安全成本，主控端解锁 / 到位时必须能唤醒） |
 | Sunshine | `sunshine.status` | C→S | 版本、运行状态、会话数、编码器、采集后端（AVFoundation / SCK / KMS / NvFBC / wlr / X11）；字段与取值见 § 1.5 |
-| Sunshine | `sunshine.pair_begin` | C→S | `{ pin, client_name, timeout_s ≤ 30 }`：服务端轮询 `GET /api/pin`，要求**恰好一个**待配对会话的 `address` 属于发起方主控端已认证控制连接的对端地址，再 `POST /api/pin {pairing_id, pin, name: client_name}`；没有或多于一个时失败，不做猜测。**名称不参与匹配**（E5：moonlight-qt 固定上报 `roth`）。失败、超时或取消时立即 `DELETE /api/pin` 清理该会话（moonlight 放弃后 Sunshine 仍会保留到 5 分钟过期）。PIN 错误时 `POST /api/pin` 要等约 `ping_timeout` 才返回 `false`。服务端同一时刻只处理一个 `pair_begin`（不论来自哪个主控端；同一 `request_id` 的重发由去重缓存合并，不算新请求），已有在途配对时返回 `pair_busy`；被 `sunshine.pair_cancel` 取消时返回 `pair_cancelled`。`pairing_id` 只在 daemon 内部使用，不出现在线协议中（规则 8） |
+| Sunshine | `sunshine.pair_begin` | C→S | `{ pin, client_name, timeout_s ≤ 30 }`：服务端轮询 `GET /api/pin`，要求**恰好一个**待配对会话的 `address` 属于发起方主控端（同一已认证 `host_id`）全部已认证控制连接（Active 与 Standby，不限于发起本次调用的那条连接）的对端地址（只比较 IP，IPv4 映射的 IPv6 地址按 IPv4 比较），再 `POST /api/pin {pairing_id, pin, name: client_name}`；没有或多于一个时失败，不做猜测。**名称不参与匹配**（E5：moonlight-qt 固定上报 `roth`）。失败、超时或取消时立即 `DELETE /api/pin` 清理该会话（moonlight 放弃后 Sunshine 仍会保留到 5 分钟过期）。PIN 错误时 `POST /api/pin` 要等约 `ping_timeout` 才返回 `false`。服务端同一时刻只处理一个 `pair_begin`（不论来自哪个主控端；同一 `request_id` 的重发由去重缓存合并，不算新请求），已有在途配对时返回 `pair_busy`；被 `sunshine.pair_cancel` 取消时返回 `pair_cancelled`。`pairing_id` 只在 daemon 内部使用，不出现在线协议中（规则 8） |
 | Sunshine | `sunshine.pair_cancel` | C→S | `{}`：取消同一主控端（同一已认证 `host_id`，不要求同一条连接：信道切换后取消可能走另一条连接）当前在途的 `pair_begin`，由该 `pair_begin` 负责 `DELETE /api/pin` 清理并以 `pair_cancelled` 结束；没有在途配对、或在途配对属于其他主控端时直接成功，不影响它 |
 | Sunshine | `sunshine.end_session` | C→S | **仅用户显式“结束串流会话”时调用**（`POST /api/apps/close`）；切流路径禁止使用 |
 | 会话 | `session.ping` | C→S | `{}` → `{}`；由 `ws-core` 框架直接应答，不进去重缓存、不交给业务处理器；用于升档探测与被提升 Standby 的 Active 保活 |
 | 剪贴板 | `clipboard.offer` | 双向（仅 Win ↔ Mac） | 只含元数据：`{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name, size, mtime}], image?{w, h} }`；**不预先计算内容哈希** |
 | 剪贴板 | `clipboard.pull` | C↔S | 申请一次性 `ticket`（TTL 60s，绑定 `offer_id` 与对端身份）→ 在数据连接上传输，按分片用 BLAKE3 校验 |
-| 事件 | `event.display_changed` / `event.owner_changed` / `event.health_changed` / `event.clip_offer` | S→C | 带会话序号 `seq`，可重放 |
+| 事件 | `event.display_changed` / `event.owner_changed` / `event.health_changed` / `event.clip_offer` | S→C | 带会话序号 `seq`，可重放。`owner_changed`：服务端不推导 owner（Mac 读回为 `unreliable`），只在某 `edid_hash` 出现、消失、HPD 变化，或本机实际写了 `0x60` 时发 `{ edid_hash }`，省略 `owner` 表示请主控端重新推导。`health_changed` 表示服务端整体健康：任一主控端（按 `host_id`，以它最近续租的会话为准，旧会话的到期不计）的 `presence_lease` 过期即 `degraded`（`message = "presence lease expired"`），全部恢复即 `healthy`（`message = "presence lease renewed"`）；只在整体状态翻转时发 |
 | 本地 | `event.hosts_changed` | agent 内部 | 注册表变更后通知 Host Actor 做差量协调 |
 
 ### 1.4 会话、顺序与幂等（审计 C1）
@@ -104,7 +104,7 @@
 - `display.list`：`is_virtual` 只标本项目创建的虚拟屏，其他虚拟屏（AirPlay、随航等：没有 EDID、不能 DDC，与 owner 推导无关）不列出。没有 EDID 的显示器（含本项目的虚拟屏）省略 `edid_hash`（§ 3.2）；平台给不出时省略 `uuid`（如 Linux DRM 没有显示器 UUID）与 `connector`（如 macOS 只在能确定是 HDMI 时给出）。`display_changed` 事件的 `displays` 与此相同。
 - `sunshine.status`：`running` 表示 Sunshine 管理 API 可达；`encoder` 是当前一次启动日志里探测到的编码器，多个用 `, ` 连接；`version` / `encoder` / `capture_backend` 未知时（如 Sunshine 未运行、日志读不到）省略。
 
-事件 payload 编码为 `event { seq, event, data }`；`event` 文本不带 `event.` 前缀：`display_changed` 的 data 为 `{ displays }`，`owner_changed` 为 `{ edid_hash, owner? }`，`health_changed` 为 `{ status, message? }`，`clip_offer` 为 `clipboard.offer` 的 params。控制连接的 `state_snapshot` payload 为 `{ seq, state }`，其中 `state` 是不透明 CBOR，内容由 R2 定义并回填本文。`presence_lease` 的 payload 为 `{ ttl_ms }`；续租间隔由信道参数表的 `lease_renew_s` 决定。
+事件 payload 编码为 `event { seq, event, data }`；`event` 文本不带 `event.` 前缀：`display_changed` 的 data 为 `{ displays }`，`owner_changed` 为 `{ edid_hash, owner? }`，`health_changed` 为 `{ status, message? }`，`clip_offer` 为 `clipboard.offer` 的 params。控制连接的 `state_snapshot` payload 为 `{ seq, state }`。`state` 是 CBOR map（文本 key）：`{ displays, health: { status: healthy|degraded, message? }, lease: none|active|expired, master_state?: awake|idle|sleeping|lid_closed, capture_target?: { target: physical|virtual, display_id } }`。它是服务端缓存的只读视图，生成时不做 DDC / Sunshine I/O：`displays` 与 `display.list` 的结果同形；`health` 与 `event.health_changed` 同义；`lease` 与 `master_state` 指本连接对端主控端（按 `host_id`）的租约状态与最近一次上报的主控状态，从未续租为 `none`，从未上报则省略 `master_state`；`capture_target` 只在 mac、且本进程确认过采集目标后出现，`display_id` 与 `display.ensure_capture_target` 的返回值相同。`presence_lease` 的 payload 为 `{ ttl_ms }`；续租间隔由信道参数表的 `lease_renew_s` 决定。
 
 ### 1.6 错误码目录
 
@@ -122,7 +122,7 @@
 | `cooldown_active` | 显示器切换冷却期尚未结束 |
 | `unknown_method` | 方法名不在目录中 |
 | `invalid_params` | 参数缺失、类型或取值不合法 |
-| `not_supported` | 对端未声明所需能力 |
+| `not_supported` | 对端未声明所需能力，或服务端不支持 / 未启用该操作（如平台不支持、显示器不支持 DDC 或该 VCP 码、`display_sleep` 被 `allow_remote_display_sleep = false` 关闭） |
 | `local_only` | 特权方法只能从本地 `ws-local` 调用 |
 | `pair_no_pending_session` | Sunshine 没有待配对会话 |
 | `pair_ambiguous` | Sunshine 存在多个候选待配对会话 |
@@ -327,6 +327,8 @@ auto_fetch_max_bytes = 8388608                        # 开启后单项上限 8M
 max_image_pixels = 100000000
 ```
 
+**本机身份私钥 `identity.pem`**：与 `daemon.toml` 同目录，Ed25519 PKCS#8 PEM，文件 `0600`（规则 8）；不存在时由 `ws-daemon run` 或 `ws-daemon identity show` 首次生成，已存在时绝不覆盖。本机 `host_id` 由它的 SPKI 推导（§ 1.2）。
+
 **信任库 `trust.toml`**（R2 裁定 3，2026-12-01）：服务端信任的客户端 SPKI 清单，§ 1.2 第 2 步「服务端比对自己的信任库」读的就是它。
 - **路径**：与 `daemon.toml` 同目录，即 01 § 五第 6 条的密钥目录——mac `~/Library/Application Support/WorkstationHub/trust.toml`，linux `$XDG_CONFIG_HOME/workstation-hub/trust.toml`（未设 `XDG_CONFIG_HOME` 时为 `~/.config/workstation-hub/`）。目录 `0700`，文件 `0600`（规则 8）。
 - **格式**：TOML，每个客户端一条 `[[clients]]`：
@@ -362,6 +364,11 @@ added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
   - 串流：`stream.pair|start|stop`
   - 剪贴板与策略：`clipboard.pull|cancel|settings`、`policy.list|reload`
   - 信任：`trust.list|add_client|remove|pair_open`（**仅本地可用**；daemon 侧的写入语义见 § 3.4「信任库」）
+    - `trust.list` `{}` → `{ clients: [{ spki_sha256, label, added_at }] }`，`added_at` 为 RFC 3339 文本；
+    - `trust.add_client` `{ spki_sha256, label }` → `{ created }`：`spki_sha256` 先去首尾空白、转小写，须为 64 位十六进制；`label` 去首尾空白后不得为空，不超过 128 字节，不含控制字符；不合法回 `invalid_params`。同一 SPKI 已存在时只更新 `label`，`created = false`；
+    - `trust.remove` `{ spki_sha256 }` → `{ removed }`；
+    - `trust.pair_open`：R6（CPace）前返回 `not_supported`。
+  - daemon 的 `ws-local` 只实现 `trust.*`：目录内的其他方法返回 `not_supported`；目录外的方法返回 `unknown_method`，response 的 `method` 写文本 `unknown`。
   - 订阅：`state.subscribe { topics }`
 - **订阅语义（保证不静默丢状态）**：
   - 先推送 `state_snapshot { seq, hosts, channels, displays, transfers, health }`；五个状态节在 R3 定义前均为不透明 CBOR。之后推送 `state_delta { seq, ops }`，每条 op 为 `{ topic, op: upsert|remove, key, value? }`，其中 `value` 同样是不透明 CBOR；
