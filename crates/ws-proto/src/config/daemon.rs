@@ -9,6 +9,10 @@ fn default_false() -> bool {
     false
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_auto_fetch_max() -> u64 {
     8_388_608
 }
@@ -108,6 +112,9 @@ pub struct VirtualDisplay {
     pub height: u32,
     /// 刷新率。
     pub hz: u32,
+    /// HiDPI：width / height 为像素、点数取一半；缺省 true。
+    #[serde(default = "default_true")]
+    pub hidpi: bool,
 }
 
 /// 显示配置。
@@ -198,14 +205,46 @@ fn valid_loopback_https(url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
-    } else if let Some((host, _port)) = authority.rsplit_once(':') {
-        host
+    if authority.contains('@') {
+        return false;
+    }
+    // 方括号内只接受 IPv6 回环；无括号只接受 IPv4 回环（无括号 IPv6 已被冒号检查拒绝）。
+    let bracketed = authority.starts_with('[');
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let Some((host, after)) = v6.split_once(']') else {
+            return false;
+        };
+        let port = match after.strip_prefix(':') {
+            Some(port) => Some(port),
+            None if after.is_empty() => None,
+            _ => return false,
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        (host, port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return false;
+        }
+        (host, Some(port))
     } else {
-        authority
+        (authority, None)
     };
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    if let Some(port) = port
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    if bracketed {
+        return host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl DaemonConfig {
@@ -249,6 +288,15 @@ impl DaemonConfig {
             errors.push(invalid(
                 "sunshine.admin_url",
                 "must be https:// with a loopback host",
+            ));
+        }
+        if let Some(v) = &self.display.virtual_display
+            && v.hidpi
+            && (v.width % 2 != 0 || v.height % 2 != 0)
+        {
+            errors.push(invalid(
+                "display.virtual",
+                "width and height must be even when hidpi = true",
             ));
         }
         if self.clipboard.auto_fetch_max_bytes > 8_388_608 {

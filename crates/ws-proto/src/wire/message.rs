@@ -70,7 +70,14 @@ pub enum ControlMessage {
     Unknown,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCAN_TYPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn scan_type(input: &[u8]) -> Result<String, decode::Error> {
+    #[cfg(test)]
+    SCAN_TYPE_CALLS.with(|c| c.set(c.get() + 1));
     let mut d = Decoder::new(input);
     let len = d
         .map()?

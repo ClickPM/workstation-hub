@@ -159,3 +159,33 @@ fn host_id_is_sha256_of_spki() {
         expect.as_slice()
     );
 }
+
+#[test]
+fn identity_concurrent_create_same_host_id() {
+    for round in 0..20 {
+        let path = temp_path("identityrace");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            joins.push(std::thread::spawn(move || {
+                barrier.wait();
+                Identity::load_or_create(&path).map(|id| id.host_id())
+            }));
+        }
+        let mut ids = Vec::new();
+        for j in joins {
+            match j.join().expect("thread") {
+                Ok(id) => ids.push(id),
+                Err(err) => panic!("round {round}: load_or_create failed: {err}"),
+            }
+        }
+        let reload = Identity::load_or_create(&path).expect("reload").host_id();
+        assert!(
+            ids.iter().all(|id| *id == reload),
+            "round {round}: differing host ids"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+}

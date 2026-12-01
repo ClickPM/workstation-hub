@@ -1,4 +1,4 @@
-use minicbor::{Decode, Encoder};
+use minicbor::{Decode, Encode, Encoder};
 use std::io::Read;
 use ws_proto::RawCbor;
 use ws_proto::config::daemon::DaemonConfig;
@@ -35,13 +35,28 @@ fn empty_raw() -> RawCbor {
 
 fn sample_display() -> DisplayInfo {
     DisplayInfo {
-        edid_hash: EdidHash::from("xmi27a1-example"),
-        uuid: "display-uuid".into(),
-        connector: "HDMI-1".into(),
+        edid_hash: Some(EdidHash::from("xmi27a1-example")),
+        uuid: Some("display-uuid".into()),
+        connector: Some("HDMI-1".into()),
         hpd: true,
         ddc_capable: true,
         is_virtual: false,
     }
+}
+
+/// 编码后的 CBOR 中精确匹配文本 key（长度前缀 + 字节）。
+fn cbor_has_key(bytes: &[u8], key: &str) -> bool {
+    let len = key.len();
+    assert!(len < 256, "test keys are short");
+    let mut needle = if len < 24 {
+        vec![0x60u8 + len as u8]
+    } else {
+        vec![0x78u8, len as u8]
+    };
+    needle.extend_from_slice(key.as_bytes());
+    bytes
+        .windows(needle.len())
+        .any(|window| window == needle.as_slice())
 }
 
 fn sample_clip_offer() -> ClipOffer {
@@ -357,6 +372,7 @@ fn request_cases() -> Vec<Request> {
                 code: 0x60,
                 value: 16,
                 expected_owner: "master".into(),
+                switch_cooldown_s: None,
             }),
         },
         Request {
@@ -398,9 +414,7 @@ fn request_cases() -> Vec<Request> {
         Request {
             request_id: id,
             delivery: Delivery::AtLeastOnce,
-            call: RpcCall::SunshinePairCancel(PairCancelParams {
-                pairing_id: PairingId::new("pairing"),
-            }),
+            call: RpcCall::SunshinePairCancel(PairCancelParams {}),
         },
         Request {
             request_id: id,
@@ -606,6 +620,7 @@ fn local_method_catalog_complete() {
         "policy.list",
         "policy.reload",
         "trust.list",
+        "trust.add_client",
         "trust.remove",
         "trust.pair_open",
         "state.subscribe",
@@ -627,6 +642,7 @@ fn local_messages_roundtrip() {
         }),
         LocalMessage::Request(LocalRequest {
             request_id: RequestId::from([1; 16]),
+            delivery: Delivery::AtLeastOnce,
             method: LocalMethod::HostsList,
             params: Some(raw.clone()),
         }),
@@ -676,7 +692,9 @@ fn spec_toml_blocks() -> Vec<String> {
 
 fn spec_block(index: usize) -> String {
     // 02 用 “…” 作为 SPKI 占位符；测试中替换为固定合法 hex。
-    spec_toml_blocks()[index].replace("\"…\"", &format!("\"{}\"", "ab".repeat(32)))
+    spec_toml_blocks()[index]
+        .replace("\"…\"", &format!("\"{}\"", "ab".repeat(32)))
+        .replace("\"3f1c…\"", &format!("\"{}\"", "cd".repeat(32)))
 }
 
 #[test]
@@ -709,5 +727,660 @@ fn spec_example_policies_parses() {
 
 #[test]
 fn spec_example_daemon_parses() {
-    DaemonConfig::from_toml_str(&spec_block(3)).unwrap();
+    let daemon = DaemonConfig::from_toml_str(&spec_block(3)).unwrap();
+    assert_eq!(
+        daemon.display.virtual_display.as_ref().map(|v| v.hidpi),
+        Some(true)
+    );
+}
+
+#[test]
+fn spec_example_trust_parses() {
+    ws_proto::config::trust::TrustFile::from_toml_str(&spec_block(4)).unwrap();
+}
+
+#[test]
+fn host_info_result_roundtrip() {
+    let result = HostInfoResult {
+        os: "macos".into(),
+        os_version: "15.1".into(),
+        arch: "aarch64".into(),
+        hostname: "studio".into(),
+        sunshine: Some(SunshineStatus {
+            running: true,
+            sessions: 0,
+            version: None,
+            encoder: None,
+            capture_backend: None,
+        }),
+    };
+    let decoded: HostInfoResult = decode_cbor(&cbor(&result));
+    assert_eq!(decoded, result);
+    // 缺 os 必须解码失败。
+    let mut partial = Vec::new();
+    let mut e = Encoder::new(&mut partial);
+    e.map(3).unwrap();
+    for (k, v) in [
+        ("os_version", "15.1"),
+        ("arch", "aarch64"),
+        ("hostname", "studio"),
+    ] {
+        e.str(k).unwrap();
+        e.str(v).unwrap();
+    }
+    let mut d = minicbor::Decoder::new(&partial);
+    assert!(HostInfoResult::decode(&mut d, &mut ()).is_err());
+}
+
+#[test]
+fn host_privacy_status_roundtrip() {
+    let result = HostPrivacyStatusResult {
+        mac: Some(MacPrivacyStatus {
+            sunshine_screen_recording: Some(PermissionStatus::Granted),
+            sunshine_accessibility: Some(PermissionStatus::Denied),
+            sunshine_system_audio: Some(PermissionStatus::NotDetermined),
+            clipboard_access_policy: Some("always_allow".into()),
+        }),
+        linux: Some(LinuxPrivacyStatus {
+            i2c_permission: Some(true),
+            gsd_power_suspend_user: Some(false),
+            gsd_power_suspend_gdm: Some(true),
+            gdm_autologin_enabled: Some(false),
+            sunshine_setcap: Some(true),
+        }),
+    };
+    let bytes = cbor(&result);
+    let decoded: HostPrivacyStatusResult = decode_cbor(&bytes);
+    assert_eq!(decoded, result);
+    assert!(cbor_has_key(&bytes, "mac"));
+    assert!(cbor_has_key(&bytes, "linux"));
+    assert!(cbor_has_key(&bytes, "gsd_power_suspend_user"));
+    assert!(cbor_has_key(&bytes, "gsd_power_suspend_gdm"));
+    assert!(!cbor_has_key(&bytes, "gsd_power_suspend_enabled"));
+    // OnUse 也走一遍；未知文本映射 Unknown。
+    let mac2 = MacPrivacyStatus {
+        sunshine_screen_recording: Some(PermissionStatus::OnUse),
+        sunshine_accessibility: None,
+        sunshine_system_audio: None,
+        clipboard_access_policy: None,
+    };
+    assert_eq!(decode_cbor::<MacPrivacyStatus>(&cbor(&mac2)), mac2);
+    let decoded: PermissionStatus = decode_cbor(&cbor(&"restricted"));
+    assert_eq!(decoded, PermissionStatus::Unknown);
+}
+
+#[test]
+fn network_interfaces_kind_roundtrip() {
+    for kind in [
+        InterfaceKind::Bridge,
+        InterfaceKind::Wired,
+        InterfaceKind::Wifi,
+        InterfaceKind::UsbEthernet,
+        InterfaceKind::Thunderbolt,
+        InterfaceKind::Virtual,
+        InterfaceKind::Other,
+    ] {
+        let info = NetworkInterfaceInfo {
+            name: "en0".into(),
+            kind,
+            addrs: vec!["10.0.0.2/24".into()],
+            bridge_members: vec![],
+            listening: Some(true),
+        };
+        let bytes = cbor(&info);
+        let decoded: NetworkInterfaceInfo = decode_cbor(&bytes);
+        assert_eq!(decoded, info);
+        assert!(cbor_has_key(&bytes, "addrs"));
+    }
+    let decoded: InterfaceKind = decode_cbor(&cbor(&"loopback"));
+    assert_eq!(decoded, InterfaceKind::Unknown);
+}
+
+#[test]
+fn display_info_optional_fields_roundtrip() {
+    let full = sample_display();
+    assert_eq!(decode_cbor::<DisplayInfo>(&cbor(&full)), full);
+    let bare = DisplayInfo {
+        edid_hash: None,
+        uuid: None,
+        connector: None,
+        hpd: false,
+        ddc_capable: false,
+        is_virtual: true,
+    };
+    assert_eq!(decode_cbor::<DisplayInfo>(&cbor(&bare)), bare);
+}
+
+#[test]
+fn display_info_without_optional_fields_decodes() {
+    let mut bytes = Vec::new();
+    let mut e = Encoder::new(&mut bytes);
+    e.map(3).unwrap();
+    e.str("hpd").unwrap();
+    e.bool(true).unwrap();
+    e.str("ddc_capable").unwrap();
+    e.bool(true).unwrap();
+    e.str("is_virtual").unwrap();
+    e.bool(false).unwrap();
+    let decoded: DisplayInfo = decode_cbor(&bytes);
+    assert_eq!(decoded.edid_hash, None);
+    assert_eq!(decoded.uuid, None);
+    assert_eq!(decoded.connector, None);
+    assert!(decoded.hpd);
+    // 包进 DisplayChanged 事件走 roundtrip。
+    let event = Event {
+        seq: 7,
+        body: EventBody::DisplayChanged(DisplayChanged {
+            displays: vec![decoded],
+        }),
+    };
+    let decoded_msg = roundtrip_message(&ControlMessage::Event(event.clone()));
+    assert_eq!(decoded_msg, ControlMessage::Event(event));
+}
+
+#[test]
+fn set_vcp_switch_cooldown_roundtrip() {
+    let params = SetVcpParams {
+        edid_hash: EdidHash::from("xmi27a1-example"),
+        code: 0x60,
+        value: 16,
+        expected_owner: "ab".repeat(32),
+        switch_cooldown_s: Some(9),
+    };
+    let bytes = cbor(&params);
+    let decoded: SetVcpParams = decode_cbor(&bytes);
+    assert_eq!(decoded, params);
+    assert_eq!(decoded.effective_switch_cooldown_s(), 9);
+    assert!(cbor_has_key(&bytes, "switch_cooldown_s"));
+}
+
+#[test]
+fn set_vcp_without_cooldown_decodes_default() {
+    let params = SetVcpParams {
+        edid_hash: EdidHash::from("xmi27a1-example"),
+        code: 0x60,
+        value: 16,
+        expected_owner: "ab".repeat(32),
+        switch_cooldown_s: None,
+    };
+    let bytes = cbor(&params);
+    assert!(!cbor_has_key(&bytes, "switch_cooldown_s"));
+    let decoded: SetVcpParams = decode_cbor(&bytes);
+    assert_eq!(decoded.switch_cooldown_s, None);
+    assert_eq!(decoded.effective_switch_cooldown_s(), 4);
+}
+
+#[test]
+fn sunshine_status_optional_fields() {
+    for backend in [
+        CaptureBackend::NvFbc,
+        CaptureBackend::Wlr,
+        CaptureBackend::X11,
+        CaptureBackend::Kms,
+        CaptureBackend::Sck,
+        CaptureBackend::AvFoundation,
+    ] {
+        let status = SunshineStatus {
+            running: true,
+            sessions: 2,
+            version: Some("0.24.0".into()),
+            encoder: Some("h264, hevc".into()),
+            capture_backend: Some(backend),
+        };
+        assert_eq!(decode_cbor::<SunshineStatus>(&cbor(&status)), status);
+    }
+    // 旧形态：只有 running + sessions。
+    let mut bytes = Vec::new();
+    let mut e = Encoder::new(&mut bytes);
+    e.map(2).unwrap();
+    e.str("running").unwrap();
+    e.bool(true).unwrap();
+    e.str("sessions").unwrap();
+    e.u32(1).unwrap();
+    let decoded: SunshineStatus = decode_cbor(&bytes);
+    assert!(decoded.running);
+    assert_eq!(decoded.sessions, 1);
+    assert_eq!(decoded.version, None);
+    assert_eq!(decoded.encoder, None);
+    assert_eq!(decoded.capture_backend, None);
+}
+
+#[test]
+fn pair_cancel_has_empty_params() {
+    let bytes = cbor(&PairCancelParams {});
+    assert_eq!(bytes, vec![0xa0], "params must encode as empty map");
+    // 旧形态带 pairing_id：未知 key 忽略。
+    let mut legacy = Vec::new();
+    let mut e = Encoder::new(&mut legacy);
+    e.map(1).unwrap();
+    e.str("pairing_id").unwrap();
+    e.str("x").unwrap();
+    let decoded: PairCancelParams = decode_cbor(&legacy);
+    assert_eq!(decoded, PairCancelParams {});
+}
+
+#[test]
+fn error_codes_pair_cancelled_busy_roundtrip() {
+    for code in [ErrorCode::PairCancelled, ErrorCode::PairBusy] {
+        assert_eq!(decode_cbor::<ErrorCode>(&cbor(&code)), code);
+    }
+}
+
+#[test]
+fn clipboard_pull_result_uses_expires_in_s() {
+    let result = ClipboardPullResult {
+        ticket: "t".into(),
+        expires_in_s: 30,
+    };
+    let bytes = cbor(&result);
+    assert!(cbor_has_key(&bytes, "expires_in_s"));
+    assert_eq!(decode_cbor::<ClipboardPullResult>(&bytes), result);
+}
+
+#[test]
+fn daemon_virtual_hidpi_defaults_true() {
+    let input = daemon_with_listen("\"127.0.0.1:7443\"")
+        + "\n[display]\nvirtual = { width = 2880, height = 1800, hz = 120 }\n";
+    let cfg = DaemonConfig::from_toml_str(&input).unwrap();
+    assert_eq!(
+        cfg.display.virtual_display.as_ref().map(|v| v.hidpi),
+        Some(true)
+    );
+}
+
+#[test]
+fn daemon_virtual_hidpi_requires_even_size() {
+    let odd = daemon_with_listen("\"127.0.0.1:7443\"")
+        + "\n[display]\nvirtual = { width = 2881, height = 1800, hz = 120 }\n";
+    assert!(DaemonConfig::from_toml_str(&odd).is_err());
+    let odd_no_hidpi = daemon_with_listen("\"127.0.0.1:7443\"")
+        + "\n[display]\nvirtual = { width = 2881, height = 1800, hz = 120, hidpi = false }\n";
+    assert!(DaemonConfig::from_toml_str(&odd_no_hidpi).is_ok());
+}
+
+#[test]
+fn displays_switch_cooldown_defaults_to_4() {
+    let input = "[[monitors]]\nid = \"m\"\nlabel = \"x\"\nmode = \"master_attached\"\nedid_hash = \"x\"\n[[monitors.inputs]]\nhost_id = \"h\"\nport_label = \"hdmi1\"\nvcp_code = 96\nvcp_value = 15\nvcp_readback = \"active_only\"\nhpd_on_switch_away = \"kept\"\n";
+    let file = DisplaysFile::from_toml_str(input).unwrap();
+    assert_eq!(file.monitors[0].switch_cooldown_s, 4);
+}
+
+fn spki_hex() -> String {
+    "ab".repeat(32)
+}
+
+fn valid_trust_toml() -> String {
+    format!(
+        "[[clients]]\nspki_sha256 = \"{}\"\nlabel = \"ROG\"\nadded_at = 2026-12-01T12:00:00Z\n",
+        spki_hex()
+    )
+}
+
+#[test]
+fn trust_toml_roundtrip() {
+    use ws_proto::config::trust::TrustFile;
+    let file = TrustFile::from_toml_str(&valid_trust_toml()).unwrap();
+    let written = file.to_toml_string().unwrap();
+    let reread = TrustFile::from_toml_str(&written).unwrap();
+    assert_eq!(file, reread);
+}
+
+#[test]
+fn trust_toml_empty_is_empty() {
+    use ws_proto::config::trust::TrustFile;
+    let file = TrustFile::from_toml_str("").unwrap();
+    assert!(file.clients.is_empty());
+}
+
+#[test]
+fn trust_toml_rejects_unknown_fields() {
+    use ws_proto::config::trust::TrustFile;
+    assert!(TrustFile::from_toml_str("bogus = 1\n").is_err());
+    let inner = valid_trust_toml().replace("label = \"ROG\"", "label = \"ROG\"\nextra = 1");
+    assert!(TrustFile::from_toml_str(&inner).is_err());
+}
+
+#[test]
+fn trust_toml_rejects_bad_spki() {
+    use ws_proto::config::trust::TrustFile;
+    let upper = valid_trust_toml().replace(&spki_hex(), &"AB".repeat(32));
+    assert!(TrustFile::from_toml_str(&upper).is_err());
+    let short = valid_trust_toml().replace(&spki_hex(), &format!("{}a", "ab".repeat(31)));
+    assert!(TrustFile::from_toml_str(&short).is_err());
+}
+
+#[test]
+fn trust_toml_rejects_duplicate_spki() {
+    use ws_proto::config::trust::TrustFile;
+    let input = valid_trust_toml() + &valid_trust_toml();
+    assert!(TrustFile::from_toml_str(&input).is_err());
+}
+
+#[test]
+fn trust_toml_requires_offset_datetime() {
+    use ws_proto::config::trust::TrustFile;
+    let no_offset = valid_trust_toml().replace("2026-12-01T12:00:00Z", "2026-12-01T12:00:00");
+    assert!(TrustFile::from_toml_str(&no_offset).is_err());
+    let date_only = valid_trust_toml().replace("2026-12-01T12:00:00Z", "2026-12-01");
+    assert!(TrustFile::from_toml_str(&date_only).is_err());
+}
+
+#[test]
+fn request_peek_head_extracts_envelope() {
+    use ws_proto::wire::rpc::{HostInfoParams, Request, RpcMethod};
+    // 正例：完整请求信封。
+    let req = Request {
+        request_id: RequestId::from([7u8; 16]),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::HostInfo(HostInfoParams {}),
+    };
+    let frame = encode_frame(&ControlMessage::Request(req)).unwrap();
+    let payload = &frame[4..];
+    let (id, method) = Request::peek_head(payload).expect("head");
+    assert_eq!(id.as_bytes(), &[7u8; 16]);
+    assert_eq!(method, RpcMethod::HostInfo);
+    // type 不是 request：None。
+    let hello = ControlMessage::ServerHello(ws_proto::wire::hello::ServerHello {
+        api_revision: 1,
+        api_min_revision: 1,
+        capabilities: vec![],
+        instance_id: ws_proto::wire::ids::InstanceId::from([0u8; 16]),
+        session_id: ws_proto::wire::ids::SessionId::from([0u8; 16]),
+        resume_result: ws_proto::wire::hello::ResumeResult::SnapshotRequired,
+    });
+    let frame = encode_frame(&hello).unwrap();
+    assert!(Request::peek_head(&frame[4..]).is_none());
+    // 未知方法：None。
+    let req = Request {
+        request_id: RequestId::from([7u8; 16]),
+        delivery: Delivery::AtLeastOnce,
+        call: RpcCall::Unknown {
+            method: "no.such".into(),
+            params: None,
+        },
+    };
+    let frame = encode_frame(&ControlMessage::Request(req)).unwrap();
+    assert!(Request::peek_head(&frame[4..]).is_none());
+}
+
+fn daemon_admin_url(url: &str) -> String {
+    daemon_with_listen("\"127.0.0.1:7443\"") + &format!("\n[sunshine]\nadmin_url = \"{url}\"\n")
+}
+
+#[test]
+fn admin_url_rejects_userinfo_and_bad_host() {
+    for url in [
+        "https://127.0.0.1:47990@evil.example/",
+        "https://user@127.0.0.1:47990",
+        "https://127.0.0.1:",
+        "https://127.0.0.1:abc",
+        "https://[::1]x:1",
+    ] {
+        assert!(
+            DaemonConfig::from_toml_str(&daemon_admin_url(url)).is_err(),
+            "{url} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn admin_url_accepts_loopback_forms() {
+    for url in [
+        "https://127.0.0.1:47990",
+        "https://[::1]:47990/x",
+        "https://127.0.0.1",
+    ] {
+        assert!(
+            DaemonConfig::from_toml_str(&daemon_admin_url(url)).is_ok(),
+            "{url} must be accepted"
+        );
+    }
+}
+
+#[test]
+fn policies_action_rejects_unknown_fields() {
+    let input = r#"
+[[rules]]
+id = "r1"
+trigger = "master_usb_arrived"
+actions = [
+  { type = "display_sleep", host = "abc", hots = "typo" },
+]
+"#;
+    assert!(PoliciesFile::from_toml_str(input).is_err());
+}
+
+#[test]
+fn local_request_preserves_delivery() {
+    // 手工编码带 delivery = at_most_once 的本地请求信封。
+    let mut buf = Vec::new();
+    let mut e = Encoder::new(&mut buf);
+    e.map(4).unwrap();
+    e.str("type").unwrap().str("request").unwrap();
+    e.str("request_id").unwrap().bytes(&[3u8; 16]).unwrap();
+    e.str("delivery").unwrap().str("at_most_once").unwrap();
+    e.str("method").unwrap().str("hosts.list").unwrap();
+    let msg: LocalMessage = decode_cbor(&buf);
+    let LocalMessage::Request(req) = msg else {
+        panic!("expected request");
+    };
+    // 重新编码后 delivery 必须保留（修复前被当作未知键丢弃）。
+    let mut out = Vec::new();
+    let mut e2 = Encoder::new(&mut out);
+    req.encode(&mut e2, &mut ()).unwrap();
+    let needle: &[u8] = b"at_most_once";
+    assert!(
+        out.windows(needle.len()).any(|w| w == needle),
+        "delivery must survive the roundtrip"
+    );
+}
+
+#[test]
+fn encode_frame_rejects_illformed_raw_cbor() {
+    let indefinite = RawCbor::from_bytes(vec![0xbf, 0xff]).unwrap();
+    let snap = ControlMessage::StateSnapshot(ControlStateSnapshot {
+        seq: 1,
+        state: indefinite,
+    });
+    assert!(encode_frame(&snap).is_err());
+    // 约 40 层定长嵌套数组，超过 32 层上限。
+    let mut deep = vec![0x81; 40];
+    deep.push(0xf6);
+    let deep = RawCbor::from_bytes(deep).unwrap();
+    let snap = ControlMessage::StateSnapshot(ControlStateSnapshot {
+        seq: 1,
+        state: deep,
+    });
+    assert!(encode_frame(&snap).is_err());
+}
+
+#[test]
+fn peek_head_rejects_invalid_envelope() {
+    use ws_proto::wire::rpc::{Request, RpcMethod};
+    // 手工构造信封 CBOR（map 键值对逐个编码）。
+    fn envelope(entries: &[(&str, EnvelopeVal)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut e = Encoder::new(&mut buf);
+        e.map(entries.len() as u64).unwrap();
+        for (k, v) in entries {
+            e.str(k).unwrap();
+            match v {
+                EnvelopeVal::Str(s) => {
+                    e.str(s).unwrap();
+                }
+                EnvelopeVal::Bytes(b) => {
+                    e.bytes(b).unwrap();
+                }
+                EnvelopeVal::Int(i) => {
+                    e.u64(*i).unwrap();
+                }
+                EnvelopeVal::EmptyMap => {
+                    e.map(0).unwrap();
+                }
+            }
+        }
+        buf
+    }
+    #[derive(Clone)]
+    enum EnvelopeVal<'a> {
+        Str(&'a str),
+        Bytes(&'a [u8]),
+        Int(u64),
+        EmptyMap,
+    }
+    let id = [9u8; 16];
+    let base: Vec<(&str, EnvelopeVal)> = vec![
+        ("type", EnvelopeVal::Str("request")),
+        ("request_id", EnvelopeVal::Bytes(&id)),
+        ("delivery", EnvelopeVal::Str("at_least_once")),
+        ("method", EnvelopeVal::Str("display.set_vcp")),
+        ("params", EnvelopeVal::EmptyMap),
+    ];
+    // (a) 有效信封 + 无效 params：peek 只看信封 → Some。
+    let payload = envelope(&base);
+    let got = Request::peek_head(&payload);
+    assert_eq!(got.map(|(_, m)| m), Some(RpcMethod::DisplaySetVcp));
+    // (b) delivery 为整数：信封不合法 → None。
+    let mut bad = base.clone();
+    bad[2] = ("delivery", EnvelopeVal::Int(5));
+    assert!(Request::peek_head(&envelope(&bad)).is_none());
+    // (c) 重复 request_id → None。
+    let mut dup = base.clone();
+    dup.push(("request_id", EnvelopeVal::Bytes(&id)));
+    assert!(Request::peek_head(&envelope(&dup)).is_none());
+    // (d) 重复 method → None。
+    let mut dup = base.clone();
+    dup.push(("method", EnvelopeVal::Str("host.info")));
+    assert!(Request::peek_head(&envelope(&dup)).is_none());
+    // (e) 重复 type → None。
+    let mut dup = base.clone();
+    dup.push(("type", EnvelopeVal::Str("request")));
+    assert!(Request::peek_head(&envelope(&dup)).is_none());
+}
+
+#[test]
+fn admin_url_rejects_bracketed_ipv4() {
+    use ws_proto::config::daemon::DaemonConfig;
+    // 方括号内必须是 IPv6：括号 IPv4 拒绝（前置误收）。
+    assert!(DaemonConfig::from_toml_str(&daemon_admin_url("https://[127.0.0.1]:47990")).is_err());
+    assert!(DaemonConfig::from_toml_str(&daemon_admin_url("https://[::1]:47990")).is_ok());
+    assert!(DaemonConfig::from_toml_str(&daemon_admin_url("https://127.0.0.1:47990")).is_ok());
+}
+
+#[test]
+fn link_kind_accepts_other() {
+    let toml = valid_hosts_toml().replace("kind_hint = \"wired\"", "kind_hint = \"other\"");
+    let hosts = HostsFile::from_toml_str(&toml).unwrap();
+    assert!(
+        hosts
+            .to_toml_string()
+            .unwrap()
+            .contains("kind_hint = \"other\"")
+    );
+}
+
+#[test]
+fn request_envelope_rejects_duplicate_unknown_keys() {
+    use ws_proto::frame::decode_payload;
+    use ws_proto::wire::message::ControlMessage;
+    use ws_proto::wire::rpc::{Request, RpcMethod};
+
+    // 手工 CBOR：map 信封 + 可控未知键个数。
+    // params 恒为空表：对 display.set_vcp 而言类型化非法、信封合法。
+    fn envelope(host_info: bool, x_count: usize) -> Vec<u8> {
+        let entries = 5 + x_count;
+        let mut buf = Vec::new();
+        let mut e = Encoder::new(&mut buf);
+        e.map(entries as u64).unwrap();
+        e.str("type").unwrap().str("request").unwrap();
+        e.str("request_id").unwrap().bytes(&[9u8; 16]).unwrap();
+        e.str("delivery").unwrap().str("at_least_once").unwrap();
+        let method = if host_info {
+            "host.info"
+        } else {
+            "display.set_vcp"
+        };
+        e.str("method").unwrap().str(method).unwrap();
+        e.str("params").unwrap();
+        e.map(0).unwrap();
+        for _ in 0..x_count {
+            e.str("x").unwrap().u64(1).unwrap();
+        }
+        buf
+    }
+    // (a) 有效 host.info + 一个未知键 → 解码成功。
+    let ok = decode_payload::<ControlMessage>(&envelope(true, 1));
+    assert!(
+        matches!(ok, Ok(ControlMessage::Request(_))),
+        "single unknown key must be skipped: {ok:?}"
+    );
+    // (b) 同一未知键两次 → Err。
+    let dup = decode_payload::<ControlMessage>(&envelope(true, 2));
+    assert!(
+        dup.is_err(),
+        "duplicate unknown key must be rejected: {dup:?}"
+    );
+    // (c) display.set_vcp 空 params（类型化非法、信封合法）+ 未知键两次 → peek_head None。
+    assert!(Request::peek_head(&envelope(false, 2)).is_none());
+    // (d) 对照：未知键一次 → Some(DisplaySetVcp)。
+    assert_eq!(
+        Request::peek_head(&envelope(false, 1)).map(|(_, m)| m),
+        Some(RpcMethod::DisplaySetVcp)
+    );
+}
+
+#[test]
+fn response_encode_rejects_result_method_mismatch() {
+    use ws_proto::frame::encode_frame;
+    use ws_proto::wire::message::ControlMessage;
+    use ws_proto::wire::rpc::{
+        HostInfoResult, Response, RpcMethod, RpcResult, SessionPingResult, WireError,
+    };
+
+    fn resp(method: RpcMethod, outcome: Result<RpcResult, WireError>) -> ControlMessage {
+        ControlMessage::Response(Response {
+            request_id: ws_proto::wire::ids::RequestId::from([7u8; 16]),
+            method,
+            outcome,
+        })
+    }
+    let ping = || RpcResult::SessionPing(SessionPingResult {});
+    let host_info = || {
+        RpcResult::HostInfo(HostInfoResult {
+            os: "macos".into(),
+            os_version: "26".into(),
+            arch: "aarch64".into(),
+            hostname: "h".into(),
+            sunshine: None,
+        })
+    };
+    // 不匹配：Err。
+    assert!(encode_frame(&resp(RpcMethod::HostInfo, Ok(ping()))).is_err());
+    assert!(
+        encode_frame(&resp(
+            RpcMethod::HostInfo,
+            Ok(RpcResult::Unknown { result: None })
+        ))
+        .is_err()
+    );
+    // 匹配：Ok。
+    assert!(encode_frame(&resp(RpcMethod::HostInfo, Ok(host_info()))).is_ok());
+    assert!(encode_frame(&resp(RpcMethod::SessionPing, Ok(ping()))).is_ok());
+    assert!(
+        encode_frame(&resp(
+            RpcMethod::Unknown,
+            Ok(RpcResult::Unknown { result: None })
+        ))
+        .is_ok()
+    );
+    assert!(
+        encode_frame(&resp(
+            RpcMethod::HostInfo,
+            Err(WireError {
+                code: ws_proto::error_code::ErrorCode::Internal,
+                message: "m".into(),
+            })
+        ))
+        .is_ok()
+    );
 }

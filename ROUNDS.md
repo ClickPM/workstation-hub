@@ -60,8 +60,8 @@
 | 轮次 | 状态 | 分支 → 合并提交 | 开发者 / 审查者 | 审查结论 | 任务卡 |
 |---|---|---|---|---|---|
 | R0 | 已完成（2026-12-01，已合并 main） | `round-00` → 快进合并（2026-12-01，所有者指示） | Devin / Fusion；免审（所有者指定） | 未审查（所有者指定） | [round-00](rounds/round-00/round-00.md) |
-| R1 | 待开工（任务卡已建，2026-12-01） | `round-01` → — | Devin Fusion / Codex `gpt-6.2-sol`（总监督 Claude Opus 5.5） | — | [round-01](rounds/round-01/round-01.md) |
-| R2 | 待开工（任务卡已建，与 R1 并行，2026-12-01） | `round-02` → — | Devin Fusion / Codex `gpt-6.2-sol`（总监督 Claude Opus 5.5） | — | [round-02](rounds/round-02/round-02.md) |
+| R1 | 已完成（2026-12-01，合并 main） | `round-01` → PR [#1](https://github.com/ClickPM/workstation-hub/pull/1) `--merge`（合并提交哈希在 R2 合入 main 时回填） | Devin Fusion / Codex `gpt-6.2-sol`（总监督 Claude Opus 5.5） | Codex 6 轮收口：findings 24 → 19 → 9 → 3 → 2 → 2，最新一轮 0 high；PR 自动审查 1 条 high 已整改并复审；不采纳 / 越界 5 条均附理由，余项记 BACKLOG | [round-01](rounds/round-01/round-01.md) |
+| R2 | 进行中（2026-12-01，与 R1 并行；验收 14 Mac 待所有者裁定） | `round-02` → — | Devin Fusion / Codex `gpt-6.2-sol`（总监督 Claude Opus 5.5） | — | [round-02](rounds/round-02/round-02.md) |
 | R3 | 未开始 | — | — | — | — |
 | R4 | 未开始 | — | — | — | — |
 | R5 | 未开始 | — | — | — | — |

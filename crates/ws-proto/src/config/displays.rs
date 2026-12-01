@@ -5,6 +5,10 @@ use crate::wire::ids::EdidHash;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+fn default_switch_cooldown_s() -> u32 {
+    crate::wire::rpc::DEFAULT_SWITCH_COOLDOWN_S
+}
+
 /// 显示器接入模式。
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -74,7 +78,7 @@ pub struct MonitorConfig {
     #[serde(default)]
     pub auto_input_scan: bool,
     /// 输入切换冷却秒数。
-    #[serde(default)]
+    #[serde(default = "default_switch_cooldown_s")]
     pub switch_cooldown_s: u32,
     /// 输入映射。
     pub inputs: Vec<InputConfig>,

@@ -149,6 +149,14 @@ pub fn encode_frame<T: minicbor::Encode<()>>(value: &T) -> Result<Vec<u8>, Frame
     if payload.is_empty() {
         return Err(FrameError::Empty);
     }
+    // 出站帧与入站同一边界：定长、深度受限、顶层为 map，
+    // 本端解码器必然拒绝的 CBOR 不允许出帧。
+    validate_cbor_wellformed(&payload).map_err(|err| FrameError::Encode(err.to_string()))?;
+    if payload.first().is_none_or(|first| first & 0xe0 != 0xa0) {
+        return Err(FrameError::Encode(
+            "top-level payload must be a CBOR map".into(),
+        ));
+    }
     if payload.len() > MAX_CONTROL_FRAME_LEN {
         return Err(FrameError::TooLarge {
             len: payload.len(),

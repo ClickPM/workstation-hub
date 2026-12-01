@@ -140,6 +140,9 @@ pub enum CallError {
     /// 连接关闭。
     #[error("connection closed")]
     Closed,
+    /// 同一连接上该 request_id 已在途。
+    #[error("request_id already in flight on this connection")]
+    DuplicateRequestId,
 }
 impl Clone for CallError {
     fn clone(&self) -> Self {
@@ -149,6 +152,7 @@ impl Clone for CallError {
             Self::Timeout => Self::Timeout,
             Self::NoRoute(c) => Self::NoRoute(*c),
             Self::Closed => Self::Closed,
+            Self::DuplicateRequestId => Self::DuplicateRequestId,
         }
     }
 }
@@ -161,6 +165,7 @@ impl CallError {
             Self::Timeout => ErrorCode::Timeout,
             Self::NoRoute(c) => *c,
             Self::Closed => ErrorCode::Internal,
+            Self::DuplicateRequestId => ErrorCode::InvalidParams,
         }
     }
     /// 是否为本地连接类错误（区别于对端真实响应）。
@@ -421,12 +426,18 @@ impl QuicConnection {
         })?;
 
         // Stream 0 写任务 + 读任务（按 request_id 分发）。
-        let (write_tx, write_rx) = mpsc::channel::<ControlMessage>(64);
+        let (write_tx, write_rx) = mpsc::channel::<QueuedRequest>(64);
         let pending: Arc<StdMutex<PendingTable>> = Arc::new(StdMutex::new(PendingTable {
             alive: true,
             map: HashMap::new(),
+            next_token: 0,
         }));
-        tokio::spawn(stream0_writer(send, write_rx));
+        tokio::spawn(stream0_writer(
+            send,
+            write_rx,
+            conn.clone(),
+            pending.clone(),
+        ));
         tokio::spawn(stream0_reader(recv, pending.clone(), conn.clone()));
 
         // Stream 1 读任务进有界 mpsc。
@@ -448,18 +459,56 @@ impl QuicConnection {
     }
 }
 
-async fn stream0_writer(mut send: quinn::SendStream, mut rx: mpsc::Receiver<ControlMessage>) {
-    while let Some(msg) = rx.recv().await {
+/// 写队列元素：token 与 pending 表条目配对，取消的条目在写出前剔除。
+struct QueuedRequest {
+    token: u64,
+    req: Request,
+}
+
+async fn stream0_writer(
+    mut send: quinn::SendStream,
+    mut rx: mpsc::Receiver<QueuedRequest>,
+    conn: quinn::Connection,
+    pending: Arc<StdMutex<PendingTable>>,
+) {
+    while let Some(item) = rx.recv().await {
+        // 写前核对条目：排队期间被取消（id+token 不再匹配）的请求不得写出。
+        {
+            let mut table = pending.lock().expect("pending");
+            let live = table
+                .map
+                .get_mut(&item.req.request_id)
+                .is_some_and(|entry| entry.token == item.token);
+            if !live {
+                continue;
+            }
+            if let Some(entry) = table.map.get_mut(&item.req.request_id) {
+                entry.written = true;
+            }
+        }
+        let msg = ControlMessage::Request(item.req);
         if write_frame(&mut send, &msg).await.is_err() {
+            conn.close(0u32.into(), b"stream0 ended");
             return;
         }
     }
+    // 接收端关闭意味着 ControlClient 已 drop；连接不应残留。
+    conn.close(0u32.into(), b"stream0 ended");
+}
+
+struct PendingEntry {
+    tx: Option<oneshot::Sender<Response>>,
+    token: u64,
+    written: bool,
+    /// 许可随实际在途的请求持有：响应到达或表清理时才释放。
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 #[derive(Default)]
 struct PendingTable {
     alive: bool,
-    map: HashMap<RequestId, oneshot::Sender<Response>>,
+    map: HashMap<RequestId, PendingEntry>,
+    next_token: u64,
 }
 
 async fn stream0_reader(
@@ -477,18 +526,21 @@ async fn stream0_reader(
             Err(_) => break,
         };
         if let ControlMessage::Response(resp) = msg {
-            let tx = pending
+            let entry = pending
                 .lock()
                 .expect("pending")
                 .map
                 .remove(&resp.request_id);
-            if let Some(tx) = tx {
+            if let Some(mut entry) = entry
+                && let Some(tx) = entry.tx.take()
+            {
                 let _ = tx.send(resp);
             }
         }
     }
     // 连接读侧结束：所有 pending 立即失败；之后的新插入直接拒绝。
-    let _ = conn;
+    // 控制流终结后连接不再可用，主动关闭避免残留半开连接。
+    conn.close(0u32.into(), b"stream0 ended");
     let mut table = pending.lock().expect("pending");
     table.alive = false;
     table.map.clear();
@@ -502,18 +554,24 @@ async fn stream1_reader(conn: quinn::Connection, tx: mpsc::Sender<Stream1Message
     loop {
         let body = match read_frame(&mut recv).await {
             Ok(body) => body,
-            Err(_) => return,
+            Err(_) => {
+                conn.close(0u32.into(), b"stream1 ended");
+                return;
+            }
         };
         let msg = match decode_payload::<ControlMessage>(&body) {
             Ok(msg) => msg,
-            Err(_) => return,
+            Err(_) => {
+                conn.close(0u32.into(), b"stream1 ended");
+                return;
+            }
         };
         let out = match msg {
             ControlMessage::Event(e) => Stream1Message::Event(e),
             ControlMessage::StateSnapshot(s) => Stream1Message::Snapshot(s),
             _ => continue,
         };
-        // 队列满即停止读取（QUIC 流控背压）。
+        // 队列满即停止读取（QUIC 流控背压）；消费端离去不算连接失效。
         if tx.send(out).await.is_err() {
             return;
         }
@@ -537,7 +595,7 @@ pub struct ControlClient {
     last_rx: LastRx,
     #[allow(dead_code)]
     endpoint: quinn::Endpoint,
-    write_tx: mpsc::Sender<ControlMessage>,
+    write_tx: mpsc::Sender<QueuedRequest>,
     pending: Arc<StdMutex<PendingTable>>,
     inflight: Arc<Semaphore>,
     stream1: Mutex<Option<mpsc::Receiver<Stream1Message>>>,
@@ -579,8 +637,26 @@ impl ControlClient {
     }
 
     /// 发送 RPC 并等待响应；在途上限 32，响应按 request_id 分发，可并发。
+    /// 同一连接上 request_id 已在途时立即返回 `DuplicateRequestId`。
+    /// 取消语义：写队列中取消 → 请求不再写出、许可释放；写出后取消 → 仅放弃
+    /// 响应，条目与许可保留到响应到达或连接读侧清理（服务器仍可能正在执行）。
     /// 不内置超时：超时与重发策略由调用方（channel）控制；连接关闭时立即返回 `Closed`。
     pub async fn send_request(&self, req: Request) -> Result<Response, CallError> {
+        // 已关闭的连接优先报 Closed：读任务清表之前，在途 id 仍留在表里。
+        if self.conn.close_reason().is_some() {
+            return Err(CallError::Closed);
+        }
+        // 重复 id 在等许可之前拒绝：许可占满时调用方不应为一个
+        // 注定失败的请求阻塞。
+        if self
+            .pending
+            .lock()
+            .expect("pending")
+            .map
+            .contains_key(&req.request_id)
+        {
+            return Err(CallError::DuplicateRequestId);
+        }
         let permit = self
             .inflight
             .clone()
@@ -588,33 +664,75 @@ impl ControlClient {
             .await
             .map_err(|_| CallError::Closed)?;
         let (tx, rx) = oneshot::channel();
-        {
+        let token = {
             let mut table = self.pending.lock().expect("pending");
             if !table.alive {
                 return Err(CallError::Closed);
             }
-            table.map.insert(req.request_id, tx);
+            if table.map.contains_key(&req.request_id) {
+                return Err(CallError::DuplicateRequestId);
+            }
+            let token = table.next_token;
+            table.next_token += 1;
+            table.map.insert(
+                req.request_id,
+                PendingEntry {
+                    tx: Some(tx),
+                    token,
+                    written: false,
+                    _permit: permit,
+                },
+            );
+            token
+        };
+        // 取消守卫（按 id+token 核对，避免误清后到的同 id 条目）：
+        // 写入前取消 → 移除条目释放许可；写入后取消 → 仅放弃响应。
+        struct SendGuard<'a> {
+            pending: &'a StdMutex<PendingTable>,
+            id: RequestId,
+            token: u64,
         }
+        impl Drop for SendGuard<'_> {
+            fn drop(&mut self) {
+                let mut table = self.pending.lock().expect("pending");
+                let same = table
+                    .map
+                    .get(&self.id)
+                    .is_some_and(|entry| entry.token == self.token);
+                if !same {
+                    return;
+                }
+                if table.map[&self.id].written {
+                    if let Some(entry) = table.map.get_mut(&self.id) {
+                        entry.tx = None;
+                    }
+                } else {
+                    table.map.remove(&self.id);
+                }
+            }
+        }
+        let guard = SendGuard {
+            pending: &self.pending,
+            id: req.request_id,
+            token,
+        };
         if self
             .write_tx
-            .send(ControlMessage::Request(req.clone()))
+            .send(QueuedRequest {
+                token,
+                req: req.clone(),
+            })
             .await
             .is_err()
         {
-            self.pending
-                .lock()
-                .expect("pending")
-                .map
-                .remove(&req.request_id);
             return Err(CallError::Closed);
         }
-        match rx.await {
-            Ok(resp) => {
-                drop(permit);
-                Ok(resp)
-            }
+        let result = match rx.await {
+            Ok(resp) => Ok(resp),
             Err(_) => Err(CallError::Closed),
-        }
+        };
+        drop(guard);
+        result
     }
 
     /// 生成 request_id 并调用。
@@ -650,7 +768,27 @@ impl ControlClient {
         let lease = PresenceLease {
             ttl_ms: ttl.as_millis() as u32,
         };
-        write_frame(stream, &ControlMessage::PresenceLease(lease)).await
+        // 写半帧即被取消会让 Stream 2 帧序永久错位（服务端不接受第二条
+        // uni 流，无法换新流）：写出 await 期间被取消必须关闭整条连接。
+        // 等 stream2 锁或 open_uni 阶段尚未写字节，取消无需关连接。
+        struct WriteGuard {
+            conn: quinn::Connection,
+            done: bool,
+        }
+        impl Drop for WriteGuard {
+            fn drop(&mut self) {
+                if !self.done {
+                    self.conn.close(0u32.into(), b"stream2 write cancelled");
+                }
+            }
+        }
+        let mut guard = WriteGuard {
+            conn: self.conn.clone(),
+            done: false,
+        };
+        let out = write_frame(stream, &ControlMessage::PresenceLease(lease)).await;
+        guard.done = true;
+        out
     }
 
     /// 关闭连接。
