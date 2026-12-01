@@ -108,7 +108,7 @@ workstation-hub/
 4. **契约先改文档，再改代码。** `ws-proto` 线协议、`ws-local` 本地协议、`hosts.toml` / `policies.toml` 等配置 Schema、错误码、V1 `libwsstream` C-ABI 的正本是 [`02-protocol-and-ffi-spec`](docs/architecture/02-protocol-and-ffi-spec.md)；改契约先改该文档（同一提交或前序提交），并按轮次流程走。
    协议里**不信任任何自声明身份字段**：`host_id = SHA-256(SPKI)` 只从 TLS 握手中已认证的对端证书推导。
 5. **钉版本。** `pins/upstream.json`（首个编码轮建立）是上游版本的唯一事实来源：Rust 工具链（另由 `rust-toolchain.toml` 落实）、Odin 编译器、`odin-imgui` / Dear ImGui、Sunshine、moonlight-qt、V1 的 `moonlight-common-c` / FFmpeg。改版本先改 pins，再改 `docs/research/` 对应段，再拉取。
-   Sunshine **只用官方稳定版**，官方 `Sunshine.app` **一律不重签**（安装时 `spctl -a -vv` 校验 Notarized Developer ID，Team ID `F8XQ7XCN2R`）。不在拉取下来的上游源码里改代码。
+   Sunshine **跟进官方 GitHub Releases 的最新预发布版**（所有者 2026-12-01 改裁，取代原「只用官方稳定版」；更新的正式版同样接受；**不用 CI artifact、nightly 构建或第三方构建**），官方 `Sunshine.app` **一律不重签**（安装时 `spctl -a -vv` 校验 Notarized Developer ID，Team ID `F8XQ7XCN2R`）。不在拉取下来的上游源码里改代码。
 6. **`unsafe` 只在平台层。** `ws-proto` / `ws-core` / `ws-cli` 的 crate 根写 `#![forbid(unsafe_code)]`；`unsafe` 只允许出现在 `crates/ws-agent/src/win32/` 与 `crates/ws-daemon/src/platform/`，每处带 `// SAFETY:` 注释写明依赖的不变量。扩到别的模块须所有者裁定，不自行放行。
 7. **安全与特权边界。** 全部进程以当前用户运行，**不需要管理员、不修改 OS 路由表**；一次性管理员步骤只能出现在「现场清单」里由用户在本机完成。
    特权操作（配对窗口、信任库写入、配置覆盖写）**只走本地 IPC**：Windows 命名管道（当前用户 SID 的 DACL + `PIPE_REJECT_REMOTE_CLIENTS` + 服务端 `FILE_FLAG_FIRST_PIPE_INSTANCE`），Unix 为 `0600` 的 UDS；远端 QUIC 一律拒绝。

@@ -27,7 +27,7 @@
    - 由此驱动服务端执行非锁屏类策略：息屏/唤醒、DDC 切换、串流准备、自定义 Hook；
    - “熄屏不锁屏”需按主机显式开启。
 5. **服务端与客户端集成串流**
-   - 服务端托管上游官方 `LizardByte/Sunshine` 稳定版，用 `pairing_id` 自动配对，免去手抄 PIN；
+   - 服务端托管上游官方 Sunshine 预发布版（跟进 GitHub Releases 最新 pre-release），用 `pairing_id` 自动配对，免去手抄 PIN；
    - Mac 端采集常驻虚拟屏，与 DDC 输入切换解耦；
    - MVP 用 `moonlight-qt` 作为独立窗口；
    - V1 用 `libwsstream` 实现零拷贝内嵌，单独立项。
@@ -46,7 +46,7 @@
 | **Windows 主控端** | **方案 B′：`ws-agent.exe`（Rust）+ `ws-ui.exe`（Odin + D3D11 + Dear ImGui 1.92+）** | 两个进程之间只有 `ws-local`（命名管道 + CBOR），没有进程内 Rust↔Odin 的 C-ABI。好处：策略在 UI 关闭时照常运行；CLI 与 UI 共用同一个单写者；崩溃互相隔离；托盘态不会丢事件。ImGui 本身是 C++，所以 MVP 已需要 MSVC 工具链；接受 ImGui 没有内联 IME 预编辑这一局限。 |
 | **协作服务端** | **Rust `ws-daemon`**（macOS 为 Aqua `.app`，在构建机用 `rcodesign` 自签；Linux 为 `systemd --user`） | 放弃 Zig：标准库没有 TLS 服务端，0.16 的 `std.Io` 刚完成重构。与 `ws-agent` 共享 `ws-proto` / `ws-core`。内存预算：空闲 ≤ 30MB，峰值 ≤ 80MB。 |
 | **信任模型** | **mTLS（Ed25519）+ SPKI 锚定** | `host_id = SHA-256(SPKI)`，只从握手中推导。MVP 的信任只通过 SSH 引导交换；M3 引入 CPace（服务端本地开配对窗口，限制尝试次数）。不采用 6 位 SAS。 |
-| **串流** | **上游官方 Sunshine 稳定版；MVP 用 `moonlight-qt` 独立窗口 → V1 用 C++ `libwsstream`** | Mac 的官方 `Sunshine.app` 是 Developer ID 签名且已公证，**禁止重签**。强制 `lan_encryption_mode=2`。切流只走 `/resume`，不调用 `apps/close`。Mac 的采集目标是常驻虚拟屏，与 DDC 切换解耦。 |
+| **串流** | **上游官方 Sunshine 预发布版；MVP 用 `moonlight-qt` 独立窗口 → V1 用 C++ `libwsstream`** | Mac 的官方 `Sunshine.app` 是 Developer ID 签名且已公证，**禁止重签**。强制 `lan_encryption_mode=2`。切流只走 `/resume`，不调用 `apps/close`。Mac 的采集目标是常驻虚拟屏，与 DDC 切换解耦。 |
 | **剪贴板范围** | **仅 Windows ↔ macOS** | GNOME 不提供 data-control，Linux 上的方案都依赖私有 API 或合成器内扩展，因此移出范围。不采用像素哈希；文件默认按需拉取。 |
 | **分发协议** | **GPL-3.0-or-later** | 与 `moonlight-common-c` 和 Sunshine 兼容；CI 用 `cargo deny` 做许可证门禁；不捆绑任何专有组件。 |
 | **离开时锁屏** | **已砍掉** | 消除 `loginwindow` 与 Sunshine 的冲突，也不再依赖私有 API `SACLockScreenImmediate`。 |
@@ -106,7 +106,7 @@ Phase 0′ (2–3 周)        M1 (6–8 周)              M2 (4–6 周)        
 13 项实机实验             控制面闭环                界面与剪贴板            发现、配对与文件         内嵌零拷贝串流
 - 拓扑/吞吐/防火墙        - QUIC mTLS + SPKI       - ws-ui 完整界面        - mDNS + CPace          - libwsstream
 - 常驻虚拟屏 × DDC 切换   - 热备信道 + via_host    - Win↔Mac 文本/图片     - Win↔Mac 文件按需拉取  - 自持设备 + keyed mutex
-- Sunshine 稳定版/配对/切流 - SSH 引导 + CLI       - 诊断页                - 策略编辑器            - HUD + 键鼠捕获
+- Sunshine 预发布版/配对/切流 - SSH 引导 + CLI       - 诊断页                - 策略编辑器            - HUD + 键鼠捕获
 - macOS 剪贴板隐私        - C/S DDC + 3 条策略
 - Arch 无头启动链         - moonlight-qt 独立窗口
 ```
@@ -122,4 +122,5 @@ Phase 0′ (2–3 周)        M1 (6–8 周)              M2 (4–6 周)        
 | v1 | 2026-11 | 调研与架构初稿（方案 B：Odin + Rust `staticlib`） |
 | v2 | 2026-11-30 | 根据[红队审计](docs/reviews/2026-11-30-red-team-audit.md)修订：Windows 拆为双进程；信任模型改为 SSH 引导 + SPKI 锚定；信道改为按出口网卡分类 + `via_host` + 双连接热备；Sunshine 配对与切流按 v2026.914 源码重写；MVP 串流改为独立窗口；剪贴板改为“元数据公告 + 文件按需拉取”；Phase 0 扩为 2–3 周 15 项实验；工期重估 |
 | v2.1 | 2026-11-30 | Phase 0′ 待定项收口（[审计记录 §四](docs/reviews/2026-11-30-red-team-audit.md)）：Mac 采集常驻虚拟屏；Sunshine 只用稳定版；Linux 剪贴板同步移出范围（删除 E10）；不采用像素哈希（删除 E14）；文件自动落盘默认关闭、单项 ≤ 8MB；macOS 剪贴板授权是否弹窗仍待 E7 实测。实验减为 13 项，M2 调为 4–6 周，总排期 16–23 周 |
+| — | 2026-12-01 | D2 改裁（Phase 0′ E3 实测）：Sunshine 由「只用稳定版」改为**跟进官方预发布版**——稳定版 v2026.914（FFmpeg VideoToolbox 封装 + AVFoundation）在 M4 上 4K 约 30 FPS、主机处理延迟约 100 ms；预发布版 v2026.1128.53041（原生 VideoToolbox #6086 + ScreenCaptureKit #5511）4K60 下所有者评定跟手可接受（[E3](rounds/round-00/E3-sunshine-stable.md)） |
 | — | 2026-11-30 | 归档 `ws-ui` 设计稿 v2.1（[`design/`](design/README.md)，六张画板 + PNG 基准）；按 AcpAgentClient 的 AI 自动化开发流程初始化开发规则与约束（[`AGENTS.md`](AGENTS.md)、[`ROUNDS.md`](ROUNDS.md)、`rounds/`、`iterations/`、独立审查），开发者 / 审查者的 agent 与模型留待开发阶段由所有者指定 |

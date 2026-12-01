@@ -10,6 +10,7 @@
 > v1 中被推翻的说法见 [审计记录](../reviews/2026-11-30-red-team-audit.md) F2–F8、F16。
 >
 > **v2.1 决策**：Mac 采集常驻虚拟屏（D1）；Sunshine 只用稳定版（D2）。
+> **2026-12-01 改裁（E3 实测）**：D2 改为**跟进官方预发布版**，见 § 2.1「视频采集」。
 
 ---
 
@@ -29,7 +30,12 @@
 - **视频采集**
   - 稳定版 v2026.914 使用 **AVFoundation**，源码中没有 `sc_capture.*`；
   - **ScreenCaptureKit 后端 2026-11-11 才合入 master**（#5511，在可用时优先于 AVFoundation）；更早的 #5201 未合入即关闭；
-  - **决策（D2）：使用稳定版**，只跟随正式发布版升级；等 SCK 后端进入正式发布版后，再评估是否切换。E3 只验证稳定版在 27.2.1 上采集常驻虚拟屏的表现。
+  - ~~**决策（D2）：使用稳定版**，只跟随正式发布版升级；等 SCK 后端进入正式发布版后，再评估是否切换。~~
+  - **D2 改裁（所有者 2026-12-01，E3 实测）：跟进官方 GitHub Releases 的最新预发布版**（更新的正式版同样接受；不用 CI artifact / 第三方构建）。实测（ROG moonlight-qt 6.2.0，雷电，4K60 HEVC）：
+    - 稳定版 v2026.914（FFmpeg `hevc_videotoolbox` 封装 + AVFoundation）：4K 只有约 30 FPS，光标明显滞后，属上游已知问题 #5441（FFmpeg VT 封装自带排队，维护者实测 4K ≈ 100 ms）；
+    - 预发布版 v2026.1128.53041（原生 VideoToolbox 编码器 #6086 + ScreenCaptureKit 采集 #5511，仍是硬件编码）：日志 `Creating encoder [hevc_vt]`、`SCCapture stream configured: 3840x2160 @ 60 fps`；主机处理延迟平均 29.5 ms（21–51 ms）；拖动时约 60 FPS；配合 moonlight 远程桌面鼠标模式 + 本地光标（`Ctrl+Alt+Shift+C`），所有者评定跟手程度可接受、接近 Parsec。
+    - 升级（直接替换官方 `.app`，未重签）后屏幕录制 / 辅助功能授权保留，没有新弹窗。
+    - 预发布版新增 `libvirtualhid` 的「Virtual HID Broker」与手柄许可证检查（`gamepads.virtualhid-license-invalid`），只影响手柄，桌面键鼠仍走 CoreGraphics 后端；对规则 1 的影响待查。
 - **硬件编码**：M4 媒体引擎支持 H.264/HEVC 编码，**不支持 AV1 编码**（只能 AV1 解码），所以锁定 HEVC。
 - **音频**：Core Audio Process Tap 已进入稳定版（`av_audio.h` 中的 `setupSystemTap` / `CATapDescription`），`audio_sink` 留空即可采集系统声音；只有想在串流时让本机扬声器静音，才需要额外装 BlackHole。
 - **输入**：macOS 输入由 `libvirtualhid` 承载。其手柄相关能力带有许可证状态检查，键鼠不受影响。

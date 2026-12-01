@@ -11,7 +11,7 @@
 >
 > **v2.1（同日）待定项收口**（见审计记录 §四）：
 > - 常驻虚拟屏已定（D1）；
-> - Sunshine 只用稳定版（D2）；
+> - Sunshine 跟进官方预发布版（D2，2026-12-01 改裁；原为只用稳定版）；
 > - **剪贴板只做 Windows ↔ macOS，Linux 不做剪贴板同步**（D4）；
 > - 不采用像素哈希（D5）；
 > - 文件自动落盘默认关闭，单项 ≤ 8MB（D6）。
@@ -34,7 +34,7 @@ graph TB
 
     subgraph mac["Mac mini M4（macOS 27.2.1，bridge0 = 雷电×3 + 有线×2）"]
         MAC_D["WorkStationDaemon.app（ws-daemon，Aqua LaunchAgent）\nIOAVService → m1ddc 回退 · NSPasteboard\n常驻虚拟屏 (CGVirtualDisplay) · caffeinate/pmset\nprivacy_status 自检 · 仅监听 bridge0 地址"]
-        MAC_SUN["Sunshine.app（官方 Developer ID + 公证，禁止重签）\n稳定版（AVFoundation 采集）+ Core Audio Tap\nHEVC · lan_encryption_mode=2 · pf 限定 bridge0"]
+        MAC_SUN["Sunshine.app（官方 Developer ID + 公证，禁止重签）\n预发布版（ScreenCaptureKit 采集 + 原生 VideoToolbox）+ Core Audio Tap\nHEVC · lan_encryption_mode=2 · pf 限定 bridge0"]
         MAC_D -->|"https://127.0.0.1:47990\nGET/POST /api/pin（pairing_id）"| MAC_SUN
     end
 
@@ -131,7 +131,7 @@ workstation-hub/                       # LICENSE: GPL-3.0-or-later
 2. **启动**：agent 启动 `moonlight.exe stream <ip> Desktop --display-mode windowed|borderless`，作为**独立顶层窗口**运行。`borderless` 的实际含义是在 moonlight-qt 所在显示器上**无边框全屏**；Odin 只负责启动、退出，以及首次出现时一次性移动到目标显示器（不建立 owner 关系）。
 3. **切换信道**：活动端点下线 → agent 结束本地 moonlight-qt 进程 → 在新端点重新执行 `stream`（内部走 `/resume`）。旧会话由 Sunshine 的 `ping_timeout`（默认 10s）回收；**切流路径禁止调用 `/api/apps/close`**。MVP 预期 3–6s 恢复画面（以 Phase 0 E4 实测为准）。
 4. **Mac 采集目标（已定，D1）**：`ws-daemon` 在启动时创建并常驻一块虚拟屏，分辨率与主控屏一致，以“扩展”方式排列，**不设为主显示器**；Sunshine 的 `output_name` 固定指向它，与 DDC 输入切换解耦。
-   - Sunshine 使用**稳定版**，当前为 AVFoundation 采集（D2）。
+   - Sunshine 跟进**官方预发布版**，当前 v2026.1128.53041，ScreenCaptureKit 采集 + 原生 VideoToolbox 编码（D2，2026-12-01 改裁，见 [E3](../../rounds/round-00/E3-sunshine-stable.md)）。
    - 窗口归属规则：显示器切走输入后，若 HDMI 的 HPD 消失，macOS 会把窗口迁到剩余显示器，也就是虚拟屏，这是可接受的；若 HPD 保持，物理屏上的窗口不会出现在串流画面里，UI 要提示用户。
    - 以上行为由 Phase 0 E2 验证。
 

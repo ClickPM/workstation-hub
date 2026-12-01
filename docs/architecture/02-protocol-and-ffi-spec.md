@@ -4,7 +4,7 @@
 >
 > **相对 v1 的变更**：编码定为 CBOR（审计 C4）；大流量改走独立数据连接（C3）；新增会话序号、重放缓冲与 RPC 幂等（C1）；身份只从握手推导（P0-5）；以“双连接热备”替代 Make-Before-Break，信道类型按本机出口网卡判定（P0-1、C2）；Sunshine 配对改用 `pairing_id`，去掉切流路径中的 `reset_stream`（P0-3）；删除 Odin↔Rust C-ABI，改为 `ws-local` 进程间协议（P0-6）。
 >
-> **v2.1**：剪贴板相关的 RPC 只在 Windows ↔ macOS 之间使用，Linux 版 `ws-daemon` 不声明 `clipboard` 能力（D4）；`capture_target` 固定为常驻虚拟屏（D1）；Sunshine 只接受正式发布版（D2）。
+> **v2.1**：剪贴板相关的 RPC 只在 Windows ↔ macOS 之间使用，Linux 版 `ws-daemon` 不声明 `clipboard` 能力（D4）；`capture_target` 固定为常驻虚拟屏（D1）；Sunshine 跟进官方预发布版（D2，2026-12-01 改裁；原为只接受正式发布版）。
 
 ---
 
@@ -216,7 +216,7 @@ mdns_interfaces = ["bridge0"]                         # M3 启用
 
 [sunshine]
 manage = true
-release_channel = "stable"                            # 只接受正式发布版（D2）
+release_channel = "prerelease"                        # 官方 GitHub Releases 的预发布版或更新的正式版（D2，2026-12-01 改裁）；拒绝 CI artifact / 第三方构建
 admin_url = "https://127.0.0.1:47990"
 expected_team_id = "F8XQ7XCN2R"                       # mac：校验官方包签名，禁止重签
 enforce = { origin_web_ui_allowed = "pc", lan_encryption_mode = 2, wan_encryption_mode = 2 }

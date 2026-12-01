@@ -31,7 +31,7 @@
 2. **规则 2 运行单元职责边界**：`ws-ui` 持有业务状态 / 直接联网 / 直接读写配置或调硬件 API / 与外部窗口建 owner 关系；`ws-agent` 创建可见 UI、要求管理员、经远端接受特权操作；`ws-daemon` 监听 `0.0.0.0`、实现自动锁屏、切流路径调 `/api/apps/close`；Rust 与 Odin 之间出现 C-ABI，均判阻断级。
 3. **规则 3 设计稿边界与主题**：界面出现画板（`design/README.md` 清单）之外的功能且 `DIVERGENCE.md` 没有记录与裁定，判超范围（阻断级）；页面代码写颜色 / 尺寸 / 字号 / 间距字面量而非引用主题模块，判 P2；接线轮改了布局或 token 而任务卡没写理由，判 P2。
 4. **规则 4 契约先改文档**：线协议 / 本地协议 / 配置 Schema / 错误码 / C-ABI 的改动没有同步 `docs/architecture/02-protocol-and-ffi-spec.md`，判阻断级；协议里信任自声明身份字段（`host_id` 不是从握手 SPKI 推导），判阻断级。
-5. **规则 5 钉版本**：上游版本变了而 `pins/upstream.json` 或 `docs/research/` 对应段没跟；使用 Sunshine 非稳定版；对官方 `Sunshine.app` 重签；在拉取下来的上游源码里改代码，均判阻断级。
+5. **规则 5 钉版本**：上游版本变了而 `pins/upstream.json` 或 `docs/research/` 对应段没跟；使用非官方 GitHub Releases 发布的 Sunshine 构建（CI artifact / nightly / 第三方构建）；对官方 `Sunshine.app` 重签；在拉取下来的上游源码里改代码，均判阻断级。
 6. **规则 6 `unsafe`**：`unsafe` 出现在 `crates/ws-agent/src/win32/`、`crates/ws-daemon/src/platform/` 之外，或 `ws-proto` / `ws-core` / `ws-cli` 缺 `#![forbid(unsafe_code)]`，判阻断级；平台层 `unsafe` 缺 `// SAFETY:` 注释，判 P2。
 7. **规则 7 安全与特权边界**：需要管理员或改路由表；特权操作可经远端 QUIC 触达；命名管道 / UDS 缺 DACL、`PIPE_REJECT_REMOTE_CLIENTS`、`FILE_FLAG_FIRST_PIPE_INSTANCE` 或 `0600`；rustls 校验器未调用 `verify_tls13_signature` 或直接返回 `assertion()`、缺负向测试；SSH 引导未按 04 § 1.1 加固（目标以 `-` 开头未拒绝、缺 `--`、`StrictHostKeyChecking=no / accept-new`、远端拼 shell 字符串、未校验 sha256 就替换）；Sunshine 加密档位未强制，均判阻断级。
 8. **规则 8 密钥与隐私**：私钥、P12、Sunshine 凭据、PIN、`pairing_id`、剪贴板内容进仓库、进日志或诊断导出未打码；敏感剪贴板条目被同步，判阻断级。

@@ -79,3 +79,80 @@ Average rendering time (including monitor V-sync latency): 0.78 ms
 [2026-11-30 21:06:24.894]: Info: Streaming bitrate is 22988000
 [2026-11-30 21:06:24.898]: Info: Minimum FPS target set to ~30fps (33.3333ms)
 [2026-11-30 21:07:54.411]: Info: Main loop has exited
+
+## stream-e3-4k-pre (Sunshine v2026.1128.53041 pre-release)
+00:00:02 - Qt Info: Launch response: "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"200\"><sessionUrl0>rtspenc://192.168.100.169:48010</sessionUrl0><gamesession>1</gamesession></root
+Global video stats
+------------------
+Incoming frame rate from network: 25.51 FPS
+Decoding frame rate: 25.51 FPS
+Rendering frame rate: 25.34 FPS
+Host processing latency min/max/average: 22.0/67.8/42.2 ms
+Frames dropped by your network connection: 0.00%
+Frames dropped due to network jitter: 0.29%
+Average network latency: 1 ms (variance: 0 ms)
+Average decoding time: 2.60 ms
+Average frame queue delay: 0.09 ms
+Average rendering time (including monitor V-sync latency): 0.78 ms
+
+## stream-e3-4k-pre-abs (Sunshine v2026.1128.53041 pre-release)
+00:00:06 - Qt Info: Launch response: "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"200\"><sessionUrl0>rtspenc://192.168.100.169:48010</sessionUrl0><gamesession>1</gamesession></root
+Global video stats
+------------------
+Incoming frame rate from network: 25.92 FPS
+Decoding frame rate: 25.92 FPS
+Rendering frame rate: 25.91 FPS
+Host processing latency min/max/average: 21.2/51.0/29.5 ms
+Frames dropped by your network connection: 0.00%
+Frames dropped due to network jitter: 0.07%
+Average network latency: 1 ms (variance: 0 ms)
+Average decoding time: 0.98 ms
+Average frame queue delay: 0.03 ms
+Average rendering time (including monitor V-sync latency): 0.47 ms
+--
+Global video stats
+------------------
+Incoming frame rate from network: 32.82 FPS
+Decoding frame rate: 32.82 FPS
+Rendering frame rate: 32.70 FPS
+Host processing latency min/max/average: 21.8/39.0/29.5 ms
+Frames dropped by your network connection: 0.00%
+Frames dropped due to network jitter: 0.37%
+Average network latency: 1 ms (variance: 0 ms)
+Average decoding time: 1.33 ms
+Average frame queue delay: 0.03 ms
+Average rendering time (including monitor V-sync latency): 0.57 ms
+--
+Global video stats
+------------------
+Incoming frame rate from network: 23.14 FPS
+Decoding frame rate: 23.14 FPS
+Rendering frame rate: 23.12 FPS
+Host processing latency min/max/average: 20.9/42.3/29.3 ms
+Frames dropped by your network connection: 0.00%
+Frames dropped due to network jitter: 0.10%
+Average network latency: 1 ms (variance: 1 ms)
+Average decoding time: 0.79 ms
+Average frame queue delay: 0.06 ms
+Average rendering time (including monitor V-sync latency): 0.49 ms
+
+## pre-release install (Mac)
+sha256 2ddc801172b9a92d666c7f3d5a964aa6f442bf9995916e136f2e245b84484760 == GitHub asset digest; spctl accepted, Notarized Developer ID, TeamIdentifier=F8XQ7XCN2R; replaced /Applications/Sunshine.app via ditto (no re-sign); old app kept at /tmp/Sunshine-2026.914.app
+[2026-11-30 21:18:27.539]: Info: Sunshine version: 2026.1128.53041 commit: 738edb646494753fed1a4e4155389ae8e6e11fba
+[2026-11-30 21:18:27.539]: Info: config: 'lan_encryption_mode' = 2
+[2026-11-30 21:18:27.539]: Info: config: 'wan_encryption_mode' = 2
+[2026-11-30 21:18:27.573]: Info: [libvirtualhid] initialized macos-virtual-hid-coregraphics backend
+[2026-11-30 21:18:27.574]: Info: [libvirtualhid] created mouse 2
+[2026-11-30 21:18:27.820]: Info: Creating encoder [hevc_vt]
+[2026-11-30 21:18:27.900]: Info: Creating encoder [hevc_vt]
+[2026-11-30 21:18:27.997]: Info: [libvirtualhid] initialized macos-virtual-hid-coregraphics backend
+[2026-11-30 21:18:27.997]: Warning: Installed Virtual HID Broker unknown is not supported by this version of Sunshine. Supported versions: >= 2026.914.1218. Restart Sunshine after updating. Click for instructions.
+[2026-11-30 21:19:46.455]: Info: Creating encoder [hevc_vt]
+[2026-11-30 21:19:46.561]: Info: Creating encoder [hevc_vt]
+[2026-11-30 21:19:46.723]: Info: [libvirtualhid] initialized macos-virtual-hid-coregraphics backend
+[2026-11-30 21:19:46.754]: Info: Video encryption enabled
+[2026-11-30 21:19:46.763]: Info: CLIENT CONNECTED
+[2026-11-30 21:19:46.787]: Info: Creating encoder [hevc_vt]
+[2026-11-30 21:19:46.808]: Info: SCCapture stream configured: 3840x2160 @ 60 fps
+[2026-11-30 21:19:46.876]: Info: [libvirtualhid] created mouse 3
+[2026-11-30 21:22:38.566]: Info: CLIENT DISCONNECTED

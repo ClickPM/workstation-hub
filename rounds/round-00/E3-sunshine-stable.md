@@ -1,6 +1,6 @@
 # E3 — Sunshine 稳定版验证（D2）
 
-> 来源：[`03`](../../docs/architecture/03-phase0-validation-and-roadmap.md) § 一 G3　机器：Mac　状态：进行中（稳定版不达标，待所有者裁定）　任务卡：[round-00](round-00.md)
+> 来源：[`03`](../../docs/architecture/03-phase0-validation-and-roadmap.md) § 一 G3　机器：Mac　状态：主项通过（预发布版）；压测 / 复确认弹窗 / 虚拟屏待测　任务卡：[round-00](round-00.md)
 
 ## 步骤（照抄 03）
 
@@ -42,8 +42,27 @@ Mac 串流回退到 Parsec，控制面不受影响；SCK 后端进入正式版�
 - 网络与客户端解码都不是瓶颈（1 ms / ≤ 1.1 ms）；延迟和帧率上限在 Mac 侧采集 + 编码。
 - 上游已知：稳定版用 FFmpeg 的 VideoToolbox 封装，自带一帧以上排队，维护者实测 M5 上 host 延迟 1080p ≈ 33 ms、4K ≈ 100 ms（[Sunshine #5441](https://github.com/LizardByte/Sunshine/issues/5441)）；采集仍是旧的 `AVCaptureScreenInput`。修复为 **#6086 原生 VideoToolbox 编码器**（M5 4K ≈ 24 ms、1080p ≈ 7 ms，仍是硬件编码）与 **#5511 ScreenCaptureKit 采集**，分别于 2026-11-13 / 11-11 合入 master，**不在稳定版 v2026.914 中**；GitHub compare 证实两者都包含在预发布 `v2026.1128.53041`（2026-11-28，`Sunshine-macOS-arm64.dmg` sha256 `2ddc8011…84760`）。
 - 所有者要求（2026-12-01）：目标是 **Parsec 同级体验——高帧率、高跟手、高分辨率，两端硬件编解码**；降分辨率 / 降帧率 / 软件编码都不算达标。软件编码实验后已把 `encoder = software` 从配置删除（回到默认硬件编码）。
+
+### 2026-12-01 · 改用预发布版（所有者裁定「项目从稳定版切换到预发布版本，并且后续跟进预发布版本」）
+
+- 安装：`v2026.1128.53041` `Sunshine-macOS-arm64.dmg`，sha256 `2ddc801172b9a92d666c7f3d5a964aa6f442bf9995916e136f2e245b84484760` 与 GitHub 资产 digest 一致；`spctl -a -vv` → accepted / Notarized Developer ID / Team ID `F8XQ7XCN2R`；`ditto` 原样替换 `/Applications/Sunshine.app`（未重签；旧包留在 `/tmp/Sunshine-2026.914.app`）。GitHub compare 证实 #6086 与 #5511 的合入提交都在该 tag 之前（ahead 68 / 79，behind 0）。
+- **升级后 TCC 保留**：替换后启动、开始采集，Mac 上没有新的授权弹窗 → 通过标准第二条成立（稳定版 → 预发布版，同一 Team ID）。
+- 日志：`Sunshine version: 2026.1128.53041 commit: 738edb6…`、`Creating encoder [hevc_vt]`（原生 VideoToolbox，仍是硬件编码）、`SCCapture stream configured: 3840x2160 @ 60 fps`（ScreenCaptureKit）。
+- 新增警告：`[libvirtualhid] initialized macos-virtual-hid-coregraphics backend`、`Gamepad … is disabled due to gamepads.virtualhid-license-invalid`、`Installed Virtual HID Broker unknown is not supported…`——只影响手柄；桌面键鼠走 CoreGraphics 后端，正常。`libvirtualhid` 的许可证与「license」检查对规则 1 的影响**待查**。
+
+| 运行 | 编码 / 采集 | 入网帧率（会话平均） | 主机处理延迟 min/max/avg | 网络 | 所有者主观 |
+|---|---|---|---|---|---|
+| 4K60 80 Mbps，指针捕获模式 | `hevc_vt` + SCK | 25.5 FPS | 22.0 / 67.8 / 42.2 ms | 1 ms | 比稳定版好；不会把光标移出窗口（未告知 `Ctrl+Alt+Shift+Z`），所有者关掉了 Sunshine 退出 |
+| 4K60 80 Mbps，`--absolute-mouse`（远程桌面鼠标模式）+ 本地光标 `Ctrl+Alt+Shift+C` | 同上 | 25.9 FPS | 21.2 / 51.0 / **29.5 ms** | 1 ms | **本地光标下接近 Parsec；拖动时浮层约 60 FPS**；跟手可接受、比稳定版好很多；试过 `Ctrl+Alt+Shift+X` 全屏后评定「体验已经非常可以了」 |
+
+- 会话平均帧率偏低是因为 SCK 在画面静止时不出新帧，不代表能力上限；能力以拖动时浮层读数（≈ 60 FPS）为准。
+- 稳定版那轮 4K + libx264 的 `Main loop has exited`：所有者在本轮说明过因无法释放鼠标而手动关了 Sunshine，那一轮**很可能**也是同样原因（未当面确认），日志里没有崩溃迹象。
+- 对 `ws-agent` 启动 moonlight 的参数启示：`--absolute-mouse`（光标可自由进出窗口，配合本地光标获得 Parsec 式跟手）、`--capture-system-keys always`（Win→Cmd 等组合键才能传到 Mac；默认窗口模式下被 Windows 截走）、`--display-mode borderless` 可选。
+
 - 未测：30 分钟压测、升级后 TCC 保留、屏幕录制复确认弹窗频率、显示器切到 Windows 输入时的行为——等裁定后用最终版本测。
 
 ## 结论
 
-**待定**：稳定版 v2026.914 在 M4 上达不到所有者要求的体验（4K 只有 ~30 FPS、光标延迟明显）。待所有者裁定是否放行预发布版（与 D2「只用稳定版」冲突）或启用退路（Mac 串流回退到 Parsec）。
+**主项通过（D2 改裁后）**：稳定版 v2026.914 在 M4 上**不通过**（4K ≈ 30 FPS、光标滞后，上游 #5441）；所有者 2026-12-01 改裁 D2 为**跟进官方预发布版**，`v2026.1128.53041`（原生 VideoToolbox + ScreenCaptureKit）4K60 达到所有者要求，升级后 TCC 授权保留。已回改 [AGENTS 规则 5](../../AGENTS.md)、[README](../../README.md)、[01](../../docs/architecture/01-system-architecture.md)、[02 `release_channel`](../../docs/architecture/02-protocol-and-ffi-spec.md)、[03](../../docs/architecture/03-phase0-validation-and-roadmap.md)、[research/03 § 2.1](../../docs/research/03-streaming-sunshine-moonlight.md)、[审计记录](../../docs/reviews/2026-11-30-red-team-audit.md)、[ROUNDS](../../ROUNDS.md)、[审查任务书](../../.review/review-prompt.md)。
+
+仍待测（不改变主结论，但 E3 收口前要补）：采集常驻虚拟屏（依赖 E2）、30 分钟 4K60 压测、屏幕录制复确认弹窗频率、显示器切到 Windows 输入时的行为（E13 已知 HDMI HPD 不掉）；`libvirtualhid` 许可证核查。

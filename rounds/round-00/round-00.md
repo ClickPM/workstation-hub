@@ -23,6 +23,7 @@
 | 1 | 开发者 / 审查者 | —（所有者指定） | — | 已裁定（2026-12-01）：开发者 Devin / Fusion；R0 免审 |
 | 2 | 执行顺序与现场配合 | **Windows 先行；Mac / Arch 经 SSH 在目标机执行；需人在场的步骤攒批找所有者** | 严格按 G1→G5；只建骨架 | 已裁定（2026-12-01，按推荐） |
 | 3 | 实验工具安装 | 开发者装用户级、sudo 归所有者 | **全部由所有者装**（开发者只列清单与版本）；开发者用 sudo | 已裁定（2026-12-01）：**全部由所有者装**，清单见下；**同日改裁：由开发者直接安装并验证**（所有者原话「要安装的工具你直接帮我装，帮我验证」），ROG 需要提权的步骤走 UAC 由所有者点确认 |
+| 5 | Sunshine 发布通道（E3） | 仅 R0 试预发布版取证，不改 D2 | 直接启用退路（Parsec）；等下一个稳定版 | 已裁定（2026-12-01）：**项目从稳定版切换到预发布版，并且后续跟进预发布版**（所有者原话）；已回改 AGENTS 规则 5、README、01 / 02 / 03、research/03、ROUNDS、审查任务书 |
 | 4 | 分支形态 | **独立 worktree + `round-00` 分支**（owner-rulings § 4：活动期间不在共享工作副本开分支） | 共享副本 `git switch -c` | 按既有规则执行 |
 
 ## 工具安装清单（所有者执行；版本为 2026-12-01 各上游最新稳定版）
@@ -35,10 +36,10 @@
 | ROG | Graphics Tools（`dxcap`） | 管理员：`DISM /Online /Add-Capability /CapabilityName:Tools.Graphics.DirectX~~~~0.0.1.0`（可选；没有就用 Win+Ctrl+Shift+B） | E11 ④ |
 | ROG | iperf3 | 3.x Windows 构建（如 `winget install ar51an.iPerf3`） | E1 |
 | ROG | moonlight-qt | `v6.2.0`（`MoonlightSetup-6.2.0.exe` 或 `MoonlightPortable-x64-6.2.0.zip`） | E4、E5、E6、E15 |
-| Mac | Sunshine | `v2026.914.233613`（`Sunshine-macOS-arm64.dmg`，上游仓库已迁到 `SunshineStream/Sunshine`）；装后 `spctl -a -vv /Applications/Sunshine.app` 核 Team ID `F8XQ7XCN2R`，**不重签** | E3、E2、E4、E5、E15 |
+| Mac | Sunshine | ~~`v2026.914.233613`~~ → **`v2026.1128.53041` 预发布版**（D2 改裁，2026-12-01 已装）；原稳定版：`v2026.914.233613`（`Sunshine-macOS-arm64.dmg`，上游仓库已迁到 `SunshineStream/Sunshine`）；装后 `spctl -a -vv /Applications/Sunshine.app` 核 Team ID `F8XQ7XCN2R`，**不重签** | E3、E2、E4、E5、E15 |
 | Mac | iperf3 | `brew install iperf3` | E1 |
 | Mac | rcodesign | `brew install rcodesign` 或 `cargo install apple-codesign` | E7、E8 |
-| Arch | Sunshine | `v2026.914.233613`（`sunshine-2026.914.233613-1-x86_64.pkg.tar.zst`，`pacman -U`） | E9 |
+| Arch | Sunshine | 已装 `v2026.914.233613`，**待升级到同一预发布版**（D2 改裁）；原：`v2026.914.233613`（`sunshine-2026.914.233613-1-x86_64.pkg.tar.zst`，`pacman -U`） | E9 |
 | Arch | ddcutil、iperf3 | `pacman -S ddcutil iperf3`；`i2c-dev` 模块 | E13、E1 |
 
 本机已有（2026-12-01 实测）：ROG — rustc / cargo 1.98.1（msvc）、VS 2022 Build Tools 17.14（含 VC x64 工具集）、Windows SDK 10.0.26100.0、Python 3.14、OpenSSH；Mac — cargo、Xcode（`swiftc`）、`m1ddc`、`dns-sd`、brew、Parsec.app；Arch — cargo。
@@ -110,7 +111,7 @@ sudo：Mac、Arch 均可免密 `sudo -n`；ROG 当前会话非管理员
 | G1-SNS | [G1-SNS-sensing](G1-SNS-sensing.md) | ROG | 启动冒烟通过，待现场 A | — |
 | E1 | [E1-throughput](E1-throughput.md) | 三端 | ① ③ 已测（雷电 / Arch / Wi‑Fi）；② 重启 Mac 待现场 C | 码率档位已回改 research/03 |
 | E12 | [E12-firewall-standby](E12-firewall-standby.md) | ROG | ① QUIC 通过；mDNS / S0ix 待现场 | — |
-| E3 | [E3-sunshine-stable](E3-sunshine-stable.md) | Mac | TCC / 配对 / 加密串流已过；稳定版体验不达标（4K ~30 FPS、光标延迟） | 待裁定：预发布版 or 退路 |
+| E3 | [E3-sunshine-stable](E3-sunshine-stable.md) | Mac | TCC / 配对 / 加密串流 / 升级保留授权已过；稳定版不达标 → D2 改裁，预发布版 4K60 达标 | **主项通过**（预发布版）；虚拟屏 / 压测 / 复确认弹窗待测；已回改规则 5 等 |
 | E2 | [E2-virtual-display](E2-virtual-display.md) | Mac | 未开始 | — |
 | E4 | [E4-stream-failover](E4-stream-failover.md) | ROG + Mac | 待 E3 | — |
 | E5 | [E5-auto-pairing](E5-auto-pairing.md) | ROG + Mac | 待 E3 | — |
