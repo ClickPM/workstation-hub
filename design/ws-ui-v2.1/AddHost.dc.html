@@ -21,125 +21,117 @@ body{margin:0}
 <div style="position: absolute; inset: 0; background: rgba(230,230,233,0.55); backdrop-filter: blur(3px); display: flex; justify-content: center; align-items: center; padding: 16px; box-sizing: border-box">
 <div role="dialog" aria-labelledby="ah-title" style="position: relative; width: 100%; max-width: 1080px; height: 700px; max-height: 100%; display: flex; flex-wrap: wrap; border-radius: 10px; overflow: hidden; border: 1px solid rgba(0,0,0,0.14); box-shadow: 0 24px 64px rgba(0,0,0,0.20), 0 2px 8px rgba(0,0,0,0.08); background: #f4f4f6">
 
-<!-- 左侧分类 -->
-<nav aria-label="添加方式" style="flex: 0 0 240px; box-sizing: border-box; background: #ebebee; border-right: 1px solid rgba(0,0,0,0.10); padding: 16px 14px; display: flex; flex-direction: column; gap: 2px">
-<div id="ah-title" style="font-size: 12px; color: #464a52; padding: 2px 10px 10px 10px">添加主机</div>
+<nav aria-label="添加主机" style="flex: 0 0 240px; box-sizing: border-box; background: #ebebee; border-right: 1px solid rgba(0,0,0,0.10); padding: 16px 14px; display: flex; flex-direction: column; gap: 2px">
 <a href="#" aria-current="page" style="height: 36px; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-radius: 6px; background: #d7d7dc; color: #111318; text-decoration: none; font-weight: 600">
 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7l5 5-5 5M12 17h7"></path></svg>SSH 引导
 </a>
 <a href="AddHostDone.dc.html" style="height: 36px; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-radius: 6px; color: #111318; text-decoration: none">
-<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="5" rx="1"></rect><rect x="3" y="16" width="6" height="5" rx="1"></rect><rect x="15" y="16" width="6" height="5" rx="1"></rect><path d="M12 8v4M6 16v-4h12v4"></path></svg>端点编辑
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="5" rx="1"></rect><rect x="3" y="16" width="6" height="5" rx="1"></rect><rect x="15" y="16" width="6" height="5" rx="1"></rect><path d="M12 8v4M6 16v-4h12v4"></path></svg>端点
 </a>
-<div aria-disabled="true" style="height: 36px; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-radius: 6px; color: #464a52">
+<div aria-disabled="true" style="height: 36px; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-radius: 6px; color: #6d7781">
 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0M12 19h.01M2 9a14 14 0 0 1 20 0"></path></svg>
 <span style="flex: 1">局域网发现</span>
 <span style="font-size: 12px; padding: 0 6px; border-radius: 4px; border: 1px solid rgba(0,0,0,0.16)">M3</span>
 </div>
-<div style="flex: 1"></div>
-<div style="font-size: 12px; color: #464a52; padding: 0 10px; line-height: 1.55">新主机的信任只能通过 SSH 引导建立；mDNS 发现与 CPace 配对在 M3 提供。</div>
 </nav>
 
-<!-- 右侧内容 -->
-<div style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; padding: 28px 36px 20px 36px; box-sizing: border-box; gap: 16px; overflow: auto">
+<div style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; padding: 28px 36px 20px 36px; box-sizing: border-box; gap: 20px; overflow: auto">
 <button type="button" aria-label="关闭" style="position: absolute; top: 10px; right: 10px; width: 32px; height: 32px; border: 0; background: transparent; color: #111318; border-radius: 6px; display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer">
 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
 </button>
-<div>
-<h2 style="margin: 0; font-size: 20px; font-weight: 600">SSH 引导</h2>
-<p style="margin: 4px 0 0 0; color: #464a52">在已认证的 SSH 会话里安装 ws-daemon 并交换 SPKI，不需要配对码。</p>
+<h2 id="ah-title" style="margin: 0; font-size: 20px; font-weight: 600">添加主机</h2>
+
+<!-- 目标 -->
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px">
+<div style="flex: 1 1 280px; position: relative">
+<label for="ah-target" style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">SSH 目标</label>
+<span aria-hidden="true" style="position: absolute; left: 10px; top: 0; height: 36px; display: flex; align-items: center; color: #464a52; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">ssh://</span>
+<input id="ah-target" type="text" value="130" placeholder="user@host:port 或别名" style="width: 100%; box-sizing: border-box; height: 36px; padding: 0 10px 0 52px; border-radius: 6px; border: 1px solid rgba(0,0,0,0.16); background: #ffffff; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 13px; color: #111318">
+</div>
+<label style="display: flex; align-items: center; gap: 8px"><input type="checkbox" checked="" style="width: 16px; height: 16px; accent-color: #0969da; margin: 0">安装 ws-daemon</label>
+<label style="display: flex; align-items: center; gap: 8px"><input type="checkbox" checked="" style="width: 16px; height: 16px; accent-color: #0969da; margin: 0">配对 Sunshine</label>
 </div>
 
-<div style="display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 20px; padding-bottom: 14px; border-bottom: 1px solid rgba(0,0,0,0.10)">
-<div style="flex: 1 1 280px; display: flex; flex-direction: column; gap: 4px">
-<label for="ah-target" style="font-size: 12px; color: #464a52">目标</label>
-<input id="ah-target" type="text" value="130" style="height: 34px; padding: 0 10px; border-radius: 6px; border: 1px solid rgba(0,0,0,0.16); background: #ffffff; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 13px; color: #111318">
-<span style="font-size: 12px; color: #464a52">ssh://[user@]host[:port] 或 ~/.ssh/config 别名</span>
-</div>
-<div style="display: flex; flex-direction: column; gap: 8px; padding-bottom: 20px">
-<label style="display: flex; align-items: center; gap: 8px"><input type="checkbox" checked="" style="width: 16px; height: 16px; accent-color: #0969da; margin: 0">安装或更新 ws-daemon</label>
-<label style="display: flex; align-items: center; gap: 8px"><input type="checkbox" checked="" style="width: 16px; height: 16px; accent-color: #0969da; margin: 0">完成后自动配对 Sunshine</label>
-</div>
-</div>
-
-<div style="display: flex; flex-wrap: wrap; gap: 24px; flex: 1; min-height: 0">
-<!-- 步骤 -->
-<ol aria-label="引导进度" style="list-style: none; margin: 0; padding: 0; flex: 0 1 230px; display: flex; flex-direction: column">
-<li style="display: flex; gap: 10px; min-height: 44px">
-<div style="display: flex; flex-direction: column; align-items: center"><span style="width: 20px; height: 20px; border-radius: 10px; background: #0e6428; color: #ffffff; display: flex; align-items: center; justify-content: center"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"></path></svg></span><span style="flex: 1; width: 2px; background: #0e6428"></span></div>
-<div><div style="font-weight: 500">解析目标</div><div style="font-size: 12px; color: #464a52">别名 130 · 参数校验通过</div></div>
+<!-- 横向步骤 -->
+<ol aria-label="引导进度" style="list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(8, minmax(0, 1fr))">
+<li style="display: flex; flex-direction: column; align-items: center; gap: 6px; position: relative">
+<span aria-hidden="true" style="position: absolute; top: 9px; left: 50%; right: -50%; height: 2px; background: #0e6428"></span>
+<span style="position: relative; width: 20px; height: 20px; border-radius: 10px; background: #0e6428; color: #ffffff; display: flex; align-items: center; justify-content: center"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="完成"><path d="M5 12.5l4.5 4.5L19 7"></path></svg></span>
+<span style="font-size: 12px">解析</span>
 </li>
-<li style="display: flex; gap: 10px; min-height: 44px">
-<div style="display: flex; flex-direction: column; align-items: center"><span style="width: 16px; height: 16px; border-radius: 10px; border: 2px solid #0969da; background: #ffffff; display: flex; align-items: center; justify-content: center"><span style="width: 8px; height: 8px; border-radius: 4px; background: #0969da"></span></span><span style="flex: 1; width: 2px; background: #d7d7dc"></span></div>
-<div><div style="font-weight: 600; color: #0969da">主机密钥确认</div><div style="font-size: 12px; color: #464a52">等待你核对指纹</div></div>
+<li style="display: flex; flex-direction: column; align-items: center; gap: 6px; position: relative">
+<span aria-hidden="true" style="position: absolute; top: 9px; left: 50%; right: -50%; height: 2px; background: #d7d7dc"></span>
+<span aria-current="step" style="position: relative; width: 20px; height: 20px; box-sizing: border-box; border-radius: 10px; border: 2px solid #0969da; background: #ffffff; display: flex; align-items: center; justify-content: center"><span style="width: 8px; height: 8px; border-radius: 4px; background: #0969da"></span></span>
+<span style="font-size: 12px; font-weight: 600; color: #0969da">主机密钥</span>
 </li>
-<li style="display: flex; gap: 10px; min-height: 44px">
-<div style="display: flex; flex-direction: column; align-items: center"><span style="width: 16px; height: 16px; border-radius: 10px; border: 2px solid #b9b9c2; background: #f4f4f6"></span><span style="flex: 1; width: 2px; background: #d7d7dc"></span></div>
-<div><div>探测系统</div><div style="font-size: 12px; color: #464a52">OS、架构、已装版本</div></div>
+<li style="display: flex; flex-direction: column; align-items: center; gap: 6px; position: relative">
+<span aria-hidden="true" style="position: absolute; top: 9px; left: 50%; right: -50%; height: 2px; background: #d7d7dc"></span>
+<span style="position: relative; width: 20px; height: 20px; box-sizing: border-box; border-radius: 10px; border: 2px solid #b9b9c2; background: #f4f4f6"></span>
+<span style="font-size: 12px; color: #464a52">探测</span>
 </li>
-<li style="display: flex; gap: 10px; min-height: 44px">
-<div style="display: flex; flex-direction: column; align-items: center"><span style="width: 16px; height: 16px; border-radius: 10px; border: 2px solid #b9b9c2; background: #f4f4f6"></span><span style="flex: 1; width: 2px; background: #d7d7dc"></span></div>
-<div><div>投递并安装</div><div style="font-size: 12px; color: #464a52">sha256 校验 · 原子替换</div></div>
+<li style="display: flex; flex-direction: column; align-items: center; gap: 6px; position: relative">
+<span aria-hidden="true" style="position: absolute; top: 9px; left: 50%; right: -50%; height: 2px; background: #d7d7dc"></span>
+<span style="position: relative; width: 20px; height: 20px; box-sizing: border-box; border-radius: 10px; border: 2px solid #b9b9c2; background: #f4f4f6"></span>
+<span style="font-size: 12px; color: #464a52">安装</span>
 </li>
-<li style="display: flex; gap: 10px; min-height: 44px">
-<div style="display: flex; flex-direction: column; align-items: center"><span style="width: 16px; height: 16px; border-radius: 10px; border: 2px solid #b9b9c2; background: #f4f4f6"></span><span style="flex: 1; width: 2px; background: #d7d7dc"></span></div>
-<div><div>注册服务</div><div style="font-size: 12px; color: #464a52">systemd --user · linger</div></div>
+<li style="display: flex; flex-direction: column; align-items: center; gap: 6px; position: relative">
+<span aria-hidden="true" style="position: absolute; top: 9px; left: 50%; right: -50%; height: 2px; background: #d7d7dc"></span>
+<span style="position: relative; width: 20px; height: 20px; box-sizing: border-box; border-radius: 10px; border: 2px solid #b9b9c2; background: #f4f4f6"></span>
+<span style="font-size: 12px; color: #464a52">注册服务</span>
 </li>
-<li style="display: flex; gap: 10px; min-height: 44px">
-<div style="display: flex; flex-direction: column; align-items: center"><span style="width: 16px; height: 16px; border-radius: 10px; border: 2px solid #b9b9c2; background: #f4f4f6"></span><span style="flex: 1; width: 2px; background: #d7d7dc"></span></div>
-<div><div>信任交换</div><div style="font-size: 12px; color: #464a52">双方锚定 SPKI</div></div>
+<li style="display: flex; flex-direction: column; align-items: center; gap: 6px; position: relative">
+<span aria-hidden="true" style="position: absolute; top: 9px; left: 50%; right: -50%; height: 2px; background: #d7d7dc"></span>
+<span style="position: relative; width: 20px; height: 20px; box-sizing: border-box; border-radius: 10px; border: 2px solid #b9b9c2; background: #f4f4f6"></span>
+<span style="font-size: 12px; color: #464a52">信任交换</span>
 </li>
-<li style="display: flex; gap: 10px; min-height: 44px">
-<div style="display: flex; flex-direction: column; align-items: center"><span style="width: 16px; height: 16px; border-radius: 10px; border: 2px solid #b9b9c2; background: #f4f4f6"></span><span style="flex: 1; width: 2px; background: #d7d7dc"></span></div>
-<div><div>端点建议</div><div style="font-size: 12px; color: #464a52">按本机出口网卡分类</div></div>
+<li style="display: flex; flex-direction: column; align-items: center; gap: 6px; position: relative">
+<span aria-hidden="true" style="position: absolute; top: 9px; left: 50%; right: -50%; height: 2px; background: #d7d7dc"></span>
+<span style="position: relative; width: 20px; height: 20px; box-sizing: border-box; border-radius: 10px; border: 2px solid #b9b9c2; background: #f4f4f6"></span>
+<span style="font-size: 12px; color: #464a52">端点</span>
 </li>
-<li style="display: flex; gap: 10px; min-height: 36px">
-<div style="display: flex; flex-direction: column; align-items: center"><span style="width: 16px; height: 16px; border-radius: 10px; border: 2px solid #b9b9c2; background: #f4f4f6"></span></div>
-<div><div>自检与现场清单</div><div style="font-size: 12px; color: #464a52">hosts check</div></div>
+<li style="display: flex; flex-direction: column; align-items: center; gap: 6px; position: relative">
+<span style="position: relative; width: 20px; height: 20px; box-sizing: border-box; border-radius: 10px; border: 2px solid #b9b9c2; background: #f4f4f6"></span>
+<span style="font-size: 12px; color: #464a52">自检</span>
 </li>
 </ol>
 
-<!-- 当前步骤 -->
-<div style="flex: 1 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 12px">
-<section style="background: #ffffff; border: 1px solid rgba(0,0,0,0.12); border-radius: 10px; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px">
-<div style="display: flex; align-items: flex-start; gap: 10px">
-<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#a05c00" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex: none; margin-top: 1px"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6l8-3z"></path><path d="M12 8.5v4M12 15.5h.01"></path></svg>
-<div>
-<h3 style="margin: 0; font-size: 13px; font-weight: 600">首次连接 130，known_hosts 中没有记录</h3>
-<p style="margin: 2px 0 0 0; color: #464a52">不会自动信任扫描到的密钥。请在服务端本机核对下面的指纹，一致后再继续。</p>
+<!-- 当前步骤：核对指纹 -->
+<section aria-labelledby="ah-fp" style="background: #ffffff; border: 1px solid rgba(0,0,0,0.12); border-radius: 10px; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px">
+<div style="display: flex; align-items: center; gap: 10px">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#a05c00" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6l8-3z"></path><path d="M12 8.5v4M12 15.5h.01"></path></svg>
+<h3 id="ah-fp" style="margin: 0; font-size: 13px; font-weight: 600; flex: 1">核对 130 的主机指纹</h3>
+<span style="font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px; color: #464a52">ED25519</span>
 </div>
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 10px">
+<div style="background: #fafafa; border: 1px solid rgba(0,0,0,0.10); border-radius: 8px; padding: 10px 12px; display: flex; align-items: center; gap: 10px">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#464a52" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="本机收到"><rect x="4" y="5" width="16" height="11" rx="1.5"></rect><path d="M2 19h20"></path></svg>
+<span style="flex: 1; min-width: 0; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 13px; word-break: break-all">SHA256:[服务端主机密钥指纹]</span>
 </div>
-<div style="background: #fafafa; border: 1px solid rgba(0,0,0,0.10); border-radius: 8px; padding: 10px 12px">
-<div style="font-size: 12px; color: #464a52">ED25519 主机密钥指纹</div>
-<div style="font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 13px; letter-spacing: 0.02em; margin-top: 2px; word-break: break-all">SHA256:[服务端主机密钥指纹]</div>
-</div>
-<div>
-<div style="font-size: 12px; color: #464a52; margin-bottom: 4px">在 Arch Linux 130 本机执行：</div>
-<div style="display: flex; align-items: center; gap: 8px; background: #1f2328; color: #fafafa; border-radius: 6px; padding: 8px 10px; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">
-<span style="flex: 1; overflow-x: auto; white-space: nowrap">ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</span>
-<button type="button" aria-label="复制命令" style="width: 28px; height: 24px; border: 0; background: transparent; color: #fafafa; display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer">
+<div style="background: #1f2328; color: #fafafa; border-radius: 8px; padding: 10px 12px; display: flex; align-items: center; gap: 10px">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="在 Arch Linux 130 本机执行"><rect x="4" y="4" width="16" height="7" rx="1.5"></rect><rect x="4" y="13" width="16" height="7" rx="1.5"></rect></svg>
+<span style="flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</span>
+<button type="button" aria-label="复制命令" title="复制" style="width: 28px; height: 24px; border: 0; background: transparent; color: #fafafa; display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer">
 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"></rect><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"></path></svg>
 </button>
 </div>
 </div>
 <div style="display: flex; gap: 8px; flex-wrap: wrap">
-<button type="button" style="height: 34px; padding: 0 14px; border-radius: 6px; border: 0; background: #0969da; color: #ffffff; font: inherit; font-weight: 500; cursor: pointer">指纹一致，写入 known_hosts</button>
-<button type="button" style="height: 34px; padding: 0 14px; border-radius: 6px; border: 1px solid rgba(0,0,0,0.16); background: #ffffff; color: #111318; font: inherit; cursor: pointer">不一致，终止引导</button>
+<button type="button" style="height: 34px; padding: 0 14px; border-radius: 6px; border: 0; background: #0969da; color: #ffffff; font: inherit; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; cursor: pointer">
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>一致，继续</button>
+<button type="button" style="height: 34px; padding: 0 14px; border-radius: 6px; border: 1px solid rgba(0,0,0,0.16); background: #ffffff; color: #d1202c; font: inherit; display: inline-flex; align-items: center; gap: 6px; cursor: pointer">
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>不一致</button>
 </div>
 </section>
 
-<section aria-label="引导日志" style="flex: 1; min-height: 120px; background: #fafafa; border: 1px solid rgba(0,0,0,0.10); border-radius: 10px; padding: 10px 14px; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'Noto Sans SC', monospace; font-size: 12px; line-height: 1.75; color: #1f2328; overflow: auto; white-space: nowrap">
+<section aria-label="引导日志" style="flex: 1; min-height: 110px; background: #fafafa; border: 1px solid rgba(0,0,0,0.10); border-radius: 10px; padding: 10px 14px; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, 'Noto Sans SC', monospace; font-size: 12px; line-height: 1.75; color: #1f2328; overflow: auto; white-space: nowrap">
 <div style="color: #5f6670">$ ws hosts bootstrap 130</div>
-<div><span style="color: #0e6428">✓</span> [1/8] 解析  130 → ~/.ssh/config 别名，未发现参数注入</div>
-<div><span style="color: #0e6428">✓</span> [1/8] 调用  ssh.exe -o BatchMode=yes -o StrictHostKeyChecking=yes -- 130</div>
-<div><span style="color: #a05c00">…</span> [2/8] 主机密钥  known_hosts 无记录，等待确认</div>
-<div style="display: flex; align-items: center; gap: 2px"><span aria-hidden="true" style="width: 7px; height: 14px; background: #1f2328"></span></div>
+<div><span style="color: #0e6428">✓</span> ssh.exe -o BatchMode=yes -o StrictHostKeyChecking=yes -- 130</div>
+<div><span style="color: #a05c00">…</span> known_hosts 无记录</div>
+<div><span aria-hidden="true" style="display: inline-block; width: 7px; height: 14px; vertical-align: middle; background: #1f2328"></span></div>
 </section>
-</div>
-</div>
 
-<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding-top: 4px">
-<span style="flex: 1; font-size: 12px; color: #464a52">取消会终止 ssh.exe、回滚已投递的文件并删除临时目录</span>
-<button type="button" style="height: 32px; padding: 0 14px; border-radius: 6px; border: 1px solid rgba(0,0,0,0.16); background: #ffffff; color: #111318; font: inherit; cursor: pointer">取消引导</button>
+<div style="display: flex; justify-content: flex-end">
+<button type="button" style="height: 32px; padding: 0 14px; border-radius: 6px; border: 1px solid rgba(0,0,0,0.16); background: #ffffff; color: #111318; font: inherit; cursor: pointer">取消</button>
 </div>
 </div>
 </div>

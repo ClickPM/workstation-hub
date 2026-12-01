@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>添加主机 · 现场清单与端点建议</title>
+<title>添加主机 · 现场清单与端点</title>
 <script src="./_runtime/react.js"></script>
 <script src="./_runtime/react-dom.js"></script>
 <script src="./_runtime/support.js"></script>
@@ -21,102 +21,107 @@ body{margin:0}
 <div style="position: absolute; inset: 0; background: rgba(230,230,233,0.55); backdrop-filter: blur(3px); display: flex; justify-content: center; align-items: center; padding: 16px; box-sizing: border-box">
 <div role="dialog" aria-labelledby="ahd-title" style="position: relative; width: 100%; max-width: 1080px; height: 700px; max-height: 100%; display: flex; flex-wrap: wrap; border-radius: 10px; overflow: hidden; border: 1px solid rgba(0,0,0,0.14); box-shadow: 0 24px 64px rgba(0,0,0,0.20), 0 2px 8px rgba(0,0,0,0.08); background: #f4f4f6">
 
-<nav aria-label="添加方式" style="flex: 0 0 240px; box-sizing: border-box; background: #ebebee; border-right: 1px solid rgba(0,0,0,0.10); padding: 16px 14px; display: flex; flex-direction: column; gap: 2px">
-<div style="font-size: 12px; color: #464a52; padding: 2px 10px 10px 10px">添加主机</div>
+<nav aria-label="添加主机" style="flex: 0 0 240px; box-sizing: border-box; background: #ebebee; border-right: 1px solid rgba(0,0,0,0.10); padding: 16px 14px; display: flex; flex-direction: column; gap: 2px">
 <a href="AddHost.dc.html" style="height: 36px; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-radius: 6px; color: #111318; text-decoration: none">
 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7l5 5-5 5M12 17h7"></path></svg><span style="flex: 1">SSH 引导</span>
 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已完成"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>
 </a>
 <a href="#" aria-current="page" style="height: 36px; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-radius: 6px; background: #d7d7dc; color: #111318; text-decoration: none; font-weight: 600">
-<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="5" rx="1"></rect><rect x="3" y="16" width="6" height="5" rx="1"></rect><rect x="15" y="16" width="6" height="5" rx="1"></rect><path d="M12 8v4M6 16v-4h12v4"></path></svg>端点编辑
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="5" rx="1"></rect><rect x="3" y="16" width="6" height="5" rx="1"></rect><rect x="15" y="16" width="6" height="5" rx="1"></rect><path d="M12 8v4M6 16v-4h12v4"></path></svg>端点
 </a>
-<div aria-disabled="true" style="height: 36px; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-radius: 6px; color: #464a52">
+<div aria-disabled="true" style="height: 36px; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-radius: 6px; color: #6d7781">
 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0M12 19h.01M2 9a14 14 0 0 1 20 0"></path></svg>
 <span style="flex: 1">局域网发现</span>
 <span style="font-size: 12px; padding: 0 6px; border-radius: 4px; border: 1px solid rgba(0,0,0,0.16)">M3</span>
 </div>
 </nav>
 
-<div style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; padding: 28px 36px 20px 36px; box-sizing: border-box; gap: 16px; overflow: auto">
+<div style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; padding: 28px 36px 20px 36px; box-sizing: border-box; gap: 20px; overflow: auto">
 <button type="button" aria-label="关闭" style="position: absolute; top: 10px; right: 10px; width: 32px; height: 32px; border: 0; background: transparent; color: #111318; border-radius: 6px; display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer">
 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
 </button>
 <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
-<h2 id="ahd-title" style="margin: 0; font-size: 20px; font-weight: 600">Arch Linux 130</h2>
-<span style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 2px 8px; border-radius: 999px; background: rgba(14,100,40,0.10); color: #0e6428; font-weight: 500">引导完成 · SPKI 已锚定</span>
-<span style="font-size: 12px; color: #464a52">Sunshine 已经雷电端点自动配对</span>
+<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="7" rx="1.5"></rect><rect x="4" y="13" width="16" height="7" rx="1.5"></rect><path d="M8 7.5h.01M8 16.5h.01"></path></svg>
+<h2 id="ahd-title" style="margin: 0; font-size: 20px; font-weight: 600; flex: 1">Arch Linux 130</h2>
+<span style="display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 12px; background: rgba(14,100,40,0.10); color: #0e6428; font-size: 12px; font-weight: 500">
+<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6l8-3z"></path><path d="M8.5 12l2.5 2.5 4.5-5"></path></svg>SPKI</span>
+<span style="display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 12px; background: rgba(14,100,40,0.10); color: #0e6428; font-size: 12px; font-weight: 500">
+<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"></path></svg>Sunshine</span>
 </div>
 
 <!-- 端点 -->
-<section style="display: flex; flex-direction: column; gap: 8px">
-<div style="display: flex; align-items: baseline; gap: 10px">
-<h3 style="margin: 0; font-size: 13px; font-weight: 600; flex: 1">端点（按优先级，拖动排序）</h3>
-<span style="font-size: 12px; color: #464a52">出口网卡以运行时判定为准</span>
+<section aria-labelledby="ahd-ep" style="display: flex; flex-direction: column; gap: 8px">
+<div style="display: flex; align-items: center; gap: 8px">
+<h3 id="ahd-ep" style="margin: 0; font-size: 13px; font-weight: 600; flex: 1">端点</h3>
+<button type="button" aria-label="添加端点" title="添加端点" style="width: 28px; height: 28px; border: 0; background: transparent; color: #464a52; border-radius: 6px; display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer">
+<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+</button>
 </div>
 <div style="overflow-x: auto; background: #ffffff; border: 1px solid rgba(0,0,0,0.12); border-radius: 10px">
-<table style="width: 100%; min-width: 680px; border-collapse: collapse; font-size: 13px">
+<table style="width: 100%; min-width: 640px; border-collapse: collapse">
 <thead>
 <tr style="text-align: left; color: #464a52; font-size: 12px">
-<th scope="col" style="font-weight: 500; padding: 8px 6px 8px 12px; width: 52px; border-bottom: 1px solid rgba(0,0,0,0.08)">优先级</th>
+<th scope="col" style="font-weight: 500; padding: 8px 6px 8px 12px; width: 44px; border-bottom: 1px solid rgba(0,0,0,0.08)"><span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">优先级</span></th>
 <th scope="col" style="font-weight: 500; padding: 8px 6px; border-bottom: 1px solid rgba(0,0,0,0.08)">地址</th>
-<th scope="col" style="font-weight: 500; padding: 8px 6px; border-bottom: 1px solid rgba(0,0,0,0.08)">出口网卡</th>
-<th scope="col" style="font-weight: 500; padding: 8px 6px; border-bottom: 1px solid rgba(0,0,0,0.08)">via_host</th>
-<th scope="col" style="font-weight: 500; padding: 8px 6px; border-bottom: 1px solid rgba(0,0,0,0.08)">绑定本机 IP</th>
-<th scope="col" style="font-weight: 500; padding: 8px 6px; border-bottom: 1px solid rgba(0,0,0,0.08)">RTT</th>
-<th scope="col" style="font-weight: 500; padding: 8px 12px 8px 6px; border-bottom: 1px solid rgba(0,0,0,0.08)">状态</th>
+<th scope="col" style="font-weight: 500; padding: 8px 6px; border-bottom: 1px solid rgba(0,0,0,0.08)">出口</th>
+<th scope="col" style="font-weight: 500; padding: 8px 6px; border-bottom: 1px solid rgba(0,0,0,0.08)">经由</th>
+<th scope="col" style="font-weight: 500; padding: 8px 6px; border-bottom: 1px solid rgba(0,0,0,0.08)">绑定</th>
+<th scope="col" style="font-weight: 500; padding: 8px 6px; border-bottom: 1px solid rgba(0,0,0,0.08); text-align: right">RTT</th>
+<th scope="col" style="font-weight: 500; padding: 8px 12px 8px 12px; border-bottom: 1px solid rgba(0,0,0,0.08)"><span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">状态</span></th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td style="padding: 10px 6px 10px 12px; border-bottom: 1px solid rgba(0,0,0,0.06)"><span style="display: inline-flex; align-items: center; gap: 6px"><svg width="12" height="12" viewBox="0 0 24 24" fill="#6d7781" aria-hidden="true"><circle cx="9" cy="6" r="1.6"></circle><circle cx="15" cy="6" r="1.6"></circle><circle cx="9" cy="12" r="1.6"></circle><circle cx="15" cy="12" r="1.6"></circle><circle cx="9" cy="18" r="1.6"></circle><circle cx="15" cy="18" r="1.6"></circle></svg>1</span></td>
-<td style="padding: 10px 6px; border-bottom: 1px solid rgba(0,0,0,0.06); font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">10.0.0.3:7443</td>
-<td style="padding: 10px 6px; border-bottom: 1px solid rgba(0,0,0,0.06)">雷电（USB4）</td>
-<td style="padding: 10px 6px; border-bottom: 1px solid rgba(0,0,0,0.06); font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">mac-mini-m4</td>
-<td style="padding: 10px 6px; border-bottom: 1px solid rgba(0,0,0,0.06); font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">10.0.0.1</td>
-<td style="padding: 10px 6px; border-bottom: 1px solid rgba(0,0,0,0.06); font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">0.7 ms</td>
-<td style="padding: 10px 12px 10px 6px; border-bottom: 1px solid rgba(0,0,0,0.06)"><span style="display: inline-flex; align-items: center; gap: 6px"><span aria-hidden="true" style="width: 7px; height: 7px; border-radius: 4px; background: #0e6428"></span>可达 · <b style="font-weight: 600; color: #0969da">Active</b></span></td>
+<td style="padding: 0 6px 0 12px; height: 44px; border-bottom: 1px solid rgba(0,0,0,0.06)"><span style="display: inline-flex; align-items: center; gap: 6px; color: #464a52"><svg width="12" height="12" viewBox="0 0 24 24" fill="#6d7781" role="img" aria-label="拖动排序"><circle cx="9" cy="6" r="1.6"></circle><circle cx="15" cy="6" r="1.6"></circle><circle cx="9" cy="12" r="1.6"></circle><circle cx="15" cy="12" r="1.6"></circle><circle cx="9" cy="18" r="1.6"></circle><circle cx="15" cy="18" r="1.6"></circle></svg>1</span></td>
+<td style="padding: 0 6px; border-bottom: 1px solid rgba(0,0,0,0.06); font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">10.0.0.3:7443</td>
+<td style="padding: 0 6px; border-bottom: 1px solid rgba(0,0,0,0.06)"><span style="display: inline-flex; align-items: center; gap: 6px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#0969da" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3L5 14h6l-1 7 8-11h-6l1-7z"></path></svg>雷电</span></td>
+<td style="padding: 0 6px; border-bottom: 1px solid rgba(0,0,0,0.06)"><span style="display: inline-flex; align-items: center; gap: 6px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="8" width="18" height="9" rx="2.5"></rect><path d="M7 12.5h2"></path></svg>Mac mini</span></td>
+<td style="padding: 0 6px; border-bottom: 1px solid rgba(0,0,0,0.06); font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">10.0.0.1</td>
+<td style="padding: 0 6px; border-bottom: 1px solid rgba(0,0,0,0.06); font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px; text-align: right">0.7 ms</td>
+<td style="padding: 0 12px; border-bottom: 1px solid rgba(0,0,0,0.06)"><span style="font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 4px; background: #0969da; color: #ffffff">Active</span></td>
 </tr>
 <tr>
-<td style="padding: 10px 6px 10px 12px"><span style="display: inline-flex; align-items: center; gap: 6px"><svg width="12" height="12" viewBox="0 0 24 24" fill="#6d7781" aria-hidden="true"><circle cx="9" cy="6" r="1.6"></circle><circle cx="15" cy="6" r="1.6"></circle><circle cx="9" cy="12" r="1.6"></circle><circle cx="15" cy="12" r="1.6"></circle><circle cx="9" cy="18" r="1.6"></circle><circle cx="15" cy="18" r="1.6"></circle></svg>2</span></td>
-<td style="padding: 10px 6px; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">192.168.100.130:7443</td>
-<td style="padding: 10px 6px">Wi‑Fi</td>
-<td style="padding: 10px 6px; color: #464a52">—</td>
-<td style="padding: 10px 6px; color: #464a52">自动</td>
-<td style="padding: 10px 6px; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">3.8 ms</td>
-<td style="padding: 10px 12px 10px 6px"><span style="display: inline-flex; align-items: center; gap: 6px"><span aria-hidden="true" style="width: 7px; height: 7px; border-radius: 4px; background: #0e6428"></span>可达 · Standby</span></td>
+<td style="padding: 0 6px 0 12px; height: 44px"><span style="display: inline-flex; align-items: center; gap: 6px; color: #464a52"><svg width="12" height="12" viewBox="0 0 24 24" fill="#6d7781" role="img" aria-label="拖动排序"><circle cx="9" cy="6" r="1.6"></circle><circle cx="15" cy="6" r="1.6"></circle><circle cx="9" cy="12" r="1.6"></circle><circle cx="15" cy="12" r="1.6"></circle><circle cx="9" cy="18" r="1.6"></circle><circle cx="15" cy="18" r="1.6"></circle></svg>2</span></td>
+<td style="padding: 0 6px; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px">192.168.100.130:7443</td>
+<td style="padding: 0 6px"><span style="display: inline-flex; align-items: center; gap: 6px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0M12 19h.01M2 9a14 14 0 0 1 20 0"></path></svg>Wi‑Fi</span></td>
+<td style="padding: 0 6px; color: #6d7781">—</td>
+<td style="padding: 0 6px; color: #6d7781">—</td>
+<td style="padding: 0 6px; font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px; text-align: right">3.8 ms</td>
+<td style="padding: 0 12px"><span style="font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 4px; background: #d7d7dc; color: #111318">Standby</span></td>
 </tr>
 </tbody>
 </table>
 </div>
-<div style="font-size: 12px; color: #464a52">雷电端点经 Mac bridge0 转发：Mac 下线时立即标为“依赖不可达”并降档，不等超时。服务端 listen 建议为显式地址，不使用 0.0.0.0。</div>
 </section>
 
-<!-- 现场一次性清单 -->
-<section style="display: flex; flex-direction: column; gap: 8px">
-<div style="display: flex; align-items: baseline; gap: 10px">
-<h3 style="margin: 0; font-size: 13px; font-weight: 600; flex: 1">现场一次性清单</h3>
-<span style="font-size: 12px; color: #464a52">需要 root，在 Arch 本机完成；这里只检测、不修改</span>
+<!-- 现场清单 -->
+<section aria-labelledby="ahd-cl" style="display: flex; flex-direction: column; gap: 8px">
+<div style="display: flex; align-items: center; gap: 10px">
+<h3 id="ahd-cl" style="margin: 0; font-size: 13px; font-weight: 600">现场清单</h3>
+<div role="progressbar" aria-valuemin="0" aria-valuemax="8" aria-valuenow="6" aria-label="已就绪 6/8" style="width: 96px; height: 4px; border-radius: 2px; background: #d7d7dc; overflow: hidden"><div style="width: 75%; height: 4px; background: #0e6428"></div></div>
+<span style="font-size: 12px; color: #464a52; flex: 1">6/8</span>
+<button type="button" aria-label="重新检测" title="重新检测" style="width: 28px; height: 28px; border: 0; background: transparent; color: #464a52; border-radius: 6px; display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer">
+<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>
+</button>
 </div>
 <ul style="list-style: none; margin: 0; padding: 4px 14px; background: #ffffff; border: 1px solid rgba(0,0,0,0.12); border-radius: 10px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); column-gap: 24px">
-<li style="display: flex; align-items: center; gap: 8px; min-height: 34px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已就绪"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>logind 合盖设为 ignore</li>
-<li style="display: flex; align-items: center; gap: 8px; min-height: 34px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已就绪"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>GDM 自动登录</li>
-<li style="display: flex; align-items: center; gap: 8px; min-height: 34px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a05c00" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="待处理"><circle cx="12" cy="12" r="9"></circle><path d="M12 7.5v5.5M12 16.5h.01"></path></svg><span style="flex: 1">内核参数强制 EDID</span><a href="#" style="font-size: 12px; color: #0969da; text-decoration: none; font-weight: 500">查看命令</a></li>
-<li style="display: flex; align-items: center; gap: 8px; min-height: 34px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a05c00" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="待处理"><circle cx="12" cy="12" r="9"></circle><path d="M12 7.5v5.5M12 16.5h.01"></path></svg><span style="flex: 1">关闭 gsd 与 GDM 登录界面自动挂起</span><a href="#" style="font-size: 12px; color: #0969da; text-decoration: none; font-weight: 500">查看命令</a></li>
-<li style="display: flex; align-items: center; gap: 8px; min-height: 34px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已就绪"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>用户已在 i2c 组</li>
-<li style="display: flex; align-items: center; gap: 8px; min-height: 34px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已就绪"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>Sunshine 官方包 + setcap pacman hook</li>
-<li style="display: flex; align-items: center; gap: 8px; min-height: 34px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已就绪"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>nftables 规则限定媒体端口</li>
-<li style="display: flex; align-items: center; gap: 8px; min-height: 34px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已就绪"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>loginctl enable-linger</li>
+<li style="display: flex; align-items: center; gap: 8px; min-height: 36px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a05c00" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="待处理"><circle cx="12" cy="12" r="9"></circle><path d="M12 7.5v5.5M12 16.5h.01"></path></svg><span style="flex: 1">强制 EDID 内核参数</span><button type="button" aria-label="复制命令：强制 EDID" title="复制命令" style="width: 28px; height: 26px; border-radius: 6px; border: 1px solid rgba(0,0,0,0.14); background: #ffffff; color: #111318; display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7l5 5-5 5M12 17h7"></path></svg></button></li>
+<li style="display: flex; align-items: center; gap: 8px; min-height: 36px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#a05c00" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="待处理"><circle cx="12" cy="12" r="9"></circle><path d="M12 7.5v5.5M12 16.5h.01"></path></svg><span style="flex: 1">关闭 gsd / GDM 自动挂起</span><button type="button" aria-label="复制命令：关闭自动挂起" title="复制命令" style="width: 28px; height: 26px; border-radius: 6px; border: 1px solid rgba(0,0,0,0.14); background: #ffffff; color: #111318; display: flex; align-items: center; justify-content: center; padding: 0; cursor: pointer"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7l5 5-5 5M12 17h7"></path></svg></button></li>
+<li style="display: flex; align-items: center; gap: 8px; min-height: 36px; color: #464a52"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已就绪"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>logind 合盖 ignore</li>
+<li style="display: flex; align-items: center; gap: 8px; min-height: 36px; color: #464a52"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已就绪"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>GDM 自动登录</li>
+<li style="display: flex; align-items: center; gap: 8px; min-height: 36px; color: #464a52"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已就绪"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>i2c 组</li>
+<li style="display: flex; align-items: center; gap: 8px; min-height: 36px; color: #464a52"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已就绪"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>Sunshine setcap hook</li>
+<li style="display: flex; align-items: center; gap: 8px; min-height: 36px; color: #464a52"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已就绪"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>nftables</li>
+<li style="display: flex; align-items: center; gap: 8px; min-height: 36px; color: #464a52"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e6428" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="已就绪"><path d="M5 12.5l4.5 4.5L19 7"></path></svg>enable-linger</li>
 </ul>
-<div style="font-size: 12px; color: #464a52">Linux 不提供剪贴板同步；需要时使用 GNOME RDP（:3389）会话自带的剪贴板。</div>
 </section>
 
 <div style="flex: 1"></div>
 <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
 <button type="button" style="height: 32px; padding: 0 12px; border-radius: 6px; border: 1px solid rgba(0,0,0,0.16); background: #ffffff; color: #111318; font: inherit; display: inline-flex; align-items: center; gap: 6px; cursor: pointer">
-<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>测试全部端点</button>
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>测试端点</button>
 <span style="flex: 1"></span>
-<button type="button" style="height: 32px; padding: 0 14px; border-radius: 6px; border: 1px solid rgba(0,0,0,0.16); background: #ffffff; color: #111318; font: inherit; cursor: pointer">稍后处理清单</button>
-<button type="button" style="height: 32px; padding: 0 14px; border-radius: 6px; border: 0; background: #0969da; color: #ffffff; font: inherit; font-weight: 500; cursor: pointer">保存并热生效</button>
+<button type="button" style="height: 32px; padding: 0 16px; border-radius: 6px; border: 0; background: #0969da; color: #ffffff; font: inherit; font-weight: 500; cursor: pointer">保存</button>
 </div>
 </div>
 </div>

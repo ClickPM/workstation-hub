@@ -27,4 +27,5 @@
 | ROG 的 cargo 产物位置 | 用户级环境变量 `CARGO_TARGET_DIR=D:\target`（2026-12-01 实测）：所有 spike 共用 `D:\target\release\`，工程目录下**没有** `target/` | `echo $CARGO_TARGET_DIR`；找不到 exe 时先看这里 |
 | ROG 上结束后台原生进程 | Git Bash（msys）的 `kill $!` 杀不掉后台启动的原生 Windows exe（2026-12-01 实测） | 用 `taskkill /PID <pid> /F` 或 PowerShell `Stop-Process` |
 | 画板渲染浏览器 | Edge（`/Applications/Microsoft Edge.app`） | 没有时设 `BROWSER=<Chromium 系浏览器>` 再跑 `scripts/render-design.sh` |
+| Windows 上渲染画板（2026-12-01 实测，`CKROG14AIR` Git Bash） | 脚本找不到 Edge；`python3` 是 WindowsApps 占位符（exit 49），真 Python 在 `/c/Python314/python` | 建一个 `python3` → `python` 的 shim 放到 PATH 前面，再 `BROWSER="/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" bash scripts/render-design.sh`；git `core.autocrlf=true`，比对导出包与入库文件要用 `git hash-object --no-filters`，不要直接 `cmp` 工作区 |
 | 审查执行器 | 未指定（由所有者在开发阶段指定） | 指定并实测后登记到 `docs/review-workflow.md` § 2 |
