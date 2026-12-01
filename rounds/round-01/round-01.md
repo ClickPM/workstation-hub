@@ -432,3 +432,56 @@
 
    验收 5、6 的测试全部通过（计数见上）；新增测试见上表。
 7. **待现场**：无。
+
+### 审查第 2 轮整改（R1-F，19 条全部采纳；含同类自查）
+
+1. **提交**（未 push）：`aa3a0aa docs(02)`（契约先行，规则 4）→ `64c4b86` #12 → `6622714` #16 #19 → `4047eb6` / `2f213b0` fmt 补折行 → `b50b080` #14 #17 #18 → `d8f9f4d` #2 #11 → `5d6c69b` #6 #7 → `4fc6d96` #8 #9 #10 #15 → `5ee004a` 自查 S2 S3 → `190b2bb` #4 #5 → `64a4636` #1 #3 #13 → `6934d17` 自查 S1。每个提交单独编译、`clippy --all-targets -D warnings` 干净；`6622714` 与 `4047eb6` 漏跑 `cargo fmt`，单独检出时 `fmt --check` 不过，后两个提交只补折行（未改写历史）。
+2. **02 改动**（`aa3a0aa`）：§ 1.4 客户端已放弃的连接尝试即使随后握手成功，也不采用它拿到的 `session_id`（#1）；§ 1.2 服务端在 `hello_reject` 送达后（最长 Hello 超时）主动关闭连接（#9）；§ 1.5 信封键重复、`delivery` 类型错误属于信封错误（关连接），不是 `invalid_params`（#12）；响应编码不合法或超过 1 MiB 时改回同 `request_id` 的 `internal`，Stream 0 写入失败关连接（#7）。#8 的要求 02 § 3.4 已有，未改。
+3. **逐条**（前置 / 后置输出在 Mac `/tmp/ws-r1f-evidence/{pre,post}-r2-*.txt`）：
+
+| # | 改法 | 测试 | 修复前 |
+|---|---|---|---|
+| 1 | 丢弃握手成功但已作废的尝试时，若基线未齐且共享会话正是它拿到的 `session_id`，清空会话（基线前只有创建者能持有该会话，不需新字段）；作废分支与「不更优」分支都调用 | `abandoned_hello_does_not_wedge_session`（可控假服务端：Hello 挂起 → 出口断开 → 放行 → 出口恢复） | 失败（`second hello must arrive`：之后每次尝试都因 `session baseline pending` 在 Hello 前退出） |
+| 2 | 原请求保留自己创建的 `Pending` 克隆并总是完成它；会话是否还在只决定是否写去重缓存 | `server::tests::dedup_waiter_completes_after_session_evicted`（等到 `dedup_hits ≥ 1` 再删会话） | 失败（重复请求 1s 超时） |
+| 3 | 信道在途许可随 `CallJob` / `Inflight` 持有到条目移除；`on_call` 丢弃调用方已取消的 job；`dispatch_pending` 移除未发出且已取消的条目 | `cancelled_channel_calls_are_not_executed_later`（无路由时 40 次 20ms 超时调用，恢复后再发新调用） | 失败（恢复后执行 40 次） |
+| 4 | client 写队列元素带 token；writer 写前在 pending 锁内核对 id + token 并置 `written`，排队期间取消的请求跳过、许可释放 | `queued_request_cancelled_before_write_is_not_sent`（假服务端 1024 B 流窗口不读，30 个请求中止最后 5 个） | 失败（被中止的请求仍写出） |
+| 5 | 同 id 在途时 `send_request` 立即返回新增的 `CallError::DuplicateRequestId`；取消守卫按 id + token 只动自己的条目。与 R2 缺口清单第 21 条是同一问题，一并解决 | `duplicate_inflight_request_id_is_rejected` | 失败（第二次调用 1s 超时，第一次得到 `Closed`）。测试引用新变体，前置证据在只加变体声明、未改逻辑的树上测得 |
+| 6 | 读循环先取每连接发送位，再取会话执行许可；处理完立即归还执行许可再写出 | `stalled_old_connection_does_not_starve_session_inflight`（执行上限 4、发送上限 2；旧连接 2 KiB 接收窗口、100 个请求不读） | 失败（同会话新连接调用 3s 超时） |
+| 7 | 两条响应写出路径共用一个 helper：编码失败改回 `internal`（再失败关连接），写失败关连接 | `oversized_response_becomes_internal_error`、`response_write_failure_closes_connection` | 均失败（调用挂起；客户端停止接收后连接不关） |
+| 8 | `pending_hello` 登记 TLS 完成、尚未挂接的控制连接，退出由守卫移除、挂接时在会话锁内移除；登记后立即复核信任；`disconnect_peer` 同时关闭两类连接（锁序 sessions → pending_hello） | `revoked_trust_closes_pending_hello_connection`（撤销后不发 Hello，1s 内必须关） | 失败（等到 5s Hello 超时） |
+| 9 | 版本拒绝改为内联：写拒绝帧 → `finish` → 等 `stopped()`（对端确认收到），整体受 Hello 超时约束，随后服务端主动关闭 | `hello_reject_server_closes_connection`（客户端 200ms keep-alive、不主动关） | 失败（3s 内未关）。`version_incompatible_hello_reject` 连跑 20/20，客户端仍能先读到拒绝帧 |
+| 10 | 注册表项加 `closed` 标记：关闭中的监听器上的连接排空前继续计入上限；accept 任务 `wait_idle` 后自行移除、释放 socket；`local_addrs` 不再列出关闭中的地址 | `closing_listener_connections_still_count_toward_cap`（L1 前置 250ms 单向延迟代理，上限 2） | 失败（排空期间经 L2 的第三条连接被接受）；修复后约 6s 内排空并释放 L1 端口 |
+| 11 | 续租拿到串行锁后复核会话仍在，已删除则不发布；watchdog 改为配对语义：到期时不再查会话存活，发送端全部析构（会话删除）时，若最后一个租约未结清，补发恰好一次 `on_lease_expired`；`ServiceHandler::on_lease_expired` 文档同步 | `stale_lease_after_session_eviction_is_not_left_online`（到期回调阻塞期间续租排队，断开并由新会话淘汰旧会话后放行） | 失败（旧会话最终停在 Leased，再无到期回调） |
+| 12 | 请求信封解析提取为 `decode_request_envelope`，`Request::decode` 与 `peek_head` 共用；`peek_head` 先经 `scan_type` 校验 `type` | `peek_head_rejects_invalid_envelope` | 失败（整数 `delivery`、重复 `request_id`、重复 `method` 都返回 Some） |
+| 13 | 环境 watch 返回 Err 后用 `if env_open` 摘掉该 `select!` 分支；actor 每轮循环加 `trace!`（target `ws_core::channel::loop`） | `closed_env_watch_does_not_spin`（3s 唤醒上限 50） | 失败（3s 内 3,511,552 次） |
+| 14 | 写入 / 落盘失败时删临时文件并返回原始错误；`#[cfg(test)]` 注入点 | `identity::tests::tmp_file_removed_when_write_fails` | 失败（目录残留临时私钥文件） |
+| 15 | `serve()` 绑定前拒绝 `event_queue_per_connection` / `response_queue_per_connection` / `max_inflight_per_session` 为 0 或超过 `Semaphore::MAX_PERMITS` | `serve_rejects_zero_capacity_limits` | 失败（三项为 0 时 `serve` 均返回 Ok） |
+| 16 | 方括号内只接受 IPv6 回环，无括号只接受 IPv4 回环 | `admin_url_rejects_bracketed_ipv4` | 失败（`https://[127.0.0.1]:47990` 被接受） |
+| 17 | 空父路径按 `.` 处理，建目录判断与目录 fsync 共用 | `load_or_create_single_segment_relative_path`（独立测试进程 `tests/identity_cwd.rs`，因要改 cwd） | 失败（`Err`） |
+| 18 | `use std::path::Path` 加 `#[cfg(unix)]` | Windows 交叉 clippy 受 ring / MSVC 头文件限制无法运行；改用翻转 cfg（`unix` → `not(unix)`）后跑 `clippy -p ws-core --lib -D warnings`，已还原 | 失败（`unused import: std::path::Path`）；修复后干净，翻转未暴露其他告警 |
+| 19 | `LinkKind` 补 `Other`（`other`） | `link_kind_accepts_other` | 失败（`kind_hint = "other"` 解析报错） |
+
+4. **同类自查**（`channel.rs` / `client.rs` / `server.rs` / `identity.rs` 按四类各过一遍）：
+   - 取消安全：**S1** `ControlClient::send_lease` 在调用方 future 里直接写复用的 Stream 2；信道在升档 / 失效时 `abort` 租约任务，写到一半被取消会在 Stream 2 留下半帧，此后租约帧序错位、续租无声停止（服务端不接受第二条单向流，换流不可行）。改为写帧期间被取消即关闭整条连接；等锁或 `open_uni` 阶段取消不关。测试 `cancelled_lease_write_closes_connection`（假服务端 16 B 流窗口，租约帧约 35 B 写不全）：修复前失败（1s 内未关连接）。其余路径（Stream 0 写在独立任务里、spawn_call / probe / ping 的中止）无同类问题。
+   - 淘汰之后的回调与等待者：除 #2 #11 外，**S3** `handle_connection` 在 `on_connected` 之后才查会话的执行许可，查不到就返回、不调用 `on_disconnected`（仅 shutdown 清空会话时可达）。改为在挂接块内一并取出，删除这条提前返回。窗口无法确定性触达，无测试。
+   - 提前退出路径的资源释放：**S2** 服务端 `event_writer` 写失败或快照丢失后直接退出、不关连接，连接名额要等对端察觉才释放，也违反 02 § 1.1「发现的一方关闭整条连接」。改为所有退出路径都关闭连接。测试 `event_stream_failure_closes_connection`（首份快照不可编码，裸客户端不主动关）：修复前失败（2s 内未关）。`identity.rs` 除 #14 外无残留路径。
+   - 已关闭通道在 `select!` 里空转：除 #13 外无同类（`lease_watchdog` 遇 Err 即返回，`expire_sessions` 用 `Notify`，其余为 `while let` 循环）。
+   - 看过、判定不算缺陷：信道关停后，仍在错峰等待的建连任务最多再跑 `connect_timeout`，握手成功后因 actor 已退出而立即丢弃并关闭，不会串到新信道。
+5. **对外 API 变化**（R2 接线用）：
+   - `ws_core::client::CallError` 新增 `DuplicateRequestId`（`code()` 为 `invalid_params`，不属于本地连接失败）；穷尽匹配 `CallError` 的地方要补分支。
+   - `ws_proto::config::hosts::LinkKind` 新增 `Other`（`other`）；穷尽匹配要补分支。
+   - `ServiceHandler::on_lease_expired` 语义：租约到期，或租约有效期内所属会话被删除（淘汰 / 服务端关闭）时调用；每次 `on_lease` 之后必有续租或恰好一次 `on_lease_expired`。按 `host_id` 记录在线状态的实现，可能收到已被新会话取代的旧会话的到期回调，按 `peer.session_id` 区分。
+   - `ServerLimits`：`max_inflight_per_session` 只覆盖正在执行处理器的任务；`response_queue_per_connection` 是每连接「执行中 + 写出中」的合计上限，耗尽时读循环停读。`serve()` 拒绝这两项及 `event_queue_per_connection` 为 0。
+   - `ServerHandle::disconnect_peer` 也关闭 TLS 已完成、尚未 Hello 的连接；`close_listener` 之后，该地址上的连接排空前仍计入 `max_connections`。
+   - 行为：`ControlClient::send_lease` 写到一半被取消会关闭连接；`send_request` 在写队列中被取消的请求不再写出。
+6. **验收 1（最终态 `6934d17`，两机加锁，均未等锁）**：Mac / Arch `scripts/validate.sh` 均 7 步全过，计数一致：ws-core lib 3、failover 27、session 38、tls 25、unit 12、identity_cwd 1、ws-proto 61。failover 连跑 Mac 10/10、Arch 5/5，每次 27/27，无偶发失败。日志 Mac `/tmp/ws-r1f-evidence/Z-mac-{validate,failover-<i>,failover-loop}.txt`，Arch `~/ws-r1f-evidence/`（已拷回 Mac `/tmp/ws-r1f-evidence/arch/`）。
+7. **验收 7–8 实测**（与第 1 轮整改对照）：
+
+| 项 | Mac（n=10） | Arch（n=5） | 第 1 轮整改 | 变化 |
+|---|---|---|---|---|
+| 7 静默丢包 `Liveness` | 2746–2751 ms | 2745–2751 ms | 2733–2744 / 2744–2769 ms | 持平 |
+| 7 端点关闭 `ConnectionLost` | 0–1 ms | 0–1 ms | 0–2 ms | 无 |
+| 7 `via_host` 下线 / 出口下线 | 0 ms | 0 ms | 0 ms | 无 |
+| 8 升档 streak / 距上次切换 | 3 / 18795–18805 ms | 3 / 18787–18806 ms | 3 / 18794–18816 ms | 持平 |
+
+8. **失败项**：无。**待现场**：无。
