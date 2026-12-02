@@ -63,6 +63,9 @@
 - 双向合成 QUIC 正文传输、分片哈希／限长、坏流拒绝及 PNG/DIB 表示往返去重通过自动化。原生应用、生产形态的权限观察与实机资源测量与这些测试分别记账。
 - 实机冒烟（首审整改前版本）：Mac mini 使用 `rcodesign sign` / `rcodesign verify` 签名与校验临时 `.app`，在独立 HOME、配置、证书与 Aqua LaunchAgent 下监听 `127.0.0.1:17445` 和 `10.0.0.2:17445`；`wsc_dev ... info` 两条本机地址均建立 mTLS 并返回 `macOS 27.2.1 (26B131)`。`ps -o rss` 采样 62,800 → 64,240 KiB；没有开启实机同步，未测传输峰值。测试 LaunchAgent 与前缀已清理，`17445` 无监听，生产 `7443` 测前测后均为 PID 1257。
 - 实机冒烟（首审整改前版本）：ROG 以 `ws-agent --root <isolated> --pipe-suffix r5smoke1` 启动，`ws --pipe-suffix r5smoke1 --agent-exe <test-exe> clipboard` 的 `status`、`settings`、`recent`、`cancel` 均退出 `0`；默认关闭、开关切换成功、无最近条目且空闲 `cancelled=false`。`hosts list` 为 `Connecting`，不据此声称跨机连接成功。`WorkingSet64` 30 × 1 s 为 17,801,216–18,321,408 bytes，平均 17,939,660 bytes；不是带连接或传输峰值验收。只停止测试 PID 24500，随后无测试管道。
+- **2026-12-03 合入最新 `origin/main`（含 R4 `0ab4fc4`）后复测**：
+  - Windows（`CARGO_TARGET_DIR='D:\target-r5' bash scripts/validate.sh`，日志 `D:\target-r5\validate-postmerge.log`）：7 步全绿（fmt / clippy `-D warnings` / `cargo test --workspace --locked` 共 306 passed, 0 failed / `cargo deny check` / `unsafe` 位置门 / `forbid(unsafe_code)` 门 / 画板索引一致性）。
+  - Mac mini 隔离副本（`/tmp/ws-r5-mac-check/repo`，`CARGO_TARGET_DIR=/tmp/ws-r5-mac-target`）：`cargo clippy -p ws-daemon --all-targets --locked -- -D warnings` 通过，`cargo test -p ws-daemon --all-targets --locked` 通过（lib 204 passed + dispatch 16 passed，共 220 passed, 0 failed）。`17445` 无监听，生产 `7443` PID `1257` 未受影响。
 
 ## 现场批次
 
