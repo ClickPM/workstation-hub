@@ -48,6 +48,16 @@ scripts/review.sh --scope since --base <sha> --note "<本轮要点>"
 
 > 每登记一种，写清：所有者指定日期、命令原文、实测平台、耗时基线、踩过的坑。**未登记的执行器第一次用时，按 § 0 的失败口径谨慎判断。**
 
+### Antigravity 隔离审查子代理（所有者指定 2026-12-02，R3 起用）
+
+- 所有者指定 2026-12-02：R3 主控、开发与审查全部在 ROG（Windows）Antigravity 客户端内由 `Gemini 4 Neon (XHigh)` 完成，不使用 Claude、Codex 或 T3。
+- 独立性保障（开发与审查同模型时以隔离保证）：
+  1. **只读子代理**：通过 `invoke_subagent`（`define_subagent` 设置 `EnableWriteTools: false`、`EnableSubagentTools: false`）发起审查，禁止改写文件、git 写操作或跑构建/测试。
+  2. **每次新开、不进看板**：每次审查都**新开**一个独立子代理实例，绝不复用；审查子代理不在共享 swarm 看板上，完全看不到开发子代理的对话、任务书或回报。
+  3. **产物与任务书生成**：主控在 `ws-r3` 内显式用 `"C:\Program Files\Git\bin\bash.exe"`（并将指向 `/c/Python314/python` 的 `python3` shim 放在 `PATH` 前面）运行不带 `--exec` 的 `scripts/review.sh`，生成 `.review/runs/<时间戳>-<kind>.prompt.md`，同时把对应 `git diff --stat` 与 `git diff` 导出为同名 `.diff` 文件供只读审查子代理直接读取；输出按第 5 节格式保存为同名 `.review/runs/<时间戳>-<kind>.out.md`。
+  4. **零修改核验**：每次发起前与收回后分别执行 `git status --porcelain`，确认工作树状态完全一致。
+- 耗时基线：首次完整审查后回填。
+
 ### Codex CLI（所有者指定 2026-12-01，R1 / R2 起用）
 
 ```bash
