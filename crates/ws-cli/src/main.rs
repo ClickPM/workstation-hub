@@ -1934,6 +1934,38 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_format_status_and_recent_outputs_metadata_only() {
+        let res = ws_proto::local::LocalClipboardStatusResult {
+            items: vec![ws_proto::local::LocalClipboardState {
+                host_id: "mac1".into(),
+                enabled: true,
+                text: true,
+                image: false,
+                supported: true,
+                recent: vec![ws_proto::local::LocalClipboardEntry {
+                    kind: ws_proto::wire::rpc::ClipboardKind::Text,
+                    direction: ws_proto::local::ClipboardDirection::Outgoing,
+                    timestamp_ms: 1_700_000_000_000,
+                    total_bytes: 42,
+                    hash_prefix: Some("deadbeef".into()),
+                }],
+            }],
+        };
+        let status_out = format_clipboard_status(&res, false);
+        assert!(status_out.contains("mac1 enabled=true text=true image=false supported=true"));
+        assert!(
+            status_out
+                .contains("mac1 text outgoing time=1700000000000 bytes=42 hash_prefix=deadbeef")
+        );
+        let recent_out = format_clipboard_status(&res, true);
+        assert!(!recent_out.contains("enabled="));
+        assert!(
+            recent_out
+                .contains("mac1 text outgoing time=1700000000000 bytes=42 hash_prefix=deadbeef")
+        );
+    }
+
+    #[test]
     fn parse_cli_covers_r4_stream_commands_and_formatters() {
         let (_, c) =
             parse_cli(&args(&["stream", "pair", "mac-mini-m4", "--timeout", "20"])).unwrap();

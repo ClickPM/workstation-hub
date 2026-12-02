@@ -217,11 +217,13 @@ impl ClipboardLease {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn live(&self) -> bool {
         *self.0.lock().expect("clipboard lease").borrow()
     }
 
     /// 加锁并仅在 live 时返回守卫；持有守卫可将 invalidate 排序到提交之后。
+    #[cfg(windows)]
     pub(crate) fn lock_live(
         &self,
     ) -> Option<std::sync::MutexGuard<'_, tokio::sync::watch::Sender<bool>>> {
@@ -230,6 +232,7 @@ impl ClipboardLease {
     }
 
     /// 等待租约失效（订阅即快照，不持锁跨 await）。
+    #[cfg(windows)]
     pub(crate) async fn invalidated(&self) {
         let mut rx = self.0.lock().expect("clipboard lease").subscribe();
         let _ = rx.wait_for(|live| !*live).await;
