@@ -470,6 +470,26 @@ test_has_tb_respects_channel_active_kind_and_double_play_guard :: proc(t: ^testi
 	snap_tb := live_client_snapshot(&c)
 	testing.expect_value(t, snap_tb.hosts[1].thunderbolt, true)
 
+	// When ch != nil and Active, but !ch.has_active_kind, must NOT fall back to h.endpoints.
+	c.channels[0].has_active_kind = false
+	snap_no_kind := live_client_snapshot(&c)
+	testing.expect_value(t, snap_no_kind.hosts[1].thunderbolt, false)
+
+	// When host is offline/non-Active (even if active_kind was Usb4_Tb & TB endpoints configured), bolt must be false.
+	c.channels[0].has_active_kind = true
+	c.channels[0].active_kind = .Usb4_Tb
+	c.channels[0].state = .Disconnected
+	snap_offline := live_client_snapshot(&c)
+	testing.expect_value(t, snap_offline.hosts[1].thunderbolt, false)
+
+	// Also when ch == nil and host is Connecting with TB endpoints, bolt must be false.
+	channel_snapshot_destroy(&c.channels[0])
+	clear(&c.channels)
+	c.hosts[0].state = .Connecting
+	snap_connecting := live_client_snapshot(&c)
+	testing.expect_value(t, snap_connecting.hosts[1].thunderbolt, false)
+	c.hosts[0].state = .Active
+
 	// Double-Play guard: second Play while pending_pair.active must not send a second stream.pair.
 	Sent :: struct {
 		methods: [dynamic]string,

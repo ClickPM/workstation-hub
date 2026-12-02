@@ -852,14 +852,18 @@ live_client_snapshot :: proc(c: ^Live_Client) -> ui.Ui_State {
 		ch := find_channel_for_host(c, h.id)
 		eff_state := ch.state if ch != nil else h.state
 		has_tb := false
-		if ch != nil && ch.has_active_kind {
-			has_tb = ch.active_kind == .Usb4_Tb
-		} else {
-			for ep in h.endpoints {
-				k := ep.runtime_kind if ep.has_runtime_kind else ep.kind_hint
-				if k == .Usb4_Tb {
-					has_tb = true
-					break
+		if eff_state == .Active {
+			if ch != nil {
+				has_tb = ch.has_active_kind && ch.active_kind == .Usb4_Tb
+			} else {
+				for ep in h.endpoints {
+					is_active := (len(h.active_endpoint_id) > 0 && ep.id == h.active_endpoint_id) ||
+					             (len(h.active_endpoint_id) == 0 && ep.has_role && ep.role == .Active)
+					if is_active {
+						k := ep.runtime_kind if ep.has_runtime_kind else ep.kind_hint
+						has_tb = k == .Usb4_Tb
+						break
+					}
 				}
 			}
 		}
