@@ -483,27 +483,33 @@ do_rollback_linux() {
     cur_link="${lib_base}/current"
     prev_file="${lib_base}/.current.prev"
     rm -rf "${lib_base}"/*.new.* 2>/dev/null || true
+    if [ -n "$VERSION" ]; then
+        ver_dir="${lib_base}/${VERSION}"
+        ver_bak="${lib_base}/${VERSION}.bak"
+        if [ -e "$ver_bak" ]; then
+            rm -rf "$ver_dir"
+            mv "$ver_bak" "$ver_dir"
+        elif [ ! -f "$prev_file" ] && [ -L "$cur_link" ] && [ "$(readlink "$cur_link")" = "$ver_dir" ]; then
+            rm -f "$cur_link"
+            rm -rf "$ver_dir"
+        fi
+    fi
     if [ -f "$prev_file" ]; then
         prev_target="$(cat "$prev_file")"
         case "$prev_target" in
             "${lib_base}"/*)
                 if [ -d "$prev_target" ]; then
                     tmp_link="${lib_base}/.current.rollback.$$"
+                    rm -f "$tmp_link"
                     ln -s "$prev_target" "$tmp_link"
                     mv -Tf "$tmp_link" "$cur_link"
                 fi
                 ;;
         esac
-    elif [ -n "$VERSION" ]; then
-        ver_dir="${lib_base}/${VERSION}"
-        ver_bak="${lib_base}/${VERSION}.bak"
-        if [ -e "$ver_bak" ]; then
-            rm -rf "$ver_dir"
-            mv "$ver_bak" "$ver_dir"
-        elif [ -L "$cur_link" ] && [ "$(readlink "$cur_link")" = "$ver_dir" ]; then
-            rm -f "$cur_link"
-            rm -rf "$ver_dir"
-        fi
+        rm -f "$prev_file"
+    fi
+    if [ "$REGISTER_SERVICE" = "true" ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl --user try-restart ws-daemon.service >/dev/null 2>&1 || true
     fi
     cleanup_staging_safe
     echo "rollback=ok"
