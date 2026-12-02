@@ -127,10 +127,7 @@ mod daemon {
     }
 
     fn message_implies_lease_expired(message: Option<&str>) -> bool {
-        message.is_some_and(|m| {
-            let lower = m.to_ascii_lowercase();
-            lower.contains("lease") || lower.contains("expired")
-        })
+        message.is_some_and(|m| m.to_ascii_lowercase().contains("expired"))
     }
 
     fn build_host_health_entry(
@@ -141,6 +138,7 @@ mod daemon {
         if !active {
             let (status, message) = match remote {
                 Some((HealthStatus::Down, msg)) => (HealthStatus::Down, msg.clone()),
+                Some((HealthStatus::Healthy, _)) => (HealthStatus::Degraded, None),
                 Some((_, msg)) => (HealthStatus::Degraded, msg.clone()),
                 None => (HealthStatus::Degraded, None),
             };
@@ -2221,6 +2219,71 @@ hpd_on_switch_away = "kept"
                 .expect("StateSnapshot.health must contain Completed bootstrapped host");
             assert_eq!(boot_snap3.status, HealthStatus::Degraded);
             assert_eq!(boot_snap3.lease, Some(LocalLeaseState::None));
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn r3_2_renewed_lease_message_not_misclassified_as_expired_on_disconnect() {
+            let (service, mut client, shutdown_tx, root) = build_test_service().await;
+
+            // 1. 主机在线时收到 ws-daemon 续租成功的 Healthy("presence lease renewed")。
+            service
+                .handle_registry_notification(RegistryNotification::ChannelStateChanged {
+                    host_id: "mac".into(),
+                    active: true,
+                })
+                .await;
+            let _ = recv_delta(&mut client).await;
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: ChannelEvent::Event(Event {
+                        seq: 1,
+                        body: EventBody::HealthChanged(HealthChanged {
+                            status: HealthStatus::Healthy,
+                            message: Some("presence lease renewed".into()),
+                        }),
+                    }),
+                })
+                .await;
+            let _ = recv_delta(&mut client).await;
+
+            // 2. 随后断连：不得把 Healthy 恢复文案带作降级原因，也不得误判为 Lease Expired。
+            service
+                .handle_registry_notification(RegistryNotification::ChannelStateChanged {
+                    host_id: "mac".into(),
+                    active: false,
+                })
+                .await;
+            let disc_delta = recv_delta(&mut client).await;
+            let h_op = disc_delta
+                .ops
+                .iter()
+                .find(|o| o.topic == Topic::Health && o.key == "mac")
+                .expect("disconnect must emit Health Upsert for mac");
+            let entry: LocalHealthEntry = decode_raw(h_op.value.as_ref().unwrap()).unwrap();
+            assert_eq!(entry.status, HealthStatus::Degraded);
+            assert_eq!(
+                entry.message, None,
+                "Healthy recovery message must not be carried as offline degraded reason"
+            );
+            assert_eq!(
+                entry.lease,
+                Some(LocalLeaseState::None),
+                "\"presence lease renewed\" must not be misclassified as Expired"
+            );
+
+            // 3. 纯文案判定：含 "lease" 但不含 "expired" 不应判为 Expired；含 "expired" 仍应判为 Expired。
+            assert!(!message_implies_lease_expired(Some(
+                "presence lease renewed"
+            )));
+            assert!(message_implies_lease_expired(Some(
+                "presence lease expired"
+            )));
 
             let _ = shutdown_tx.send(true);
             service.policy.shutdown().await;
