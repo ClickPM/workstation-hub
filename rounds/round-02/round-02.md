@@ -210,6 +210,24 @@
        - Arch 没有外接显示器，真实 DDC 测不了，验收 11 只要求空列表，这部分不改。
     23. [P2] UDS 在分类方法之前先解析参数，错误码与 02 § 4.1 的方法分类不符（`local.rs:282`）→ 采纳 → 先分类方法，只对实际处理的方法解码参数。
     24. [P2] UDS 协议测试把「超时仍未关闭」也算通过（`local.rs:508`）→ 采纳 → 改为断言在期限内读到 EOF 或连接关闭错误。
+  - **第 2 轮**（2026-12-01，`--scope branch --base origin/main`，范围 `origin/main...7e6eedb`；产物 `.review/runs/20261201-184905-98470-review.out.md`；审查前后 `git status --porcelain` 一致）：`findings: 16（high 11 / P2 5 / P3 0）`。
+    判定：15 条采纳，其中 5 条由 high 降为 P2；第 16 条已排入计划。没有与第 1 轮来回翻转的条目。第 3、4、5、6、9 条分别是第 1 轮 #11、#10、#14、#6、#16 没堵全的同类问题，所以本批要求按这几类做一次同类自查。
+    1. [high] 退出时先放开了信任库的单写者锁，在途的 UDS 写入随后仍可能 `rename`，把 CLI 刚做的撤销覆盖掉；旧 UDS 的 `Drop` 也可能删掉下一个实例刚绑定的 socket（`run.rs:302`）→ 采纳（撤销被覆盖，等于信任边界失效）→ 先停止接收本地请求，等已接收的写入和 socket 清理都结束，再释放 `TrustLock`。
+    2. [high→P2] `trust remove` 之后，迟到的 `report_master_state` 仍能把主控状态写回去（`service.rs:842`）→ 采纳，降为 P2：后果只是同一 SPKI 被重新加回信任后，在它下一次上报之前，快照里会显示一个旧状态 → 主控状态的写入和撤销清理用同一把锁，写入时在锁内复核信任。
+    3. [high] 配对发现阶段正常到期时，若 Moonlight 恰好在最后一段轮询休眠里创建了会话，这个会话不会被清理（`pairing.rs:296`）→ 采纳（验收 8 不留孤儿会话）→ 零匹配到期的分支也走已有的有界 `discovery_cleanup`，错误码仍返回 `pair_no_pending_session`。
+    4. [high→P2] 新建 TCP 连接和 TLS 握手跨过发现截止时间时，PIN 的 POST 仍会发出（`api.rs:149`）→ 采纳，降为 P2：能配上的只有按地址唯一匹配、并且输入了正确 PIN 的那台主机，后果是这次配对在客户端已经超时之后才完成 → 把发现截止时间传进提交路径，在发出请求前再核对一次。
+    5. [high→P2] 首次请求 `ensure_capture_target physical` 时，若配置本来就无需改动，会跳过读回直接记为已确认；物理屏也没有保存确认过的编号（`capture.rs:190`）→ 采纳，降为 P2：要先有用户在 Sunshine 运行期间手动改磁盘配置才会触发 → 首次请求时读回并保存 Sunshine 实际选中的 `display_id`，RPC 和快照都用这个值。
+    6. [high→P2] 回滚和启动清理只核对了同名键的第一个值，却会删除所有同名行（`conf.rs:385`）→ 采纳，降为 P2：前提是用户手工写了重复的键 → 只删除自己能确认拥有的那一行。
+    7. [high] 原子写入时，`create_new` 因临时路径已存在而失败，错误分支仍会删除这个本次并未创建的文件（`fsutil.rs:67`）→ 采纳（规则 9）→ 只有 `create_new` 成功后才负责清理。
+    8. [high] 启动标记落在日志末尾 1 MiB 之外时，「读不到」被当成「值不符」，daemon 启动就会重启 Sunshine，打断正在进行的串流（`sunshine/mod.rs:276`）→ 采纳 → 区分「确认不符」和「无法确认」；配置没改、又读不到启动日志时，按「托管未确认」处理，不重启。
+    9. [high] macOS 上 `host.info` 同步等待 `sw_vers`，Linux 上 `host.privacy_status` 同步调用 `gsettings` 和读文件，都会阻塞 Tokio 工作线程（`rpc/host.rs:16`）→ 采纳（第 1 轮 #16 同类）→ 改到 `spawn_blocking` 里执行。
+    10. [high] macOS 重启 Sunshine 时只用 `kill(pid, 0)` 判断进程是否还活着，PID 被复用后，`SIGKILL` 可能误杀别的进程（`platform/macos/sunshine.rs:142`）→ 采纳（规则 9）→ 每次发送信号前都核对进程身份（可执行文件路径与启动时间），身份变了就视为原进程已退出。
+    11. [high→P2] daemon 自己加的 `admin_url` 校验比 02 和 `ws-proto` 严，`manage = false` 时也会因此拒绝启动（`config.rs:78`）→ 采纳，降为 P2 → `manage = false` 时不检查 `admin_url`；02 § 3 写明本轮只支持固定端点 `https://127.0.0.1:47990`，并让 `ws-proto` 的校验与之一致。
+    12. [P2] 读日志末尾时，`read_to_end` 会把定位之后新追加的字节也读进来，实际没有 1 MiB 上限（`sunshine/log.rs:56`）→ 采纳 → 改用 `take(LOG_READ_CAP)`。
+    13. [P2] Linux 上不支持的 VCP 码被报成 `internal`（`platform/linux/ddc.rs:246`）→ 采纳 → libddcutil 明确表示「不支持该 VCP」的状态，映射到 `DdcError::UnsupportedVcp`。
+    14. [P2] 文件上没有 `security.capability` 属性（`ENODATA`）时，`sunshine_setcap` 被省略，没有报 `false`（`rpc/host.rs:131`）→ 采纳 → `ENODATA` 映射为 `false`，其他错误仍按未知处理。
+    15. [P2] UDS 关闭测试仍把收到非法响应帧也算作「已关闭」（`local.rs:540`）→ 采纳 → 直接在 socket 上断言读到 EOF 或连接被重置，收到任何字节都算失败。
+    16. [P2] Mac 真机还没有「远程熄屏 → 唤醒」的实测记录（任务卡）→ 已在计划内：按 §4 C，这一项放在 R2 的最后做，不放进本批。
 - 结论：
 
 ## 失败处理
