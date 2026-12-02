@@ -125,28 +125,48 @@ print("REGISTER_SERVICE=" + ("true" if reg else "false"))
 print("LISTEN_PORT=" + str(port))
 '
     else
-        # 降级安全解析：只接受扁平单行/多行 JSON 中的白名单字段，无 eval。
+        # 降级安全解析：POSIX 标准两参 match + substr（兼容 macOS BSD awk / mawk / gawk），无 eval。
         awk '
+        function extract_str(s, key,   pat, sub_s) {
+            pat = "\"" key "\"[ ]*:[ ]*\"[^\"]*\""
+            if (match(s, pat)) {
+                sub_s = substr(s, RSTART, RLENGTH)
+                sub(/^"[^"]*"[ ]*:[ ]*"/, "", sub_s)
+                sub(/"$/, "", sub_s)
+                return sub_s
+            }
+            return ""
+        }
+        function extract_bool(s, key, defv,   pat, sub_s) {
+            pat = "\"" key "\"[ ]*:[ ]*(true|false)"
+            if (match(s, pat)) {
+                sub_s = substr(s, RSTART, RLENGTH)
+                sub(/^"[^"]*"[ ]*:[ ]*/, "", sub_s)
+                return sub_s
+            }
+            return defv
+        }
+        function extract_int(s, key, defv,   pat, sub_s) {
+            pat = "\"" key "\"[ ]*:[ ]*[0-9]+"
+            if (match(s, pat)) {
+                sub_s = substr(s, RSTART, RLENGTH)
+                sub(/^"[^"]*"[ ]*:[ ]*/, "", sub_s)
+                return sub_s
+            }
+            return defv
+        }
         BEGIN { raw = "" }
         { raw = raw " " $0 }
         END {
             gsub(/[\r\n\t]/, " ", raw)
-            if (match(raw, /"action"[ ]*:[ ]*"([^"]+)"/, m)) action = m[1]
-            if (match(raw, /"version"[ ]*:[ ]*"([^"]*)"/, m)) version = m[1]
-            if (match(raw, /"artifact_name"[ ]*:[ ]*"([^"]*)"/, m)) artifact = m[1]
-            if (match(raw, /"expected_sha256"[ ]*:[ ]*"([^"]*)"/, m)) sha = m[1]
-            if (match(raw, /"staging_dir"[ ]*:[ ]*"([^"]+)"/, m)) staging = m[1]
-            if (match(raw, /"install_root"[ ]*:[ ]*"([^"]*)"/, m)) iroot = m[1]
-            if (match(raw, /"register_service"[ ]*:[ ]*(true|false)/, m)) reg = m[1]; else reg = "true"
-            if (match(raw, /"listen_port"[ ]*:[ ]*([0-9]+)/, m)) port = m[1]; else port = "7443"
-            print "ACTION=" action
-            print "VERSION=" version
-            print "ARTIFACT_NAME=" artifact
-            print "EXPECTED_SHA256=" sha
-            print "STAGING_DIR=" staging
-            print "INSTALL_ROOT=" iroot
-            print "REGISTER_SERVICE=" reg
-            print "LISTEN_PORT=" port
+            print "ACTION=" extract_str(raw, "action")
+            print "VERSION=" extract_str(raw, "version")
+            print "ARTIFACT_NAME=" extract_str(raw, "artifact_name")
+            print "EXPECTED_SHA256=" extract_str(raw, "expected_sha256")
+            print "STAGING_DIR=" extract_str(raw, "staging_dir")
+            print "INSTALL_ROOT=" extract_str(raw, "install_root")
+            print "REGISTER_SERVICE=" extract_bool(raw, "register_service", "true")
+            print "LISTEN_PORT=" extract_int(raw, "listen_port", "7443")
         }'
     fi
 }
