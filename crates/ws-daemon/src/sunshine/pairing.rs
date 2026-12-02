@@ -548,17 +548,25 @@ async fn delete_one<A: PinApi>(api: &A, id: &PairingId) -> Cleanup {
 }
 
 async fn delete_all<A: PinApi>(api: &A, matches: &[PendingPairing], deadline: Instant) -> Cleanup {
+    delete_all_report(api, matches, deadline).await.0
+}
+
+async fn delete_all_report<A: PinApi>(
+    api: &A,
+    matches: &[PendingPairing],
+    deadline: Instant,
+) -> (Cleanup, usize) {
     let mut deleted = 0usize;
     let mut first_error = None;
-    for (idx, item) in matches.iter().enumerate() {
+    for item in matches {
         if Instant::now() >= deadline {
-            let unconfirmed = matches.len() - idx;
+            let unconfirmed = matches.len().saturating_sub(deleted);
             tracing::warn!(
                 deleted,
                 unconfirmed,
                 "sunshine pairing cleanup deadline exceeded; sessions left unconfirmed"
             );
-            return Cleanup::Failed(ApiError::Timeout);
+            return (Cleanup::Failed(ApiError::Timeout), unconfirmed);
         }
         match tokio::time::timeout_at(deadline, api.cancel_pairing(&item.id)).await {
             Ok(Ok(true)) => deleted += 1,
@@ -572,21 +580,22 @@ async fn delete_all<A: PinApi>(api: &A, matches: &[PendingPairing], deadline: In
                 }
             }
             Err(_) => {
-                let unconfirmed = matches.len() - idx;
+                let unconfirmed = matches.len().saturating_sub(deleted);
                 tracing::warn!(
                     pairing_tag = %item.id.tag(),
                     deleted,
                     unconfirmed,
                     "sunshine pairing cleanup DELETE timed out; sessions left unconfirmed"
                 );
-                return Cleanup::Failed(ApiError::Timeout);
+                return (Cleanup::Failed(ApiError::Timeout), unconfirmed);
             }
         }
     }
-    match first_error {
+    let cleanup = match first_error {
         Some(e) => Cleanup::Failed(e),
         None => Cleanup::Deleted(deleted),
-    }
+    };
+    (cleanup, matches.len().saturating_sub(deleted))
 }
 
 fn normalize_ip(ip: IpAddr) -> IpAddr {
@@ -619,6 +628,7 @@ mod tests {
         pending_delay: StdMutex<Option<Duration>>,
         delete_delay: StdMutex<Option<Duration>>,
         delete_fails: StdMutex<bool>,
+        delete_script: StdMutex<VecDeque<(Duration, Result<bool, ApiError>)>>,
     }
 
     impl MockPinApi {
@@ -663,6 +673,16 @@ mod tests {
 
         async fn cancel_pairing(&self, id: &PairingId) -> Result<bool, ApiError> {
             self.calls.lock().unwrap().push("delete");
+            let scripted = self.delete_script.lock().unwrap().pop_front();
+            if let Some((delay, res)) = scripted {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                if matches!(res, Ok(true)) {
+                    self.pending.lock().unwrap().retain(|p| &p.id != id);
+                }
+                return res;
+            }
             let delay = *self.delete_delay.lock().unwrap();
             if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
@@ -1218,6 +1238,48 @@ mod tests {
         assert!(
             api.pending.lock().unwrap().len() >= 3,
             "remaining sessions should stay unconfirmed after deadline"
+        );
+    }
+
+    // (review-4 #6) 两个截止分支的 unconfirmed 计数必须等于「匹配总数 - 已确认删除数」，
+    // 不得漏计前面已失败或返回 false 的条目。
+    #[tokio::test(start_paused = true)]
+    async fn delete_all_timeout_unconfirmed_counts_prior_failures() {
+        let matches: Vec<PendingPairing> = (1..=3)
+            .map(|n| PendingPairing {
+                id: id(n).parse().unwrap(),
+                name: "roth".to_owned(),
+                address: "192.0.2.10".to_owned(),
+            })
+            .collect();
+
+        // 分支 A（timeout_at 超时）：第 1 条 HTTP 500 失败，第 2 条超时 → 3 条全部未确认删除。
+        let api_a = MockPinApi::default();
+        *api_a.delete_script.lock().unwrap() = VecDeque::from([
+            (Duration::from_millis(100), Err(ApiError::Status(500))),
+            (Duration::from_secs(5), Ok(true)),
+        ]);
+        let (cleanup_a, unconfirmed_a) =
+            delete_all_report(&api_a, &matches, Instant::now() + Duration::from_secs(1)).await;
+        assert!(matches!(cleanup_a, Cleanup::Failed(ApiError::Timeout)));
+        assert_eq!(
+            unconfirmed_a, 3,
+            "timeout branch must include prior failed DELETE in unconfirmed count"
+        );
+
+        // 分支 B（循环开头已达截止）：第 1 条成功、第 2 条返回 500 且耗时耗尽截止，
+        // 轮到第 3 条入口命中 Instant::now() >= deadline → 仅 1 条确认删除，unconfirmed 应为 2。
+        let api_b = MockPinApi::default();
+        *api_b.delete_script.lock().unwrap() = VecDeque::from([
+            (Duration::from_millis(200), Ok(true)),
+            (Duration::from_millis(800), Err(ApiError::Status(500))),
+        ]);
+        let (cleanup_b, unconfirmed_b) =
+            delete_all_report(&api_b, &matches, Instant::now() + Duration::from_secs(1)).await;
+        assert!(matches!(cleanup_b, Cleanup::Failed(ApiError::Timeout)));
+        assert_eq!(
+            unconfirmed_b, 2,
+            "pre-loop deadline branch must equal total - deleted"
         );
     }
 }
