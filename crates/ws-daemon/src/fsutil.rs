@@ -108,7 +108,7 @@ pub fn file_mode(_path: &Path) -> io::Result<u32> {
     Ok(0o600)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
 

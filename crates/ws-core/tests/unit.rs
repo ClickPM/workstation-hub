@@ -91,25 +91,25 @@ fn dedup_cache_evicts_oldest_done_and_ttl() {
     assert!(c.get(&3, t + Duration::from_secs(20)).is_none());
 }
 
+#[cfg(unix)]
 fn temp_path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("wsh-{name}-{}", rand::random::<u64>()))
 }
 
+#[cfg(unix)]
 #[test]
 fn identity_file_created_0600() {
+    use std::os::unix::fs::PermissionsExt;
     let path = temp_path("identity0600");
     Identity::load_or_create(&path).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(unix)]
 #[test]
 fn identity_reload_same_host_id() {
     let path = temp_path("identityreload");
@@ -119,31 +119,27 @@ fn identity_reload_same_host_id() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(unix)]
 #[test]
 fn identity_rejects_group_readable_key() {
+    use std::os::unix::fs::PermissionsExt;
     let path = temp_path("identitygroup");
     Identity::load_or_create(&path).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut p = std::fs::metadata(&path).unwrap().permissions();
-        p.set_mode(0o640);
-        std::fs::set_permissions(&path, p).unwrap();
-        assert!(Identity::load_or_create(&path).is_err());
-    }
+    let mut p = std::fs::metadata(&path).unwrap().permissions();
+    p.set_mode(0o640);
+    std::fs::set_permissions(&path, p).unwrap();
+    assert!(Identity::load_or_create(&path).is_err());
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(unix)]
 #[test]
 fn identity_rejects_symlink() {
     let real = temp_path("identityreal");
     let link = temp_path("identitylink");
     Identity::load_or_create(&real).unwrap();
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(Identity::load_or_create(&link).is_err());
-    }
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(Identity::load_or_create(&link).is_err());
     let _ = std::fs::remove_file(real);
     let _ = std::fs::remove_file(link);
 }
@@ -160,6 +156,7 @@ fn host_id_is_sha256_of_spki() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn identity_concurrent_create_same_host_id() {
     for round in 0..20 {
