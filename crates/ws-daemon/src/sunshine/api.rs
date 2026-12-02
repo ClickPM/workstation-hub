@@ -100,8 +100,9 @@ impl SunshineApi {
         path: &str,
         body: Option<String>,
         use_timeout: bool,
+        send_deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<u8>, ApiError> {
-        let future = self.exchange_inner(method, path, body);
+        let future = self.exchange_inner(method, path, body, send_deadline);
         if use_timeout {
             tokio::time::timeout(self.timeout, future)
                 .await
@@ -116,22 +117,36 @@ impl SunshineApi {
         method: Method,
         path: &str,
         body: Option<String>,
+        send_deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<u8>, ApiError> {
-        let tcp = TcpStream::connect(self.addr)
-            .await
-            .map_err(ApiError::Connect)?;
-        let connector = TlsConnector::from(Arc::clone(&self.tls));
-        let name = ServerName::IpAddress(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)).into(),
-        );
-        let tls = connector
-            .connect(name, tcp)
-            .await
-            .map_err(|e| ApiError::Tls(e.to_string()))?;
-        let io = TokioIo::new(tls);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|e| ApiError::Transport(e.to_string()))?;
+        let connect_and_handshake = async {
+            let tcp = TcpStream::connect(self.addr)
+                .await
+                .map_err(ApiError::Connect)?;
+            let connector = TlsConnector::from(Arc::clone(&self.tls));
+            let name = ServerName::IpAddress(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)).into(),
+            );
+            let tls = connector
+                .connect(name, tcp)
+                .await
+                .map_err(|e| ApiError::Tls(e.to_string()))?;
+            let io = TokioIo::new(tls);
+            hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(|e| ApiError::Transport(e.to_string()))
+        };
+        let (mut sender, conn) = match send_deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, connect_and_handshake)
+                .await
+                .map_err(|_| ApiError::Timeout)??,
+            None => connect_and_handshake.await?,
+        };
+        if let Some(deadline) = send_deadline
+            && tokio::time::Instant::now() >= deadline
+        {
+            return Err(ApiError::Timeout);
+        }
 
         let mut builder = Request::builder()
             .method(method)
@@ -173,15 +188,23 @@ impl SunshineApi {
 
     /// POST JSON；错误不含请求体。
     pub(crate) async fn post_json(&self, path: &str, body: String) -> Result<Vec<u8>, ApiError> {
-        self.exchange(Method::POST, path, Some(body), true).await
+        self.exchange(Method::POST, path, Some(body), true, None)
+            .await
     }
 
-    async fn post_json_no_timeout(&self, path: &str, body: String) -> Result<Vec<u8>, ApiError> {
-        self.exchange(Method::POST, path, Some(body), false).await
+    async fn post_json_with_send_deadline(
+        &self,
+        path: &str,
+        body: String,
+        send_deadline: tokio::time::Instant,
+    ) -> Result<Vec<u8>, ApiError> {
+        self.exchange(Method::POST, path, Some(body), false, Some(send_deadline))
+            .await
     }
 
     async fn delete_json(&self, path: &str, body: String) -> Result<Vec<u8>, ApiError> {
-        self.exchange(Method::DELETE, path, Some(body), true).await
+        self.exchange(Method::DELETE, path, Some(body), true, None)
+            .await
     }
 
     fn decode_json(bytes: &[u8]) -> Result<Value, ApiError> {
@@ -190,7 +213,7 @@ impl SunshineApi {
 
     pub async fn get_config(&self) -> Result<Map<String, Value>, ApiError> {
         let bytes = self
-            .exchange(Method::GET, "/api/config", None, true)
+            .exchange(Method::GET, "/api/config", None, true, None)
             .await?;
         match Self::decode_json(&bytes)? {
             Value::Object(m) => Ok(m),
@@ -199,7 +222,9 @@ impl SunshineApi {
     }
 
     pub async fn pending_pairings(&self) -> Result<Vec<PendingPairing>, ApiError> {
-        let bytes = self.exchange(Method::GET, "/api/pin", None, true).await?;
+        let bytes = self
+            .exchange(Method::GET, "/api/pin", None, true, None)
+            .await?;
         let json = Self::decode_json(&bytes)?;
         let Some(items) = json.get("pairings").and_then(Value::as_array) else {
             return Err(ApiError::Decode("missing pairings array".to_owned()));
@@ -225,12 +250,14 @@ impl SunshineApi {
     }
 
     /// 提交 PIN。 Sunshine 错误 PIN 会阻塞较久，因此此请求自身不设 15 秒超时，
-    /// 由 pairing 代码的 select! 与 post_deadline 统一治理。
+    /// 由 pairing 代码的 select! 与 post_deadline 统一治理；
+    /// `send_deadline` 约束连接与握手：跨过该截止则不再发出 POST，返回 `ApiError::Timeout`。
     pub async fn submit_pin(
         &self,
         id: &PairingId,
         pin: &Pin,
         name: &str,
+        send_deadline: tokio::time::Instant,
     ) -> Result<bool, ApiError> {
         let body = serde_json::json!({
             "pairing_id": id.as_str(),
@@ -238,7 +265,9 @@ impl SunshineApi {
             "name": name,
         })
         .to_string();
-        let bytes = self.post_json_no_timeout("/api/pin", body).await?;
+        let bytes = self
+            .post_json_with_send_deadline("/api/pin", body, send_deadline)
+            .await?;
         Ok(Self::decode_json(&bytes)?
             .get("status")
             .and_then(Value::as_bool)
@@ -257,7 +286,7 @@ impl SunshineApi {
     /// GET /api/clients/list：返回 (name, uuid) 列表。
     pub async fn clients_list(&self) -> Result<Vec<(String, String)>, ApiError> {
         let bytes = self
-            .exchange(Method::GET, "/api/clients/list", None, true)
+            .exchange(Method::GET, "/api/clients/list", None, true, None)
             .await?;
         let json = Self::decode_json(&bytes)?;
         let mut out = Vec::new();
@@ -294,7 +323,7 @@ impl SunshineApi {
 
     pub async fn permissions(&self) -> Result<Vec<SunshinePermission>, ApiError> {
         let bytes = self
-            .exchange(Method::GET, "/api/permissions", None, true)
+            .exchange(Method::GET, "/api/permissions", None, true, None)
             .await?;
         let json = Self::decode_json(&bytes)?;
         let Some(items) = json.get("permissions").and_then(Value::as_array) else {
@@ -480,9 +509,14 @@ mod tests {
         assert_eq!(pending[0].address, "192.0.2.10");
         let pin = Pin::new("1234").unwrap();
         assert!(
-            api.submit_pin(&pending[0].id, &pin, "client")
-                .await
-                .unwrap()
+            api.submit_pin(
+                &pending[0].id,
+                &pin,
+                "client",
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .unwrap()
         );
         assert!(api.cancel_pairing(&pending[0].id).await.unwrap());
         let permissions = api.permissions().await.unwrap();
@@ -611,5 +645,111 @@ mod tests {
         assert!(validate_admin_url("https://localhost:47990").is_err());
         assert!(validate_admin_url("https://127.0.0.1:47991").is_err());
         assert!(validate_admin_url("https://0.0.0.0:47990").is_err());
+    }
+
+    // (review-2 #4) TCP/TLS 握手跨过 send_deadline 时，POST /api/pin 不得发出；
+    // 握手在截止前完成、响应本身较慢时仍允许在响应宽限期内完成。
+    #[tokio::test]
+    async fn submit_pin_enforces_send_deadline_before_http_send() {
+        let key_pair = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .self_signed(&key_pair)
+            .unwrap();
+        let pinned = cert.der().clone();
+        let key = PrivateKeyDer::from_pem_slice(key_pair.serialize_pem().as_bytes()).unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+
+        // 1. 慢握手（250 ms > send_deadline 80 ms）⇒ 返回 Timeout 且服务端收不到 POST。
+        let listener1 = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let saw_post = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_post_bg = StdArc::clone(&saw_post);
+        let acceptor1 = acceptor.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener1.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let Ok(tls) = acceptor1.accept(stream).await else {
+                return;
+            };
+            let io = TokioIo::new(tls);
+            let service = service_fn(move |_req: Request<Incoming>| {
+                saw_post_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Full::new(Bytes::from(r#"{"status":true}"#)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+        let api1 = client(addr1, pinned.clone());
+        let id: PairingId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+        let pin = Pin::new("1234").unwrap();
+        let err = api1
+            .submit_pin(
+                &id,
+                &pin,
+                "client",
+                tokio::time::Instant::now() + Duration::from_millis(80),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ApiError::Timeout),
+            "slow handshake past send_deadline must return ApiError::Timeout, got {err:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !saw_post.load(std::sync::atomic::Ordering::SeqCst),
+            "POST /api/pin must not be sent after send_deadline"
+        );
+
+        // 2. 握手在截止前完成，但响应耗时 250 ms（跨过 100 ms 的 send_deadline）⇒ 仍成功返回。
+        let listener2 = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener2.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            let io = TokioIo::new(tls);
+            let service = service_fn(move |_req: Request<Incoming>| async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Full::new(Bytes::from(r#"{"status":true}"#)))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+        let api2 = client(addr2, pinned);
+        let ok = api2
+            .submit_pin(
+                &id,
+                &pin,
+                "client",
+                tokio::time::Instant::now() + Duration::from_millis(100),
+            )
+            .await
+            .expect("slow response after timely send must still succeed");
+        assert!(ok);
     }
 }

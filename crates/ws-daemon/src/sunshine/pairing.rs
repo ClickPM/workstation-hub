@@ -112,7 +112,13 @@ impl PairRequest {
 #[allow(async_fn_in_trait)]
 pub trait PinApi: Send + Sync {
     async fn pending_pairings(&self) -> Result<Vec<PendingPairing>, ApiError>;
-    async fn submit_pin(&self, id: &PairingId, pin: &Pin, name: &str) -> Result<bool, ApiError>;
+    async fn submit_pin(
+        &self,
+        id: &PairingId,
+        pin: &Pin,
+        name: &str,
+        send_deadline: Instant,
+    ) -> Result<bool, ApiError>;
     async fn cancel_pairing(&self, id: &PairingId) -> Result<bool, ApiError>;
 }
 
@@ -121,8 +127,14 @@ impl<T: PinApi + ?Sized> PinApi for Arc<T> {
         T::pending_pairings(self.as_ref()).await
     }
 
-    async fn submit_pin(&self, id: &PairingId, pin: &Pin, name: &str) -> Result<bool, ApiError> {
-        T::submit_pin(self.as_ref(), id, pin, name).await
+    async fn submit_pin(
+        &self,
+        id: &PairingId,
+        pin: &Pin,
+        name: &str,
+        send_deadline: Instant,
+    ) -> Result<bool, ApiError> {
+        T::submit_pin(self.as_ref(), id, pin, name, send_deadline).await
     }
 
     async fn cancel_pairing(&self, id: &PairingId) -> Result<bool, ApiError> {
@@ -135,8 +147,14 @@ impl PinApi for crate::sunshine::api::SunshineApi {
         crate::sunshine::api::SunshineApi::pending_pairings(self).await
     }
 
-    async fn submit_pin(&self, id: &PairingId, pin: &Pin, name: &str) -> Result<bool, ApiError> {
-        crate::sunshine::api::SunshineApi::submit_pin(self, id, pin, name).await
+    async fn submit_pin(
+        &self,
+        id: &PairingId,
+        pin: &Pin,
+        name: &str,
+        send_deadline: Instant,
+    ) -> Result<bool, ApiError> {
+        crate::sunshine::api::SunshineApi::submit_pin(self, id, pin, name, send_deadline).await
     }
 
     async fn cancel_pairing(&self, id: &PairingId) -> Result<bool, ApiError> {
@@ -373,7 +391,8 @@ impl PairingCoordinator {
         let tag = matched.id.tag();
         tracing::info!(pairing_tag = %tag, "submitting sunshine pairing PIN");
         let post_deadline = std::cmp::max(deadline, Instant::now() + self.post_grace);
-        let mut submit = Box::pin(api.submit_pin(&matched.id, &req.pin, &req.client_name));
+        let mut submit =
+            Box::pin(api.submit_pin(&matched.id, &req.pin, &req.client_name, deadline));
         let outcome = tokio::select! {
             result = &mut submit => SubmitOutcome::Done(result),
             _ = tokio::time::sleep_until(post_deadline) => SubmitOutcome::Deadline,
@@ -392,6 +411,10 @@ impl PairingCoordinator {
             SubmitOutcome::Done(Ok(false)) => {
                 let cleanup = delete_one(api, &matched.id).await;
                 Err(failure(PairError::PinRejected, cleanup))
+            }
+            SubmitOutcome::Done(Err(ApiError::Timeout)) => {
+                let cleanup = delete_one(api, &matched.id).await;
+                Err(failure(PairError::Timeout, cleanup))
             }
             SubmitOutcome::Done(Err(e)) => {
                 let cleanup = delete_one(api, &matched.id).await;
@@ -545,6 +568,7 @@ mod tests {
             _id: &PairingId,
             _pin: &Pin,
             _name: &str,
+            _send_deadline: Instant,
         ) -> Result<bool, ApiError> {
             self.calls.lock().unwrap().push("submit");
             let delay = *self.submit_delay.lock().unwrap();
@@ -1038,5 +1062,25 @@ mod tests {
             !api.calls.lock().unwrap().contains(&"submit"),
             "no POST after discovery deadline"
         );
+    }
+
+    // (review-2 #4) submit_pin 在发送前因跨过发现截止返回 ApiError::Timeout ⇒ 映射为 PairError::Timeout 并清理。
+    #[tokio::test(start_paused = true)]
+    async fn submit_pin_send_deadline_timeout_maps_to_pair_timeout_and_deletes() {
+        let api = MockPinApi::default();
+        api.add(&id(1), "192.0.2.10");
+        *api.submit_delay.lock().unwrap() = Some(Duration::from_millis(10));
+        *api.submit_result.lock().unwrap() = VecDeque::from([Err(ApiError::Timeout)]);
+        let err = coordinator()
+            .pair_begin(owner_a(), &api, req())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.error, PairError::Timeout),
+            "expected PairError::Timeout, got {:?}",
+            err.error
+        );
+        assert!(matches!(err.cleanup, Cleanup::Deleted(1)));
+        assert!(!peer_left(&api));
     }
 }
