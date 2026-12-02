@@ -93,6 +93,13 @@
   9. `[P3]` `client-odin/ipc/client.odin:711-722, 846-856` 侧边栏雷电图标忽略 `active_kind` 且双击 `Play` 覆盖 `pending_pair` → **采纳** → `ch != nil && ch.has_active_kind` 时只认 `ch.active_kind == .Usb4_Tb`，`Play` 加 `pending_pair.active` 防重入。
   10. `[P3]` `client-odin/ipc/client.odin:37` Linux 主机无配置显示器输入时仍可进入空白「显示器」页 → **采纳** → 按是否存在匹配显示器输入动态选用 `live_linux_no_display_entries`（`{.Overview, .Stream}`）。
   - **第 1 轮整改与验证**：提交 `cd138295`（`ws-ui` IPC 5 项 + `odin test` 9/9 通过、normal/`-Diagnostics` 构建 0 警告、`client-odin/ui` 零改动）、`b79b48a1`（`ws-agent` 6 项 + `validate.sh` 7/7、259 Rust tests 通过、release `ws-agent.exe` 重建通过）。
+- **第 2 轮**（`origin/main...11374b83`，`--scope branch`，`.review/runs/20261203-011823-2313-review.out.md`，`R4 Read-Only Reviewer R2` / `pro`，审查前后 `git status --porcelain` 均为空）：**`findings: 5（high 3 / P2 1 / P3 1）`**
+  1. `[high]` `crates/ws-agent/src/stream.rs:1196-1222` `StreamManager::pair` 仅拦截 `Pairing` 未拦截活跃串流态，`start` 未拦截 `Pairing` → **采纳** → `pair` 拒 `Pairing`（`PairBusy`）与 `Starting|Streaming|Failover|Stopping`/`sess.process.is_some()`（`InvalidParams`）；`start`/`launch_on_endpoint` 拒 `Pairing`（`PairBusy`）。
+  2. `[high]` `crates/ws-agent/src/stream.rs:1226-1275` `pair_proc` 未存入 `sess.process`/`sess.pid` 且 `pair_begin` 未监听取消信号，致 `shutdown`/`stop`/`hosts.remove` 泄漏进程或竞态阻塞 45s → **采纳** → `pair_proc` 存入 `sess.process`/`sess.pid` 并挂 `pair_cancel: Option<Arc<Notify>>`，`stop_local_only` 触发 `notify_waiters()`，`pair_begin` 与 INI 等待循环均走 `tokio::select!` 立即取消并按精确 PID 终止。
+  3. `[high]` `crates/ws-agent/src/stream.rs:1553-1713` `on_active_endpoint_changed` 与 `on_display_owner_changed` 在异步等待后进 `launch_on_endpoint` 未校验 `generation` 与 `host_exists`，可被并发 `stop`/`hosts.remove` 复活僵尸串流 → **采纳** → `launch_on_endpoint` 新增 `expected_gen: Option<u64>`（切流/D1 传 `Some(sess.generation)`），在 await 恢复与 `spawn_stream` 前复核 `generation` 与 `host_exists`。
+  4. `[P2]` `crates/ws-agent/src/main.rs:1266-1299` `AgentLocalService::trust_remove` 移除主机时未停本地串流且未清 `host_meta` → **采纳** → 在 `res.removed` 分支补调 `self.stream.stop(..., end_remote_session=Some(false))` 并移除 `host_meta[id]`。
+  5. `[P3]` `client-odin/ipc/client.odin:851-865` 离线或无 `active_kind` 时 `live_client_snapshot` 回退遍历 `h.endpoints` 点亮侧边栏雷电图标 → **采纳** → 非 `Active` 一律 `has_tb = false`，`ch != nil` 时严格仅认 `ch.has_active_kind && ch.active_kind == .Usb4_Tb`。
+  - **第 2 轮整改与验证**：提交 `bc82b939`（`ws-ui` IPC + `odin test` 9/9 通过、normal/`-Diagnostics` 构建通过、`client-odin/ui` 零改动）、`05a5d9ec`（`ws-agent` 4 项 + `validate.sh` 7/7、260 Rust tests 通过、release `ws-agent.exe` 重建通过）。
 
 ## 失败处理
 
