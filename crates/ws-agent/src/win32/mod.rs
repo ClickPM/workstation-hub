@@ -14,3 +14,5 @@ pub mod dpapi;
 pub mod egress;
 #[cfg(feature = "agent")]
 pub mod sensors;
+#[cfg(feature = "agent")]
+pub mod watch;
