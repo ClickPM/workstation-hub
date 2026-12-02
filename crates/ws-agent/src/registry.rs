@@ -129,6 +129,13 @@ pub enum RegistryNotification {
         /// 是否在线（`Active`）。
         active: bool,
     },
+    /// 某台在线主机的 Active 端点发生切换（供串流编排触发 `/resume` 切流与 UI 刷新）。
+    ActiveEndpointChanged {
+        /// 主机 id。
+        host_id: String,
+        /// 新的 Active 端点 id。
+        endpoint_id: String,
+    },
     /// 收到远端控制连接事件或快照。
     RemoteEvent {
         /// 主机 id。
@@ -266,6 +273,37 @@ impl HostRegistry {
     pub async fn channel_handle(&self, host_id: &str) -> Option<ChannelHandle> {
         let st = self.state.lock().await;
         st.actors.get(host_id).and_then(|e| e.handle.clone())
+    }
+
+    /// 返回指定主机当前 Active 端点的 `(endpoint_id, addr)`；未处于 Active 时返回 `None`。
+    pub async fn active_endpoint(&self, host_id: &str) -> Option<(String, SocketAddr)> {
+        let st = self.state.lock().await;
+        let entry = st.actors.get(host_id)?;
+        let handle = entry.handle.as_ref()?;
+        let status = handle.status().borrow().clone();
+        if status.state != ChannelState::Active {
+            return None;
+        }
+        let ep_id = status.active_endpoint_id()?.to_owned();
+        let addr = entry
+            .config
+            .endpoints
+            .iter()
+            .find(|e| e.id == ep_id)
+            .map(|e| e.addr)?;
+        Some((ep_id, addr))
+    }
+
+    /// 返回指定主机按优先级排序的首个可达或配置端点（用于 `active_endpoint` 为 `None` 时的提示或查询）。
+    pub async fn endpoint_addr(&self, host_id: &str, endpoint_id: &str) -> Option<SocketAddr> {
+        let st = self.state.lock().await;
+        let entry = st.actors.get(host_id)?;
+        entry
+            .config
+            .endpoints
+            .iter()
+            .find(|e| e.id == endpoint_id)
+            .map(|e| e.addr)
     }
 
     /// 返回所有主机 `(host_id, pinned_spki_hex)` 映射（供 `display.rs` 将配置 host_id 映射为 64 hex SPKI）。
@@ -712,13 +750,26 @@ impl HostRegistry {
         let env = self.cfg.env.clone();
         let notify = self.cfg.notifications.clone();
         let mut status_rx = handle.status();
-        let initial_active = status_rx.borrow().state == ChannelState::Active;
+        let (initial_active, initial_ep) = {
+            let st = status_rx.borrow();
+            (
+                st.state == ChannelState::Active,
+                st.active_endpoint_id().map(ToOwned::to_owned),
+            )
+        };
         env.set_host_up(&host_id, initial_active);
 
         let relay_task = tokio::spawn(async move {
             let mut last_active = initial_active;
+            let mut last_active_ep = initial_ep;
             while status_rx.changed().await.is_ok() {
-                let is_active = status_rx.borrow().state == ChannelState::Active;
+                let (is_active, cur_ep) = {
+                    let st = status_rx.borrow();
+                    (
+                        st.state == ChannelState::Active,
+                        st.active_endpoint_id().map(ToOwned::to_owned),
+                    )
+                };
                 if is_active != last_active {
                     last_active = is_active;
                     env.set_host_up(&host_id, is_active);
@@ -729,6 +780,17 @@ impl HostRegistry {
                         });
                     }
                 }
+                if is_active
+                    && cur_ep != last_active_ep
+                    && let Some(ref ep_id) = cur_ep
+                    && let Some(tx) = &notify
+                {
+                    let _ = tx.try_send(RegistryNotification::ActiveEndpointChanged {
+                        host_id: host_id.clone(),
+                        endpoint_id: ep_id.clone(),
+                    });
+                }
+                last_active_ep = if is_active { cur_ep } else { None };
             }
         });
 

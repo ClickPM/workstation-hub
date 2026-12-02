@@ -13,9 +13,10 @@ use std::path::PathBuf;
 #[cfg(any(windows, test))]
 use ws_proto::local::{
     LocalBootstrapStatus, LocalCheckStatus, LocalHostsBootstrapResult, LocalHostsCheckResult,
-    LocalHostsListResult, LocalTrustListResult,
+    LocalHostsListResult, LocalStreamPairResult, LocalStreamStartResult, LocalStreamStopResult,
+    LocalTrustListResult,
 };
-use ws_proto::local::{LocalEndpointSpec, LocalLinkKind};
+use ws_proto::local::{LocalEndpointSpec, LocalLinkKind, LocalStreamDisplayMode};
 
 const DEFAULT_CONTROL_PORT: u16 = 7443;
 
@@ -32,6 +33,9 @@ commands:
   ws trust list
   ws trust remove <spki>
   ws pair open --ttl <sec>
+  ws stream pair <host_id> [--timeout <1..30>]
+  ws stream start <host_id> [--mode windowed|borderless] [--resolution <WxH>] [--fps <N>] [--bitrate <kbps>] [--absolute-mouse] [--monitor <id>]
+  ws stream stop <host_id> [--end-remote]
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +79,23 @@ enum Command {
     },
     PairOpen {
         ttl_s: u32,
+    },
+    StreamPair {
+        host_id: String,
+        timeout_s: Option<u32>,
+    },
+    StreamStart {
+        host_id: String,
+        display_mode: Option<LocalStreamDisplayMode>,
+        resolution: Option<String>,
+        fps: Option<u32>,
+        bitrate_kbps: Option<u32>,
+        absolute_mouse: Option<bool>,
+        monitor_id: Option<String>,
+    },
+    StreamStop {
+        host_id: String,
+        end_remote_session: Option<bool>,
     },
 }
 
@@ -122,6 +143,7 @@ fn parse_cli(args: &[String]) -> Result<(GlobalOpts, Command), String> {
         "hosts" => parse_hosts(&rest[1..])?,
         "trust" => parse_trust(&rest[1..])?,
         "pair" => parse_pair(&rest[1..])?,
+        "stream" => parse_stream(&rest[1..])?,
         "-h" | "--help" => Command::Help,
         other => return Err(format!("unknown command '{other}'\n{USAGE}")),
     };
@@ -467,6 +489,169 @@ fn parse_pair(args: &[String]) -> Result<Command, String> {
     }
 }
 
+fn parse_stream(args: &[String]) -> Result<Command, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(format!("missing 'stream' subcommand\n{USAGE}"));
+    };
+    let rest = &args[1..];
+    match sub {
+        "pair" => parse_stream_pair(rest),
+        "start" => parse_stream_start(rest),
+        "stop" => parse_stream_stop(rest),
+        other => Err(format!("unknown 'stream' subcommand '{other}'\n{USAGE}")),
+    }
+}
+
+fn parse_stream_pair(args: &[String]) -> Result<Command, String> {
+    let Some(host_id) = args.first().filter(|s| !s.starts_with('-')) else {
+        return Err(format!("ws stream pair requires <host_id>\n{USAGE}"));
+    };
+    let mut timeout_s = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--timeout" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--timeout requires a value in 1..=30".to_owned())?;
+                let val: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --timeout value '{raw}'"))?;
+                if val == 0 || val > 30 {
+                    return Err("--timeout must be in 1..=30".into());
+                }
+                timeout_s = Some(val);
+                i += 2;
+            }
+            other => return Err(format!("unknown flag for stream pair: {other}\n{USAGE}")),
+        }
+    }
+    Ok(Command::StreamPair {
+        host_id: host_id.clone(),
+        timeout_s,
+    })
+}
+
+fn parse_stream_start(args: &[String]) -> Result<Command, String> {
+    let Some(host_id) = args.first().filter(|s| !s.starts_with('-')) else {
+        return Err(format!("ws stream start requires <host_id>\n{USAGE}"));
+    };
+    let mut display_mode = None;
+    let mut resolution = None;
+    let mut fps = None;
+    let mut bitrate_kbps = None;
+    let mut absolute_mouse = None;
+    let mut monitor_id = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--mode requires windowed|borderless".to_owned())?;
+                display_mode = Some(match raw.as_str() {
+                    "windowed" => LocalStreamDisplayMode::Windowed,
+                    "borderless" => LocalStreamDisplayMode::Borderless,
+                    _ => {
+                        return Err(format!(
+                            "invalid --mode '{raw}' (expected windowed|borderless)"
+                        ));
+                    }
+                });
+                i += 2;
+            }
+            "--resolution" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--resolution requires <W>x<H>".to_owned())?;
+                let Some((w_s, h_s)) = raw.split_once('x').or_else(|| raw.split_once('X')) else {
+                    return Err(format!("invalid --resolution '{raw}' (expected <W>x<H>)"));
+                };
+                let w: u32 = w_s
+                    .parse()
+                    .map_err(|_| format!("invalid resolution width '{w_s}'"))?;
+                let h: u32 = h_s
+                    .parse()
+                    .map_err(|_| format!("invalid resolution height '{h_s}'"))?;
+                if w == 0 || h == 0 {
+                    return Err("--resolution width and height must be > 0".into());
+                }
+                resolution = Some(format!("{w}x{h}"));
+                i += 2;
+            }
+            "--fps" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--fps requires a positive integer".to_owned())?;
+                let val: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --fps value '{raw}'"))?;
+                if val == 0 {
+                    return Err("--fps must be > 0".into());
+                }
+                fps = Some(val);
+                i += 2;
+            }
+            "--bitrate" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--bitrate requires kbps value".to_owned())?;
+                let val: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --bitrate value '{raw}'"))?;
+                if val == 0 {
+                    return Err("--bitrate must be > 0".into());
+                }
+                bitrate_kbps = Some(val);
+                i += 2;
+            }
+            "--absolute-mouse" => {
+                absolute_mouse = Some(true);
+                i += 1;
+            }
+            "--monitor" => {
+                let raw = args
+                    .get(i + 1)
+                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .ok_or_else(|| "--monitor requires a monitor id".to_owned())?;
+                monitor_id = Some(raw.clone());
+                i += 2;
+            }
+            other => return Err(format!("unknown flag for stream start: {other}\n{USAGE}")),
+        }
+    }
+    Ok(Command::StreamStart {
+        host_id: host_id.clone(),
+        display_mode,
+        resolution,
+        fps,
+        bitrate_kbps,
+        absolute_mouse,
+        monitor_id,
+    })
+}
+
+fn parse_stream_stop(args: &[String]) -> Result<Command, String> {
+    let Some(host_id) = args.first().filter(|s| !s.starts_with('-')) else {
+        return Err(format!("ws stream stop requires <host_id>\n{USAGE}"));
+    };
+    let mut end_remote_session = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--end-remote" => {
+                end_remote_session = Some(true);
+                i += 1;
+            }
+            other => return Err(format!("unknown flag for stream stop: {other}\n{USAGE}")),
+        }
+    }
+    Ok(Command::StreamStop {
+        host_id: host_id.clone(),
+        end_remote_session,
+    })
+}
+
 // ---- 输出格式化（跨平台纯函数，含单测）----
 
 #[cfg(any(windows, test))]
@@ -638,6 +823,35 @@ fn format_trust_list(res: &LocalTrustListResult) -> String {
     out
 }
 
+#[cfg(any(windows, test))]
+fn format_stream_pair(res: &LocalStreamPairResult) -> String {
+    format!(
+        "paired={} host={} endpoint={} client={}\n",
+        res.paired, res.host_id, res.endpoint_id, res.client_name
+    )
+}
+
+#[cfg(any(windows, test))]
+fn format_stream_start(res: &LocalStreamStartResult) -> String {
+    let pid = res.pid.map(|p| format!(" pid={p}")).unwrap_or_default();
+    format!(
+        "host={} state={} endpoint={} addr={} mode={}{pid}\n",
+        res.host_id,
+        res.state.as_str(),
+        res.endpoint_id,
+        res.addr,
+        res.display_mode.as_str()
+    )
+}
+
+#[cfg(any(windows, test))]
+fn format_stream_stop(res: &LocalStreamStopResult) -> String {
+    format!(
+        "host={} stopped={} remote_ended={}\n",
+        res.host_id, res.stopped, res.remote_ended
+    )
+}
+
 #[cfg(windows)]
 mod win_client {
     use super::*;
@@ -652,7 +866,8 @@ mod win_client {
         ClientKind, LocalCancelBootstrapParams, LocalCancelBootstrapResult, LocalHello,
         LocalHostKeyConfirmation, LocalHostsBootstrapParams, LocalHostsCheckParams,
         LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult,
-        LocalMessage, LocalMethod, LocalRequest, LocalResponse, LocalTrustRemoveParams,
+        LocalMessage, LocalMethod, LocalRequest, LocalResponse, LocalStreamPairParams,
+        LocalStreamStartParams, LocalStreamStopParams, LocalTrustRemoveParams,
         LocalTrustRemoveResult, decode_raw, encode_raw,
     };
     use ws_proto::version::API_REVISION;
@@ -1080,6 +1295,91 @@ mod win_client {
                     }
                 }
             }
+            Command::StreamPair { host_id, timeout_s } => {
+                let res =
+                    encode_params!(&LocalStreamPairParams { host_id, timeout_s }).and_then(|raw| {
+                        call_decode!(
+                            &mut client,
+                            LocalMethod::StreamPair,
+                            Some(raw),
+                            LocalStreamPairResult
+                        )
+                    });
+                match res {
+                    Ok(res) => {
+                        print!("{}", format_stream_pair(&res));
+                        if res.paired { 0 } else { 1 }
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::StreamStart {
+                host_id,
+                display_mode,
+                resolution,
+                fps,
+                bitrate_kbps,
+                absolute_mouse,
+                monitor_id,
+            } => {
+                let res = encode_params!(&LocalStreamStartParams {
+                    host_id,
+                    display_mode,
+                    resolution,
+                    fps,
+                    bitrate_kbps,
+                    absolute_mouse,
+                    monitor_id,
+                })
+                .and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::StreamStart,
+                        Some(raw),
+                        LocalStreamStartResult
+                    )
+                });
+                match res {
+                    Ok(res) => {
+                        print!("{}", format_stream_start(&res));
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::StreamStop {
+                host_id,
+                end_remote_session,
+            } => {
+                let res = encode_params!(&LocalStreamStopParams {
+                    host_id,
+                    end_remote_session,
+                })
+                .and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::StreamStop,
+                        Some(raw),
+                        LocalStreamStopResult
+                    )
+                });
+                match res {
+                    Ok(res) => {
+                        print!("{}", format_stream_stop(&res));
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
         }
     }
 }
@@ -1342,5 +1642,96 @@ mod tests {
             }],
         });
         assert!(trust.contains("0123456789abcdef (0123456789abcdef"));
+    }
+
+    #[test]
+    fn parse_cli_covers_r4_stream_commands_and_formatters() {
+        let (_, c) =
+            parse_cli(&args(&["stream", "pair", "mac-mini-m4", "--timeout", "20"])).unwrap();
+        assert_eq!(
+            c,
+            Command::StreamPair {
+                host_id: "mac-mini-m4".into(),
+                timeout_s: Some(20),
+            }
+        );
+        assert!(parse_cli(&args(&["stream", "pair", "mac", "--timeout", "0"])).is_err());
+        assert!(parse_cli(&args(&["stream", "pair", "mac", "--timeout", "31"])).is_err());
+
+        let (_, c) = parse_cli(&args(&[
+            "stream",
+            "start",
+            "mac-mini-m4",
+            "--mode",
+            "borderless",
+            "--resolution",
+            "2880x1800",
+            "--fps",
+            "120",
+            "--bitrate",
+            "80000",
+            "--absolute-mouse",
+            "--monitor",
+            "main-4k",
+        ]))
+        .unwrap();
+        assert_eq!(
+            c,
+            Command::StreamStart {
+                host_id: "mac-mini-m4".into(),
+                display_mode: Some(LocalStreamDisplayMode::Borderless),
+                resolution: Some("2880x1800".into()),
+                fps: Some(120),
+                bitrate_kbps: Some(80_000),
+                absolute_mouse: Some(true),
+                monitor_id: Some("main-4k".into()),
+            }
+        );
+        assert!(parse_cli(&args(&["stream", "start", "mac", "--mode", "fullscreen"])).is_err());
+        assert!(parse_cli(&args(&["stream", "start", "mac", "--resolution", "bad"])).is_err());
+
+        let (_, c) = parse_cli(&args(&["stream", "stop", "mac-mini-m4"])).unwrap();
+        assert_eq!(
+            c,
+            Command::StreamStop {
+                host_id: "mac-mini-m4".into(),
+                end_remote_session: None,
+            }
+        );
+        let (_, c) = parse_cli(&args(&["stream", "stop", "mac-mini-m4", "--end-remote"])).unwrap();
+        assert_eq!(
+            c,
+            Command::StreamStop {
+                host_id: "mac-mini-m4".into(),
+                end_remote_session: Some(true),
+            }
+        );
+
+        let pair_out = format_stream_pair(&LocalStreamPairResult {
+            paired: true,
+            host_id: "mac-mini-m4".into(),
+            endpoint_id: "tb".into(),
+            client_name: "CKROG14AIR".into(),
+        });
+        assert!(pair_out.contains("paired=true host=mac-mini-m4 endpoint=tb client=CKROG14AIR"));
+
+        let start_out = format_stream_start(&LocalStreamStartResult {
+            host_id: "mac-mini-m4".into(),
+            state: ws_proto::local::LocalStreamState::Streaming,
+            endpoint_id: "tb".into(),
+            addr: "10.0.0.2".into(),
+            display_mode: LocalStreamDisplayMode::Windowed,
+            pid: Some(4242),
+        });
+        assert!(
+            start_out.contains("state=streaming endpoint=tb addr=10.0.0.2 mode=windowed pid=4242")
+        );
+
+        let stop_out = format_stream_stop(&LocalStreamStopResult {
+            host_id: "mac-mini-m4".into(),
+            stopped: true,
+            remote_ended: false,
+        });
+        assert!(stop_out.contains("host=mac-mini-m4 stopped=true remote_ended=false"));
     }
 }

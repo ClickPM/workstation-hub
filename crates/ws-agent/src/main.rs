@@ -86,9 +86,12 @@ mod daemon {
     use ws_agent::paths::AgentPaths;
     use ws_agent::policy::{LivePolicyExecutor, PolicyEngine};
     use ws_agent::registry::{HostRegistry, RegistryConfig, RegistryNotification, ReloadOutcome};
+    use ws_agent::stream::{RealMoonlightBackend, RegistryStreamRemote, StreamManager};
     use ws_agent::win32::crash::{CrashConfig, install_crash_handlers};
     use ws_agent::win32::dpapi::load_or_create_identity;
-    use ws_agent::win32::egress::Win32NetEnvironment;
+    use ws_agent::win32::egress::{
+        Win32NetEnvironment, local_hostname, local_os_version, probe_local_outlets,
+    };
     use ws_agent::win32::ipc::{
         current_user_sid_string, default_pipe_name, test_pipe_name_for_sid,
     };
@@ -100,18 +103,25 @@ mod daemon {
     use ws_proto::local::{
         DeltaOp, DeltaOpKind, LocalBootstrapStatus, LocalCancelBootstrapParams,
         LocalCancelBootstrapResult, LocalChannelForceParams, LocalChannelForceResult,
-        LocalChannelState, LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams,
-        LocalDisplayListResult, LocalDisplayReadVcpParams, LocalDisplaySetVcpParams,
-        LocalDisplaySetVcpResult, LocalDisplayState, LocalHealthEntry, LocalHostsBootstrapParams,
+        LocalChannelSnapshot, LocalChannelState, LocalCheckStatus,
+        LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams, LocalDisplayListResult,
+        LocalDisplayReadVcpParams, LocalDisplaySetVcpParams, LocalDisplaySetVcpResult,
+        LocalDisplayState, LocalHealthEntry, LocalHostSummary, LocalHostsBootstrapParams,
         LocalHostsBootstrapResult, LocalHostsCheckParams, LocalHostsCheckResult,
         LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams,
-        LocalHostsRemoveResult, LocalLeaseState, LocalPolicyListResult, LocalPolicyReloadResult,
-        LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult, SnapshotHealth,
-        SnapshotTransfers, StateDelta, StateSnapshot, Topic, encode_raw,
+        LocalHostsRemoveResult, LocalLeaseState, LocalOutlets, LocalPolicyListResult,
+        LocalPolicyReloadResult, LocalStreamPairParams, LocalStreamPairResult,
+        LocalStreamStartParams, LocalStreamStartResult, LocalStreamStopParams,
+        LocalStreamStopResult, LocalSunshineSummary, LocalTrustListResult, LocalTrustRemoveParams,
+        LocalTrustRemoveResult, SnapshotChannels, SnapshotHealth, SnapshotHosts, SnapshotTransfers,
+        StateDelta, StateSnapshot, Topic, encode_raw,
     };
     use ws_proto::wire::Capability;
     use ws_proto::wire::event::{EventBody, HealthStatus};
-    use ws_proto::wire::rpc::{EnsureCaptureTargetResult, VcpValue, WireError};
+    use ws_proto::wire::rpc::{
+        Delivery, EnsureCaptureTargetResult, HostInfoParams, RpcCall, RpcResult, SunshineStatus,
+        SunshineStatusParams, VcpValue, WireError,
+    };
 
     fn wire_err(code: ErrorCode, msg: impl Into<String>) -> WireError {
         WireError {
@@ -120,8 +130,18 @@ mod daemon {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct CachedHostMeta {
+        os_version: Option<String>,
+        sunshine: Option<SunshineStatus>,
+        endpoint_rtts: HashMap<String, u32>,
+    }
+
     struct HealthTracker {
         agent_alert: Option<String>,
+        local_hostname: String,
+        local_os_version: String,
+        local_outlets: LocalOutlets,
         host_active: HashMap<String, bool>,
         remote_health: HashMap<String, (HealthStatus, Option<String>)>,
     }
@@ -256,9 +276,11 @@ mod daemon {
         display: Arc<DisplayCoordinator>,
         policy: Arc<PolicyEngine>,
         bootstrap: Arc<BootstrapManager>,
+        stream: Arc<StreamManager>,
         broadcaster: StateBroadcaster,
         seq: Arc<AtomicU64>,
         health: Arc<StdMutex<HealthTracker>>,
+        host_meta: Arc<StdMutex<HashMap<String, CachedHostMeta>>>,
     }
 
     impl AgentLocalService {
@@ -326,12 +348,150 @@ mod daemon {
                 })
         }
 
+        async fn decorate_host_summary(&self, mut host: LocalHostSummary) -> LocalHostSummary {
+            let meta = self
+                .host_meta
+                .lock()
+                .expect("host_meta")
+                .get(&host.id)
+                .cloned();
+            if let Some(ref m) = meta {
+                host.os_version = m.os_version.clone();
+                for ep in &mut host.endpoints {
+                    if let Some(&rtt) = m.endpoint_rtts.get(&ep.id) {
+                        ep.rtt_ms = Some(rtt);
+                    }
+                }
+                if let Some(ref active_id) = host.active_endpoint_id
+                    && let Some(&rtt) = m.endpoint_rtts.get(active_id)
+                {
+                    host.rtt_ms = Some(rtt);
+                }
+            }
+            let paired = self.stream.is_paired(&host.id).await;
+            host.sunshine = match meta.and_then(|m| m.sunshine) {
+                Some(ss) => Some(LocalSunshineSummary {
+                    running: ss.running,
+                    paired,
+                    version: ss.version,
+                    encoder: ss.encoder,
+                    capture_backend: ss.capture_backend,
+                }),
+                None => Some(LocalSunshineSummary {
+                    running: false,
+                    paired,
+                    version: None,
+                    encoder: None,
+                    capture_backend: None,
+                }),
+            };
+            host.stream = Some(self.stream.stream_summary(&host.id).await);
+            host
+        }
+
+        fn decorate_channel_snapshot(&self, mut ch: LocalChannelSnapshot) -> LocalChannelSnapshot {
+            if let Some(ref active_id) = ch.active_endpoint_id
+                && let Some(m) = self.host_meta.lock().expect("host_meta").get(&ch.host_id)
+                && let Some(&rtt) = m.endpoint_rtts.get(active_id)
+            {
+                ch.rtt_ms = Some(rtt);
+            }
+            ch
+        }
+
+        async fn decorated_hosts_snapshot(&self) -> SnapshotHosts {
+            let raw = self.registry.hosts_snapshot().await;
+            let mut items = Vec::with_capacity(raw.items.len());
+            for h in raw.items {
+                items.push(self.decorate_host_summary(h).await);
+            }
+            SnapshotHosts { items }
+        }
+
+        async fn decorated_channel_snapshots(&self) -> SnapshotChannels {
+            let raw = self.registry.channel_snapshots().await;
+            let items = raw
+                .items
+                .into_iter()
+                .map(|c| self.decorate_channel_snapshot(c))
+                .collect();
+            SnapshotChannels { items }
+        }
+
+        async fn emit_host_upsert(&self, host_id: &str) {
+            let snap = self.registry.hosts_snapshot().await;
+            if let Some(host) = snap.items.into_iter().find(|h| h.id == host_id) {
+                let decorated = self.decorate_host_summary(host).await;
+                if let Ok(raw) = encode_raw(&decorated) {
+                    self.emit_topic_upsert(Topic::Hosts, decorated.id, Some(raw));
+                }
+            }
+        }
+
         async fn emit_channel_upsert(&self, host_id: &str) {
-            let snap = self.registry.channel_snapshots().await;
+            let snap = self.decorated_channel_snapshots().await;
             if let Some(ch) = snap.items.into_iter().find(|c| c.host_id == host_id)
                 && let Ok(raw) = encode_raw(&ch)
             {
                 self.emit_topic_upsert(Topic::Channels, ch.host_id, Some(raw));
+            }
+        }
+
+        async fn refresh_host_metadata(&self, host_id: &str) {
+            let Some(handle) = self.registry.channel_handle(host_id).await else {
+                return;
+            };
+            let mut os_version: Option<String> = None;
+            let mut sunshine: Option<SunshineStatus> = None;
+            if let Ok(RpcResult::HostInfo(info)) = handle
+                .call(RpcCall::HostInfo(HostInfoParams {}), Delivery::AtLeastOnce)
+                .await
+            {
+                if !info.os_version.trim().is_empty() {
+                    os_version = Some(info.os_version);
+                }
+                sunshine = info.sunshine;
+            }
+            if sunshine.is_none()
+                && let Ok(RpcResult::SunshineStatus(ss)) = handle
+                    .call(
+                        RpcCall::SunshineStatus(SunshineStatusParams {}),
+                        Delivery::AtLeastOnce,
+                    )
+                    .await
+            {
+                sunshine = Some(ss);
+            }
+            if os_version.is_some() || sunshine.is_some() {
+                {
+                    let mut guard = self.host_meta.lock().expect("host_meta");
+                    let entry = guard.entry(host_id.to_owned()).or_default();
+                    if os_version.is_some() {
+                        entry.os_version = os_version;
+                    }
+                    if sunshine.is_some() {
+                        entry.sunshine = sunshine;
+                    }
+                }
+                self.emit_host_upsert(host_id).await;
+            }
+        }
+
+        fn update_local_outlets(&self, outlets: LocalOutlets) {
+            let changed = {
+                let mut guard = self.health.lock().expect("health");
+                if guard.local_outlets != outlets {
+                    guard.local_outlets = outlets;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                let entry = self.health_entry_for("agent");
+                if let Ok(raw) = encode_raw(&entry) {
+                    self.emit_topic_upsert(Topic::Health, "agent".into(), Some(raw));
+                }
             }
         }
 
@@ -530,7 +690,7 @@ mod daemon {
                         .host_active
                         .insert(host_id.clone(), active);
                     let mut ops = Vec::with_capacity(3);
-                    let ch_snap = self.registry.channel_snapshots().await;
+                    let ch_snap = self.decorated_channel_snapshots().await;
                     if let Some(ch) = ch_snap.items.into_iter().find(|c| c.host_id == host_id)
                         && let Ok(raw) = encode_raw(&ch)
                     {
@@ -541,7 +701,7 @@ mod daemon {
                             value: Some(raw),
                         });
                     }
-                    let host_snap = self.registry.hosts_snapshot().await;
+                    let host_snap = self.decorated_hosts_snapshot().await;
                     if let Some(host) = host_snap.items.into_iter().find(|h| h.id == host_id)
                         && let Ok(raw) = encode_raw(&host)
                     {
@@ -557,11 +717,48 @@ mod daemon {
                         ops.push(DeltaOp {
                             topic: Topic::Health,
                             op: DeltaOpKind::Upsert,
-                            key: host_id,
+                            key: host_id.clone(),
                             value: Some(raw),
                         });
                     }
                     self.emit_ops(ops);
+                    if active {
+                        self.refresh_host_metadata(&host_id).await;
+                    }
+                }
+                RegistryNotification::ActiveEndpointChanged {
+                    host_id,
+                    endpoint_id,
+                } => {
+                    let mut ops = Vec::with_capacity(2);
+                    let ch_snap = self.decorated_channel_snapshots().await;
+                    if let Some(ch) = ch_snap.items.into_iter().find(|c| c.host_id == host_id)
+                        && let Ok(raw) = encode_raw(&ch)
+                    {
+                        ops.push(DeltaOp {
+                            topic: Topic::Channels,
+                            op: DeltaOpKind::Upsert,
+                            key: ch.host_id,
+                            value: Some(raw),
+                        });
+                    }
+                    let host_snap = self.decorated_hosts_snapshot().await;
+                    if let Some(host) = host_snap.items.into_iter().find(|h| h.id == host_id)
+                        && let Ok(raw) = encode_raw(&host)
+                    {
+                        ops.push(DeltaOp {
+                            topic: Topic::Hosts,
+                            op: DeltaOpKind::Upsert,
+                            key: host.id,
+                            value: Some(raw),
+                        });
+                    }
+                    self.emit_ops(ops);
+                    if let Some(addr) = self.registry.endpoint_addr(&host_id, &endpoint_id).await {
+                        self.stream
+                            .on_active_endpoint_changed(&host_id, endpoint_id, addr)
+                            .await;
+                    }
                 }
                 RegistryNotification::ConfigRollbackAlert { file_name, reason } => {
                     self.health.lock().expect("health").agent_alert =
@@ -621,6 +818,8 @@ mod daemon {
                                 }
                                 self.emit_ops(ops);
                             }
+                            let owner = self.display.cached_owner_config_host_id(&edid).await;
+                            self.stream.on_display_owner_changed(owner.as_deref()).await;
                         }
                         EventBody::ClipOffer(_) | EventBody::Unknown { .. } => {}
                     },
@@ -683,9 +882,9 @@ mod daemon {
                 },
                 message: guard.agent_alert.clone(),
                 lease: None,
-                hostname: None,
-                os_version: None,
-                outlets: None,
+                hostname: Some(guard.local_hostname.clone()),
+                os_version: Some(guard.local_os_version.clone()),
+                outlets: Some(guard.local_outlets.clone()),
             });
             for host_id in host_ids {
                 let active = guard.host_active.get(&host_id).copied().unwrap_or(false);
@@ -700,8 +899,8 @@ mod daemon {
         fn snapshot(&self) -> BoxFuture<'_, StateSnapshot> {
             Box::pin(async move {
                 let seq = self.seq.load(Ordering::Relaxed);
-                let hosts = self.registry.hosts_snapshot().await;
-                let channels = self.registry.channel_snapshots().await;
+                let hosts = self.decorated_hosts_snapshot().await;
+                let channels = self.decorated_channel_snapshots().await;
                 let displays = self.display.displays_snapshot().await;
                 let transfers = SnapshotTransfers { items: Vec::new() };
                 let health = self.build_health_snapshot();
@@ -720,7 +919,10 @@ mod daemon {
 
     impl LocalService for AgentLocalService {
         fn hosts_list(&self) -> BoxFuture<'_, Result<LocalHostsListResult, WireError>> {
-            Box::pin(async move { Ok(self.registry.list_hosts().await) })
+            Box::pin(async move {
+                let snap = self.decorated_hosts_snapshot().await;
+                Ok(LocalHostsListResult { hosts: snap.items })
+            })
         }
 
         fn hosts_put(
@@ -784,6 +986,23 @@ mod daemon {
         ) -> BoxFuture<'_, Result<LocalHostsRemoveResult, WireError>> {
             Box::pin(async move {
                 let id = params.id.clone();
+                if self.stream.is_streaming(&id).await {
+                    if params.confirm_streaming != Some(true) {
+                        return Err(wire_err(
+                            ErrorCode::InvalidParams,
+                            format!(
+                                "host '{id}' is currently streaming; pass confirm_streaming=true to stop and remove"
+                            ),
+                        ));
+                    }
+                    let _ = self
+                        .stream
+                        .stop(LocalStreamStopParams {
+                            host_id: id.clone(),
+                            end_remote_session: Some(false),
+                        })
+                        .await;
+                }
                 let res = self
                     .registry
                     .remove_host(params)
@@ -795,6 +1014,7 @@ mod daemon {
                         guard.host_active.remove(&id);
                         guard.remote_health.remove(&id);
                     }
+                    self.host_meta.lock().expect("host_meta").remove(&id);
                     self.emit_topic_remove(Topic::Hosts, id.clone());
                     self.emit_topic_remove(Topic::Channels, id.clone());
                     self.emit_topic_remove(Topic::Health, id);
@@ -808,10 +1028,59 @@ mod daemon {
             params: LocalHostsCheckParams,
         ) -> BoxFuture<'_, Result<LocalHostsCheckResult, WireError>> {
             Box::pin(async move {
-                self.registry
+                let res = self
+                    .registry
                     .check_hosts(params.host_id.as_deref())
                     .await
-                    .map_err(|e| wire_err(e.error_code(), e.to_string()))
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
+                let mut updated_hosts = Vec::new();
+                {
+                    let mut meta_guard = self.host_meta.lock().expect("host_meta");
+                    for h in &res.results {
+                        let entry = meta_guard.entry(h.host_id.clone()).or_default();
+                        let mut any_rtt = false;
+                        for ep in &h.endpoints {
+                            if ep.status == LocalCheckStatus::Reachable
+                                && let Some(rtt) = ep.rtt_ms
+                            {
+                                entry.endpoint_rtts.insert(ep.endpoint_id.clone(), rtt);
+                                any_rtt = true;
+                            }
+                        }
+                        if any_rtt {
+                            updated_hosts.push(h.host_id.clone());
+                        }
+                    }
+                }
+                if !updated_hosts.is_empty() {
+                    let hosts_snap = self.decorated_hosts_snapshot().await;
+                    let ch_snap = self.decorated_channel_snapshots().await;
+                    let mut ops = Vec::new();
+                    for hid in &updated_hosts {
+                        if let Some(h) = hosts_snap.items.iter().find(|x| &x.id == hid)
+                            && let Ok(raw) = encode_raw(h)
+                        {
+                            ops.push(DeltaOp {
+                                topic: Topic::Hosts,
+                                op: DeltaOpKind::Upsert,
+                                key: h.id.clone(),
+                                value: Some(raw),
+                            });
+                        }
+                        if let Some(c) = ch_snap.items.iter().find(|x| &x.host_id == hid)
+                            && let Ok(raw) = encode_raw(c)
+                        {
+                            ops.push(DeltaOp {
+                                topic: Topic::Channels,
+                                op: DeltaOpKind::Upsert,
+                                key: c.host_id.clone(),
+                                value: Some(raw),
+                            });
+                        }
+                    }
+                    self.emit_ops(ops);
+                }
+                Ok(res)
             })
         }
 
@@ -903,6 +1172,8 @@ mod daemon {
                     }
                     self.emit_ops(ops);
                 }
+                let owner = self.display.cached_owner_config_host_id(&edid).await;
+                self.stream.on_display_owner_changed(owner.as_deref()).await;
                 Ok(res)
             })
         }
@@ -968,6 +1239,42 @@ mod daemon {
                     self.emit_topic_remove(Topic::Health, id);
                 }
                 Ok(res)
+            })
+        }
+
+        fn stream_pair(
+            &self,
+            params: LocalStreamPairParams,
+        ) -> BoxFuture<'_, Result<LocalStreamPairResult, WireError>> {
+            Box::pin(async move {
+                self.stream
+                    .pair(params)
+                    .await
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))
+            })
+        }
+
+        fn stream_start(
+            &self,
+            params: LocalStreamStartParams,
+        ) -> BoxFuture<'_, Result<LocalStreamStartResult, WireError>> {
+            Box::pin(async move {
+                self.stream
+                    .start(params)
+                    .await
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))
+            })
+        }
+
+        fn stream_stop(
+            &self,
+            params: LocalStreamStopParams,
+        ) -> BoxFuture<'_, Result<LocalStreamStopResult, WireError>> {
+            Box::pin(async move {
+                self.stream
+                    .stop(params)
+                    .await
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))
             })
         }
     }
@@ -1126,20 +1433,45 @@ mod daemon {
         };
 
         let seq = Arc::new(AtomicU64::new(1));
+        let host_name = local_hostname();
+        let os_ver = local_os_version();
+        let initial_outlets = tokio::task::spawn_blocking(probe_local_outlets)
+            .await
+            .unwrap_or(LocalOutlets {
+                tb: false,
+                wired: false,
+                wifi: false,
+            });
         let health = Arc::new(StdMutex::new(HealthTracker {
             agent_alert: None,
+            local_hostname: host_name.clone(),
+            local_os_version: os_ver,
+            local_outlets: initial_outlets,
             host_active: HashMap::new(),
             remote_health: HashMap::new(),
         }));
+
+        let (stream_notify_tx, mut stream_notify_rx) = mpsc::channel::<String>(64);
+        let stream = Arc::new(StreamManager::new(
+            paths.moonlight_dir(),
+            host_name,
+            Arc::new(RegistryStreamRemote::new(registry.clone(), display.clone())),
+            Arc::new(RealMoonlightBackend::default()),
+            Some(Arc::new(move |hid| {
+                let _ = stream_notify_tx.try_send(hid);
+            })),
+        ));
 
         let service = Arc::new(AgentLocalService {
             registry: registry.clone(),
             display: display.clone(),
             policy: policy.clone(),
             bootstrap,
+            stream: stream.clone(),
             broadcaster: broadcaster.clone(),
             seq: seq.clone(),
             health: health.clone(),
+            host_meta: Arc::new(StdMutex::new(HashMap::new())),
         });
 
         let pipe_name = match cli.pipe_suffix {
@@ -1184,14 +1516,19 @@ mod daemon {
             }
         };
 
-        // 感知事件桥接任务（NetworkChanged → 触发出口重评估；其余 → PolicyEngine）。
+        // 感知事件桥接任务（NetworkChanged → 触发出口重评估与本机 outlets 刷新；其余 → PolicyEngine）。
         let sensor_env = env.clone();
         let sensor_policy = policy.clone();
+        let sensor_service = service.clone();
         let sensor_task = tokio::spawn(async move {
             while let Some(ev) = sensor_rx.recv().await {
                 match ev {
                     SensorEvent::NetworkChanged { initial: false, .. } => {
                         sensor_env.notify_change();
+                        if let Ok(outlets) = tokio::task::spawn_blocking(probe_local_outlets).await
+                        {
+                            sensor_service.update_local_outlets(outlets);
+                        }
                     }
                     SensorEvent::NetworkChanged { initial: true, .. } => {}
                     other => {
@@ -1247,9 +1584,17 @@ mod daemon {
             }
         });
 
+        // 串流状态变更桥接任务（有界 64，零轮询，及时广播 Topic::Hosts 增量）。
+        let stream_service = service.clone();
+        let stream_bridge_task = tokio::spawn(async move {
+            while let Some(host_id) = stream_notify_rx.recv().await {
+                stream_service.emit_host_upsert(&host_id).await;
+            }
+        });
+
         tracing::info!(pipe = %pipe_name, "ws-agent listening");
 
-        // 等待 Ctrl+C 信号并逆序优雅关停全部组件（含尽力 LeaseDisarm）。
+        // 等待 Ctrl+C 信号并逆序优雅关停全部组件（含尽力 LeaseDisarm 与按精确 PID 停串流）。
         if let Err(err) = tokio::signal::ctrl_c().await {
             tracing::warn!(error = %err, "ctrl_c listener exited");
         }
@@ -1259,6 +1604,8 @@ mod daemon {
         sensor_task.abort();
         watch_task.abort();
         bridge_task.abort();
+        stream_bridge_task.abort();
+        stream.shutdown().await;
         let _ = tokio::task::spawn_blocking(move || watcher.shutdown()).await;
         let _ = tokio::task::spawn_blocking(move || sensor_hub.shutdown()).await;
         policy.shutdown().await;
@@ -1503,18 +1850,34 @@ hpd_on_switch_away = "kept"
                 BootstrapOptions::default(),
             ));
             let broadcaster = StateBroadcaster::new();
+            let stream = Arc::new(StreamManager::new(
+                paths.moonlight_dir(),
+                "TEST-MASTER".into(),
+                Arc::new(RegistryStreamRemote::new(registry.clone(), display.clone())),
+                Arc::new(RealMoonlightBackend::default()),
+                None,
+            ));
             let service = Arc::new(AgentLocalService {
                 registry,
                 display,
                 policy,
                 bootstrap,
+                stream,
                 broadcaster: broadcaster.clone(),
                 seq: Arc::new(AtomicU64::new(1)),
                 health: Arc::new(StdMutex::new(HealthTracker {
                     agent_alert: None,
+                    local_hostname: "TEST-MASTER".into(),
+                    local_os_version: "Windows 11".into(),
+                    local_outlets: LocalOutlets {
+                        tb: true,
+                        wired: false,
+                        wifi: true,
+                    },
                     host_active: HashMap::new(),
                     remote_health: HashMap::new(),
                 })),
+                host_meta: Arc::new(StdMutex::new(HashMap::new())),
             });
 
             let (mut client, server) = tokio::io::duplex(64 * 1024);
@@ -2531,6 +2894,373 @@ hpd_on_switch_away = "kept"
             );
 
             let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn r4_snapshot_carries_agent_outlets_display_inputs_and_confirm_streaming_guard() {
+            use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+            use std::path::{Path, PathBuf};
+            use tokio::sync::Notify;
+            use ws_agent::stream::{
+                MoonlightProcessBackend, SpawnedProcess, StreamError, StreamLaunchOpts,
+                StreamRemoteBackend,
+            };
+            use ws_proto::local::{
+                LocalOs, LocalStreamDisplayMode, LocalStreamState, SnapshotDisplays,
+                SnapshotHealth, SnapshotHosts,
+            };
+            use ws_proto::wire::rpc::PairPin;
+
+            struct FakeProc {
+                pid: u32,
+                exit_immediately: bool,
+                notify: Arc<Notify>,
+            }
+            impl SpawnedProcess for FakeProc {
+                fn pid(&self) -> u32 {
+                    self.pid
+                }
+                fn wait_exit(
+                    &mut self,
+                ) -> ws_agent::stream::BoxFuture<'_, Result<i32, StreamError>> {
+                    let immediate = self.exit_immediately;
+                    let n = self.notify.clone();
+                    Box::pin(async move {
+                        if !immediate {
+                            n.notified().await;
+                        }
+                        Ok(0)
+                    })
+                }
+                fn kill_by_pid(
+                    &mut self,
+                ) -> ws_agent::stream::BoxFuture<'_, Result<(), StreamError>> {
+                    let n = self.notify.clone();
+                    Box::pin(async move {
+                        n.notify_waiters();
+                        Ok(())
+                    })
+                }
+            }
+
+            struct FakeRunner;
+            impl MoonlightProcessBackend for FakeRunner {
+                fn locate_and_version(&self) -> Option<(PathBuf, String)> {
+                    Some((PathBuf::from("Moonlight.exe"), "6.2.0".into()))
+                }
+                fn spawn_pair(
+                    &self,
+                    _exe: &Path,
+                    cwd: &Path,
+                    target_ip: IpAddr,
+                    _pin: &PairPin,
+                ) -> Result<Box<dyn SpawnedProcess>, StreamError> {
+                    let ini_path = cwd
+                        .join("Moonlight Game Streaming Project")
+                        .join("Moonlight.ini");
+                    let ini = format!(
+                        "[General]\ncertificate=\"@ByteArray(C)\"\nkey=\"@ByteArray(K)\"\nuniqueid=1122334455667788\nmdns=false\n\n[hosts]\nsize=1\n1\\hostname=mac\n1\\uuid=11111111-2222-3333-4444-555555555555\n1\\mac=AA:BB:CC:DD:EE:FF\n1\\localaddress={target_ip}\n1\\localport=47989\n1\\manualaddress={target_ip}\n1\\manualport=47989\n1\\srvcert=\"@ByteArray(S)\"\n1\\nvidiasw=false\n"
+                    );
+                    std::fs::write(ini_path, ini).unwrap();
+                    Ok(Box::new(FakeProc {
+                        pid: 5001,
+                        exit_immediately: true,
+                        notify: Arc::new(Notify::new()),
+                    }))
+                }
+                fn spawn_stream(
+                    &self,
+                    _exe: &Path,
+                    _cwd: &Path,
+                    _target_ip: IpAddr,
+                    _opts: &StreamLaunchOpts,
+                ) -> Result<Box<dyn SpawnedProcess>, StreamError> {
+                    Ok(Box::new(FakeProc {
+                        pid: 5002,
+                        exit_immediately: false,
+                        notify: Arc::new(Notify::new()),
+                    }))
+                }
+                fn place_window(
+                    &self,
+                    _pid: u32,
+                    _device_name: &str,
+                    _borderless: bool,
+                ) -> Result<bool, String> {
+                    Ok(true)
+                }
+            }
+
+            struct FakeRemote;
+            impl StreamRemoteBackend for FakeRemote {
+                fn host_exists(&self, host_id: &str) -> ws_agent::stream::BoxFuture<'_, bool> {
+                    let ok = host_id == "mac";
+                    Box::pin(async move { ok })
+                }
+                fn host_os(
+                    &self,
+                    host_id: &str,
+                ) -> ws_agent::stream::BoxFuture<'_, Option<LocalOs>> {
+                    let os = (host_id == "mac").then_some(LocalOs::Macos);
+                    Box::pin(async move { os })
+                }
+                fn active_endpoint(
+                    &self,
+                    host_id: &str,
+                ) -> ws_agent::stream::BoxFuture<'_, Option<(String, SocketAddr)>> {
+                    let ep = (host_id == "mac").then(|| {
+                        (
+                            "tb".into(),
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 7443),
+                        )
+                    });
+                    Box::pin(async move { ep })
+                }
+                fn pair_begin(
+                    &self,
+                    _host_id: &str,
+                    _pin: PairPin,
+                    _client_name: String,
+                    _timeout_s: u32,
+                ) -> ws_agent::stream::BoxFuture<'_, Result<(), StreamError>> {
+                    Box::pin(async { Ok(()) })
+                }
+                fn pair_cancel(
+                    &self,
+                    _host_id: &str,
+                ) -> ws_agent::stream::BoxFuture<'_, Result<(), StreamError>> {
+                    Box::pin(async { Ok(()) })
+                }
+                fn end_session(
+                    &self,
+                    _host_id: &str,
+                ) -> ws_agent::stream::BoxFuture<'_, Result<(), StreamError>> {
+                    Box::pin(async { Ok(()) })
+                }
+                fn ensure_capture_target(
+                    &self,
+                    _host_id: &str,
+                    target: CaptureTarget,
+                ) -> ws_agent::stream::BoxFuture<'_, Result<EnsureCaptureTargetResult, StreamError>>
+                {
+                    Box::pin(async move {
+                        Ok(EnsureCaptureTargetResult {
+                            target,
+                            display_id: "1".into(),
+                        })
+                    })
+                }
+                fn requires_virtual_capture(
+                    &self,
+                    _host_id: &str,
+                ) -> ws_agent::stream::BoxFuture<'_, bool> {
+                    Box::pin(async { false })
+                }
+                fn monitor_device_name(
+                    &self,
+                    _monitor_id: &str,
+                ) -> ws_agent::stream::BoxFuture<'_, Option<String>> {
+                    Box::pin(async { None })
+                }
+            }
+
+            let root = std::env::temp_dir().join(format!(
+                "wsh-main-r4-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let paths = AgentPaths::from_root(&root);
+            paths.ensure_dirs().unwrap();
+            let identity = Identity::generate().unwrap();
+            let env = Arc::new(ManualEnvironment::new());
+            let registry = Arc::new(
+                HostRegistry::load_and_start(RegistryConfig {
+                    paths: paths.clone(),
+                    identity: identity.clone(),
+                    env: env.clone(),
+                    channel_params: ChannelParams::default(),
+                    capabilities: vec![Capability::Ddc],
+                    check_options: CheckOptions::default(),
+                    self_write_suppressor: None,
+                    notifications: None,
+                })
+                .await
+                .unwrap(),
+            );
+            registry
+                .upsert_trusted_host(HostConfig {
+                    id: "mac".into(),
+                    label: "Mac mini M4".into(),
+                    os: Os::Macos,
+                    enabled: true,
+                    pinned_spki_sha256: "33".repeat(32).parse().unwrap(),
+                    ssh_bootstrap_target: "mac".into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "tb".into(),
+                        priority: 1,
+                        addr: "10.0.0.2:7443".parse().unwrap(),
+                        kind_hint: LinkKind::Usb4Tb,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                })
+                .await
+                .unwrap();
+
+            let displays_toml = format!(
+                r#"
+[[monitors]]
+id = "main-4k"
+label = "工位主屏 4K"
+mode = "shared_multi_input"
+edid_hash = "{TEST_EDID}"
+switch_cooldown_s = 0
+
+[[monitors.inputs]]
+host_id = "{MASTER_HOST_ID}"
+port_label = "USB-C"
+vcp_code = 0x60
+vcp_value = 0x1B
+vcp_readback = "active_only"
+hpd_on_switch_away = "kept"
+"#
+            );
+            let display = Arc::new(DisplayCoordinator::new(
+                DisplayCoordinatorConfig::new(
+                    identity.host_id().to_string(),
+                    DisplaysFile::from_toml_str(&displays_toml).unwrap(),
+                ),
+                Arc::new(StaticLocalDdc),
+                Arc::new(EmptyRemoteDisplay),
+            ));
+            let policy = Arc::new(
+                PolicyEngine::load(
+                    paths.clone(),
+                    Arc::new(LivePolicyExecutor::new(registry.clone(), display.clone())),
+                )
+                .unwrap(),
+            );
+            let bootstrap = Arc::new(BootstrapManager::new(
+                identity,
+                registry.clone(),
+                env,
+                BootstrapOptions::default(),
+            ));
+            let stream = Arc::new(StreamManager::new(
+                paths.moonlight_dir(),
+                "CKROG14AIR".into(),
+                Arc::new(FakeRemote),
+                Arc::new(FakeRunner),
+                None,
+            ));
+            let service = Arc::new(AgentLocalService {
+                registry,
+                display,
+                policy,
+                bootstrap,
+                stream,
+                broadcaster: StateBroadcaster::new(),
+                seq: Arc::new(AtomicU64::new(1)),
+                health: Arc::new(StdMutex::new(HealthTracker {
+                    agent_alert: None,
+                    local_hostname: "CKROG14AIR".into(),
+                    local_os_version: "Windows 11".into(),
+                    local_outlets: LocalOutlets {
+                        tb: true,
+                        wired: false,
+                        wifi: true,
+                    },
+                    host_active: HashMap::new(),
+                    remote_health: HashMap::new(),
+                })),
+                host_meta: Arc::new(StdMutex::new(HashMap::new())),
+            });
+
+            // 1. 快照携带 agent 的 hostname / os_version / outlets 与显示器的 label / inputs。
+            let snap = service.snapshot().await;
+            let health: SnapshotHealth = decode_raw(&snap.health).unwrap();
+            let agent_entry = health.items.iter().find(|e| e.id == "agent").unwrap();
+            assert_eq!(agent_entry.hostname.as_deref(), Some("CKROG14AIR"));
+            assert_eq!(agent_entry.os_version.as_deref(), Some("Windows 11"));
+            assert_eq!(
+                agent_entry.outlets,
+                Some(LocalOutlets {
+                    tb: true,
+                    wired: false,
+                    wifi: true,
+                })
+            );
+
+            let displays: SnapshotDisplays = decode_raw(&snap.displays).unwrap();
+            let main_disp = displays
+                .items
+                .iter()
+                .find(|d| d.monitor_id.as_deref() == Some("main-4k"))
+                .unwrap();
+            assert_eq!(main_disp.label.as_deref(), Some("工位主屏 4K"));
+            let inputs = main_disp.inputs.as_ref().expect("configured inputs");
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0].port_label, "USB-C");
+            assert!(inputs[0].selected);
+
+            // 2. stream.pair + stream.start 后，快照显示 streaming 且 hosts.remove 拒绝未确认删除。
+            let pair = service
+                .stream_pair(LocalStreamPairParams {
+                    host_id: "mac".into(),
+                    timeout_s: Some(15),
+                })
+                .await
+                .unwrap();
+            assert!(pair.paired);
+
+            let started = service
+                .stream_start(LocalStreamStartParams {
+                    host_id: "mac".into(),
+                    display_mode: Some(LocalStreamDisplayMode::Windowed),
+                    resolution: Some("2880x1800".into()),
+                    fps: Some(120),
+                    bitrate_kbps: None,
+                    absolute_mouse: None,
+                    monitor_id: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(started.state, LocalStreamState::Streaming);
+
+            let snap2 = service.snapshot().await;
+            let hosts2: SnapshotHosts = decode_raw(&snap2.hosts).unwrap();
+            let mac = hosts2.items.iter().find(|h| h.id == "mac").unwrap();
+            assert!(mac.sunshine.as_ref().is_some_and(|s| s.paired));
+            assert_eq!(
+                mac.stream.as_ref().map(|s| s.state),
+                Some(LocalStreamState::Streaming)
+            );
+
+            // 未传 confirm_streaming=true 拒绝删除。
+            let err = service
+                .hosts_remove(LocalHostsRemoveParams {
+                    id: "mac".into(),
+                    confirm_streaming: None,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidParams);
+
+            // 传 confirm_streaming=true 停止串流并成功移除。
+            let removed = service
+                .hosts_remove(LocalHostsRemoveParams {
+                    id: "mac".into(),
+                    confirm_streaming: Some(true),
+                })
+                .await
+                .unwrap();
+            assert!(removed.removed);
+            assert!(!service.stream.is_streaming("mac").await);
+
+            service.stream.shutdown().await;
             service.policy.shutdown().await;
             service.registry.shutdown().await;
             let _ = std::fs::remove_dir_all(&root);

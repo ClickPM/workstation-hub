@@ -1,0 +1,2220 @@
+//! 串流编排子系统：Moonlight 隔离便携配置、自动配对、独立顶层窗口启动、
+//! 信道 `/resume` 切流与 D1 显示器 owner 联动（01 § 4.3、02 § 4.1、E4 / E5 / E6、规则 2 / 7 / 8 / 9）。
+//!
+//! 关键安全与架构不变量：
+//! 1. **零 OS 路由修改（规则 7）**：每台主机在 `ws-agent` 私有目录下拥有独立便携工作目录
+//!    （`portable.dat` + 单主机 `Moonlight Game Streaming Project\Moonlight.ini`），每次 `stream`
+//!    启动与切流前均原子写入 `mdns=false` 与 `localaddress = manualaddress = <target_ip>`，
+//!    清空 `remoteaddress` / `ipv6address` 并保留已配对 `srvcert`/`uuid`，确保 moonlight-qt 6.2.0
+//!    严格连向选定端点而不依赖路由表，也不触碰用户自身 `Moonlight.ini` 或注册表（规则 9）。
+//! 2. **凭据与 PIN 零明文日志（规则 8）**：4 位配对 PIN 仅包装在 [`PairPin`] 中传递，
+//!    客户端私钥与已配对主机记录在 Windows 上以当前用户范围 DPAPI 密文持久化；
+//!    所有敏感结构体实现脱敏 `Debug`，PIN、`key`、`srvcert`、`pairing_id` 绝不进入日志与错误消息。
+//! 3. **禁止切流调用 `/api/apps/close`（规则 2 / E4）**：信道切换与 D1 显示器切走路径
+//!    仅按精确 PID 终止本地 `Moonlight.exe` 并在新端点/切回时重新 `stream`（内部 `/resume`）；
+//!    `sunshine.end_session` 仅在用户显式 `stream.stop { end_remote_session: true }` 时调用。
+//! 4. **零跨进程窗口 owner/parent（规则 2 / E6）**：目标屏放置仅调用
+//!    `win32::window::place_window_on_monitor` 执行一次性 `SetWindowPos(NOSIZE|NOZORDER|NOACTIVATE)`。
+
+use crate::display::DisplayCoordinator;
+use crate::registry::HostRegistry;
+use crate::win32::window::place_window_on_monitor;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use thiserror::Error;
+use tokio::sync::Mutex as TokioMutex;
+use ws_core::client::CallError;
+use ws_proto::error_code::ErrorCode;
+use ws_proto::local::{
+    LocalOs, LocalStreamDisplayMode, LocalStreamPairParams, LocalStreamPairResult,
+    LocalStreamStartParams, LocalStreamStartResult, LocalStreamState, LocalStreamStopParams,
+    LocalStreamStopResult, LocalStreamSummary,
+};
+use ws_proto::wire::rpc::{
+    CaptureTarget, Delivery, EndSessionParams, EnsureCaptureTargetParams,
+    EnsureCaptureTargetResult, PairBeginParams, PairCancelParams, PairPin, RpcCall, RpcResult,
+};
+
+/// Sunshine / GameStream 默认 HTTP 端口（用于 `Moonlight.ini` 的 `localport`/`manualport`）。
+pub const DEFAULT_GAMESTREAM_PORT: u16 = 47989;
+/// Moonlight 串流应用名（桌面会话）。
+pub const DEFAULT_STREAM_APP: &str = "Desktop";
+/// Moonlight 顶层 SDL 窗口类名（E6 实测）。
+pub const MOONLIGHT_WINDOW_CLASS: &str = "SDL_app";
+/// 一次性窗口放置的最大轮询次数（30 × 150 ms = 4.5 s，找到即停，绝不常驻轮询）。
+const WINDOW_PLACE_MAX_ATTEMPTS: usize = 30;
+const WINDOW_PLACE_POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// `pair_begin` 完成后等待 `Moonlight.exe pair` 写盘退出的上限。
+const PAIR_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 异步 Future 别名。
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// 串流编排错误。
+#[derive(Debug, Error)]
+pub enum StreamError {
+    /// 参数非法或主机未找到 / 未配对。
+    #[error("invalid stream params: {0}")]
+    InvalidParams(String),
+    /// 未找到本地 moonlight-qt 可执行文件或平台不支持。
+    #[error("moonlight-qt not available: {0}")]
+    NotSupported(String),
+    /// 目标主机当前没有活跃/可达端点。
+    #[error("host has no active endpoint: {0}")]
+    NotReachable(String),
+    /// 远端 Sunshine 配对或会话错误（保留协议错误码）。
+    #[error("remote stream error ({code:?}): {message}")]
+    Remote {
+        /// 远端协议错误码。
+        code: ErrorCode,
+        /// 脱敏后的错误说明。
+        message: String,
+    },
+    /// 超时。
+    #[error("stream operation timed out: {0}")]
+    Timeout(String),
+    /// 本地进程、存储或 I/O 内部错误。
+    #[error("stream internal error: {0}")]
+    Internal(String),
+}
+
+impl StreamError {
+    /// 映射为 `ws-local` 错误码。
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::InvalidParams(_) => ErrorCode::InvalidParams,
+            Self::NotSupported(_) => ErrorCode::NotSupported,
+            Self::NotReachable(_) => ErrorCode::NotReachableFromHere,
+            Self::Remote { code, .. } => *code,
+            Self::Timeout(_) => ErrorCode::Timeout,
+            Self::Internal(_) => ErrorCode::Internal,
+        }
+    }
+}
+
+/// 托管的 Moonlight 客户端身份（规则 8：`Debug` 永远脱敏，绝不输出私钥/证书/ID）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoonlightClientIdentity {
+    /// `Moonlight.ini` `[General]` 的 `certificate` 原始行值。
+    pub certificate: String,
+    /// `Moonlight.ini` `[General]` 的 `key` 原始行值。
+    pub key: String,
+    /// `Moonlight.ini` `[General]` 的 `uniqueid` 原始行值。
+    pub uniqueid: String,
+}
+
+impl fmt::Debug for MoonlightClientIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MoonlightClientIdentity")
+            .field("certificate_len", &self.certificate.len())
+            .field("key", &"***")
+            .field("uniqueid_len", &self.uniqueid.len())
+            .finish()
+    }
+}
+
+/// 单台已配对远端主机的 Moonlight 持久化记录（规则 8：`Debug` 脱敏 `srvcert` 与 `mac`）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedHostRecord {
+    /// `hosts.toml` 主机 id。
+    pub host_id: String,
+    /// Sunshine 上报的主机名。
+    pub hostname: String,
+    /// Sunshine 主机 UUID。
+    pub uuid: String,
+    /// 主机 MAC（可能为空）。
+    pub mac: String,
+    /// `Moonlight.ini` `[hosts]` 的 `srvcert` 原始行值。
+    pub srvcert: String,
+    /// `nvidiasw` 标记（Sunshine 恒为 `false`）。
+    pub nvidiasw: bool,
+    /// 配对时向 Sunshine 登记的客户端名称。
+    pub client_name: String,
+}
+
+impl fmt::Debug for PairedHostRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairedHostRecord")
+            .field("host_id", &self.host_id)
+            .field("hostname", &self.hostname)
+            .field("uuid", &self.uuid)
+            .field("mac", &"***")
+            .field("srvcert_len", &self.srvcert.len())
+            .field("client_name", &self.client_name)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct PersistedMoonlightState {
+    client: Option<MoonlightClientIdentity>,
+    hosts: HashMap<String, PairedHostRecord>,
+}
+
+/// 将 `host_id` 净化为安全的单层目录名（杜绝路径穿越）。
+pub fn sanitize_host_dir_name(host_id: &str) -> String {
+    let mut out = String::with_capacity(host_id.len());
+    for ch in host_id.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out == "." || out == ".." {
+        "host".into()
+    } else {
+        out
+    }
+}
+
+/// 渲染按单主机隔离且严格锁定目标 IP 的便携 `Moonlight.ini`（E4 核心机制，零路由修改）。
+///
+/// 始终写入 `[General] mdns=false`，并将 `[hosts]` 中目标主机的 `localaddress` 与
+/// `manualaddress` 同步设为 `target_ip`，清空 `remoteaddress` / `ipv6address`。
+pub fn render_pinned_moonlight_ini(
+    client: Option<&MoonlightClientIdentity>,
+    host: Option<&PairedHostRecord>,
+    target_ip: IpAddr,
+    target_port: u16,
+) -> String {
+    let mut out = String::new();
+    out.push_str("[General]\n");
+    if let Some(c) = client {
+        out.push_str(&format!("certificate={}\n", c.certificate));
+        out.push_str(&format!("key={}\n", c.key));
+        out.push_str(&format!("uniqueid={}\n", c.uniqueid));
+    }
+    out.push_str("latestsupportedversion-v1=99.99.99.99\n");
+    out.push_str("mdns=false\n\n");
+    out.push_str("[hosts]\n");
+    if let Some(h) = host {
+        out.push_str("size=1\n");
+        out.push_str(&format!("1\\hostname={}\n", h.hostname));
+        out.push_str("1\\customname=false\n");
+        out.push_str(&format!("1\\uuid={}\n", h.uuid));
+        out.push_str(&format!("1\\mac={}\n", h.mac));
+        out.push_str(&format!("1\\localaddress={target_ip}\n"));
+        out.push_str(&format!("1\\localport={target_port}\n"));
+        out.push_str("1\\remoteaddress=\n");
+        out.push_str("1\\remoteport=0\n");
+        out.push_str("1\\ipv6address=\n");
+        out.push_str("1\\ipv6port=0\n");
+        out.push_str(&format!("1\\manualaddress={target_ip}\n"));
+        out.push_str(&format!("1\\manualport={target_port}\n"));
+        out.push_str(&format!("1\\srvcert={}\n", h.srvcert));
+        out.push_str(&format!(
+            "1\\nvidiasw={}\n",
+            if h.nvidiasw { "true" } else { "false" }
+        ));
+    } else {
+        out.push_str("size=0\n");
+    }
+    out
+}
+
+/// 从 `Moonlight.ini` 解析出的主机条目（用于提取配对产生的 `srvcert` 与 `uuid`）。
+#[derive(Clone, PartialEq, Eq)]
+pub struct ParsedIniHost {
+    /// 主机名。
+    pub hostname: String,
+    /// UUID。
+    pub uuid: String,
+    /// MAC。
+    pub mac: String,
+    /// 服务端配对证书（原始 INI 值）。
+    pub srvcert: String,
+    /// `nvidiasw` 标记。
+    pub nvidiasw: bool,
+}
+
+impl fmt::Debug for ParsedIniHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedIniHost")
+            .field("hostname", &self.hostname)
+            .field("uuid", &self.uuid)
+            .field("srvcert_len", &self.srvcert.len())
+            .finish()
+    }
+}
+
+/// 解析 Qt `QSettings::IniFormat` 写出的 `Moonlight.ini`，提取客户端身份与 `[hosts]` 已配对条目。
+pub fn parse_moonlight_ini(content: &str) -> (Option<MoonlightClientIdentity>, Vec<ParsedIniHost>) {
+    let mut section = String::new();
+    let mut cert = None;
+    let mut key = None;
+    let mut uniqueid = None;
+    let mut hosts_map: HashMap<u32, HashMap<String, String>> = HashMap::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].to_owned();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if section.eq_ignore_ascii_case("General") {
+            match k {
+                "certificate" => cert = Some(v.to_owned()),
+                "key" => key = Some(v.to_owned()),
+                "uniqueid" => uniqueid = Some(v.to_owned()),
+                _ => {}
+            }
+        } else if section.eq_ignore_ascii_case("hosts")
+            && let Some((idx_str, field)) = k.split_once('\\')
+            && let Ok(idx) = idx_str.parse::<u32>()
+            && !field.contains('\\')
+        {
+            hosts_map
+                .entry(idx)
+                .or_default()
+                .insert(field.to_owned(), v.to_owned());
+        }
+    }
+
+    let client = match (cert, key, uniqueid) {
+        (Some(certificate), Some(key), Some(uniqueid))
+            if !certificate.is_empty() && !key.is_empty() && !uniqueid.is_empty() =>
+        {
+            Some(MoonlightClientIdentity {
+                certificate,
+                key,
+                uniqueid,
+            })
+        }
+        _ => None,
+    };
+
+    let mut indices: Vec<u32> = hosts_map.keys().copied().collect();
+    indices.sort_unstable();
+    let mut hosts = Vec::new();
+    for idx in indices {
+        if let Some(fields) = hosts_map.get(&idx) {
+            let srvcert = fields.get("srvcert").cloned().unwrap_or_default();
+            let uuid = fields.get("uuid").cloned().unwrap_or_default();
+            if srvcert.is_empty() || uuid.is_empty() {
+                continue;
+            }
+            hosts.push(ParsedIniHost {
+                hostname: fields.get("hostname").cloned().unwrap_or_default(),
+                uuid,
+                mac: fields.get("mac").cloned().unwrap_or_default(),
+                srvcert,
+                nvidiasw: fields.get("nvidiasw").is_some_and(|s| s == "true"),
+            });
+        }
+    }
+    (client, hosts)
+}
+
+/// 原子写入文件内容（Windows 使用 `win32::atomic::atomic_write_with_backup`；其他平台用临时文件+rename）。
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), StreamError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| StreamError::Internal(format!("create_dir_all failed: {e}")))?;
+    }
+    #[cfg(windows)]
+    {
+        crate::win32::atomic::atomic_write_with_backup(path, bytes)
+            .map_err(|e| StreamError::Internal(format!("atomic write failed: {e}")))
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        let tmp = path.with_extension(format!(
+            "tmp.{}.{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| StreamError::Internal(format!("create temp file failed: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                StreamError::Internal(format!("write temp file failed: {e}"))
+            })?;
+        drop(f);
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            StreamError::Internal(format!("rename temp file failed: {e}"))
+        })
+    }
+}
+
+/// 为指定主机准备隔离便携工作目录，并原子写入锁定到 `target_ip` 的 `Moonlight.ini`。
+pub fn prepare_host_portable_dir(
+    moonlight_dir: &Path,
+    host_id: &str,
+    client: Option<&MoonlightClientIdentity>,
+    host: Option<&PairedHostRecord>,
+    target_ip: IpAddr,
+    target_port: u16,
+) -> Result<PathBuf, StreamError> {
+    let host_dir = moonlight_dir
+        .join("hosts")
+        .join(sanitize_host_dir_name(host_id));
+    let ini_dir = host_dir.join("Moonlight Game Streaming Project");
+    std::fs::create_dir_all(&ini_dir)
+        .map_err(|e| StreamError::Internal(format!("create portable dir failed: {e}")))?;
+
+    let portable_marker = host_dir.join("portable.dat");
+    if !portable_marker.exists() {
+        atomic_write_bytes(&portable_marker, b"1")?;
+    }
+
+    let ini_path = ini_dir.join("Moonlight.ini");
+    let ini_content = render_pinned_moonlight_ini(client, host, target_ip, target_port);
+    atomic_write_bytes(&ini_path, ini_content.as_bytes())?;
+    Ok(host_dir)
+}
+
+fn state_store_path(moonlight_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        moonlight_dir.join("moonlight.state.dpapi")
+    }
+    #[cfg(not(windows))]
+    {
+        moonlight_dir.join("moonlight.state.json")
+    }
+}
+
+fn load_persisted_state(moonlight_dir: &Path) -> PersistedMoonlightState {
+    let path = state_store_path(moonlight_dir);
+    let raw = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => return PersistedMoonlightState::default(),
+    };
+    #[cfg(windows)]
+    let plain_bytes = match crate::win32::dpapi::unprotect_current_user(&raw) {
+        Ok(z) => z,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to decrypt DPAPI moonlight state; starting fresh");
+            return PersistedMoonlightState::default();
+        }
+    };
+    #[cfg(windows)]
+    let slice = plain_bytes.as_bytes();
+    #[cfg(not(windows))]
+    let slice = raw.as_slice();
+
+    serde_json::from_slice(slice).unwrap_or_default()
+}
+
+fn save_persisted_state(
+    moonlight_dir: &Path,
+    state: &PersistedMoonlightState,
+) -> Result<(), StreamError> {
+    let json = serde_json::to_vec(state)
+        .map_err(|e| StreamError::Internal(format!("serialize moonlight state failed: {e}")))?;
+    let path = state_store_path(moonlight_dir);
+    #[cfg(windows)]
+    let payload = crate::win32::dpapi::protect_current_user(&json)
+        .map_err(|e| StreamError::Internal(format!("DPAPI protect moonlight state failed: {e}")))?;
+    #[cfg(not(windows))]
+    let payload = json;
+    atomic_write_bytes(&path, &payload)
+}
+
+/// 定位本地 `Moonlight.exe`（优先 `$LOCALAPPDATA\Programs\Moonlight\6.2.0\Moonlight.exe`，再查 PATH）。
+pub fn locate_moonlight_exe(override_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = override_path
+        && p.is_file()
+    {
+        return Some(p.to_path_buf());
+    }
+    if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local_appdata)
+            .join("Programs")
+            .join("Moonlight");
+        let pinned = base.join("6.2.0").join("Moonlight.exe");
+        if pinned.is_file() {
+            return Some(pinned);
+        }
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            let mut versions: Vec<(String, PathBuf)> = entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let candidate = e.path().join("Moonlight.exe");
+                    if candidate.is_file() {
+                        Some((e.file_name().to_string_lossy().into_owned(), candidate))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            versions.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, p)) = versions.into_iter().next() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let candidate = PathBuf::from(pf)
+            .join("Moonlight Game Streaming")
+            .join("Moonlight.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["Moonlight.exe", "moonlight.exe", "moonlight"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 从可执行文件路径或其 `--version` 输出检测 moonlight-qt 版本文本。
+pub fn detect_moonlight_version(exe: &Path) -> Option<String> {
+    // 优先零子进程开销路径：例如 ...\Programs\Moonlight\6.2.0\Moonlight.exe。
+    if let Some(parent_name) = exe
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        && looks_like_semver(parent_name)
+    {
+        return Some(parent_name.to_owned());
+    }
+    let output = std::process::Command::new(exe)
+        .arg("--version")
+        .output()
+        .ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    parse_moonlight_version_text(&combined)
+}
+
+fn looks_like_semver(s: &str) -> bool {
+    let trimmed = s.trim_start_matches('v');
+    let mut parts = trimmed.split('.');
+    let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    !a.is_empty()
+        && !b.is_empty()
+        && a.bytes().all(|c| c.is_ascii_digit())
+        && b.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// 从 `Moonlight.exe --version` 输出中提取版本号（例如 `"Moonlight 6.2.0"` → `"6.2.0"`）。
+pub fn parse_moonlight_version_text(text: &str) -> Option<String> {
+    for line in text.lines() {
+        for tok in line.split_whitespace() {
+            let cleaned = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '"'));
+            if looks_like_semver(cleaned) {
+                return Some(cleaned.trim_start_matches('v').to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 串流启动参数（供 `MoonlightProcessBackend::spawn_stream` 与切流/D1 恢复复用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamLaunchOpts {
+    /// 窗口模式。
+    pub display_mode: LocalStreamDisplayMode,
+    /// 可选分辨率（`<W>x<H>`）。
+    pub resolution: Option<String>,
+    /// 可选帧率。
+    pub fps: Option<u32>,
+    /// 可选码率（Kbps）。
+    pub bitrate_kbps: Option<u32>,
+    /// 是否传 `--absolute-mouse`（缺省 `false`，遵循 E4 2.6 s 恢复目标）。
+    pub absolute_mouse: bool,
+    /// 可选目标显示器 id（用于 E6 一次性 `SetWindowPos`）。
+    pub monitor_id: Option<String>,
+}
+
+/// 构造 `Moonlight.exe stream` 命令行参数（纯函数，便于单测校验）。
+pub fn build_stream_args(target_ip: IpAddr, opts: &StreamLaunchOpts) -> Vec<String> {
+    let mode_str = match opts.display_mode {
+        LocalStreamDisplayMode::Borderless => "borderless",
+        LocalStreamDisplayMode::Windowed | LocalStreamDisplayMode::Unknown => "windowed",
+    };
+    let mut args = vec![
+        "stream".to_owned(),
+        target_ip.to_string(),
+        DEFAULT_STREAM_APP.to_owned(),
+        "--display-mode".to_owned(),
+        mode_str.to_owned(),
+        "--capture-system-keys".to_owned(),
+        "always".to_owned(),
+    ];
+    if let Some(ref res) = opts.resolution {
+        args.push("--resolution".to_owned());
+        args.push(res.clone());
+    }
+    if let Some(fps) = opts.fps {
+        args.push("--fps".to_owned());
+        args.push(fps.to_string());
+    }
+    if let Some(kbps) = opts.bitrate_kbps {
+        args.push("--bitrate".to_owned());
+        args.push(kbps.to_string());
+    }
+    if opts.absolute_mouse {
+        args.push("--absolute-mouse".to_owned());
+    }
+    args
+}
+
+/// 生成 4 位随机配对 PIN，立即装入脱敏 [`PairPin`]（规则 8）。
+pub fn generate_random_pin() -> PairPin {
+    let n = rand::random::<u16>() % 10_000;
+    PairPin::new(format!("{n:04}"))
+}
+
+/// 已启动的单个 `Moonlight.exe` 子进程抽象（只允许按精确 PID 终止）。
+pub trait SpawnedProcess: Send {
+    /// 精确 OS 进程号。
+    fn pid(&self) -> u32;
+    /// 等待进程退出并返回退出码。
+    fn wait_exit(&mut self) -> BoxFuture<'_, Result<i32, StreamError>>;
+    /// 仅按精确 PID 强制结束该子进程（严禁按进程名查杀）。
+    fn kill_by_pid(&mut self) -> BoxFuture<'_, Result<(), StreamError>>;
+}
+
+/// 串流远端 RPC 与主机/显示器查询抽象（生产实现走 `HostRegistry` + `DisplayCoordinator`）。
+pub trait StreamRemoteBackend: Send + Sync {
+    /// 目标主机是否存在于注册表。
+    fn host_exists(&self, host_id: &str) -> BoxFuture<'_, bool>;
+    /// 目标主机操作系统。
+    fn host_os(&self, host_id: &str) -> BoxFuture<'_, Option<LocalOs>>;
+    /// 目标主机当前 Active 端点的 `(endpoint_id, addr)`。
+    fn active_endpoint(&self, host_id: &str) -> BoxFuture<'_, Option<(String, SocketAddr)>>;
+    /// 调用远端 `sunshine.pair_begin`。
+    fn pair_begin(
+        &self,
+        host_id: &str,
+        pin: PairPin,
+        client_name: String,
+        timeout_s: u32,
+    ) -> BoxFuture<'_, Result<(), StreamError>>;
+    /// 调用远端 `sunshine.pair_cancel`。
+    fn pair_cancel(&self, host_id: &str) -> BoxFuture<'_, Result<(), StreamError>>;
+    /// 调用远端 `sunshine.end_session`（仅用户显式 `end_remote_session = true` 时允许调用）。
+    fn end_session(&self, host_id: &str) -> BoxFuture<'_, Result<(), StreamError>>;
+    /// 调用远端 `display.ensure_capture_target`（D1）。
+    fn ensure_capture_target(
+        &self,
+        host_id: &str,
+        target: CaptureTarget,
+    ) -> BoxFuture<'_, Result<EnsureCaptureTargetResult, StreamError>>;
+    /// 判断该主机是否需要虚拟屏采集（仅当 `displays.toml` 中该主机输入标注 `hpd_on_switch_away = "dropped"`）。
+    fn requires_virtual_capture(&self, host_id: &str) -> BoxFuture<'_, bool>;
+    /// 将 `monitor_id` 解析为 Windows GDI 显示器设备名（供一次性 `SetWindowPos` 定位）。
+    fn monitor_device_name(&self, monitor_id: &str) -> BoxFuture<'_, Option<String>>;
+}
+
+/// Moonlight 进程执行与窗口放置抽象。
+pub trait MoonlightProcessBackend: Send + Sync {
+    /// 定位 `Moonlight.exe` 与其版本。
+    fn locate_and_version(&self) -> Option<(PathBuf, String)>;
+    /// 在指定便携工作目录启动 `Moonlight.exe pair <ip> --pin <PIN>`。
+    fn spawn_pair(
+        &self,
+        exe: &Path,
+        cwd: &Path,
+        target_ip: IpAddr,
+        pin: &PairPin,
+    ) -> Result<Box<dyn SpawnedProcess>, StreamError>;
+    /// 在指定便携工作目录启动 `Moonlight.exe stream <ip> Desktop ...`。
+    fn spawn_stream(
+        &self,
+        exe: &Path,
+        cwd: &Path,
+        target_ip: IpAddr,
+        opts: &StreamLaunchOpts,
+    ) -> Result<Box<dyn SpawnedProcess>, StreamError>;
+    /// 执行一次性顶层窗口定位（零 owner/parent 关系）。
+    fn place_window(&self, pid: u32, device_name: &str, borderless: bool) -> Result<bool, String>;
+}
+
+/// 真实 Windows `tokio::process::Child` 子进程包装。
+struct RealSpawnedProcess {
+    pid: u32,
+    child: tokio::process::Child,
+}
+
+impl SpawnedProcess for RealSpawnedProcess {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn wait_exit(&mut self) -> BoxFuture<'_, Result<i32, StreamError>> {
+        Box::pin(async move {
+            let status =
+                self.child.wait().await.map_err(|e| {
+                    StreamError::Internal(format!("wait moonlight child failed: {e}"))
+                })?;
+            Ok(status.code().unwrap_or(-1))
+        })
+    }
+
+    fn kill_by_pid(&mut self) -> BoxFuture<'_, Result<(), StreamError>> {
+        Box::pin(async move {
+            // `tokio::process::Child::kill` 直接对精确子进程句柄调用 TerminateProcess，绝不按进程名查杀。
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+            Ok(())
+        })
+    }
+}
+
+/// 真实本地 Moonlight 进程后端。
+#[derive(Clone, Debug, Default)]
+pub struct RealMoonlightBackend {
+    override_exe: Option<PathBuf>,
+}
+
+impl RealMoonlightBackend {
+    /// 使用默认探测路径构造后端。
+    pub fn new(override_exe: Option<PathBuf>) -> Self {
+        Self { override_exe }
+    }
+}
+
+impl MoonlightProcessBackend for RealMoonlightBackend {
+    fn locate_and_version(&self) -> Option<(PathBuf, String)> {
+        let exe = locate_moonlight_exe(self.override_exe.as_deref())?;
+        let ver = detect_moonlight_version(&exe).unwrap_or_else(|| "unknown".into());
+        Some((exe, ver))
+    }
+
+    fn spawn_pair(
+        &self,
+        exe: &Path,
+        cwd: &Path,
+        target_ip: IpAddr,
+        pin: &PairPin,
+    ) -> Result<Box<dyn SpawnedProcess>, StreamError> {
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.current_dir(cwd)
+            .arg("pair")
+            .arg(target_ip.to_string())
+            .arg("--pin")
+            .arg(pin.as_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|e| StreamError::Internal(format!("spawn moonlight pair failed: {e}")))?;
+        let pid = child.id().unwrap_or(0);
+        Ok(Box::new(RealSpawnedProcess { pid, child }))
+    }
+
+    fn spawn_stream(
+        &self,
+        exe: &Path,
+        cwd: &Path,
+        target_ip: IpAddr,
+        opts: &StreamLaunchOpts,
+    ) -> Result<Box<dyn SpawnedProcess>, StreamError> {
+        let args = build_stream_args(target_ip, opts);
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.current_dir(cwd)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|e| StreamError::Internal(format!("spawn moonlight stream failed: {e}")))?;
+        let pid = child.id().unwrap_or(0);
+        Ok(Box::new(RealSpawnedProcess { pid, child }))
+    }
+
+    fn place_window(&self, pid: u32, device_name: &str, borderless: bool) -> Result<bool, String> {
+        place_window_on_monitor(pid, MOONLIGHT_WINDOW_CLASS, device_name, borderless)
+    }
+}
+
+/// 基于 `HostRegistry` + `DisplayCoordinator` 的真实远端串流后端。
+pub struct RegistryStreamRemote {
+    registry: Arc<HostRegistry>,
+    display: Arc<DisplayCoordinator>,
+}
+
+impl RegistryStreamRemote {
+    /// 构造远端串流后端。
+    pub fn new(registry: Arc<HostRegistry>, display: Arc<DisplayCoordinator>) -> Self {
+        Self { registry, display }
+    }
+}
+
+fn map_call_error(err: CallError) -> StreamError {
+    match err {
+        CallError::Remote(w) => StreamError::Remote {
+            code: w.code,
+            message: w.message,
+        },
+        CallError::Timeout => StreamError::Timeout("remote RPC timed out".into()),
+        other => StreamError::Internal(other.to_string()),
+    }
+}
+
+impl StreamRemoteBackend for RegistryStreamRemote {
+    fn host_exists(&self, host_id: &str) -> BoxFuture<'_, bool> {
+        let id = host_id.to_owned();
+        Box::pin(async move { self.registry.get_host_config(&id).await.is_some() })
+    }
+
+    fn host_os(&self, host_id: &str) -> BoxFuture<'_, Option<LocalOs>> {
+        let id = host_id.to_owned();
+        Box::pin(async move {
+            self.registry
+                .get_host_config(&id)
+                .await
+                .map(|h| LocalOs::from(h.os))
+        })
+    }
+
+    fn active_endpoint(&self, host_id: &str) -> BoxFuture<'_, Option<(String, SocketAddr)>> {
+        let id = host_id.to_owned();
+        Box::pin(async move { self.registry.active_endpoint(&id).await })
+    }
+
+    fn pair_begin(
+        &self,
+        host_id: &str,
+        pin: PairPin,
+        client_name: String,
+        timeout_s: u32,
+    ) -> BoxFuture<'_, Result<(), StreamError>> {
+        let id = host_id.to_owned();
+        Box::pin(async move {
+            let handle = self
+                .registry
+                .channel_handle(&id)
+                .await
+                .ok_or_else(|| StreamError::NotReachable(id.clone()))?;
+            let res = handle
+                .call(
+                    RpcCall::SunshinePairBegin(PairBeginParams {
+                        pin,
+                        client_name,
+                        timeout_s,
+                    }),
+                    Delivery::AtLeastOnce,
+                )
+                .await
+                .map_err(map_call_error)?;
+            match res {
+                RpcResult::SunshinePairBegin(_) => Ok(()),
+                other => Err(StreamError::Internal(format!(
+                    "unexpected sunshine.pair_begin result: {other:?}"
+                ))),
+            }
+        })
+    }
+
+    fn pair_cancel(&self, host_id: &str) -> BoxFuture<'_, Result<(), StreamError>> {
+        let id = host_id.to_owned();
+        Box::pin(async move {
+            let handle = self
+                .registry
+                .channel_handle(&id)
+                .await
+                .ok_or_else(|| StreamError::NotReachable(id.clone()))?;
+            let res = handle
+                .call(
+                    RpcCall::SunshinePairCancel(PairCancelParams {}),
+                    Delivery::AtLeastOnce,
+                )
+                .await
+                .map_err(map_call_error)?;
+            match res {
+                RpcResult::SunshinePairCancel(_) => Ok(()),
+                other => Err(StreamError::Internal(format!(
+                    "unexpected sunshine.pair_cancel result: {other:?}"
+                ))),
+            }
+        })
+    }
+
+    fn end_session(&self, host_id: &str) -> BoxFuture<'_, Result<(), StreamError>> {
+        let id = host_id.to_owned();
+        Box::pin(async move {
+            let handle = self
+                .registry
+                .channel_handle(&id)
+                .await
+                .ok_or_else(|| StreamError::NotReachable(id.clone()))?;
+            let res = handle
+                .call(
+                    RpcCall::SunshineEndSession(EndSessionParams {}),
+                    Delivery::AtLeastOnce,
+                )
+                .await
+                .map_err(map_call_error)?;
+            match res {
+                RpcResult::SunshineEndSession(_) => Ok(()),
+                other => Err(StreamError::Internal(format!(
+                    "unexpected sunshine.end_session result: {other:?}"
+                ))),
+            }
+        })
+    }
+
+    fn ensure_capture_target(
+        &self,
+        host_id: &str,
+        target: CaptureTarget,
+    ) -> BoxFuture<'_, Result<EnsureCaptureTargetResult, StreamError>> {
+        let id = host_id.to_owned();
+        Box::pin(async move {
+            let handle = self
+                .registry
+                .channel_handle(&id)
+                .await
+                .ok_or_else(|| StreamError::NotReachable(id.clone()))?;
+            let res = handle
+                .call(
+                    RpcCall::DisplayEnsureCaptureTarget(EnsureCaptureTargetParams { target }),
+                    Delivery::AtLeastOnce,
+                )
+                .await
+                .map_err(map_call_error)?;
+            match res {
+                RpcResult::DisplayEnsureCaptureTarget(out) => Ok(out),
+                other => Err(StreamError::Internal(format!(
+                    "unexpected display.ensure_capture_target result: {other:?}"
+                ))),
+            }
+        })
+    }
+
+    fn requires_virtual_capture(&self, host_id: &str) -> BoxFuture<'_, bool> {
+        let id = host_id.to_owned();
+        Box::pin(async move { self.display.requires_virtual_capture(&id).await })
+    }
+
+    fn monitor_device_name(&self, monitor_id: &str) -> BoxFuture<'_, Option<String>> {
+        let id = monitor_id.to_owned();
+        Box::pin(async move { self.display.local_device_name_for_monitor(&id).await })
+    }
+}
+
+struct HostStreamSession {
+    generation: u64,
+    state: LocalStreamState,
+    opts: Option<StreamLaunchOpts>,
+    endpoint_id: Option<String>,
+    addr: Option<IpAddr>,
+    pid: Option<u32>,
+    process: Option<Arc<TokioMutex<Box<dyn SpawnedProcess>>>>,
+    exit_task: Option<tokio::task::JoinHandle<()>>,
+    place_task: Option<tokio::task::JoinHandle<()>>,
+    paused_by_display_owner: bool,
+    error: Option<String>,
+}
+
+impl Default for HostStreamSession {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            state: LocalStreamState::Idle,
+            opts: None,
+            endpoint_id: None,
+            addr: None,
+            pid: None,
+            process: None,
+            exit_task: None,
+            place_task: None,
+            paused_by_display_owner: false,
+            error: None,
+        }
+    }
+}
+
+struct ManagerInner {
+    persisted: PersistedMoonlightState,
+    sessions: HashMap<String, HostStreamSession>,
+}
+
+/// 串流状态变更回调（参数为发生状态变更的 `host_id`）。
+pub type StreamChangeCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+/// 串流编排管理器（每主机独立会话与隔离便携配置）。
+pub struct StreamManager {
+    moonlight_dir: PathBuf,
+    client_name: String,
+    remote: Arc<dyn StreamRemoteBackend>,
+    runner: Arc<dyn MoonlightProcessBackend>,
+    on_change: Option<StreamChangeCallback>,
+    gen_counter: AtomicU64,
+    inner: Arc<TokioMutex<ManagerInner>>,
+}
+
+impl StreamManager {
+    /// 创建串流编排管理器并加载已持久化的 Moonlight 身份与配对记录。
+    pub fn new(
+        moonlight_dir: PathBuf,
+        client_name: String,
+        remote: Arc<dyn StreamRemoteBackend>,
+        runner: Arc<dyn MoonlightProcessBackend>,
+        on_change: Option<StreamChangeCallback>,
+    ) -> Self {
+        let persisted = load_persisted_state(&moonlight_dir);
+        Self {
+            moonlight_dir,
+            client_name,
+            remote,
+            runner,
+            on_change,
+            gen_counter: AtomicU64::new(1),
+            inner: Arc::new(TokioMutex::new(ManagerInner {
+                persisted,
+                sessions: HashMap::new(),
+            })),
+        }
+    }
+
+    fn emit_change(&self, host_id: &str) {
+        if let Some(ref cb) = self.on_change {
+            cb(host_id.to_owned());
+        }
+    }
+
+    /// 返回指定主机是否已完成托管 Moonlight 配对。
+    pub async fn is_paired(&self, host_id: &str) -> bool {
+        self.inner
+            .lock()
+            .await
+            .persisted
+            .hosts
+            .contains_key(host_id)
+    }
+
+    /// 返回指定主机当前是否处于活跃串流 / 配对 / 切流态（供 `hosts.remove` 的 `confirm_streaming` 校验）。
+    pub async fn is_streaming(&self, host_id: &str) -> bool {
+        let guard = self.inner.lock().await;
+        guard.sessions.get(host_id).is_some_and(|s| {
+            matches!(
+                s.state,
+                LocalStreamState::Pairing
+                    | LocalStreamState::Starting
+                    | LocalStreamState::Streaming
+                    | LocalStreamState::Failover
+            )
+        })
+    }
+
+    /// 生成指定主机的 [`LocalStreamSummary`]（供 `state_snapshot` / `state_delta` 嵌入 `LocalHostSummary.stream`）。
+    pub async fn stream_summary(&self, host_id: &str) -> LocalStreamSummary {
+        let moonlight_version = self.runner.locate_and_version().map(|(_, v)| v);
+        let guard = self.inner.lock().await;
+        if let Some(s) = guard.sessions.get(host_id) {
+            LocalStreamSummary {
+                state: s.state,
+                display_mode: s.opts.as_ref().map(|o| o.display_mode),
+                resolution: s.opts.as_ref().and_then(|o| o.resolution.clone()),
+                fps: s.opts.as_ref().and_then(|o| o.fps),
+                endpoint_id: s.endpoint_id.clone(),
+                addr: s.addr.map(|ip| ip.to_string()),
+                moonlight_version,
+                error: s.error.clone(),
+            }
+        } else {
+            LocalStreamSummary {
+                state: LocalStreamState::Idle,
+                display_mode: None,
+                resolution: None,
+                fps: None,
+                endpoint_id: None,
+                addr: None,
+                moonlight_version,
+                error: None,
+            }
+        }
+    }
+
+    /// 执行一次性自动配对（`stream.pair`，E5 + 规则 8）。
+    pub async fn pair(
+        &self,
+        params: LocalStreamPairParams,
+    ) -> Result<LocalStreamPairResult, StreamError> {
+        params
+            .validate()
+            .map_err(|m| StreamError::InvalidParams(m.to_owned()))?;
+        let host_id = params.host_id.clone();
+        let timeout_s = params.effective_timeout_s();
+
+        if !self.remote.host_exists(&host_id).await {
+            return Err(StreamError::InvalidParams(format!(
+                "host '{host_id}' not found"
+            )));
+        }
+        let (endpoint_id, active_addr) = self
+            .remote
+            .active_endpoint(&host_id)
+            .await
+            .ok_or_else(|| StreamError::NotReachable(host_id.clone()))?;
+        let target_ip = active_addr.ip();
+
+        let (exe, _ver) = self
+            .runner
+            .locate_and_version()
+            .ok_or_else(|| StreamError::NotSupported("Moonlight.exe not found".into()))?;
+
+        let existing_client = {
+            let mut guard = self.inner.lock().await;
+            let sess = guard.sessions.entry(host_id.clone()).or_default();
+            if sess.state == LocalStreamState::Pairing {
+                return Err(StreamError::Remote {
+                    code: ErrorCode::PairBusy,
+                    message: format!("pairing already in progress for '{host_id}'"),
+                });
+            }
+            sess.state = LocalStreamState::Pairing;
+            sess.error = None;
+            guard.persisted.client.clone()
+        };
+        self.emit_change(&host_id);
+
+        let host_cwd = prepare_host_portable_dir(
+            &self.moonlight_dir,
+            &host_id,
+            existing_client.as_ref(),
+            None,
+            target_ip,
+            DEFAULT_GAMESTREAM_PORT,
+        )?;
+
+        // 规则 8：PIN 仅封装在 PairPin 中，绝不写入日志或错误文本。
+        let pin = generate_random_pin();
+        let mut pair_proc = match self.runner.spawn_pair(&exe, &host_cwd, target_ip, &pin) {
+            Ok(p) => p,
+            Err(err) => {
+                self.mark_error(&host_id, err.to_string()).await;
+                return Err(err);
+            }
+        };
+        let pair_pid = pair_proc.pid();
+        tracing::info!(
+            host_id = %host_id,
+            endpoint_id = %endpoint_id,
+            pid = pair_pid,
+            timeout_s = timeout_s,
+            "starting automated Sunshine/Moonlight pairing"
+        );
+
+        let rpc_budget = Duration::from_secs(u64::from(timeout_s) + 15);
+        let pair_rpc_res = tokio::time::timeout(
+            rpc_budget,
+            self.remote
+                .pair_begin(&host_id, pin, self.client_name.clone(), timeout_s),
+        )
+        .await;
+
+        let rpc_outcome = match pair_rpc_res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(StreamError::Timeout(format!(
+                "stream.pair timed out after {timeout_s}s"
+            ))),
+        };
+
+        if let Err(err) = rpc_outcome {
+            let _ = self.remote.pair_cancel(&host_id).await;
+            let _ = pair_proc.kill_by_pid().await;
+            self.mark_error(&host_id, err.to_string()).await;
+            return Err(err);
+        }
+
+        // 等待 Moonlight pair 进程将配对证书落盘并正常退出；超时按精确 PID 终止。
+        match tokio::time::timeout(PAIR_EXIT_WAIT_TIMEOUT, pair_proc.wait_exit()).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(code)) => {
+                let err = StreamError::Internal(format!(
+                    "moonlight pair exited with non-zero code {code}"
+                ));
+                self.mark_error(&host_id, err.to_string()).await;
+                return Err(err);
+            }
+            Ok(Err(err)) => {
+                let _ = pair_proc.kill_by_pid().await;
+                self.mark_error(&host_id, err.to_string()).await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = pair_proc.kill_by_pid().await;
+                let err = StreamError::Timeout(
+                    "moonlight pair did not exit after Sunshine accepted PIN".into(),
+                );
+                self.mark_error(&host_id, err.to_string()).await;
+                return Err(err);
+            }
+        }
+
+        // 读取便携 Moonlight.ini 中刚写入的客户端身份与服务端配对证书，持久化到 DPAPI 密文库。
+        let ini_path = host_cwd
+            .join("Moonlight Game Streaming Project")
+            .join("Moonlight.ini");
+        let ini_text = std::fs::read_to_string(&ini_path)
+            .map_err(|e| StreamError::Internal(format!("read paired Moonlight.ini failed: {e}")))?;
+        let (parsed_client, parsed_hosts) = parse_moonlight_ini(&ini_text);
+        let parsed_host = parsed_hosts.into_iter().next().ok_or_else(|| {
+            StreamError::Internal(
+                "paired Moonlight.ini did not contain a paired host certificate".into(),
+            )
+        })?;
+
+        let record = PairedHostRecord {
+            host_id: host_id.clone(),
+            hostname: if parsed_host.hostname.is_empty() {
+                host_id.clone()
+            } else {
+                parsed_host.hostname
+            },
+            uuid: parsed_host.uuid,
+            mac: parsed_host.mac,
+            srvcert: parsed_host.srvcert,
+            nvidiasw: parsed_host.nvidiasw,
+            client_name: self.client_name.clone(),
+        };
+
+        {
+            let mut guard = self.inner.lock().await;
+            if let Some(c) = parsed_client {
+                guard.persisted.client = Some(c);
+            }
+            guard.persisted.hosts.insert(host_id.clone(), record);
+            if let Err(err) = save_persisted_state(&self.moonlight_dir, &guard.persisted) {
+                let sess = guard.sessions.entry(host_id.clone()).or_default();
+                sess.state = LocalStreamState::Error;
+                sess.error = Some(err.to_string());
+                drop(guard);
+                self.emit_change(&host_id);
+                return Err(err);
+            }
+            let sess = guard.sessions.entry(host_id.clone()).or_default();
+            sess.state = LocalStreamState::Idle;
+            sess.error = None;
+        }
+        self.emit_change(&host_id);
+
+        Ok(LocalStreamPairResult {
+            paired: true,
+            host_id,
+            endpoint_id,
+            client_name: self.client_name.clone(),
+        })
+    }
+
+    /// 启动独立顶层窗口串流（`stream.start`，E4 + E6 + D1）。
+    pub async fn start(
+        &self,
+        params: LocalStreamStartParams,
+    ) -> Result<LocalStreamStartResult, StreamError> {
+        let host_id = params.host_id.trim().to_owned();
+        if host_id.is_empty() {
+            return Err(StreamError::InvalidParams(
+                "host_id must not be empty".into(),
+            ));
+        }
+        if !self.remote.host_exists(&host_id).await {
+            return Err(StreamError::InvalidParams(format!(
+                "host '{host_id}' not found"
+            )));
+        }
+
+        let display_mode = match params.display_mode {
+            Some(LocalStreamDisplayMode::Borderless) => LocalStreamDisplayMode::Borderless,
+            Some(LocalStreamDisplayMode::Windowed) | None => LocalStreamDisplayMode::Windowed,
+            Some(LocalStreamDisplayMode::Unknown) => {
+                return Err(StreamError::InvalidParams(
+                    "invalid display_mode (expected windowed|borderless)".into(),
+                ));
+            }
+        };
+
+        let opts = StreamLaunchOpts {
+            display_mode,
+            resolution: params.resolution,
+            fps: params.fps,
+            bitrate_kbps: params.bitrate_kbps,
+            // E4 实测：--absolute-mouse 会增加 3-4s 启动警告延迟，默认关闭。
+            absolute_mouse: params.absolute_mouse.unwrap_or(false),
+            monitor_id: params.monitor_id,
+        };
+
+        if !self.is_paired(&host_id).await {
+            return Err(StreamError::InvalidParams(format!(
+                "host '{host_id}' is not paired with Sunshine yet; run stream.pair first"
+            )));
+        }
+
+        let (endpoint_id, active_addr) = self
+            .remote
+            .active_endpoint(&host_id)
+            .await
+            .ok_or_else(|| StreamError::NotReachable(host_id.clone()))?;
+
+        // 1. D1 采集目标确认（Mac 默认物理屏，仅 hpd_on_switch_away == dropped 时用虚拟屏）。
+        if self.remote.host_os(&host_id).await == Some(LocalOs::Macos) {
+            let target = if self.remote.requires_virtual_capture(&host_id).await {
+                CaptureTarget::Virtual
+            } else {
+                CaptureTarget::Physical
+            };
+            match self.remote.ensure_capture_target(&host_id, target).await {
+                Ok(_) => {}
+                Err(StreamError::Remote {
+                    code: ErrorCode::NotSupported,
+                    ..
+                }) => {
+                    tracing::debug!(
+                        host_id = %host_id,
+                        "display.ensure_capture_target not supported; continuing with host default"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        host_id = %host_id,
+                        error = %err,
+                        "display.ensure_capture_target failed; continuing with stream launch"
+                    );
+                }
+            }
+        }
+
+        self.launch_on_endpoint(&host_id, endpoint_id, active_addr.ip(), opts, false)
+            .await
+    }
+
+    /// 停止本地串流；仅当 `end_remote_session == Some(true)` 时才显式调用远端 `sunshine.end_session`。
+    pub async fn stop(
+        &self,
+        params: LocalStreamStopParams,
+    ) -> Result<LocalStreamStopResult, StreamError> {
+        let host_id = params.host_id.trim().to_owned();
+        if host_id.is_empty() {
+            return Err(StreamError::InvalidParams(
+                "host_id must not be empty".into(),
+            ));
+        }
+        let stopped = self.stop_local_only(&host_id, false).await;
+        let end_remote = params.end_remote_session.unwrap_or(false);
+        let remote_ended = if end_remote {
+            self.remote.end_session(&host_id).await?;
+            true
+        } else {
+            false
+        };
+        Ok(LocalStreamStopResult {
+            host_id,
+            stopped,
+            remote_ended,
+        })
+    }
+
+    /// 信道 Active 端点变更联动（E4 `/resume` 切流：按精确 PID 结束旧 moonlight，重写 INI 到新 IP 后重启；严禁调用 `end_session`）。
+    pub async fn on_active_endpoint_changed(
+        &self,
+        host_id: &str,
+        new_endpoint_id: String,
+        new_addr: SocketAddr,
+    ) {
+        let new_ip = new_addr.ip();
+        let saved_opts = {
+            let mut guard = self.inner.lock().await;
+            let Some(sess) = guard.sessions.get_mut(host_id) else {
+                return;
+            };
+            if !matches!(
+                sess.state,
+                LocalStreamState::Starting
+                    | LocalStreamState::Streaming
+                    | LocalStreamState::Failover
+            ) {
+                return;
+            }
+            if sess.addr == Some(new_ip) && sess.endpoint_id.as_deref() == Some(&new_endpoint_id) {
+                return;
+            }
+            sess.state = LocalStreamState::Failover;
+            sess.opts.clone()
+        };
+        self.emit_change(host_id);
+
+        let Some(opts) = saved_opts else {
+            return;
+        };
+        tracing::info!(
+            host_id = %host_id,
+            new_endpoint_id = %new_endpoint_id,
+            new_ip = %new_ip,
+            "active endpoint changed during stream; performing /resume failover without end_session"
+        );
+        if let Err(err) = self
+            .launch_on_endpoint(host_id, new_endpoint_id, new_ip, opts, true)
+            .await
+        {
+            tracing::warn!(host_id = %host_id, error = %err, "stream failover relaunch failed");
+        }
+    }
+
+    /// D1 显示器视频源 owner 变更联动：
+    /// - 切到远端主机时停止该主机的本地 moonlight-qt（严禁 `end_session`）并标记挂起；
+    /// - 切回 `"master-windows"` 时自动 `/resume` 恢复先前活跃的串流。
+    pub async fn on_display_owner_changed(&self, new_owner_config_host_id: Option<&str>) {
+        let Some(owner) = new_owner_config_host_id else {
+            return;
+        };
+        if owner == crate::display::MASTER_HOST_ID {
+            let to_resume: Vec<(String, StreamLaunchOpts)> = {
+                let mut guard = self.inner.lock().await;
+                let mut list = Vec::new();
+                for (hid, sess) in guard.sessions.iter_mut() {
+                    if sess.paused_by_display_owner {
+                        sess.paused_by_display_owner = false;
+                        if let Some(opts) = sess.opts.clone() {
+                            list.push((hid.clone(), opts));
+                        }
+                    }
+                }
+                list
+            };
+            for (hid, opts) in to_resume {
+                if let Some((ep_id, addr)) = self.remote.active_endpoint(&hid).await {
+                    tracing::info!(
+                        host_id = %hid,
+                        endpoint_id = %ep_id,
+                        "display owner returned to master-windows; resuming stream via /resume"
+                    );
+                    let _ = self
+                        .launch_on_endpoint(&hid, ep_id, addr.ip(), opts, false)
+                        .await;
+                }
+            }
+        } else {
+            let should_pause = {
+                let guard = self.inner.lock().await;
+                guard.sessions.get(owner).is_some_and(|s| {
+                    matches!(
+                        s.state,
+                        LocalStreamState::Starting
+                            | LocalStreamState::Streaming
+                            | LocalStreamState::Failover
+                    )
+                })
+            };
+            if should_pause {
+                tracing::info!(
+                    host_id = %owner,
+                    "display owner switched to remote host; stopping local moonlight without end_session (D1)"
+                );
+                let _ = self.stop_local_only(owner, true).await;
+            }
+        }
+    }
+
+    /// 优雅停止全部已启动的本地 moonlight-qt 子进程（仅按精确 PID）。
+    pub async fn shutdown(&self) {
+        let host_ids: Vec<String> = { self.inner.lock().await.sessions.keys().cloned().collect() };
+        for hid in host_ids {
+            let _ = self.stop_local_only(&hid, false).await;
+        }
+    }
+
+    async fn launch_on_endpoint(
+        &self,
+        host_id: &str,
+        endpoint_id: String,
+        target_ip: IpAddr,
+        opts: StreamLaunchOpts,
+        is_failover: bool,
+    ) -> Result<LocalStreamStartResult, StreamError> {
+        let (exe, _ver) = self
+            .runner
+            .locate_and_version()
+            .ok_or_else(|| StreamError::NotSupported("Moonlight.exe not found".into()))?;
+
+        let (client_id, host_rec, old_proc, old_exit, old_place) = {
+            let mut guard = self.inner.lock().await;
+            let host_rec = guard.persisted.hosts.get(host_id).cloned().ok_or_else(|| {
+                StreamError::InvalidParams(format!(
+                    "host '{host_id}' is not paired with Sunshine yet; run stream.pair first"
+                ))
+            })?;
+            let client_id = guard.persisted.client.clone();
+            let sess = guard.sessions.entry(host_id.to_owned()).or_default();
+            sess.state = if is_failover {
+                LocalStreamState::Failover
+            } else {
+                LocalStreamState::Starting
+            };
+            sess.error = None;
+            sess.paused_by_display_owner = false;
+            let old_proc = sess.process.take();
+            let old_exit = sess.exit_task.take();
+            let old_place = sess.place_task.take();
+            (client_id, host_rec, old_proc, old_exit, old_place)
+        };
+        self.emit_change(host_id);
+
+        if let Some(t) = old_place {
+            t.abort();
+        }
+        if let Some(t) = old_exit {
+            t.abort();
+        }
+        if let Some(proc_arc) = old_proc {
+            let mut p = proc_arc.lock().await;
+            let _ = p.kill_by_pid().await;
+        }
+
+        // 重写单主机便携 INI（mdns=false, localaddress = manualaddress = target_ip）。
+        let host_cwd = match prepare_host_portable_dir(
+            &self.moonlight_dir,
+            host_id,
+            client_id.as_ref(),
+            Some(&host_rec),
+            target_ip,
+            DEFAULT_GAMESTREAM_PORT,
+        ) {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.mark_error(host_id, err.to_string()).await;
+                return Err(err);
+            }
+        };
+
+        let proc_box = match self.runner.spawn_stream(&exe, &host_cwd, target_ip, &opts) {
+            Ok(p) => p,
+            Err(err) => {
+                self.mark_error(host_id, err.to_string()).await;
+                return Err(err);
+            }
+        };
+        let pid = proc_box.pid();
+        let proc_arc = Arc::new(TokioMutex::new(proc_box));
+        let generation = self.gen_counter.fetch_add(1, Ordering::Relaxed);
+
+        // 零轮询退出监视：仅阻塞等待该子进程句柄退出。
+        let exit_inner = self.inner.clone();
+        let exit_proc = proc_arc.clone();
+        let exit_host_id = host_id.to_owned();
+        let exit_cb = self.on_change.clone();
+        let exit_task = tokio::spawn(async move {
+            let _ = exit_proc.lock().await.wait_exit().await;
+            let mut changed = false;
+            {
+                let mut guard = exit_inner.lock().await;
+                if let Some(sess) = guard.sessions.get_mut(&exit_host_id)
+                    && sess.generation == generation
+                    && sess.state == LocalStreamState::Streaming
+                {
+                    sess.state = LocalStreamState::Idle;
+                    sess.pid = None;
+                    sess.process = None;
+                    sess.place_task = None;
+                    changed = true;
+                }
+            }
+            if changed && let Some(cb) = exit_cb {
+                cb(exit_host_id);
+            }
+        });
+
+        // 若指定了 monitor_id，执行有界一次性 SetWindowPos 放置（零跨进程 owner/parent）。
+        let place_task = if let Some(ref mon_id) = opts.monitor_id
+            && let Some(device_name) = self.remote.monitor_device_name(mon_id).await
+        {
+            let runner = self.runner.clone();
+            let borderless = opts.display_mode == LocalStreamDisplayMode::Borderless;
+            let inner = self.inner.clone();
+            let hid = host_id.to_owned();
+            Some(tokio::spawn(async move {
+                for _ in 0..WINDOW_PLACE_MAX_ATTEMPTS {
+                    let still_same = {
+                        let guard = inner.lock().await;
+                        guard
+                            .sessions
+                            .get(&hid)
+                            .is_some_and(|s| s.generation == generation && s.pid == Some(pid))
+                    };
+                    if !still_same {
+                        break;
+                    }
+                    let placed = runner.place_window(pid, &device_name, borderless);
+                    match placed {
+                        Ok(true) => break,
+                        Ok(false) => tokio::time::sleep(WINDOW_PLACE_POLL_INTERVAL).await,
+                        Err(_) => break,
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        {
+            let mut guard = self.inner.lock().await;
+            let sess = guard.sessions.entry(host_id.to_owned()).or_default();
+            sess.generation = generation;
+            sess.state = LocalStreamState::Streaming;
+            sess.opts = Some(opts.clone());
+            sess.endpoint_id = Some(endpoint_id.clone());
+            sess.addr = Some(target_ip);
+            sess.pid = Some(pid);
+            sess.process = Some(proc_arc);
+            sess.exit_task = Some(exit_task);
+            sess.place_task = place_task;
+            sess.error = None;
+        }
+        self.emit_change(host_id);
+
+        Ok(LocalStreamStartResult {
+            host_id: host_id.to_owned(),
+            state: LocalStreamState::Streaming,
+            endpoint_id,
+            addr: target_ip.to_string(),
+            display_mode: opts.display_mode,
+            pid: Some(pid),
+        })
+    }
+
+    async fn stop_local_only(&self, host_id: &str, paused_by_owner: bool) -> bool {
+        let (proc_opt, exit_opt, place_opt, was_active) = {
+            let mut guard = self.inner.lock().await;
+            let Some(sess) = guard.sessions.get_mut(host_id) else {
+                return false;
+            };
+            let was_active = sess.process.is_some()
+                || matches!(
+                    sess.state,
+                    LocalStreamState::Starting
+                        | LocalStreamState::Streaming
+                        | LocalStreamState::Failover
+                );
+            sess.generation = self.gen_counter.fetch_add(1, Ordering::Relaxed);
+            sess.state = LocalStreamState::Idle;
+            sess.pid = None;
+            sess.paused_by_display_owner = paused_by_owner;
+            sess.error = None;
+            (
+                sess.process.take(),
+                sess.exit_task.take(),
+                sess.place_task.take(),
+                was_active,
+            )
+        };
+        if let Some(t) = place_opt {
+            t.abort();
+        }
+        if let Some(t) = exit_opt {
+            t.abort();
+        }
+        if let Some(proc_arc) = proc_opt {
+            let mut p = proc_arc.lock().await;
+            let _ = p.kill_by_pid().await;
+        }
+        if was_active {
+            self.emit_change(host_id);
+        }
+        was_active
+    }
+
+    async fn mark_error(&self, host_id: &str, message: String) {
+        {
+            let mut guard = self.inner.lock().await;
+            let sess = guard.sessions.entry(host_id.to_owned()).or_default();
+            sess.state = LocalStreamState::Error;
+            sess.pid = None;
+            sess.process = None;
+            sess.error = Some(message);
+        }
+        self.emit_change(host_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::Notify;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "wsh-stream-{tag}-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn portable_ini_pins_target_ip_disables_mdns_and_roundtrips() {
+        let client = MoonlightClientIdentity {
+            certificate: "\"@ByteArray(CERT)\"".into(),
+            key: "\"@ByteArray(SECRET_KEY)\"".into(),
+            uniqueid: "0123456789abcdef".into(),
+        };
+        let host = PairedHostRecord {
+            host_id: "mac-mini-m4".into(),
+            hostname: "mac-mini-m4".into(),
+            uuid: "BBE9347E-769F-4E2C-1A05-443251F05E7A".into(),
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+            srvcert: "\"@ByteArray(SRVCERT)\"".into(),
+            nvidiasw: false,
+            client_name: "CKROG14AIR".into(),
+        };
+
+        // Debug 脱敏检查（规则 8）。
+        let c_dbg = format!("{client:?}");
+        assert!(!c_dbg.contains("SECRET_KEY"));
+        let h_dbg = format!("{host:?}");
+        assert!(!h_dbg.contains("SRVCERT"));
+        assert!(!h_dbg.contains("AA:BB:CC"));
+
+        let tb_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let ini_tb = render_pinned_moonlight_ini(Some(&client), Some(&host), tb_ip, 47989);
+        assert!(ini_tb.contains("mdns=false"));
+        assert!(ini_tb.contains("1\\localaddress=10.0.0.2"));
+        assert!(ini_tb.contains("1\\manualaddress=10.0.0.2"));
+        assert!(ini_tb.contains("1\\remoteaddress=\n"));
+        assert!(ini_tb.contains("1\\ipv6address=\n"));
+
+        let (parsed_c, parsed_hosts) = parse_moonlight_ini(&ini_tb);
+        assert_eq!(parsed_c, Some(client.clone()));
+        assert_eq!(parsed_hosts.len(), 1);
+        assert_eq!(parsed_hosts[0].uuid, host.uuid);
+        assert_eq!(parsed_hosts[0].srvcert, host.srvcert);
+
+        // 切流重写为 LAN IP：旧 TB 地址必须完全清除。
+        let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 100, 169));
+        let dir = TempDir::new("ini-pin");
+        let cwd = prepare_host_portable_dir(
+            &dir.0,
+            "mac-mini-m4",
+            Some(&client),
+            Some(&host),
+            lan_ip,
+            47989,
+        )
+        .unwrap();
+        assert!(cwd.join("portable.dat").is_file());
+        let written = std::fs::read_to_string(
+            cwd.join("Moonlight Game Streaming Project")
+                .join("Moonlight.ini"),
+        )
+        .unwrap();
+        assert!(written.contains("mdns=false"));
+        assert!(written.contains("1\\localaddress=192.168.100.169"));
+        assert!(written.contains("1\\manualaddress=192.168.100.169"));
+        assert!(!written.contains("10.0.0.2"));
+    }
+
+    #[test]
+    fn build_stream_args_omits_absolute_mouse_by_default() {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let opts = StreamLaunchOpts {
+            display_mode: LocalStreamDisplayMode::Windowed,
+            resolution: Some("2880x1800".into()),
+            fps: Some(120),
+            bitrate_kbps: Some(80_000),
+            absolute_mouse: false,
+            monitor_id: None,
+        };
+        let args = build_stream_args(ip, &opts);
+        assert_eq!(args[0], "stream");
+        assert_eq!(args[1], "10.0.0.2");
+        assert_eq!(args[2], "Desktop");
+        assert!(args.windows(2).any(|w| w == ["--display-mode", "windowed"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--capture-system-keys", "always"])
+        );
+        assert!(!args.contains(&"--absolute-mouse".to_owned()));
+
+        let mut abs = opts;
+        abs.absolute_mouse = true;
+        abs.display_mode = LocalStreamDisplayMode::Borderless;
+        let args2 = build_stream_args(ip, &abs);
+        assert!(args2.contains(&"--absolute-mouse".to_owned()));
+        assert!(
+            args2
+                .windows(2)
+                .any(|w| w == ["--display-mode", "borderless"])
+        );
+    }
+
+    #[derive(Default)]
+    struct MockRemoteState {
+        os: HashMap<String, LocalOs>,
+        endpoints: HashMap<String, (String, SocketAddr)>,
+        virtual_hosts: HashMap<String, bool>,
+        monitor_devices: HashMap<String, String>,
+        pair_begin_calls: Vec<(String, String, u32)>,
+        pair_cancel_calls: Vec<String>,
+        end_session_calls: Vec<String>,
+        capture_target_calls: Vec<(String, CaptureTarget)>,
+        fail_pair_begin: Option<(ErrorCode, String)>,
+    }
+
+    struct MockRemote {
+        st: StdMutex<MockRemoteState>,
+    }
+
+    impl MockRemote {
+        fn with_mac(ip: Ipv4Addr, virtual_capture: bool) -> Arc<Self> {
+            let mut st = MockRemoteState::default();
+            st.os.insert("mac-mini-m4".into(), LocalOs::Macos);
+            st.endpoints.insert(
+                "mac-mini-m4".into(),
+                ("tb".into(), SocketAddr::new(IpAddr::V4(ip), 7443)),
+            );
+            st.virtual_hosts
+                .insert("mac-mini-m4".into(), virtual_capture);
+            st.monitor_devices
+                .insert("main-4k".into(), r"\\.\DISPLAY6".into());
+            Arc::new(Self {
+                st: StdMutex::new(st),
+            })
+        }
+    }
+
+    impl StreamRemoteBackend for MockRemote {
+        fn host_exists(&self, host_id: &str) -> BoxFuture<'_, bool> {
+            let exists = self.st.lock().unwrap().os.contains_key(host_id);
+            Box::pin(async move { exists })
+        }
+
+        fn host_os(&self, host_id: &str) -> BoxFuture<'_, Option<LocalOs>> {
+            let os = self.st.lock().unwrap().os.get(host_id).copied();
+            Box::pin(async move { os })
+        }
+
+        fn active_endpoint(&self, host_id: &str) -> BoxFuture<'_, Option<(String, SocketAddr)>> {
+            let ep = self.st.lock().unwrap().endpoints.get(host_id).cloned();
+            Box::pin(async move { ep })
+        }
+
+        fn pair_begin(
+            &self,
+            host_id: &str,
+            pin: PairPin,
+            client_name: String,
+            timeout_s: u32,
+        ) -> BoxFuture<'_, Result<(), StreamError>> {
+            // 验证 PIN 为 4 位数字且 Debug 已脱敏（规则 8）。
+            assert_eq!(pin.as_str().len(), 4);
+            assert!(pin.as_str().bytes().all(|b| b.is_ascii_digit()));
+            assert_eq!(format!("{pin:?}"), "PairPin(***)");
+            let mut g = self.st.lock().unwrap();
+            g.pair_begin_calls
+                .push((host_id.to_owned(), client_name, timeout_s));
+            let err = g.fail_pair_begin.clone();
+            drop(g);
+            Box::pin(async move {
+                if let Some((code, message)) = err {
+                    Err(StreamError::Remote { code, message })
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn pair_cancel(&self, host_id: &str) -> BoxFuture<'_, Result<(), StreamError>> {
+            self.st
+                .lock()
+                .unwrap()
+                .pair_cancel_calls
+                .push(host_id.to_owned());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn end_session(&self, host_id: &str) -> BoxFuture<'_, Result<(), StreamError>> {
+            self.st
+                .lock()
+                .unwrap()
+                .end_session_calls
+                .push(host_id.to_owned());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn ensure_capture_target(
+            &self,
+            host_id: &str,
+            target: CaptureTarget,
+        ) -> BoxFuture<'_, Result<EnsureCaptureTargetResult, StreamError>> {
+            self.st
+                .lock()
+                .unwrap()
+                .capture_target_calls
+                .push((host_id.to_owned(), target));
+            Box::pin(async move {
+                Ok(EnsureCaptureTargetResult {
+                    target,
+                    display_id: "12".into(),
+                })
+            })
+        }
+
+        fn requires_virtual_capture(&self, host_id: &str) -> BoxFuture<'_, bool> {
+            let v = self
+                .st
+                .lock()
+                .unwrap()
+                .virtual_hosts
+                .get(host_id)
+                .copied()
+                .unwrap_or(false);
+            Box::pin(async move { v })
+        }
+
+        fn monitor_device_name(&self, monitor_id: &str) -> BoxFuture<'_, Option<String>> {
+            let v = self
+                .st
+                .lock()
+                .unwrap()
+                .monitor_devices
+                .get(monitor_id)
+                .cloned();
+            Box::pin(async move { v })
+        }
+    }
+
+    struct MockProc {
+        pid: u32,
+        exit_immediately: bool,
+        killed_pids: Arc<StdMutex<Vec<u32>>>,
+        notify: Arc<Notify>,
+    }
+
+    impl SpawnedProcess for MockProc {
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn wait_exit(&mut self) -> BoxFuture<'_, Result<i32, StreamError>> {
+            let immediate = self.exit_immediately;
+            let notify = self.notify.clone();
+            Box::pin(async move {
+                if !immediate {
+                    notify.notified().await;
+                }
+                Ok(0)
+            })
+        }
+
+        fn kill_by_pid(&mut self) -> BoxFuture<'_, Result<(), StreamError>> {
+            let pid = self.pid;
+            let killed = self.killed_pids.clone();
+            let notify = self.notify.clone();
+            Box::pin(async move {
+                killed.lock().unwrap().push(pid);
+                notify.notify_waiters();
+                Ok(())
+            })
+        }
+    }
+
+    struct MockRunner {
+        next_pid: AtomicU64,
+        killed_pids: Arc<StdMutex<Vec<u32>>>,
+        spawned_streams: StdMutex<Vec<(u32, IpAddr, PathBuf, StreamLaunchOpts)>>,
+        placed_windows: StdMutex<Vec<(u32, String, bool)>>,
+    }
+
+    impl MockRunner {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                next_pid: AtomicU64::new(1000),
+                killed_pids: Arc::new(StdMutex::new(Vec::new())),
+                spawned_streams: StdMutex::new(Vec::new()),
+                placed_windows: StdMutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl MoonlightProcessBackend for MockRunner {
+        fn locate_and_version(&self) -> Option<(PathBuf, String)> {
+            Some((PathBuf::from("Moonlight.exe"), "6.2.0".into()))
+        }
+
+        fn spawn_pair(
+            &self,
+            _exe: &Path,
+            cwd: &Path,
+            target_ip: IpAddr,
+            _pin: &PairPin,
+        ) -> Result<Box<dyn SpawnedProcess>, StreamError> {
+            let pid = self.next_pid.fetch_add(1, Ordering::Relaxed) as u32;
+            // 模拟 Moonlight.exe pair 写入配对身份与 srvcert 到便携目录的 Moonlight.ini。
+            let ini_path = cwd
+                .join("Moonlight Game Streaming Project")
+                .join("Moonlight.ini");
+            let ini = format!(
+                "[General]\ncertificate=\"@ByteArray(CLICERT)\"\nkey=\"@ByteArray(CLIKEY)\"\nuniqueid=deadbeef01234567\nmdns=false\n\n[hosts]\nsize=1\n1\\hostname=mac-mini-m4\n1\\uuid=BBE9347E-769F-4E2C-1A05-443251F05E7A\n1\\mac=AA:BB:CC:DD:EE:FF\n1\\localaddress={target_ip}\n1\\localport=47989\n1\\manualaddress={target_ip}\n1\\manualport=47989\n1\\srvcert=\"@ByteArray(SRVCERT)\"\n1\\nvidiasw=false\n"
+            );
+            std::fs::write(ini_path, ini).unwrap();
+            Ok(Box::new(MockProc {
+                pid,
+                exit_immediately: true,
+                killed_pids: self.killed_pids.clone(),
+                notify: Arc::new(Notify::new()),
+            }))
+        }
+
+        fn spawn_stream(
+            &self,
+            _exe: &Path,
+            cwd: &Path,
+            target_ip: IpAddr,
+            opts: &StreamLaunchOpts,
+        ) -> Result<Box<dyn SpawnedProcess>, StreamError> {
+            let pid = self.next_pid.fetch_add(1, Ordering::Relaxed) as u32;
+            self.spawned_streams.lock().unwrap().push((
+                pid,
+                target_ip,
+                cwd.to_path_buf(),
+                opts.clone(),
+            ));
+            Ok(Box::new(MockProc {
+                pid,
+                exit_immediately: false,
+                killed_pids: self.killed_pids.clone(),
+                notify: Arc::new(Notify::new()),
+            }))
+        }
+
+        fn place_window(
+            &self,
+            pid: u32,
+            device_name: &str,
+            borderless: bool,
+        ) -> Result<bool, String> {
+            self.placed_windows
+                .lock()
+                .unwrap()
+                .push((pid, device_name.to_owned(), borderless));
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn pair_start_failover_d1_owner_and_stop_end_to_end() {
+        let dir = TempDir::new("e2e");
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let runner = MockRunner::new();
+        let changes = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let changes_cb = changes.clone();
+        let mgr = StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote.clone(),
+            runner.clone(),
+            Some(Arc::new(move |hid| changes_cb.lock().unwrap().push(hid))),
+        );
+
+        assert!(!mgr.is_paired("mac-mini-m4").await);
+        // 未配对直接 start 必须被拒绝。
+        assert!(
+            mgr.start(LocalStreamStartParams {
+                host_id: "mac-mini-m4".into(),
+                display_mode: None,
+                resolution: None,
+                fps: None,
+                bitrate_kbps: None,
+                absolute_mouse: None,
+                monitor_id: None,
+            })
+            .await
+            .is_err()
+        );
+
+        // 1. stream.pair 成功并持久化身份与配对记录。
+        let pair_res = mgr
+            .pair(LocalStreamPairParams {
+                host_id: "mac-mini-m4".into(),
+                timeout_s: Some(20),
+            })
+            .await
+            .expect("pair");
+        assert!(pair_res.paired);
+        assert_eq!(pair_res.endpoint_id, "tb");
+        assert_eq!(pair_res.client_name, "CKROG14AIR");
+        assert!(mgr.is_paired("mac-mini-m4").await);
+
+        // 2. stream.start：默认 physical 采集 + 绑定 10.0.0.2 + 一次性窗口放置。
+        let start_res = mgr
+            .start(LocalStreamStartParams {
+                host_id: "mac-mini-m4".into(),
+                display_mode: Some(LocalStreamDisplayMode::Borderless),
+                resolution: Some("2880x1800".into()),
+                fps: Some(120),
+                bitrate_kbps: None,
+                absolute_mouse: None,
+                monitor_id: Some("main-4k".into()),
+            })
+            .await
+            .expect("start");
+        assert_eq!(start_res.state, LocalStreamState::Streaming);
+        assert_eq!(start_res.addr, "10.0.0.2");
+        assert_eq!(start_res.display_mode, LocalStreamDisplayMode::Borderless);
+        let pid1 = start_res.pid.expect("pid1");
+        assert!(mgr.is_streaming("mac-mini-m4").await);
+        assert_eq!(
+            remote.st.lock().unwrap().capture_target_calls,
+            vec![("mac-mini-m4".into(), CaptureTarget::Physical)]
+        );
+
+        // 等待一次性窗口放置完成。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            runner.placed_windows.lock().unwrap().as_slice(),
+            &[(pid1, r"\\.\DISPLAY6".to_owned(), true)]
+        );
+
+        // 3. E4 信道 failover（tb 10.0.0.2 -> lan 192.168.100.169）：
+        // 必须按精确 PID 终止旧进程、重写 INI 到 192.168.100.169、重启 stream，且绝不调用 end_session！
+        let lan_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 100, 169)), 7443);
+        remote
+            .st
+            .lock()
+            .unwrap()
+            .endpoints
+            .insert("mac-mini-m4".into(), ("lan".into(), lan_addr));
+        mgr.on_active_endpoint_changed("mac-mini-m4", "lan".into(), lan_addr)
+            .await;
+
+        assert!(runner.killed_pids.lock().unwrap().contains(&pid1));
+        assert!(
+            remote.st.lock().unwrap().end_session_calls.is_empty(),
+            "failover MUST NEVER call sunshine.end_session"
+        );
+        let summary = mgr.stream_summary("mac-mini-m4").await;
+        assert_eq!(summary.state, LocalStreamState::Streaming);
+        assert_eq!(summary.endpoint_id.as_deref(), Some("lan"));
+        assert_eq!(summary.addr.as_deref(), Some("192.168.100.169"));
+        assert_eq!(summary.moonlight_version.as_deref(), Some("6.2.0"));
+
+        let cwd = dir.0.join("hosts").join("mac-mini-m4");
+        let ini_after_failover = std::fs::read_to_string(
+            cwd.join("Moonlight Game Streaming Project")
+                .join("Moonlight.ini"),
+        )
+        .unwrap();
+        assert!(ini_after_failover.contains("mdns=false"));
+        assert!(ini_after_failover.contains("1\\localaddress=192.168.100.169"));
+        assert!(ini_after_failover.contains("1\\manualaddress=192.168.100.169"));
+        assert!(!ini_after_failover.contains("10.0.0.2"));
+
+        // 4. D1 显示器 owner 切到 mac-mini-m4：停止本地进程但不调用 end_session；切回 master-windows 后自动恢复。
+        mgr.on_display_owner_changed(Some("mac-mini-m4")).await;
+        assert!(!mgr.is_streaming("mac-mini-m4").await);
+        assert!(remote.st.lock().unwrap().end_session_calls.is_empty());
+
+        mgr.on_display_owner_changed(Some(crate::display::MASTER_HOST_ID))
+            .await;
+        assert!(mgr.is_streaming("mac-mini-m4").await);
+        assert!(remote.st.lock().unwrap().end_session_calls.is_empty());
+
+        // 5. stream.stop 默认仅停本地，不调 end_session；显式 end_remote_session = true 才调。
+        let stop_local = mgr
+            .stop(LocalStreamStopParams {
+                host_id: "mac-mini-m4".into(),
+                end_remote_session: None,
+            })
+            .await
+            .expect("stop local");
+        assert!(stop_local.stopped);
+        assert!(!stop_local.remote_ended);
+        assert!(remote.st.lock().unwrap().end_session_calls.is_empty());
+
+        let stop_remote = mgr
+            .stop(LocalStreamStopParams {
+                host_id: "mac-mini-m4".into(),
+                end_remote_session: Some(true),
+            })
+            .await
+            .expect("stop remote");
+        assert!(!stop_remote.stopped);
+        assert!(stop_remote.remote_ended);
+        assert_eq!(
+            remote.st.lock().unwrap().end_session_calls,
+            vec!["mac-mini-m4".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_failure_cancels_remote_kills_exact_pid_and_never_leaks_pin() {
+        let dir = TempDir::new("pair-fail");
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), true);
+        remote.st.lock().unwrap().fail_pair_begin =
+            Some((ErrorCode::PinRejected, "Sunshine rejected PIN".into()));
+        let runner = MockRunner::new();
+        let mgr = StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote.clone(),
+            runner.clone(),
+            None,
+        );
+
+        let err = mgr
+            .pair(LocalStreamPairParams {
+                host_id: "mac-mini-m4".into(),
+                timeout_s: Some(15),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::PinRejected);
+        assert_eq!(
+            remote.st.lock().unwrap().pair_cancel_calls,
+            vec!["mac-mini-m4".to_owned()]
+        );
+        assert_eq!(runner.killed_pids.lock().unwrap().len(), 1);
+        let summary = mgr.stream_summary("mac-mini-m4").await;
+        assert_eq!(summary.state, LocalStreamState::Error);
+        assert!(summary.error.is_some());
+    }
+}

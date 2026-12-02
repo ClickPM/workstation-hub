@@ -26,9 +26,9 @@ use ws_proto::config::displays::{
 };
 use ws_proto::error_code::ErrorCode;
 use ws_proto::local::{
-    LocalDisplayEnsureCaptureTargetParams, LocalDisplayListResult, LocalDisplayReadVcpParams,
-    LocalDisplaySetVcpParams, LocalDisplaySetVcpResult, LocalDisplayState, LocalOwnerConfidence,
-    LocalVcpReadback, SnapshotDisplays,
+    LocalDisplayEnsureCaptureTargetParams, LocalDisplayInput, LocalDisplayListResult,
+    LocalDisplayReadVcpParams, LocalDisplaySetVcpParams, LocalDisplaySetVcpResult,
+    LocalDisplayState, LocalOwnerConfidence, LocalVcpReadback, SnapshotDisplays,
 };
 use ws_proto::wire::ids::EdidHash;
 use ws_proto::wire::rpc::{
@@ -421,6 +421,47 @@ impl DisplayCoordinator {
         self.state.lock().await.cached_owners.remove(edid_hash);
     }
 
+    /// D1 辅助：判断该主机在 `displays.toml` 中是否配置了 `hpd_on_switch_away = "dropped"` 的输入口。
+    ///
+    /// 仅在返回 `true` 时 Mac 串流采集才启用虚拟屏；默认（`false`）采集物理屏。
+    pub async fn requires_virtual_capture(&self, host_id: &str) -> bool {
+        let st = self.state.lock().await;
+        st.displays.monitors.iter().any(|m| {
+            m.inputs
+                .iter()
+                .any(|i| i.host_id == host_id && i.hpd_on_switch_away == HpdOnSwitchAway::Dropped)
+        })
+    }
+
+    /// 返回指定 `edid_hash` 当前缓存的视频源配置主机 id（如 `"master-windows"` 或 `"mac-mini-m4"`）。
+    pub async fn cached_owner_config_host_id(&self, edid_hash: &str) -> Option<String> {
+        let st = self.state.lock().await;
+        match st.cached_owners.get(edid_hash) {
+            Some(DerivedOwner::Known { config_host_id, .. }) => Some(config_host_id.clone()),
+            _ => None,
+        }
+    }
+
+    /// 返回按 `monitor_id` 解析出的本机 Windows GDI 显示器设备名（供 E6 一次性 `SetWindowPos` 定位）。
+    pub async fn local_device_name_for_monitor(&self, monitor_id: &str) -> Option<String> {
+        let edid = {
+            let st = self.state.lock().await;
+            st.displays
+                .monitors
+                .iter()
+                .find(|m| m.id == monitor_id)
+                .map(|m| m.edid_hash.as_str().to_owned())
+        }?;
+        let local = self.local.clone();
+        let list = tokio::task::spawn_blocking(move || local.enumerate())
+            .await
+            .ok()?
+            .ok()?;
+        list.into_iter()
+            .find(|d| d.edid_hash.as_deref() == Some(edid.as_str()))
+            .map(|d| d.device_name)
+    }
+
     /// 推导一台已配置显示器的当前视频源 owner（严格遵循 `active_only` 语义）。
     pub async fn derive_owner(&self, monitor: &MonitorConfig) -> DerivedOwner {
         let mut active_candidates: Vec<(String, String, u16)> = Vec::new();
@@ -489,16 +530,16 @@ impl DisplayCoordinator {
                         .edid_hash
                         .as_deref()
                         .and_then(|eh| monitors.iter().find(|m| m.edid_hash.as_str() == eh));
-                    let (owner_spki, confidence) = d
-                        .edid_hash
-                        .as_deref()
-                        .and_then(|eh| owners_by_edid.get(eh))
-                        .map(owner_fields)
-                        .unwrap_or((None, None));
+                    let matched_owner =
+                        d.edid_hash.as_deref().and_then(|eh| owners_by_edid.get(eh));
+                    let (owner_spki, confidence) =
+                        matched_owner.map(owner_fields).unwrap_or((None, None));
+                    let active_cfg_host = matched_owner.and_then(owner_config_host_id);
                     let readback = matched_mon
                         .and_then(|m| m.inputs.iter().find(|i| i.host_id == MASTER_HOST_ID))
                         .map(|i| map_vcp_readback(i.vcp_readback))
                         .unwrap_or(d.vcp_readback);
+                    let inputs = matched_mon.map(|m| build_local_inputs(m, active_cfg_host));
                     out.push(LocalDisplayState {
                         host_id: MASTER_HOST_ID.to_owned(),
                         hpd: true,
@@ -511,8 +552,8 @@ impl DisplayCoordinator {
                         active_video_owner: owner_spki,
                         owner_confidence: confidence,
                         vcp_readback: Some(readback),
-                        label: None,
-                        inputs: None,
+                        label: matched_mon.map(|m| m.label.clone()),
+                        inputs,
                     });
                 }
             }
@@ -532,15 +573,17 @@ impl DisplayCoordinator {
                                 .iter()
                                 .find(|m| m.edid_hash.as_str() == eh.as_str())
                         });
-                        let (owner_spki, confidence) = d
+                        let matched_owner = d
                             .edid_hash
                             .as_ref()
-                            .and_then(|eh| owners_by_edid.get(eh.as_str()))
-                            .map(owner_fields)
-                            .unwrap_or((None, None));
+                            .and_then(|eh| owners_by_edid.get(eh.as_str()));
+                        let (owner_spki, confidence) =
+                            matched_owner.map(owner_fields).unwrap_or((None, None));
+                        let active_cfg_host = matched_owner.and_then(owner_config_host_id);
                         let readback = matched_mon
                             .and_then(|m| m.inputs.iter().find(|i| i.host_id == host_id))
                             .map(|i| map_vcp_readback(i.vcp_readback));
+                        let inputs = matched_mon.map(|m| build_local_inputs(m, active_cfg_host));
                         out.push(LocalDisplayState {
                             host_id: host_id.clone(),
                             hpd: d.hpd,
@@ -553,8 +596,8 @@ impl DisplayCoordinator {
                             active_video_owner: owner_spki,
                             owner_confidence: confidence,
                             vcp_readback: readback,
-                            label: None,
-                            inputs: None,
+                            label: matched_mon.map(|m| m.label.clone()),
+                            inputs,
                         });
                     }
                 }
@@ -952,6 +995,29 @@ impl DisplayCoordinator {
         }
         DerivedOwner::Unknown
     }
+}
+
+fn owner_config_host_id(owner: &DerivedOwner) -> Option<&str> {
+    match owner {
+        DerivedOwner::Known { config_host_id, .. } => Some(config_host_id.as_str()),
+        DerivedOwner::Unknown => None,
+    }
+}
+
+fn build_local_inputs(
+    mon: &MonitorConfig,
+    active_config_host_id: Option<&str>,
+) -> Vec<LocalDisplayInput> {
+    mon.inputs
+        .iter()
+        .map(|i| LocalDisplayInput {
+            host_id: i.host_id.clone(),
+            port_label: i.port_label.clone(),
+            vcp_code: i.vcp_code,
+            vcp_value: i.vcp_value,
+            selected: active_config_host_id == Some(i.host_id.as_str()),
+        })
+        .collect()
 }
 
 fn map_local_ddc_error(err: Win32DdcError) -> DisplayError {
