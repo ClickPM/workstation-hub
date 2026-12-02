@@ -3,3 +3,10 @@
 
 #[allow(unsafe_code)]
 pub mod win32;
+
+#[cfg(feature = "agent")]
+pub mod check;
+#[cfg(feature = "agent")]
+pub mod paths;
+#[cfg(feature = "agent")]
+pub mod registry;
