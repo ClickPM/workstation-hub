@@ -219,6 +219,16 @@ async fn run_inner() -> i32 {
         }
     };
 
+    // 7.5 显示器基线先于 QUIC accept：首份快照必须有 displays（或省略）。
+    // macOS 先订阅再初扫，初扫期间的变化由监听循环补一次刷新。
+    #[cfg(target_os = "macos")]
+    let display_rx = {
+        let mut rx = crate::platform::macos::mainloop::display_changes();
+        rx.borrow_and_update();
+        rx
+    };
+    service.prime_display_cache().await;
+
     // 8. QUIC server。
     #[allow(unused_mut)]
     let mut capabilities = vec![
@@ -254,15 +264,12 @@ async fn run_inner() -> i32 {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(uds_server.run(trust_manager.clone(), stop_rx));
 
-    // 10. 显示器初始填充 + macOS 热插拔监听（事件驱动，无轮询）。
-    service.prime_display_cache().await;
+    // 10. macOS 热插拔监听（事件驱动，无轮询）。不丢当前值：初扫期间的变化也要补刷新。
     #[cfg(target_os = "macos")]
     {
         let service2 = service.clone();
         tokio::spawn(async move {
-            let mut rx = crate::platform::macos::mainloop::display_changes();
-            // 丢掉当前值，只响应后续变化。
-            let _ = rx.borrow_and_update();
+            let mut rx = display_rx;
             loop {
                 if rx.changed().await.is_err() {
                     return;
@@ -275,7 +282,7 @@ async fn run_inner() -> i32 {
                 {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                service2.refresh_displays().await;
+                let _ = service2.refresh_displays().await;
             }
         });
     }

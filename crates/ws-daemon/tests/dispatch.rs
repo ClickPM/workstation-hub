@@ -27,6 +27,7 @@ struct FakeDdc {
     writes: StdMutex<u32>,
     current: StdMutex<u16>,
     entries: StdMutex<Vec<DisplayInfo>>,
+    fail: StdMutex<bool>,
 }
 
 impl FakeDdc {
@@ -48,12 +49,20 @@ impl FakeDdc {
                 ddc_capable: true,
                 ddc_note: None,
             }]),
+            fail: StdMutex::new(false),
         }
+    }
+
+    fn set_fail(&self, fail: bool) {
+        *self.fail.lock().unwrap() = fail;
     }
 }
 
 impl DdcBackend for FakeDdc {
     fn list(&self) -> Result<Vec<DisplayInfo>, DdcError> {
+        if *self.fail.lock().unwrap() {
+            return Err(DdcError::InvalidReply);
+        }
         Ok(self.entries.lock().unwrap().clone())
     }
     fn read_vcp(&self, _hash: &str, _code: u8) -> Result<VcpValue, DdcError> {
@@ -132,6 +141,14 @@ struct Fixture {
 }
 
 async fn fixture(cooldown: Duration, allow_sleep: bool) -> Fixture {
+    fixture_inner(cooldown, allow_sleep, false).await
+}
+
+async fn fixture_with_ddc_failure(cooldown: Duration, allow_sleep: bool) -> Fixture {
+    fixture_inner(cooldown, allow_sleep, true).await
+}
+
+async fn fixture_inner(cooldown: Duration, allow_sleep: bool, ddc_fail: bool) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let server_identity = Identity::generate().unwrap();
     let own_host = server_identity.host_id();
@@ -141,6 +158,9 @@ async fn fixture(cooldown: Duration, allow_sleep: bool) -> Fixture {
     let handle_slot = HandleSlot::new();
     let trust_manager = Arc::new(TrustManager::new(store, tls, handle_slot.clone()));
     let ddc = Arc::new(FakeDdc::new());
+    if ddc_fail {
+        ddc.set_fail(true);
+    }
     let power = Arc::new(FakePower::default());
     let displays = Arc::new(DisplayService::new(ddc.clone(), own_host.to_string()));
     let sunshine = Arc::new(Sunshine::new(
@@ -163,6 +183,7 @@ async fn fixture(cooldown: Duration, allow_sleep: bool) -> Fixture {
         trust_manager.clone(),
         PairingCoordinator::new(Duration::from_millis(100)),
     ));
+    service.prime_display_cache().await;
     let server = serve(
         ws_core::server::ServerConfig {
             listen: vec!["127.0.0.1:0".parse().unwrap()],
@@ -182,7 +203,6 @@ async fn fixture(cooldown: Duration, allow_sleep: bool) -> Fixture {
     let server = Arc::new(server);
     handle_slot.set(server.clone());
     let addr = server.local_addrs()[0];
-    service.prime_display_cache().await;
     Fixture {
         server,
         handle_slot,
@@ -532,7 +552,7 @@ async fn resume_replay_and_snapshot() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     // 断线期间再产生事件：改显示器列表并触发 refresh。
     fx.ddc.entries.lock().unwrap()[0].hpd = Some(false);
-    fx.service.refresh_displays().await;
+    let _ = fx.service.refresh_displays().await;
     // resume ⇒ Replayed + 缺失事件按序到达。
     let mut opts = ConnectOptions::new(
         fx.addr,
@@ -827,4 +847,59 @@ async fn ensure_capture_target_without_controller_is_not_supported() {
         panic!("expected remote error");
     };
     assert_eq!(w.code, ws_proto::error_code::ErrorCode::NotSupported);
+}
+
+fn snapshot_keys(state: &ws_proto::RawCbor) -> Vec<String> {
+    let mut d = minicbor::Decoder::new(state.as_bytes());
+    let len = d.map().unwrap().unwrap();
+    let mut keys = Vec::new();
+    for _ in 0..len {
+        keys.push(d.str().unwrap().to_owned());
+        let _ = d.skip();
+    }
+    keys
+}
+
+// (15) 基线枚举失败 ⇒ 快照省略 displays；恢复后 display.list Ok 且 display_changed 到达。
+#[tokio::test]
+async fn displays_omitted_until_first_successful_enumeration() {
+    let fx = fixture_with_ddc_failure(Duration::ZERO, false).await;
+    let client = new_client().await;
+    trust(&fx, &client).await;
+    let conn = connect(&fx, &client).await;
+    let mut rx = conn.take_stream1().await.expect("stream1");
+    let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let Stream1Message::Snapshot(snap) = first else {
+        panic!("first message must be snapshot");
+    };
+    let keys = snapshot_keys(&snap.state);
+    assert!(
+        !keys.iter().any(|k| k == "displays"),
+        "failed baseline must omit displays, got keys {keys:?}"
+    );
+
+    // DDC 恢复 ⇒ display.list 成功，display_changed 到达。
+    fx.ddc.set_fail(false);
+    let out = conn
+        .call(
+            RpcCall::DisplayList(DisplayListParams {}),
+            Delivery::AtLeastOnce,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(out, RpcResult::DisplayList(_)));
+    let mut saw_display_changed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_display_changed {
+        if let Ok(Some(Stream1Message::Event(event))) =
+            tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
+            && matches!(event.body, EventBody::DisplayChanged(_))
+        {
+            saw_display_changed = true;
+        }
+    }
+    assert!(saw_display_changed, "display_changed must follow recovery");
 }

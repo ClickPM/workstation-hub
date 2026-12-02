@@ -233,7 +233,7 @@ pub struct DaemonService<H: SunshineHost> {
     pub handle: Arc<HandleSlot>,
     pub trust: Arc<TrustManager>,
     pub pairing: PairingCoordinator,
-    display_cache: StdMutex<Vec<DisplayInfo>>,
+    display_cache: StdMutex<Option<Vec<DisplayInfo>>>,
     refresh_lock: TokioMutex<()>,
     peer_states: Arc<PeerStates>,
 }
@@ -263,7 +263,7 @@ impl<H: SunshineHost> DaemonService<H> {
             handle,
             trust,
             pairing,
-            display_cache: StdMutex::new(Vec::new()),
+            display_cache: StdMutex::new(None),
             refresh_lock: TokioMutex::new(()),
             peer_states,
         }
@@ -274,43 +274,68 @@ impl<H: SunshineHost> DaemonService<H> {
     }
 
     /// 初始填充显示器缓存（不发布事件）。
-    pub async fn prime_display_cache(&self) {
+    pub async fn prime_display_cache(&self) -> bool {
         let displays = self.displays.clone();
-        if let Ok(Ok(out)) = tokio::task::spawn_blocking(move || displays.list()).await {
-            *self.display_cache.lock().expect("display cache poisoned") = out.displays;
+        match tokio::task::spawn_blocking(move || displays.list()).await {
+            Ok(Ok(out)) => {
+                *self.display_cache.lock().expect("display cache poisoned") = Some(out.displays);
+                true
+            }
+            Ok(Err(e)) => {
+                warn!(error = %e, "initial display enumeration failed");
+                false
+            }
+            Err(e) => {
+                warn!(error = %e, "initial display enumeration task failed");
+                false
+            }
         }
     }
 
     /// 序列化的显示器刷新：list（spawn_blocking）→ 对比缓存 → 变更时发布事件。
-    pub async fn refresh_displays(&self) -> Vec<DisplayInfo> {
+    /// 枚举失败时有基线回基线、无基线为 Err。
+    pub async fn refresh_displays(&self) -> Result<Vec<DisplayInfo>, WireError> {
         let _guard = self.refresh_lock.lock().await;
         let displays = self.displays.clone();
+        let cached = |service: &Self| {
+            service
+                .display_cache
+                .lock()
+                .expect("display cache poisoned")
+                .clone()
+        };
         let fresh = match tokio::task::spawn_blocking(move || displays.list()).await {
             Ok(Ok(out)) => out.displays,
             Ok(Err(e)) => {
                 warn!(error = %e, "display list failed during refresh");
-                return self
-                    .display_cache
-                    .lock()
-                    .expect("display cache poisoned")
-                    .clone();
+                return match cached(self) {
+                    Some(cached) => Ok(cached),
+                    None => Err(wire_err(
+                        ErrorCode::Internal,
+                        format!("display enumeration failed: {e}"),
+                    )),
+                };
             }
-            Err(_) => {
-                return self
-                    .display_cache
-                    .lock()
-                    .expect("display cache poisoned")
-                    .clone();
+            Err(e) => {
+                return match cached(self) {
+                    Some(cached) => Ok(cached),
+                    None => Err(wire_err(
+                        ErrorCode::Internal,
+                        format!("display enumeration failed: {e}"),
+                    )),
+                };
             }
         };
-        let old = std::mem::replace(
-            &mut *self.display_cache.lock().expect("display cache poisoned"),
-            fresh.clone(),
-        );
-        if old != fresh {
+        let old = self
+            .display_cache
+            .lock()
+            .expect("display cache poisoned")
+            .replace(fresh.clone());
+        if old.as_ref() != Some(&fresh) {
             self.publish(EventBody::DisplayChanged(DisplayChanged {
                 displays: fresh.clone(),
             }));
+            let old = old.unwrap_or_default();
             // presence 或 hpd 变化的 hash 各发一条 owner_changed（owner 未知 → None，由主控端重推导）。
             for entry in &fresh {
                 let Some(hash) = entry.edid_hash.as_ref().map(|h| h.as_str().to_owned()) else {
@@ -346,7 +371,7 @@ impl<H: SunshineHost> DaemonService<H> {
                 }
             }
         }
-        fresh
+        Ok(fresh)
     }
 
     fn publish_health(&self, publish_status: Option<(HealthStatus, &str)>) {
@@ -482,7 +507,10 @@ impl<H: SunshineHost> DaemonService<H> {
             .copied();
         #[cfg(target_os = "macos")]
         let capture = self.capture.as_ref().and_then(|c| c.confirmed());
-        let mut keys = 3u64;
+        let mut keys = 2u64;
+        if displays.is_some() {
+            keys += 1;
+        }
         if master.is_some() {
             keys += 1;
         }
@@ -494,10 +522,12 @@ impl<H: SunshineHost> DaemonService<H> {
         use minicbor::Encode as _;
         let mut enc = Encoder::new(&mut buf);
         let _ = enc.map(keys);
-        let _ = enc.str("displays");
-        let _ = enc.array(displays.len() as u64);
-        for d in &displays {
-            let _ = d.encode(&mut enc, &mut ());
+        if let Some(displays) = &displays {
+            let _ = enc.str("displays");
+            let _ = enc.array(displays.len() as u64);
+            for d in displays {
+                let _ = d.encode(&mut enc, &mut ());
+            }
         }
         let _ = enc.str("health");
         let healthy = !any_expired;
@@ -670,7 +700,7 @@ impl<H: SunshineHost> DaemonService<H> {
                 ))
             }
             RpcCall::DisplayList(_) => {
-                let fresh = self.refresh_displays().await;
+                let fresh = self.refresh_displays().await?;
                 Ok(RpcResult::DisplayList(rpc::DisplayListResult {
                     displays: fresh,
                 }))
@@ -729,7 +759,7 @@ impl<H: SunshineHost> DaemonService<H> {
                         )
                     });
                     // 无论成败都刷新显示器缓存。
-                    self.refresh_displays().await;
+                    let _ = self.refresh_displays().await;
                     let state = result?;
                     let display_id = match state.display_id {
                         Some(id) => id.to_string(),
