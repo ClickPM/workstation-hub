@@ -128,6 +128,7 @@
   3. `[high]` `crates/ws-agent/src/main.rs:224-345,375-412,547-557` `AgentLocalService` 丢弃 `RemoteEvent` 载荷（覆盖远端健康/租约降级状态、忽略 `DisplayChanged`/`OwnerChanged`）并漏发 `ChannelStateChanged`、`Applied` 告警清除/`added`/`removed`、`hosts_remove`、`trust_remove` 等 `state_delta` → **采纳** → `HealthTracker` 合并远端健康态、显示事件刷新并推 `Topic::Displays`、补齐各处 `Hosts`/`Channels`/`Health` 增量，先写单测再修。
   4. `[P2]` `crates/ws-agent/src/local_ipc.rs:593-610` `state.subscribe` 在 `snapshot()` 与管线写出之后才注册广播器，窗口期内增量静默丢失 → **采纳** → 改为在 `snapshot().await` 之前注册广播器并按 `seq <= baseline_seq` 去重（含 `Resync` 重设基准），先写先失败并发单测再修。
   5. `[P3]` `extras/install.sh:127-223` 无 `python3` 走 POSIX `awk` 降级分支时缺少 `VERSION` / `ARTIFACT_NAME` / `EXPECTED_SHA256` / `REGISTER_SERVICE` / `LISTEN_PORT` 的 shell 二次校验 → **采纳** → 在 shell 二次防御段用 POSIX `case` 补齐 5 字段格式与范围校验并测通先败后过。
+  - **第 2 轮整改与验证**：提交 `f1b0623`（R2-#1）、`025fbea`（R2-#5）、`df0632a`（R2-#2）、`07f1409`（R2-#3）、`ee5d48c`（R2-#4）；5 项先失败回归 / Mac 与 Arch 隔离 `install.sh` 复现全部先败后过，主控在 ROG 复核 `scripts/validate.sh`（7/7，`ws-agent` 46 + bin 4 / `ws-cli` 3）与 `--no-default-features` clippy 通过，Dev 在 Mac 与 Arch 同过 `validate.sh` 7/7 且三机零 `.ws-dev-*.lock` 残留。
 
 ## 失败处理
 
