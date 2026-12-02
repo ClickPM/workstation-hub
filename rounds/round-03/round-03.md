@@ -149,6 +149,19 @@
   - **Arch（`~/ws-dev/r3-b2` 隔离验证后已删）**：`scripts/validate.sh` 7 步全过、`ws-agent --no-default-features` clippy 通过、`ws-daemon net list --json` 正常输出 `enp0s20f0u1`/`wlp3s0` 等接口 JSON；`7443` 在运服务未碰。
   - **锁残留核对**：ROG、Mac、Arch 三机 `ls -d ~/.ws-dev-*.lock` 均无匹配。
 
+### 2026-12-02 · 第三批 A：CI 断言修复 + `ws-core` 信道扩展 + `ws-agent` 核心模块
+
+- **提交**（基线 `6e621da`）：
+  - `2ec78e7`（2 文件：`crates/ws-agent/src/win32/{ipc/mod.rs,sensors.rs}`）— 修复 Batch 2 `windows-2025` CI 两项测试断言（不弱化 ROG 检查）：管道 DACL 直接解析内核 ACE 的规范 SID（兼容内置管理员 RID `-500` 的 `LA` 缩写并仍校验 `AceCount == 1`），`sensors` 改用 `GetPwrCapabilities().LidPresent` 区分笔记本（ROG 仍强制要求 `LidState { initial: true }`）与无合盖 VM。
+  - `8c10441`（4 文件：`crates/ws-core/src/{channel.rs,client.rs}`、`crates/ws-core/tests/{failover.rs,support/mod.rs}`）— `ws-core` 新增 `ChannelHandle::update_endpoints`、`ChannelHandle::force_endpoint`（含 `ChannelStatus.forced_endpoint`）、`ChannelHandle::shutdown` 尽力 `LeaseDisarm`（`ttl_ms = 0`），并在 `failover.rs` 新增含 `simulated_20x_tb_replug_consistent_and_zero_leak` 在内的 4 项集成测试。
+  - `2f0c42e`（3 文件：`crates/ws-agent/Cargo.toml`、`crates/ws-agent/src/win32/{mod.rs,watch.rs}`）— 启用 `windows` crate `Win32_System_IO` feature，实现基于 `ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx` 的零轮询配置目录监视器（150 ms 防抖合并 + 自写抑制）。
+  - `7219d8e`（4 文件：`crates/ws-agent/src/{lib.rs,paths.rs,check.rs,registry.rs}`）— 实现隔离路径规划 `paths`、并发 `hosts.check`（`Reachable` / `PinnedKeyMismatch` / `NotReachableFromHere` / `BlockedByDependency`）与唯一写者 `HostRegistry`（原子落盘、`.bak` 回滚、坏外部编辑回滚告警、per-host Actor 差量协调、`via_host` 上下线联动、`hosts.put`/`hosts.remove`，其中裁定门 #2 暂保留“不联动取消 Sunshine 配对”钩子注释）。
+  - `13886d6`（4 文件：`crates/ws-agent/src/{lib.rs,display.rs,policy.rs,local_ipc.rs}`）— 实现 `DisplayCoordinator`（双路严格 `active_only`、`expected_owner` SPKI CAS、`switch_cooldown_s`、切后 `<= 3s` 回读确认）、`PolicyEngine`（M1 三条规则、`initial: true` 严格抑制、`coalesce_ms` 防抖、`custom_hook` `at_most_once`、`policy.report_master_state`）、`LocalIpcServer`（单用户 DACL、`FILE_FLAG_FIRST_PIPE_INSTANCE`、最大 16 并发客户端、R3 方法路由与 R4–R6 `not_supported`、256 有界订阅队列溢出 `ResyncRequired` + 新快照）。
+  - `a745009`（1 文件：`crates/ws-agent/src/win32/watch.rs`）— 为 `win32::watch` 仅 Windows 辅助项补齐平台门控以通过 Linux/macOS clippy。
+- **主控复核门禁**：
+  - **ROG**：`"C:\Program Files\Git\bin\bash.exe" scripts/validate.sh` 7 步全过（`ws-agent` 36 passed、`ws-core` 单元 2 + `failover` 33 passed、`cargo deny check` ok、两项 `unsafe`/`forbid` 门与画板门均通过）；`cargo clippy -p ws-agent --no-default-features --all-targets --locked -- -D warnings` 0 警告。
+  - **锁残留核对**：ROG、Mac、Arch 三机 `ls -d ~/.ws-dev-*.lock` 均无残留（Dev 另已在 Arch `~/ws-dev/r3-b3a` 实测 `validate.sh` 7 步全过并已清理）。
+
 ## 现场批次（待所有者就绪）
 
 > 按 § 5 A 收集所有需人在场操作 / 目视的场景，编码期间一律跳过并汇总于此，等所有者一次验证。
