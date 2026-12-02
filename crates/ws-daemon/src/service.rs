@@ -89,6 +89,16 @@ impl PowerControl for LinuxPower {
     }
 }
 
+fn end_session_outcome(ended: bool) -> Result<RpcResult, WireError> {
+    if !ended {
+        return Err(wire_err(
+            ErrorCode::Internal,
+            "Sunshine did not end the session (status: false)",
+        ));
+    }
+    Ok(RpcResult::SunshineEndSession(rpc::EndSessionResult {}))
+}
+
 fn wire_err(code: ErrorCode, message: impl Into<String>) -> WireError {
     WireError {
         code,
@@ -868,8 +878,7 @@ impl<H: SunshineHost> DaemonService<H> {
                     .map_err(|e| {
                         wire_err(ErrorCode::Internal, format!("end session failed: {e}"))
                     })?;
-                let _ = ended;
-                Ok(RpcResult::SunshineEndSession(rpc::EndSessionResult {}))
+                end_session_outcome(ended)
             }
             RpcCall::SessionPing(_) => Ok(RpcResult::SessionPing(rpc::SessionPingResult {})),
             RpcCall::ClipboardOffer(_) | RpcCall::ClipboardPull(_) => Err(wire_err(
@@ -1155,5 +1164,19 @@ mod tests {
             1,
             "forget of sole expired entry must flip healthy"
         );
+    }
+
+    // (#18) Sunshine 返回 status:false 必须变成 RPC internal 错误，不得报成功。
+    #[test]
+    fn end_session_status_false_is_error() {
+        let err = super::end_session_outcome(false).expect_err("status false must be an RPC error");
+        assert_eq!(err.code, ws_proto::error_code::ErrorCode::Internal);
+        assert!(
+            err.message
+                .contains("Sunshine did not end the session (status: false)"),
+            "unexpected message: {}",
+            err.message
+        );
+        assert!(super::end_session_outcome(true).is_ok());
     }
 }
