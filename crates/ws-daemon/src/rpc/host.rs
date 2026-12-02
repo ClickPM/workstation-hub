@@ -136,14 +136,10 @@ pub fn mac_privacy_out(privacy: &MacPrivacy) -> MacPrivacyStatus {
 
 #[cfg(target_os = "linux")]
 fn gsd_suspend_enabled(gsd: &crate::platform::linux::privacy::GsdPower) -> Option<bool> {
-    match (&gsd.ac, &gsd.battery) {
-        (None, None) => None,
-        (ac, battery) => Some(
-            [ac.as_deref(), battery.as_deref()]
-                .into_iter()
-                .flatten()
-                .any(|v| v != "nothing"),
-        ),
+    match (gsd.ac.as_deref(), gsd.battery.as_deref()) {
+        (Some(v), _) | (_, Some(v)) if v != "nothing" => Some(true),
+        (Some("nothing"), Some("nothing")) => Some(false),
+        _ => None,
     }
 }
 
@@ -330,6 +326,33 @@ mod tests {
         let mut setcap_err = no_cap;
         setcap_err.sunshine_setcap.known = false;
         assert_eq!(linux_privacy_out(&setcap_err).sunshine_setcap, None);
+    }
+
+    // (review-4 #4) 一项探针超时（None）、另一项为 nothing 时必须省略字段（None），
+    // 不得误报为 false；任一已知值启用挂起即报 Some(true)；两项均为 nothing 才报 Some(false)。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gsd_suspend_aggregation_handles_partial_unknown() {
+        use crate::platform::linux::privacy::GsdPower;
+        let gsd = |ac: Option<&str>, battery: Option<&str>| GsdPower {
+            ac: ac.map(str::to_owned),
+            battery: battery.map(str::to_owned),
+            source: "test".to_owned(),
+            note: None,
+        };
+        assert_eq!(gsd_suspend_enabled(&gsd(Some("nothing"), None)), None);
+        assert_eq!(gsd_suspend_enabled(&gsd(None, Some("nothing"))), None);
+        assert_eq!(gsd_suspend_enabled(&gsd(None, None)), None);
+        assert_eq!(gsd_suspend_enabled(&gsd(Some("suspend"), None)), Some(true));
+        assert_eq!(gsd_suspend_enabled(&gsd(None, Some("suspend"))), Some(true));
+        assert_eq!(
+            gsd_suspend_enabled(&gsd(Some("nothing"), Some("suspend"))),
+            Some(true)
+        );
+        assert_eq!(
+            gsd_suspend_enabled(&gsd(Some("nothing"), Some("nothing"))),
+            Some(false)
+        );
     }
 
     // (review-2 #9) host.info 的同步系统探针必须在 blocking 线程而非 Tokio 工作线程上执行。
