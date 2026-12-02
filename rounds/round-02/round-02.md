@@ -78,6 +78,7 @@
 | 4 | Linux 的 DDC 绑定 | **在 `src/platform/linux/` 自写 libddcutil 最小 FFI**（`unsafe` 在平台层，带 `// SAFETY:`；libddcutil 为 GPL-2.0-or-later，可与 GPL-3.0-or-later 组合） | 引第三方 `ddcutil-sys` 类 crate（需逐个查许可证与维护状态） | 按推荐开工，待确认 |
 | 5 | Linux 显示电源 | **zbus 调 `org.gnome.Mutter.DisplayConfig` 的 `PowerSaveMode`** | `xset` / `wlr-randr`（Arch 是 GNOME Wayland，不适用） | 按推荐开工，待确认 |
 | 6 | 验收 14 在 Mac 上达不到：只要跑 `NSApplication` 运行循环，`ps -o rss` 就不会低于约 59.8 MB（AppKit 初始化约 53 MB，`ws-daemon` 自身约 2.6 MB）；只建 `NSApplication`、不跑运行循环也有 33.6 MB，且收不到重配置回调。在现有机制内降不到 30 MB，归因见「本轮实测 · 第四批」（2026-12-01 发现） | **无推荐**，需所有者三选一 | ① 把虚拟屏连同重配置回调拆到独立的 AppKit 辅助进程，主 daemon 不加载 AppKit（改架构，需改 01 / research/03）；② 去掉重配置回调，改为 RPC 时刷新显示器清单，与 Linux 相同（`event.display_changed` 不再即时推送，与卡上「回调注册在 AppKit 运行循环」冲突）；③ 改 macOS 上的口径，例如改用 physical footprint（实测 8.6 MB），或给 Mac 另定预算（改规则 12） | 已裁定（所有者 2026-12-01）：选 ③，macOS `ws-daemon` 空闲 RSS 预算改为 ≤ 80 MB，仍以 `ps -o rss` 计；AGENTS.md 规则 12 与 01 § 4.4 已同步 |
+| 7 | Linux 上 Sunshine 的「官方构建」怎么校验：卡上只给了 mac 的 `spctl` Team ID；Arch 的 `pacman -Q` 只有包名和版本，预发布版也不在官方仓库里（R2 审查第 1 轮第 2 条，2026-12-01 发现） | **维持现状**：照实上报 `origin_verified: false`，安装校验仍放行；伪造同名包需要本机写权限，本身已越过信任边界 | 来源无法验证就拒绝托管（Arch 上 Sunshine 托管整体不可用）；或者核对 pacman 签名（`pacman -Qi` 的 Validated By），前提是 Sunshine 装自官方签名仓库 | 按推荐开工，待确认 |
 
 ## 交付物
 
@@ -178,6 +179,37 @@
 - 发起方式：`scripts/review.sh --exec 'codex exec -s read-only -m gpt-6.2-sol -c model_reasoning_effort=xhigh --skip-git-repo-check "$(cat "$REVIEW_PROMPT")"'`
 - 审查范围与基准提交：R1 合并、`main` 合入本分支之后才发起。前两轮 `--scope branch`（`main...HEAD`）；第 3 轮起 `--scope since --base <上一轮已审提交>`
 - 第 N 轮 findings：
+  - **第 1 轮**（2026-12-01，`--scope branch --base origin/main`，范围 `origin/main...6db05d0`，60 个文件 +16279 行；产物 `.review/runs/20261201-164924-25575-review.out.md`；审查前后 `git status --porcelain` 一致）：`findings: 24（high 20 / P2 4 / P3 0）`。
+    判定：采纳 19 条，其中 4 条由 high 降为 P2；不采纳 2 条；部分采纳 1 条；改记待所有者裁定 1 条；1 条只改 02 措辞，并记 BACKLOG。
+    1. [high] `enforce()` 改写了 `sunshine.conf`，但运行中的 Sunshine 没有重载，可能继续按旧的加密档位运行（`run.rs:114`）→ 采纳 → `enforce` 有改动时，重启 Sunshine，并确认三项强制值已生效，之后才开启 Sunshine 托管能力。
+    2. [high] Arch 上的安装校验在 `origin_verified: false` 时仍返回 Ok（`platform/linux/sunshine.rs:55`）→ **改记待所有者裁定**（裁定门 #7）。Linux 上「怎样才算官方构建」卡上没有定义：pacman 只有包名和版本，预发布版也不在 Arch 官方仓库里。改成「无法验证就拒绝」，Arch 上的托管会整体失效，这属于设计决定。另外，伪造同名包需要本机写权限，本身已越过信任边界。本轮维持现状（照实上报 `origin_verified: false`）。
+    3. [high] Sunshine 管理 TLS 不检查锚定证书的有效期；换私钥的测试分支无条件返回 false（`sunshine/tls.rs:44`）→ **部分采纳**。
+       - **有效期检查：不采纳，前提不成立。** 身份靠的是与本机 `cacert.pem` 逐字节一致的 DER，加上 `verify_tls13_signature` / `verify_tls12_signature` 校验握手签名，对端必须持有该证书的私钥（代码已调用，已核实）。过期与否不影响真实性；若加上有效期检查，Sunshine 自签证书到期后管理功能会整体中断，而 Sunshine 未必会自动换证。下轮附注「已核实前提不成立，勿重复报，除非给出反例」。
+       - **测试：采纳，按 P2 处理。** 换私钥用例要断言实际握手失败（`BadSignature` 或等价错误），不能无条件返回 false。
+    4. [high] 省略 `[sunshine]` 或 `manage = false`、以及安装校验失败时，macOS 仍会创建 `CaptureController`，远端调用 `display.ensure_capture_target` 照样能改写 `sunshine.conf` 并重启 Sunshine（`run.rs:155`）→ 采纳 → 只有托管已开启且安装校验通过时才启用采集控制，否则返回 `not_supported`，并同步 capability。
+    5. [high] macOS 启动清理会把用户自己选的物理副屏 `output_name` 当成残留的虚拟屏编号删掉（`run.rs:122`）→ 采纳（规则 9）→ 只清理本项目写入、且已失效的值（写入时在状态目录记下来源）。
+    6. [high] 回滚会覆盖接管之后用户自己改过的条目（`sunshine/conf.rs:361`）→ 采纳（规则 9）→ 只有当前值仍等于 daemon 写入的值时才恢复或移除；值已被用户改过的，保留当前值并报告冲突。
+    7. [high→P2] 信任库 `rename` 成功后目录 `sync_all()` 失败，导致磁盘与内存不一致（`fsutil.rs:53`）→ 采纳，降为 P2：只有本地目录 fsync 失败才会触发，属于极少见的异常路径 → 区分「替换前失败」和「替换后持久化失败」；后者照常同步内存、TLS 信任库并断开连接，同时报告持久化错误。
+    8. [high→P2] UDS 启动时不论 `ws.sock` 路径上是什么都删除（`local.rs:123`）→ 采纳，降为 P2：路径在本服务权限为 0700 的状态目录里 → 只删属于当前用户的 socket；其他类型的文件保留，并让启动报错。
+    9. [high→P2] `sign.sh` 在新包验证前就删掉旧的 `WorkStationDaemon.app`（`sign.sh:90`）→ 采纳，降为 P2：这是开发脚本，任务卡里的安装步骤本来就先在临时目录打包 → 在临时目录完成打包、签名和验证后，再替换目标。
+    10. [high] `pair_begin` 可能在截止时间之后才开始 POST PIN（`sunshine/pairing.rs:294`）→ 采纳 → 轮询等待和 GET 共用同一个发现截止时间，POST 前再复核一次。
+    11. [high] 在发现阶段取消，Sunshine 里已存在的匹配会话不会被 DELETE（`sunshine/pairing.rs:297`）→ 采纳（验收 8「异常路径不留孤儿会话」）→ 这个取消分支做一次有界的发现，对确认匹配的会话发送 DELETE，并回报清理结果。
+    12. [high] 并发的续租、到期、撤销会让过期的 `health_changed` 排在最新事件之后（`service.rs:381`）→ 采纳 → 健康状态的变更和事件发布放进同一个串行区。
+    13. [high] 租约表到 64 项会淘汰仍然有效的租约，而且上限可以被突破（`service.rs:556`）→ **不采纳，前提不成立**。租约表以受信主机的 `host_id` 为键，`f8fa282` 起续租前还要复核信任，所以表的大小不超过信任库条目数；信任库只能由所有者在本机经 UDS 或 CLI 修改，正常只有 2–3 台主控，不可能到 64 台。下轮附注同上。
+    14. [high] 采集 RPC 返回的旧结果会覆盖较新的目标快照（`service.rs:729`）→ 采纳 → 采集切换与「已确认状态」的更新共用同一个串行区；切换失败、实际目标已变化时，让快照失效。
+    15. [high] 启动后、DDC 枚举完成前，首份显示器快照是空的，填充后也不补发 `display_changed`（`run.rs:214`）→ 采纳 → 先建立显示器基线，再开始接受 QUIC 连接；macOS 的订阅要覆盖初扫期间发生的变化。
+    16. [high] macOS 的 `display_wake` 在异步任务里 `thread::sleep(2s)`，阻塞 Tokio 工作线程（`service.rs:47`）→ 采纳 → 改用 `spawn_blocking`。
+    17. [high] `host.info` / `sunshine.status` 在工作线程上整读 Sunshine 日志并复制（`sunshine/mod.rs:266`）→ 采纳（规则 12、阻塞 I/O）→ 只读有字节上限的末尾片段，并移出工作线程；读不到就返回未知。
+    18. [high] Sunshine 返回 `{"status":false}` 时，`end_session` 仍报告成功（`service.rs:786`）→ 采纳 → `false` 映射为 RPC 错误。
+    19. [high→P2] UDS 回复写入没有超时，不读回复的本地客户端可以占满连接配额（`local.rs:219`）→ 采纳，降为 P2：UDS 权限 0600，只有本机同一用户能连 → 回复写入加超时，超时就关闭连接。
+    20. [high] 会话数来自日志，静默回收的会话仍会被计为活跃（`sunshine/log.rs:124`；E4 已记录这个现象）→ **审查越界，代码不改**。审查本身也说修法属于设计层面：要找到会话数的可信来源。R2 里没有任何决策依赖这个值，它只用于显示。本轮只在 02 § 1.5 补一句：`sessions` 是从日志推导的值，可能滞后。可信来源记 BACKLOG。
+    21. [P2] `IOPMAssertionRelease` 的 FFI 声明漏了 `IOReturn` 返回值（`platform/macos/power.rs:34`）→ 采纳 → 改为 `i32`，检查返回值并传播错误。
+    22. [P2] 目标机实测有缺口：Mac 熄屏到唤醒、Arch 真实 DDC、Mac 上的撤销信任复测（任务卡）→ 部分采纳：
+       - Mac 熄屏按 §4 C 放在 R2 最后做；
+       - Mac 撤销信任的复测，本批在 Mac 上补；
+       - Arch 没有外接显示器，真实 DDC 测不了，验收 11 只要求空列表，这部分不改。
+    23. [P2] UDS 在分类方法之前先解析参数，错误码与 02 § 4.1 的方法分类不符（`local.rs:282`）→ 采纳 → 先分类方法，只对实际处理的方法解码参数。
+    24. [P2] UDS 协议测试把「超时仍未关闭」也算通过（`local.rs:508`）→ 采纳 → 改为断言在期限内读到 EOF 或连接关闭错误。
 - 结论：
 
 ## 失败处理
