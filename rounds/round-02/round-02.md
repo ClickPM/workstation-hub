@@ -1630,6 +1630,57 @@ systemctl --user daemon-reload && systemctl --user enable --now ws-daemon
 - **失败项**：无。
 - **待现场**：无新增。仍是 Mac `0x60` 读回、虚拟屏画面目视确认，以及验收 9 Mac 真机熄屏 → 唤醒（排在 R2 最后）。
 
+### 2026-12-01 · 第十批：审查第 4 轮整改
+
+范围：按「代码审查 · 第 4 轮」的判定修第 3、4、5、6、7 条，并在 Mac 上用 release 构建实测第 3 条。第 1、2 条不采纳，未动；本批不做同类自查。起点 `d362292`，未 push。证据：Mac `/tmp/ws-r2b10/`，Arch `~/ws-r2b10/`。
+
+**提交**（按条目单独提交）
+
+| 提交 | 条目 | 内容 |
+|---|---|---|
+| `df6ad84` | #7 | `service.rs` `end_session_outcome` 错误文案改为 `"Sunshine did not confirm that the stream session ended"` |
+| `05da069` | #5 | `service.rs` 初始化期间被取消且 API 初始化失败时保留 `pair_cancelled`，复用清理未确认提示 |
+| `5cb0f65` | #6 | `sunshine/pairing.rs` 两个截止分支的 `unconfirmed` 均改为 `matches.len().saturating_sub(deleted)` |
+| `ea17eee` | #4 | `rpc/host.rs` `gsd_suspend_enabled` 改为任一已知启用挂起报 `true`、两项均 `nothing` 才报 `false`、其余省略 |
+| `34ea649` | #3 | `sunshine/log.rs` + `capture.rs` 物理屏确认只按最近一次有效选择判断，最近选择无法确认走现有 `Unknown` 路径不重启 |
+
+- **逐提交门禁**：5 个代码提交（`df6ad84`..`34ea649`）均在 Mac 与 Arch 分别单独通过 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --locked -- -D warnings`（Arch 通过 `git archive` + `tar -m` 解包逐个检查，5/5 rc 0；Mac `per-commit-mac.txt`、Arch `per-commit-arch.txt`）。
+
+**逐条：改法 / 测试 / 修复前是否失败**
+- **#3 物理屏确认按最近一次有效选择判断**（`34ea649`，`sunshine/log.rs`、`capture.rs`）：新增 `last_selected_display` 取最近一次 `Configuring selected display (N) to stream` 及其后日志切片，`available_display_names` 取最后一次设备枚举列表；`confirm_selected_display` 仅当最近一次选择指向别的编号时返回 `OtherSelected(last_id)`，并只在该次选择之后的切片检查 `has_capture_failure`（捕获失败走现有 `Unknown` 路径返回未确认、不重启）。
+  - 测试：`sunshine::log::tests::confirm_selected_display_uses_latest_selection`、`capture::tests::verify_or_restart_uses_latest_selection_and_skips_restart_on_e2_fallback`（按 `rounds/round-00/E2-virtual-display.md:101` 构造先选 `11` 后切回 `3` 的日志）。
+  - 修复前：两项均失败（`left: Err(OtherSelected(11)), right: Ok(())`；`capture` 侧重启次数 `left: 1, right: 0`）。
+- **#4 `gsd_power_suspend_user` 部分未知聚合**（`ea17eee`，`rpc/host.rs`）：`gsd_suspend_enabled` 改为 `(Some(v), _) | (_, Some(v)) if v != "nothing" => Some(true)`，`(Some("nothing"), Some("nothing")) => Some(false)`，其余返回 `None` 省略字段。
+  - 测试：`rpc::host::tests::gsd_suspend_aggregation_handles_partial_unknown`（Arch 运行，覆盖 `(Some("nothing"), None)`、`(None, Some("nothing"))`、`(Some("suspend"), None)` 等全部组合）。
+  - 修复前：失败（Arch：`left: Some(false), right: None`）。
+- **#5 初始化期间取消且 API 初始化失败的清理提示**（`05da069`，`service.rs`）：`handle_pair_begin_with_api` 中 `init_api().await` 失败且 `slot.is_cancelled()` 时，复用清理未确认提示短语（`"pending sessions may remain unconfirmed"`）并打 `warn!`，错误码仍为 `pair_cancelled`。
+  - 测试：`service::tests::pair_cancel_during_api_init_cancels_pairing` 新增 API 初始化失败分支断言。
+  - 修复前：失败（`must report unconfirmed cleanup when API init fails after cancel, got: pairing cancelled`）。
+- **#6 清理超时 `unconfirmed` 计数**（`5cb0f65`，`sunshine/pairing.rs`）：抽 `delete_all_report` 返回 `(Cleanup, usize)`，循环入口和 `timeout_at` 两个截止分支均改用 `matches.len().saturating_sub(deleted)`。
+  - 测试：`sunshine::pairing::tests::delete_all_timeout_unconfirmed_counts_prior_failures`（覆盖两个截止分支前序 DELETE 返回 500 的场景）。
+  - 修复前：失败（`left: 2, right: 3`）。
+- **#7 `end_session` 未确认错误文案**（`df6ad84`，`service.rs`）：`end_session_outcome(false)` 文案由 `"Sunshine did not end the session (status: false)"` 改为 `"Sunshine did not confirm that the stream session ended"`。
+  - 测试：`service::tests::end_session_status_false_is_error` 更新断言并明确禁止含 `"status: false"`。
+  - 修复前：失败（`unexpected message: Sunshine did not end the session (status: false)`）。
+
+**门禁（`34ea649`）**
+- 两台机器均持测试锁跑完整 `scripts/validate.sh`，7 步全过：
+  - Mac：371 个测试（`ws-daemon` 175 + 16；`Z-mac-validate.txt`）。
+  - Arch：359 个测试（`ws-daemon` 164 + 15；`~/ws-r2b10/Z-arch-validate.txt`），差额为 macOS 专有测试。
+- Windows 交叉检查：`cargo check -p ws-daemon --target x86_64-pc-windows-msvc --locked` 通过。
+- 规则 2 自查：`grep -rn "/api/apps/close" crates/` 仍仅命中 `crates/ws-daemon/src/sunshine/session.rs:7`。
+
+**第 3 条 Mac 真机实测**（HEAD `34ea649` release 构建；持 `~/.ws-dev-7443.lock`；证据 `f3-mac.txt`）
+- 测前 `sunshine.conf` sha256 `09ce4e90…`，Sunshine PID `47117`。备份 `~/.config/sunshine/sunshine.log` 后追加 E2 演进记录：2 行 `Configuring selected display (11) to stream`，随后 `Configuring selected display (3) to stream` 与 `SCCapture stream configured: 3840x2160 @ 60 fps`。
+- 启动测试 daemon（日志确认 `sunshine managed: enforce confirmed live`），首次调用 `wsc_dev --identity ~/.cache/ws-dev/r2b8/k1.pem --peer <mac_id> --addr 10.0.0.2:7443 capture:physical`：
+  - 返回 `ok DisplayEnsureCaptureTarget(EnsureCaptureTargetResult { target: Physical, display_id: "3" })`（25 ms），**Sunshine PID 保持 `47117` 未变**；
+  - 新连接快照包含 `capture_target`，`sunshine.conf` sha256 仍为 `09ce4e90…`。
+- 测后已将 `sunshine.log` 按字节还原（sha256 与备份一致），测试信任已删除，Mac LaunchAgent 已恢复运行（pid `53844`，`state = running`），Arch `ws-daemon.service` 保持运行（Main PID `1103615`，`NRestarts=0`），端口锁与测试锁全释放，脱敏检查凭据命中 0。
+
+**失败项与待现场**
+- **失败项**：无。
+- **待现场**：无新增。仍是 Mac `0x60` 读回、虚拟屏画面目视确认，以及验收 9 Mac 真机熄屏 → 唤醒（排在 R2 最后）。
+
 ## 现场批次（待所有者就绪）
 
 1. **Mac 读回 `0x60` 的可靠性（验收 5 后半，决定 Mac HDMI 输入的 `vcp_readback`）**
