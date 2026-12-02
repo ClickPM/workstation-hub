@@ -597,17 +597,7 @@ do_rollback_linux() {
             rm -rf "${lib_base}/${VERSION}"
         fi
     elif [ "$install_state" = "upgraded" ]; then
-        if [ -n "$VERSION" ]; then
-            ver_dir="${lib_base}/${VERSION}"
-            ver_bak="${lib_base}/${VERSION}.bak"
-            if [ -e "$ver_bak" ]; then
-                rm -rf "$ver_dir"
-                mv "$ver_bak" "$ver_dir"
-            elif [ ! -f "$prev_file" ] && [ -L "$cur_link" ] && [ "$(readlink "$cur_link")" = "$ver_dir" ]; then
-                rm -f "$cur_link"
-                rm -rf "$ver_dir"
-            fi
-        fi
+        prev_target=""
         if [ -f "$prev_file" ]; then
             prev_target="$(cat "$prev_file")"
             case "$prev_target" in
@@ -621,6 +611,16 @@ do_rollback_linux() {
                     ;;
             esac
             rm -f "$prev_file"
+        fi
+        if [ -n "$VERSION" ]; then
+            ver_dir="${lib_base}/${VERSION}"
+            ver_bak="${lib_base}/${VERSION}.bak"
+            if [ -e "$ver_bak" ]; then
+                rm -rf "$ver_dir"
+                mv "$ver_bak" "$ver_dir"
+            elif [ "$prev_target" != "$ver_dir" ]; then
+                rm -rf "$ver_dir"
+            fi
         fi
         if [ "$REGISTER_SERVICE" = "true" ] && command -v systemctl >/dev/null 2>&1; then
             systemctl --user try-restart ws-daemon.service >/dev/null 2>&1 || true
