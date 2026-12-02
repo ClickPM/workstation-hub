@@ -200,6 +200,10 @@ impl SunshineHost for MacSunshineHost {
         })
     }
 
+    fn is_running(&self) -> bool {
+        !self.running_processes().is_empty()
+    }
+
     fn set_credentials(&self, credentials: &AdminCredentials) -> Result<(), HostError> {
         crate::sunshine::creds::run_set_credentials(&self.exe(), credentials)
     }

@@ -62,6 +62,15 @@ impl SunshineHost for LinuxSunshineHost {
         })
     }
 
+    fn is_running(&self) -> bool {
+        crate::platform::run_command_with_timeout(
+            "/usr/bin/systemctl",
+            &["--user", "is-active", "--quiet", &self.unit],
+            crate::platform::PROBE_COMMAND_TIMEOUT,
+        )
+        .is_ok_and(|out| out.status.success())
+    }
+
     fn set_credentials(&self, credentials: &AdminCredentials) -> Result<(), HostError> {
         crate::sunshine::creds::run_set_credentials(&self.exe, credentials)
     }

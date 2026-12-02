@@ -70,6 +70,10 @@ impl SunshinePaths {
 /// 平台层提供的 Sunshine 安装与进程操作。
 pub trait SunshineHost: Send + Sync + 'static {
     fn verify_install(&self) -> Result<InstallInfo, install::InstallError>;
+    /// Sunshine 当前是否正在运行；未运行时不得经凭据轮换间接拉起。
+    fn is_running(&self) -> bool {
+        true
+    }
     fn set_credentials(&self, credentials: &creds::AdminCredentials) -> Result<(), HostError>;
     fn restart(&self) -> Result<(), HostError>;
 }
@@ -262,6 +266,15 @@ impl<H: SunshineHost> Sunshine<H> {
                 Err(e) => return Err(e.into()),
             },
             CredsLoad::Missing | CredsLoad::Insecure { .. } => {}
+        }
+
+        // 03 § 4：Sunshine 未运行时不得经凭据轮换 + restart 间接拉起，直接报不可用。
+        let host = Arc::clone(&self.host);
+        let running = tokio::task::spawn_blocking(move || host.is_running())
+            .await
+            .map_err(|e| HostError::Process(e.to_string()))?;
+        if !running {
+            return Err(SunshineError::SunshineUnavailable);
         }
 
         let credentials = creds::AdminCredentials::generate()?;
@@ -592,5 +605,61 @@ mod tests {
         let live = sunshine.live_enforced().await;
         assert_eq!(live, Some(true));
         assert!(!needs_restart(false, false, live));
+    }
+
+    // (PR review #3) 缺少管理凭据且 Sunshine 未运行时，必须返回 SunshineUnavailable，
+    // 不得写凭据文件、不得调用 set_credentials、不得调用 restart 间接拉起 Sunshine。
+    #[tokio::test]
+    async fn ensure_admin_credentials_returns_unavailable_without_starting_stopped_sunshine() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StoppedHost {
+            set_creds_calls: Arc<AtomicUsize>,
+            restart_calls: Arc<AtomicUsize>,
+        }
+        impl SunshineHost for StoppedHost {
+            fn verify_install(&self) -> Result<InstallInfo, install::InstallError> {
+                unimplemented!()
+            }
+            fn is_running(&self) -> bool {
+                false
+            }
+            fn set_credentials(&self, _: &creds::AdminCredentials) -> Result<(), HostError> {
+                self.set_creds_calls.fetch_add(1, Ordering::SeqCst);
+                Err(HostError::Command("must not be called".to_owned()))
+            }
+            fn restart(&self) -> Result<(), HostError> {
+                self.restart_calls.fetch_add(1, Ordering::SeqCst);
+                Err(HostError::Command("must not be called".to_owned()))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sc = tmp.path().join("sc");
+        let ss = tmp.path().join("ss");
+        std::fs::create_dir_all(&sc).unwrap();
+        std::fs::create_dir_all(&ss).unwrap();
+        let set_creds_calls = Arc::new(AtomicUsize::new(0));
+        let restart_calls = Arc::new(AtomicUsize::new(0));
+        let host = Arc::new(StoppedHost {
+            set_creds_calls: Arc::clone(&set_creds_calls),
+            restart_calls: Arc::clone(&restart_calls),
+        });
+        let sunshine = Sunshine::new(SunshinePaths::with_dirs(sc, ss), host);
+
+        let err = sunshine
+            .ensure_admin_credentials()
+            .await
+            .expect_err("stopped Sunshine must not rotate credentials or start");
+        assert!(
+            matches!(err, SunshineError::SunshineUnavailable),
+            "expected SunshineUnavailable, got: {err:?}"
+        );
+        assert!(
+            !sunshine.paths.cred_file.exists(),
+            "must not write cred_file when Sunshine is not running"
+        );
+        assert_eq!(set_creds_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(restart_calls.load(Ordering::SeqCst), 0);
     }
 }
