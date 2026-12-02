@@ -294,12 +294,13 @@ impl PairingCoordinator {
         let mut last_pending_count = 0usize;
         let matched = loop {
             if Instant::now() >= deadline {
-                // 只在 zero-match 轮询后到达这里；GET 本身受 deadline 约束。
+                // 只在 zero-match 轮询后到达这里；补做有界清理以删掉最后休眠窗口内新到的会话。
+                let cleanup = discovery_cleanup(api, req, "no matching session at deadline").await;
                 return Err(failure(
                     PairError::NoMatchingSession {
                         other_pending: last_pending_count,
                     },
-                    Cleanup::NotNeeded,
+                    cleanup,
                 ));
             }
             let pending_result = tokio::select! {
@@ -343,11 +344,13 @@ impl PairingCoordinator {
                 0 => {
                     let now = Instant::now();
                     if now >= deadline {
+                        let cleanup =
+                            discovery_cleanup(api, req, "no matching session at deadline").await;
                         return Err(failure(
                             PairError::NoMatchingSession {
                                 other_pending: pending.len(),
                             },
-                            Cleanup::NotNeeded,
+                            cleanup,
                         ));
                     }
                     let wake = std::cmp::min(now + self.poll_interval, deadline);
@@ -1003,5 +1006,37 @@ mod tests {
             err.cleanup
         );
         assert!(api.calls.lock().unwrap().contains(&"delete"));
+    }
+
+    // (review-2 #3) 零匹配正常到期：最后一段轮询休眠期间到达的匹配会话必须被清理，错误码仍为 NoMatchingSession。
+    #[tokio::test(start_paused = true)]
+    async fn zero_match_deadline_cleans_up_session_arriving_during_final_sleep() {
+        let api = Arc::new(MockPinApi::default());
+        let api_bg = Arc::clone(&api);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            api_bg.add(&id(1), "192.0.2.10");
+        });
+        let mut r = req();
+        r.timeout = Duration::from_millis(400);
+        let err = coordinator()
+            .pair_begin(owner_a(), &api, r)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.error, PairError::NoMatchingSession { .. }),
+            "expected NoMatchingSession, got {:?}",
+            err.error
+        );
+        assert!(
+            matches!(err.cleanup, Cleanup::Deleted(1)),
+            "zero-match deadline must clean up late-arriving session, got {:?}",
+            err.cleanup
+        );
+        assert!(!peer_left(&api), "orphan pending session must be deleted");
+        assert!(
+            !api.calls.lock().unwrap().contains(&"submit"),
+            "no POST after discovery deadline"
+        );
     }
 }
