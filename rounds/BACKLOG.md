@@ -4,7 +4,7 @@
 
 **本文只留未关闭条目。** 已处理的连同结论压成一行移到 [`BACKLOG-CLOSED.md`](BACKLOG-CLOSED.md)；
 实现与画板不一致的地方收在 [`design/DIVERGENCE.md`](../design/DIVERGENCE.md)，本文不重备一份（AGENTS.md 规则 3）。
-当前 **25 条未关闭项**。
+当前 **27 条未关闭项**。
 
 ## 怎么读这份表
 
@@ -21,8 +21,8 @@
 | **P2 功能缺口** | 1 | 该有没有的能力。**全部需所有者裁定**，界面类还要先补画板（规则 3）。 |
 | **P3 设计稿欠账** | — | 不用：实现与画板的偏离记 `design/DIVERGENCE.md`。 |
 | **P4 平台与分发** | 3 | 安装、签名、打包、三平台构建链、现场清单。 |
-| **P5 内部工程与验收** | 16 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
-| | **25** | |
+| **P5 内部工程与验收** | 18 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
+| | **27** | |
 
 **新增条目**：挑一档追在该档末尾，照同样的三行格式写；不新开档位，一条只进一档。
 **只收本项目自己的问题**：出在上游（Sunshine、moonlight-qt、Dear ImGui、OS）的不进本表；实现因此与画板对不上的，记 `design/DIVERGENCE.md`。
@@ -67,7 +67,7 @@
   - **产品**：全仓声明 GPL-3.0-or-later，但仓库里没有许可证全文，下游拿到源码或二进制时看不到条款。
   - **技术**：各 crate 的 `Cargo.toml` 已写 `license = "GPL-3.0-or-later"`，仓库根没有 `LICENSE` / `COPYING`。最小修法是放入 GPL-3.0 全文；属于纯文档，由所有者决定放进哪个分支。（R1，2026-12-01）
 
-## P5 · 内部工程与验收（16）
+## P5 · 内部工程与验收（18）
 
 - **标题**：Sunshine 长时间压测
   - **产品**：长时间 4K60 串流是否稳定（掉帧、编码器异常、内存）还没有数据。
@@ -117,3 +117,9 @@
 - **标题**：`win32/sensors.rs` 中 `should_emit_net` 为前缘限流而非后缘防抖，100ms 突发内后继 IP 就绪回调可能延后到退避定时器才触发重评
   - **产品**：几乎无感。极少见情况下若物理网口先触发链路就绪、20ms 后再就绪 IPv4 且期间无 `NetworkListManager` 事件，出口重评估会多等一次信道重试退避。
   - **技术**：`CallbackContext::should_emit_net` 在 `now - prev < 100ms` 时直接返回 `false` 丢弃突发尾回调。R3 审查第 1 轮 #7 为低危项，按评审边界不引入新定时器线程；后续结合真机插拔突发特征如确需优化，再改用后缘防抖。（R3，2026-12-02）
+- **标题**：macOS 剪贴板采样在 AppKit 主线程上执行 PNG 解码与 TIFF 转换
+  - **产品**：极端场景下（在 Mac 上复制接近 8 MiB 的大图）可能短暂阻塞 `display.*` / `privacy_status` 等其它 `on_main` 调用，偶发导致同窗口内入向数据连接等待超时。
+  - **技术**：`crates/ws-daemon/src/platform/macos/clipboard.rs` 的 `sample()` 在 `on_main` 闭包内直接调用 `ClipPayload::new` / `tiff_to_png`。当前体积上限有界（≤ 8 MiB PNG / ≤ 4 MiB TIFF），R5 第 2 轮审查记为 P3；后续可将原始字节拷贝出主线程后再在 blocking 池完成图像解码与转换。（R5，2026-12-03）
+- **标题**：Windows 剪贴板入向提交在截止时刻附近与外层 `timeout_at` 存在极窄竞态
+  - **产品**：极少见时序下（接近 15 s 传输截止时才完成剪贴板提交），Windows 剪贴板已变为新内容，但本机 `recent` 记录与对 Mac 的 `0x00` 确认可能因外层超时同时触发而丢失。
+  - **技术**：`crates/ws-agent/src/clipboard.rs` 内 `apply_check` 复核 `Instant::now() < deadline` 后执行平台层 `EmptyClipboard` + `SetClipboardData`，随后外层 `tokio::time::timeout_at(deadline, ...)` 可能抢先返回。R5 第 2 轮审查记为 P3；可结合后续重构给 `apply_check` 预留余量或拆分超时阶段。（R5，2026-12-03）

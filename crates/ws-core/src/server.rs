@@ -1422,11 +1422,12 @@ pub async fn serve<H: ServiceHandler>(
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(quinn::VarInt::from_u32(15_000).into()));
     // 握手完成前即生效的资源界：控制面恰好需要 1 条 client bidi（RPC）+ 1 条 client uni
-    // （lease）；64KiB 滑动窗口既限制未认证连接的内存暴露，也足以流式吞吐任意大小的
-    // 应用消息（含 >64KiB 剪贴板正文）；send_window 512KiB 为单流发送侧上限。
+    // （lease）；单流 64KiB 滑动窗口既限制单流缓冲，也足以流式吞吐任意大小的应用消息；
+    // 连接级 receive_window 设为 512KiB（8x 单流窗口），避免 Stream 0 积压耗尽连接级窗口
+    // 从而饿死 Stream 2 的 presence_lease 续租；send_window 512KiB 为发送侧上限。
     transport.max_concurrent_bidi_streams(1u32.into());
     transport.max_concurrent_uni_streams(1u32.into());
-    transport.receive_window((64 * 1024u32).into());
+    transport.receive_window((512 * 1024u32).into());
     transport.stream_receive_window((64 * 1024u32).into());
     transport.send_window(512 * 1024);
     server_cfg.transport_config(Arc::new(transport));

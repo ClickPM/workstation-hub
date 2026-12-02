@@ -47,6 +47,24 @@ fn push_recent(ring: &mut VecDeque<LocalClipboardEntry>, entry: LocalClipboardEn
     }
 }
 
+/// 按本机 `MAX_DIB_BYTES` 预算在元数据阶段提前拒绝必然无法 apply 的大图，避免无谓拉取与解码。
+fn exceeds_local_dib_budget(offer: &ClipOffer) -> bool {
+    if offer.kind != ClipboardKind::Image {
+        return false;
+    }
+    let Some(info) = offer.image.as_ref() else {
+        return true;
+    };
+    let Some(total) = (info.w as usize)
+        .checked_mul(info.h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|px| 124usize.checked_add(px))
+    else {
+        return true;
+    };
+    total > crate::win32::clipboard::MAX_DIB_BYTES
+}
+
 struct Inner {
     /// 按当前已认证对端 SPKI 标记的完成元数据：身份并发变更时绝不暴露错配数据。
     recent: HashMap<String, (HostId, VecDeque<LocalClipboardEntry>)>,
@@ -156,7 +174,9 @@ impl ClipboardCoordinator {
         instance: InstanceId,
         offer: ClipOffer,
     ) {
-        if validate_offer(&offer, ClipboardOrigin::Macos, MAX_IMAGE_PIXELS).is_err() {
+        if validate_offer(&offer, ClipboardOrigin::Macos, MAX_IMAGE_PIXELS).is_err()
+            || exceeds_local_dib_budget(&offer)
+        {
             return;
         }
         // 仅元数据入队；序号基线在入队时刻捕获，出队后不得重新采样：
@@ -383,7 +403,7 @@ impl ClipboardCoordinator {
         if *host.pinned_spki_sha256.as_bytes() != *job.peer.as_bytes() {
             return;
         }
-        if !Self::kind_enabled(&host, job.offer.kind) {
+        if !Self::kind_enabled(&host, job.offer.kind) || exceeds_local_dib_budget(&job.offer) {
             return;
         }
         if !registry_lease.live() {

@@ -54,6 +54,15 @@
 - 未关闭 high（设计层）→ **已裁定关闭（2026-12-03）**：macOS 公开 `NSPasteboard` API 不提供以 `changeCount` 为条件的原子替换且严禁私有 API。所有者于 2026-12-03 拍板接受公开 API 最佳努力自动写入（主线程临写前复核 `changeCount` + `clearContents`/`writeObjects`，不宣称原子性）；已回写 `docs/architecture/02-protocol-and-ffi-spec.md` § 1.5。
 - P2 实测：采纳，自动化实机证据与仍需到场的原生剪贴板、敏感条目和传输峰值检查分别记账。复审及最终结论待补。
 - 整改后初测：Windows workspace Clippy（`-D warnings`）和 `cargo test -p ws-agent -p ws-core --locked clipboard` 通过；新增 200 KiB 双向正文跨 64 KiB QUIC 窗口用例。Mac mini `cargo clippy -p ws-daemon --all-targets --locked -- -D warnings` 和 `cargo test -p ws-daemon --lib --locked clipboard` 通过（16 项）。这些结果不等于 Linux CI 或 0 high。
+- **第 2 轮**（`0ab4fc4...f2e9406`，`--scope branch`，Mac mini 隔离副本 `/tmp/ws-r5-review-r2/repo`，`agy --model claude-opus-5-5-high --sandbox --disable-slash-commands`，记录 `20261202-150216-75431-review.out.md`，退出码 `0`，审查前后 `HEAD` 均为 `f2e9406`、`git status --porcelain` 均为空）：**`findings: 8（high 0 / P2 3 / P3 5）`**
+  1. `[P2]` `crates/ws-agent/src/clipboard/tests.rs:97,121,132` 协调器三条单测未经过 `ClipboardCoordinator` 真实入口，属于假通过 → **采纳** → 重写为基于真实 `HostRegistry` + `ws_core::server` + `ClipboardPort` 调用 `record_entry` / `snapshot` / `snapshot_row` / `offer` / `process_inbound` 的回归测试，并补大图 pre-pull 拒绝用例。
+  2. `[P2]` `rounds/round-05/round-05.md` 平台剪贴板原生端到端复制粘贴、敏感条目与传输峰值 RSS 尚未在目标机实测 → **部分采纳 / 攒批待验** → 当前所有者不在电脑前，按授权将需人工桌面操作的原生剪贴板复制粘贴、敏感样本与带连接峰值 RSS 明确保留在「现场批次」，不宣称已完成；合入 `main` 前由所有者到场补齐命令与输出。
+  3. `[P2]` `crates/ws-core/src/server.rs:899-904` resume 时 `clipboard` 能力翻转关闭连接未写进 `02` → **采纳** → 已在 `docs/architecture/02-protocol-and-ffi-spec.md` § 1.2 补全该会话校验规则。
+  4. `[P3]` `crates/ws-agent/src/clipboard.rs:159,499` Windows 入向超 32 MiB DIB 预算的图片仍先拉正文再解码拒绝 → **采纳** → 新增 `exceeds_local_dib_budget(&offer)` 在 `offer()` 与 `process_inbound()` 拉取前直接拦截。
+  5. `[P3]` `crates/ws-daemon/src/platform/macos/clipboard.rs:281,292-296` macOS 采样在 AppKit 主线程做 PNG 解码与 TIFF 转换 → **记 BACKLOG** → 按评审边界不新增跨线程/阻塞派发改动，已登记 `rounds/BACKLOG.md`（有界 8 MiB / 4 MiB 上限，不阻断）。
+  6. `[P3]` `crates/ws-core/src/server.rs:1427-1431` 控制连接连接级 `receive_window` 为 64 KiB 与单流相同，Stream 0 积压可能饿死 Stream 2 续租 → **采纳** → 将控制连接 `receive_window` 调为 `512 * 1024`（8× 单流窗口，匹配 `send_window`）。
+  7. `[P3]` `crates/ws-agent/src/clipboard.rs:528-570` Windows 入向在截止时刻附近提交后可能因外层 `timeout_at` 丢失 `recent` 与 `0x00` 确认 → **记 BACKLOG** → 窄窗口低概率项，已登记 `rounds/BACKLOG.md`。
+  8. `[P3]` `crates/ws-daemon/src/clipboard.rs:206-210` 8 个保留会话上限映射为 `ticket_expired` 与 `02` 不一致 → **采纳** → 改为 `ErrorCode::Internal`。
 
 ## 本轮实测
 

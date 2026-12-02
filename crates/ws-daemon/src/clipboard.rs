@@ -205,7 +205,7 @@ impl ClipboardService {
         self.prune_locked(&mut state, now);
         if state.received_seq.len() >= 8 && !state.received_seq.contains_key(&peer.session_id) {
             return Err(wire_err(
-                ErrorCode::TicketExpired,
+                ErrorCode::Internal,
                 "clipboard session sequence limit reached",
             ));
         }

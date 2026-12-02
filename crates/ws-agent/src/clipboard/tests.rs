@@ -93,51 +93,385 @@ fn clipboard_recent_ring_newest_first_bounded_no_bodies() {
     }
 }
 
-#[test]
-fn clipboard_peer_tagged_recent_hidden_on_spki_change() {
-    // peer 标记语义：写入使用当前 peer；身份变更后旧 peer 的数据绝不暴露。
+#[tokio::test]
+async fn clipboard_peer_tagged_recent_hidden_on_spki_change() {
+    use crate::check::CheckOptions;
+    use crate::paths::AgentPaths;
+    use crate::registry::RegistryConfig;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::sync::watch;
+    use ws_core::channel::{ChannelParams, ManualEnvironment};
+    use ws_core::identity::Identity;
+    use ws_proto::config::hosts::{
+        EndpointConfig, HostClipboardConfig, HostConfig, HostsFile, LinkKind, Os, SpkiSha256,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "wsh-clip-spki-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let paths = AgentPaths::from_root(&root);
+    paths.ensure_dirs().unwrap();
     let peer_a = HostId::from_bytes([1u8; 32]);
     let peer_b = HostId::from_bytes([2u8; 32]);
-    let mut map: HashMap<String, (HostId, VecDeque<LocalClipboardEntry>)> = HashMap::new();
-    let ring_entry = test_entry(1);
-    let mut ring = VecDeque::new();
-    push_recent(&mut ring, ring_entry);
-    map.insert("h".into(), (peer_a, ring));
-    // SPKI 变更（peer_b）过滤后不可见。
-    let visible = map
-        .get("h")
-        .filter(|(peer, _)| *peer == peer_b)
-        .map(|(_, r)| r.len());
-    assert_eq!(visible, None);
-    // 同一 peer 可见。
-    let visible = map
-        .get("h")
-        .filter(|(peer, _)| *peer == peer_a)
-        .map(|(_, r)| r.len());
-    assert_eq!(visible, Some(1));
-}
-
-#[test]
-fn clipboard_delayed_offer_baseline_not_resampled() {
-    // 入队时刻捕获 expected_os_seq；出队时若当前序号已推进则任务整体失效，
-    // 绝不用更晚的序号作基线（用户新复制内容之上不得叠加远程写入）。
-    let job_seq = 100u32;
-    let current = 101u32;
-    assert!(job_seq != current, "stale baseline must be detected");
-    // 未推进则匹配。
-    assert_eq!(job_seq, 100u32);
-}
-
-#[test]
-fn clipboard_offer_proof_exact_session_instance() {
-    // 路由证明精确匹配语义：session/instance 任一不一致即 fail closed。
-    let s1 = SessionId::from([1u8; 16]);
-    let s2 = SessionId::from([2u8; 16]);
-    let i1 = InstanceId::from([1u8; 16]);
-    let i2 = InstanceId::from([2u8; 16]);
-    assert!(s1 == s1 && i1 == i1);
-    assert!(
-        s1 != s2 || i1 != i2,
-        "mismatched proof must not compare equal"
+    let make_host = |spki: HostId| HostConfig {
+        id: "mac".into(),
+        label: "Mac".into(),
+        os: Os::Macos,
+        enabled: true,
+        pinned_spki_sha256: SpkiSha256::from_bytes(*spki.as_bytes()),
+        ssh_bootstrap_target: "mac".into(),
+        endpoints: vec![EndpointConfig {
+            id: "lan".into(),
+            priority: 1,
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 19999)),
+            kind_hint: LinkKind::Wired,
+            via_host: None,
+            bind_local_ip: None,
+        }],
+        clipboard: HostClipboardConfig {
+            enabled: true,
+            text: true,
+            image: true,
+        },
+    };
+    std::fs::write(
+        paths.hosts_toml(),
+        HostsFile {
+            hosts: vec![make_host(peer_a)],
+        }
+        .to_toml_string()
+        .unwrap(),
+    )
+    .unwrap();
+    let reg = Arc::new(
+        HostRegistry::load_and_start(RegistryConfig {
+            paths,
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap(),
     );
+    let (_tx, rx) = watch::channel(1u32);
+    let port = ClipboardPort::new(0, rx, Default::default());
+    let coord = ClipboardCoordinator::new(reg.clone(), Some(port));
+    let lease_a = reg
+        .clipboard_hosts()
+        .await
+        .into_iter()
+        .find(|(h, _, _)| h.id == "mac")
+        .unwrap()
+        .2;
+
+    coord.record_entry("mac", &peer_a, &lease_a, test_entry(1));
+    let snap_a = coord.snapshot(Some("mac")).await;
+    assert_eq!(snap_a.items.len(), 1);
+    assert_eq!(snap_a.items[0].recent.len(), 1);
+
+    // 更换 pinned SPKI 为 peer_b：旧租约失效，且 snapshot / snapshot_row 均隐藏旧 peer 记录。
+    reg.upsert_trusted_host(make_host(peer_b)).await.unwrap();
+    assert!(!lease_a.live());
+    let snap_b = coord.snapshot(Some("mac")).await;
+    assert_eq!(snap_b.items.len(), 1);
+    assert!(snap_b.items[0].recent.is_empty());
+    let (row_b, _) = coord.snapshot_row("mac").await;
+    assert!(row_b.expect("row").recent.is_empty());
+    // 失效租约再写也不复活。
+    coord.record_entry("mac", &peer_a, &lease_a, test_entry(2));
+    assert!(coord.snapshot(Some("mac")).await.items[0].recent.is_empty());
+
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(test)]
+mod coord_dispatch_tests {
+    use super::*;
+    use crate::check::CheckOptions;
+    use crate::paths::AgentPaths;
+    use crate::registry::RegistryConfig;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::watch;
+    use ws_core::channel::{ChannelParams, ManualEnvironment};
+    use ws_core::identity::Identity;
+    use ws_core::server::{PeerInfo, ServerConfig, ServiceHandler, serve};
+    use ws_core::tls::TrustStore;
+    use ws_proto::RawCbor;
+    use ws_proto::clipboard::TEXT_MIME;
+    use ws_proto::config::hosts::{
+        EndpointConfig, HostClipboardConfig, HostConfig, HostsFile, LinkKind, Os, SpkiSha256,
+    };
+    use ws_proto::error_code::ErrorCode;
+    use ws_proto::wire::hello::Capability;
+    use ws_proto::wire::ids::OfferId;
+    use ws_proto::wire::rpc::{ClipImageInfo, RpcCall, RpcResult, WireError};
+
+    struct PullCounterHandler {
+        pulls: AtomicUsize,
+    }
+
+    impl ServiceHandler for PullCounterHandler {
+        async fn handle(&self, _peer: &PeerInfo, call: RpcCall) -> Result<RpcResult, WireError> {
+            if matches!(call, RpcCall::ClipboardPull(_)) {
+                self.pulls.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(WireError {
+                code: ErrorCode::NotSupported,
+                message: "unused".into(),
+            })
+        }
+
+        async fn state_snapshot(&self, _peer: &PeerInfo) -> RawCbor {
+            RawCbor::from_bytes(vec![0xf6]).unwrap()
+        }
+    }
+
+    async fn setup_live_clipboard_coord(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        Arc<HostRegistry>,
+        Arc<ClipboardCoordinator>,
+        ClipboardPort,
+        HostId,
+        ClipboardRoute,
+        Arc<PullCounterHandler>,
+        ws_core::server::ServerHandle,
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-clip-{tag}-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let client_id = Identity::generate().unwrap();
+        let srv_id = Identity::generate().unwrap();
+        let handler = Arc::new(PullCounterHandler {
+            pulls: AtomicUsize::new(0),
+        });
+        let srv = serve(
+            ServerConfig {
+                listen: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+                identity: srv_id.clone(),
+                trust: TrustStore::new([client_id.host_id()]),
+                capabilities: vec![Capability::Clipboard],
+                session: Default::default(),
+                limits: Default::default(),
+            },
+            handler.clone(),
+        )
+        .await
+        .unwrap();
+        let peer_id = srv_id.host_id();
+        std::fs::write(
+            paths.hosts_toml(),
+            HostsFile {
+                hosts: vec![HostConfig {
+                    id: "mac".into(),
+                    label: "Mac".into(),
+                    os: Os::Macos,
+                    enabled: true,
+                    pinned_spki_sha256: SpkiSha256::from_bytes(*peer_id.as_bytes()),
+                    ssh_bootstrap_target: "mac".into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "lan".into(),
+                        priority: 1,
+                        addr: srv.local_addrs()[0],
+                        kind_hint: LinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                    clipboard: HostClipboardConfig {
+                        enabled: true,
+                        text: true,
+                        image: true,
+                    },
+                }],
+            }
+            .to_toml_string()
+            .unwrap(),
+        )
+        .unwrap();
+        let reg = Arc::new(
+            HostRegistry::load_and_start(RegistryConfig {
+                paths,
+                identity: client_id,
+                env: Arc::new(ManualEnvironment::new()),
+                channel_params: ChannelParams::default(),
+                capabilities: vec![Capability::Clipboard],
+                check_options: CheckOptions::default(),
+                self_write_suppressor: None,
+                notifications: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let route = loop {
+            if let Some(handle) = reg.active_channel_handle("mac").await
+                && let Some(route) = handle.clipboard_route().await
+            {
+                break route;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for active clipboard route"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let (_tx, rx) = watch::channel(1u32);
+        let port = ClipboardPort::new(0, rx, Default::default());
+        let coord = ClipboardCoordinator::new(reg.clone(), Some(port.clone()));
+        (root, reg, coord, port, peer_id, route, handler, srv)
+    }
+
+    fn text_offer(seq: u64) -> ClipOffer {
+        ClipOffer {
+            offer_id: OfferId::from([seq as u8; 16]),
+            origin: ClipboardOrigin::Macos,
+            seq,
+            kind: ClipboardKind::Text,
+            mimes: vec![TEXT_MIME.into()],
+            total_bytes: 5,
+            entries: vec![],
+            image: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn clipboard_delayed_offer_baseline_not_resampled() {
+        let (root, reg, coord, port, peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("baseline").await;
+        let current_seq = port.sequence();
+        assert_ne!(current_seq, 0);
+
+        // 1. offer() 必须在入队瞬间捕获当前 OS 序号并写入 Job。
+        coord.offer(
+            "mac".into(),
+            peer_id,
+            route.session_id,
+            route.instance_id,
+            text_offer(1),
+        );
+        let mut rx = coord.jobs_rx.lock().expect("jobs rx").take().unwrap();
+        let Job::Inbound(queued) = rx.try_recv().expect("offer must be queued");
+        assert_eq!(queued.expected_os_seq, current_seq);
+
+        // 2. 携带过时基线序号调用 process_inbound：绝不重新采样，必须在发 ClipboardPull 前退出。
+        let (notify_tx, mut notify_rx) = mpsc::channel(4);
+        coord
+            .process_inbound(
+                OfferJob {
+                    host_id: "mac".into(),
+                    peer: peer_id,
+                    session: route.session_id,
+                    instance: route.instance_id,
+                    offer: text_offer(2),
+                    expected_os_seq: current_seq.wrapping_sub(1),
+                },
+                &notify_tx,
+            )
+            .await;
+        assert_eq!(handler.pulls.load(Ordering::SeqCst), 0);
+        assert!(notify_rx.try_recv().is_err());
+
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn clipboard_offer_proof_exact_session_instance() {
+        let (root, reg, coord, port, peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("proof").await;
+        let current_seq = port.sequence();
+        let (notify_tx, mut notify_rx) = mpsc::channel(4);
+
+        let wrong_session = SessionId::from({
+            let mut b = *route.session_id.as_bytes();
+            b[0] ^= 0xff;
+            b
+        });
+        coord
+            .process_inbound(
+                OfferJob {
+                    host_id: "mac".into(),
+                    peer: peer_id,
+                    session: wrong_session,
+                    instance: route.instance_id,
+                    offer: text_offer(10),
+                    expected_os_seq: current_seq,
+                },
+                &notify_tx,
+            )
+            .await;
+
+        let wrong_instance = InstanceId::from({
+            let mut b = *route.instance_id.as_bytes();
+            b[0] ^= 0xff;
+            b
+        });
+        coord
+            .process_inbound(
+                OfferJob {
+                    host_id: "mac".into(),
+                    peer: peer_id,
+                    session: route.session_id,
+                    instance: wrong_instance,
+                    offer: text_offer(11),
+                    expected_os_seq: current_seq,
+                },
+                &notify_tx,
+            )
+            .await;
+
+        assert_eq!(handler.pulls.load(Ordering::SeqCst), 0);
+        assert!(notify_rx.try_recv().is_err());
+
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn clipboard_oversized_dib_offer_rejected_before_pull() {
+        let (root, reg, coord, _port, peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("dibcap").await;
+        let big_image = ClipOffer {
+            offer_id: OfferId::from([0x55; 16]),
+            origin: ClipboardOrigin::Macos,
+            seq: 20,
+            kind: ClipboardKind::Image,
+            mimes: vec![ws_proto::clipboard::PNG_MIME.into()],
+            total_bytes: 1_000_000,
+            entries: vec![],
+            image: Some(ClipImageInfo { w: 5120, h: 2880 }),
+        };
+        coord.offer(
+            "mac".into(),
+            peer_id,
+            route.session_id,
+            route.instance_id,
+            big_image,
+        );
+        let mut rx = coord.jobs_rx.lock().expect("jobs rx").take().unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "oversized DIB offer must be dropped before enqueue"
+        );
+        assert_eq!(handler.pulls.load(Ordering::SeqCst), 0);
+
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
