@@ -13,16 +13,22 @@ use ws_proto::wire::rpc::{HostInfoResult, HostPrivacyStatusResult, SunshineStatu
 use ws_proto::wire::rpc::{MacPrivacyStatus, PermissionStatus};
 
 #[cfg(target_os = "macos")]
-fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program)
-        .args(args)
-        .output()
-        .ok()?;
+fn command_output_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let output = crate::platform::run_command_with_timeout(program, args, timeout).ok()?;
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     (!text.is_empty()).then_some(text)
+}
+
+#[cfg(target_os = "macos")]
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    command_output_with_timeout(program, args, crate::platform::PROBE_COMMAND_TIMEOUT)
 }
 
 #[cfg(target_os = "macos")]
@@ -400,5 +406,17 @@ mod tests {
             ran_on, worker_tid,
             "linux privacy probe must run on spawn_blocking, not the Tokio worker thread"
         );
+    }
+
+    // (review-3 #7) macOS sw_vers 探针超时后返回 None，os_version 回落为 unknown。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn command_output_timeout_returns_none() {
+        let out = command_output_with_timeout(
+            "/bin/sleep",
+            &["2"],
+            std::time::Duration::from_millis(100),
+        );
+        assert_eq!(out, None);
     }
 }

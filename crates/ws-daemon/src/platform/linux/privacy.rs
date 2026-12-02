@@ -168,10 +168,12 @@ fn strip_gsettings_value(text: &str) -> String {
     text.trim().trim_matches('\'').to_owned()
 }
 
-fn gsettings_value(key: &str) -> Result<String, String> {
-    let output = std::process::Command::new("/usr/bin/gsettings")
-        .args(["get", "org.gnome.settings-daemon.plugins.power", key])
-        .output()
+fn gsettings_value_with(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let output = crate::platform::run_command_with_timeout(program, args, timeout)
         .map_err(|e| e.to_string())?;
     if output.status.success() {
         Ok(strip_gsettings_value(&String::from_utf8_lossy(
@@ -180,6 +182,14 @@ fn gsettings_value(key: &str) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
     }
+}
+
+fn gsettings_value(key: &str) -> Result<String, String> {
+    gsettings_value_with(
+        "/usr/bin/gsettings",
+        &["get", "org.gnome.settings-daemon.plugins.power", key],
+        crate::platform::PROBE_COMMAND_TIMEOUT,
+    )
 }
 
 pub fn gsd_power_user() -> GsdPower {
@@ -578,5 +588,14 @@ mod tests {
 
         let unreadable = gdm_autologin_from_path(dir.path());
         assert!(!unreadable.known);
+    }
+
+    // (review-3 #7) gsettings 子进程超时后被终止并回收，返回 Err 使对应字段为未知（None）。
+    #[test]
+    fn gsettings_timeout_returns_error_promptly() {
+        let start = std::time::Instant::now();
+        let res = gsettings_value_with("/bin/sleep", &["2"], std::time::Duration::from_millis(100));
+        assert!(res.is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 }

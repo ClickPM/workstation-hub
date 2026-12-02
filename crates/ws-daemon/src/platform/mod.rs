@@ -117,6 +117,61 @@ pub fn unix_hostname() -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// 同步探针子进程的默认执行期限（如 macOS `sw_vers`、Linux `gsettings`）。
+pub(crate) const PROBE_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 带执行期限地运行短输出探针子进程；超时后 kill 并 wait 回收，返回 TimedOut。
+pub(crate) fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
+
+    const MAX_CAPTURE: u64 = 64 * 1024;
+    const POLL_STEP: Duration = Duration::from_millis(20);
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("{program} timed out after {timeout:?}"),
+                    ));
+                }
+                std::thread::sleep(std::cmp::min(POLL_STEP, deadline - now));
+            }
+        }
+    };
+    let mut stdout = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        let _ = out.take(MAX_CAPTURE).read_to_end(&mut stdout);
+    }
+    let mut stderr = Vec::new();
+    if let Some(err) = child.stderr.take() {
+        let _ = err.take(MAX_CAPTURE).read_to_end(&mut stderr);
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// 当前平台的 Sunshine host 适配器。
 pub fn sunshine_host() -> impl SunshineHost {
     #[cfg(target_os = "macos")]
@@ -126,5 +181,29 @@ pub fn sunshine_host() -> impl SunshineHost {
     #[cfg(target_os = "linux")]
     {
         linux::sunshine::LinuxSunshineHost::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    // (review-3 #7) 探针子进程超时必须被终止并回收，在期限内返回 TimedOut。
+    #[test]
+    fn run_command_with_timeout_kills_and_reaps_slow_child() {
+        let start = Instant::now();
+        let err = run_command_with_timeout("/bin/sleep", &["2"], Duration::from_millis(100))
+            .expect_err("slow probe child must time out");
+        let elapsed = start.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "timeout must kill child promptly, took {elapsed:?}"
+        );
+
+        let out = run_command_with_timeout("/bin/echo", &["ok"], Duration::from_secs(2)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
     }
 }
