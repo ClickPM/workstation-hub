@@ -12,5 +12,10 @@ repository.workspace = true
 name = "ws"
 path = "src/main.rs"
 
+[dependencies]
+ws-proto = { path = "../ws-proto", version = "0.1.0" }
+ws-agent = { path = "../ws-agent", version = "0.1.0", default-features = false }
+rand.workspace = true
+
 [lints]
 workspace = true

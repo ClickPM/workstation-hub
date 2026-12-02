@@ -791,6 +791,20 @@ impl ControlClient {
         out
     }
 
+    /// 优雅退出时在 Stream 2 发送 `ttl_ms = 0`（LeaseDisarm）并结束写端，等待对端确认 FIN。
+    pub async fn disarm_lease(&self) -> Result<(), CallError> {
+        let mut slot = self.stream2.lock().await;
+        if slot.is_none() {
+            *slot = Some(self.conn.open_uni().await.map_err(|_| CallError::Closed)?);
+        }
+        let stream = slot.as_mut().ok_or(CallError::Closed)?;
+        let lease = PresenceLease { ttl_ms: 0 };
+        write_frame(stream, &ControlMessage::PresenceLease(lease)).await?;
+        let _ = stream.finish();
+        let _ = stream.stopped().await;
+        Ok(())
+    }
+
     /// 关闭连接。
     pub fn close(&self) {
         self.conn.close(0u32.into(), b"close");

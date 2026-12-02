@@ -1,10 +1,26 @@
 //! `ws-local` 本地 IPC 协议类型。
 
-use crate::codec::RawCbor;
-use crate::wire::ids::RequestId;
+use crate::codec::{RawCbor, decode_single};
+use crate::wire::event::HealthStatus;
+use crate::wire::ids::{EdidHash, RequestId};
 use crate::wire::message::{EnvelopePayload, encode_envelope, scan_type};
-use crate::wire::rpc::{Delivery, WireError};
+use crate::wire::rpc::{CaptureTarget, Delivery, WireError};
 use minicbor::{Decode, Decoder, Encode, Encoder, decode, encode};
+
+/// 将任意 `ws-local` 载荷类型编码为 `RawCbor`。
+pub fn encode_raw<T: Encode<()>>(
+    value: &T,
+) -> Result<RawCbor, encode::Error<std::convert::Infallible>> {
+    let mut buf = Vec::new();
+    let mut enc = Encoder::new(&mut buf);
+    value.encode(&mut enc, &mut ())?;
+    Ok(RawCbor::from_bytes(buf).expect("encoded single CBOR item"))
+}
+
+/// 将 `RawCbor` 解码为指定的 `ws-local` 载荷类型。
+pub fn decode_raw<T: for<'b> Decode<'b, ()>>(raw: &RawCbor) -> Result<T, decode::Error> {
+    decode_single(raw.as_bytes())
+}
 
 /// 每个状态订阅者的有界队列长度。
 pub const SUBSCRIBER_QUEUE_LEN: usize = 256;
@@ -476,5 +492,899 @@ impl<'b, C> Decode<'b, C> for LocalMessage {
                 Self::Unknown
             }
         })
+    }
+}
+
+// ---- R3 ws-local 方法与订阅快照载荷类型（02 § 4.1）----
+
+wire_enum! {
+    /// `ws-local` 中的主机操作系统。
+    pub enum LocalOs {
+        /// macOS。
+        Macos = "macos",
+        /// Linux。
+        Linux = "linux",
+        /// Windows。
+        Windows = "windows",
+    }
+}
+
+impl From<crate::config::hosts::Os> for LocalOs {
+    fn from(value: crate::config::hosts::Os) -> Self {
+        match value {
+            crate::config::hosts::Os::Macos => Self::Macos,
+            crate::config::hosts::Os::Linux => Self::Linux,
+            crate::config::hosts::Os::Windows => Self::Windows,
+        }
+    }
+}
+
+wire_enum! {
+    /// `ws-local` 中的端点链路类型。
+    pub enum LocalLinkKind {
+        /// USB4 / Thunderbolt。
+        Usb4Tb = "usb4_tb",
+        /// 有线网络。
+        Wired = "wired",
+        /// Wi-Fi。
+        Wifi = "wifi",
+        /// 其他。
+        Other = "other",
+    }
+}
+
+impl From<crate::config::hosts::LinkKind> for LocalLinkKind {
+    fn from(value: crate::config::hosts::LinkKind) -> Self {
+        match value {
+            crate::config::hosts::LinkKind::Usb4Tb => Self::Usb4Tb,
+            crate::config::hosts::LinkKind::Wired => Self::Wired,
+            crate::config::hosts::LinkKind::Wifi => Self::Wifi,
+            crate::config::hosts::LinkKind::Other => Self::Other,
+        }
+    }
+}
+
+wire_enum! {
+    /// `ws-local` 中的主机信道状态。
+    pub enum LocalChannelState {
+        /// 建连中。
+        Connecting = "connecting",
+        /// 存在健康 Active 连接。
+        Active = "active",
+        /// 全部端点断开或不可达。
+        Disconnected = "disconnected",
+        /// 主机已禁用。
+        Disabled = "disabled",
+    }
+}
+
+wire_enum! {
+    /// `ws-local` 中的端点角色。
+    pub enum LocalEndpointRole {
+        /// 当前活动端点。
+        Active = "active",
+        /// 当前热备端点。
+        Standby = "standby",
+        /// 空闲 / 未选中。
+        Idle = "idle",
+    }
+}
+
+wire_enum! {
+    /// `hosts.check` 端点诊断状态（04 § 二）。
+    pub enum LocalCheckStatus {
+        /// 握手、SPKI 与 ping 全通过。
+        Reachable = "reachable",
+        /// 对端 SPKI 与锚定值不符（高危）。
+        PinnedKeyMismatch = "pinned_key_mismatch",
+        /// 本机无直达出口网卡。
+        NotReachableFromHere = "not_reachable_from_here",
+        /// 依赖的 `via_host` 不可达。
+        BlockedByDependency = "blocked_by_dependency",
+        /// 对端不可达或连接被拒。
+        Down = "down",
+        /// 探测超时。
+        Timeout = "timeout",
+        /// API revision 区间不兼容。
+        VersionIncompatible = "version_incompatible",
+    }
+}
+
+wire_enum! {
+    /// `hosts.bootstrap` 结果状态。
+    pub enum LocalBootstrapStatus {
+        /// 引导全流程完成。
+        Completed = "completed",
+        /// `--dry-run` 预检通过。
+        DryRunOk = "dry_run_ok",
+        /// 首次遇到未知主机密钥，需人类核对指纹后带 `confirm_host_key` 再次调用。
+        HostKeyConfirmationRequired = "host_key_confirmation_required",
+        /// 被 `hosts.cancel_bootstrap` 取消。
+        Cancelled = "cancelled",
+    }
+}
+
+wire_enum! {
+    /// 视频源 owner 推导置信度（owner 未知时省略字段）。
+    pub enum LocalOwnerConfidence {
+        /// `active_only` 读回直接确认。
+        High = "high",
+        /// 由排除法或 HPD / USB 信号推导。
+        Medium = "medium",
+        /// 低置信度推断。
+        Low = "low",
+    }
+}
+
+wire_enum! {
+    /// VCP 读回可靠性标注（02 § 3.2）。
+    pub enum LocalVcpReadback {
+        /// 本机为当前源时可靠。
+        ActiveOnly = "active_only",
+        /// 读回不可靠。
+        Unreliable = "unreliable",
+    }
+}
+
+wire_enum! {
+    /// 主控存在租约状态。
+    pub enum LocalLeaseState {
+        /// 从未续租。
+        None = "none",
+        /// 租约有效。
+        Active = "active",
+        /// 租约过期。
+        Expired = "expired",
+    }
+}
+
+wire_struct! {
+    /// `hosts.list` 空参数。
+    pub struct LocalHostsListParams {
+        req {}
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `ws-local` 端点配置输入项（用于 `hosts.put` 与引导建议）。
+    pub struct LocalEndpointSpec {
+        req {
+            /// 端点 id。
+            id: String = "id",
+            /// 优先级，数值越小越优。
+            priority: u32 = "priority",
+            /// 地址（`IP:port` 或裸 IP）。
+            addr: String = "addr",
+            /// 链路类型提示。
+            kind_hint: LocalLinkKind = "kind_hint",
+        }
+        opt {
+            /// 可选依赖中转主机 id。
+            via_host: Option<String> = "via_host",
+            /// 可选本机绑定 IP。
+            bind_local_ip: Option<String> = "bind_local_ip",
+        }
+    }
+}
+
+wire_struct! {
+    /// `ws-local` 端点运行时摘要。
+    pub struct LocalEndpointSummary {
+        req {
+            /// 端点 id。
+            id: String = "id",
+            /// 优先级。
+            priority: u32 = "priority",
+            /// 地址。
+            addr: String = "addr",
+            /// 配置中的类型提示。
+            kind_hint: LocalLinkKind = "kind_hint",
+        }
+        opt {
+            /// 运行时按出口网卡判定的类型。
+            runtime_kind: Option<LocalLinkKind> = "runtime_kind",
+            /// 运行时出口网卡名。
+            egress_interface: Option<String> = "egress_interface",
+            /// 依赖中转主机 id。
+            via_host: Option<String> = "via_host",
+            /// 本机绑定 IP。
+            bind_local_ip: Option<String> = "bind_local_ip",
+            /// 当前角色。
+            role: Option<LocalEndpointRole> = "role",
+            /// 最近 RTT（毫秒）。
+            rtt_ms: Option<u32> = "rtt_ms",
+        }
+    }
+}
+
+wire_struct! {
+    /// `ws-local` 主机运行时摘要。
+    pub struct LocalHostSummary {
+        req {
+            /// 主机 id。
+            id: String = "id",
+            /// 显示名。
+            label: String = "label",
+            /// 操作系统。
+            os: LocalOs = "os",
+            /// 是否启用。
+            enabled: bool = "enabled",
+            /// 锚定 SPKI SHA-256（64 位小写 hex）。
+            pinned_spki_sha256: String = "pinned_spki_sha256",
+            /// SSH 引导目标。
+            ssh_bootstrap_target: String = "ssh_bootstrap_target",
+            /// 当前信道状态。
+            state: LocalChannelState = "state",
+            /// 端点摘要列表。
+            endpoints: Vec<LocalEndpointSummary> = "endpoints",
+        }
+        opt {
+            /// 当前 Active 端点 id。
+            active_endpoint_id: Option<String> = "active_endpoint_id",
+            /// 当前 Standby 端点 id。
+            standby_endpoint_id: Option<String> = "standby_endpoint_id",
+            /// 当前 Active 端点 RTT（毫秒）。
+            rtt_ms: Option<u32> = "rtt_ms",
+        }
+    }
+}
+
+wire_struct! {
+    /// `hosts.list` 结果。
+    pub struct LocalHostsListResult {
+        req {
+            /// 主机列表。
+            hosts: Vec<LocalHostSummary> = "hosts",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// 单个端点的并发诊断结果。
+    pub struct LocalEndpointCheck {
+        req {
+            /// 端点 id。
+            endpoint_id: String = "endpoint_id",
+            /// 探测地址。
+            addr: String = "addr",
+            /// 诊断状态。
+            status: LocalCheckStatus = "status",
+        }
+        opt {
+            /// RTT（毫秒）。
+            rtt_ms: Option<u32> = "rtt_ms",
+            /// 运行时出口类型。
+            runtime_kind: Option<LocalLinkKind> = "runtime_kind",
+            /// 运行时出口网卡名。
+            egress_interface: Option<String> = "egress_interface",
+            /// 对端协商 API revision。
+            peer_api_revision: Option<u32> = "peer_api_revision",
+            /// 依赖主机 id。
+            via_host: Option<String> = "via_host",
+            /// 诊断说明。
+            message: Option<String> = "message",
+        }
+    }
+}
+
+wire_struct! {
+    /// 单台主机的并发诊断结果。
+    pub struct LocalHostCheckResult {
+        req {
+            /// 主机 id。
+            host_id: String = "host_id",
+            /// 各端点诊断结果。
+            endpoints: Vec<LocalEndpointCheck> = "endpoints",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `hosts.put` 参数（仅限已建立信任的主机）。
+    pub struct LocalHostsPutParams {
+        req {
+            /// 目标主机 id。
+            id: String = "id",
+            /// 新的端点列表。
+            endpoints: Vec<LocalEndpointSpec> = "endpoints",
+        }
+        opt {
+            /// 可选更新显示名。
+            label: Option<String> = "label",
+            /// 可选启停状态。
+            enabled: Option<bool> = "enabled",
+        }
+    }
+}
+
+wire_struct! {
+    /// `hosts.put` 结果。
+    pub struct LocalHostsPutResult {
+        req {
+            /// 更新后的主机摘要。
+            host: LocalHostSummary = "host",
+            /// 保存前探测结果。
+            checks: Vec<LocalEndpointCheck> = "checks",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `hosts.remove` 参数。
+    pub struct LocalHostsRemoveParams {
+        req {
+            /// 主机 id。
+            id: String = "id",
+        }
+        opt {
+            /// 主机正在串流时是否已由用户确认移除。
+            confirm_streaming: Option<bool> = "confirm_streaming",
+        }
+    }
+}
+
+wire_struct! {
+    /// `hosts.remove` 结果。
+    pub struct LocalHostsRemoveResult {
+        req {
+            /// 是否成功移除。
+            removed: bool = "removed",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `hosts.check` 参数。
+    pub struct LocalHostsCheckParams {
+        req {}
+        opt {
+            /// 指定主机 id；省略则检查全部主机。
+            host_id: Option<String> = "host_id",
+        }
+    }
+}
+
+wire_struct! {
+    /// `hosts.check` 结果。
+    pub struct LocalHostsCheckResult {
+        req {
+            /// 各主机诊断结果。
+            results: Vec<LocalHostCheckResult> = "results",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// 人工核对后的 SSH 主机密钥确认载荷（非阻塞两段式引导第二段）。
+    pub struct LocalHostKeyConfirmation {
+        req {
+            /// 主机名或 IP。
+            host: String = "host",
+            /// SSH 端口。
+            port: u16 = "port",
+            /// 密钥类型（如 `ssh-ed25519`）。
+            key_type: String = "key_type",
+            /// `SHA256:...` 指纹文本。
+            sha256_fingerprint: String = "sha256_fingerprint",
+            /// 待写入 `known_hosts` 的完整记录行。
+            known_hosts_line: String = "known_hosts_line",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `hosts.bootstrap` 参数。
+    pub struct LocalHostsBootstrapParams {
+        req {
+            /// `ssh://[user@]host[:port]` 或 `~/.ssh/config` 别名（拒绝 `-` 开头）。
+            ssh_target: String = "ssh_target",
+        }
+        opt {
+            /// 可选指定主机 id。
+            host_id: Option<String> = "host_id",
+            /// 可选指定显示名。
+            label: Option<String> = "label",
+            /// 仅解析与探测，不投递安装。
+            dry_run: Option<bool> = "dry_run",
+            /// 跳过 Sunshine 配对建议。
+            no_sunshine_pair: Option<bool> = "no_sunshine_pair",
+            /// 本地待投递构件路径。
+            artifact_path: Option<String> = "artifact_path",
+            /// 第二段调用时携带的人工核对主机密钥确认。
+            confirm_host_key: Option<LocalHostKeyConfirmation> = "confirm_host_key",
+        }
+    }
+}
+
+wire_struct! {
+    /// `hosts.bootstrap` 结果。
+    ///
+    /// 当 `status == HostKeyConfirmationRequired` 时，仅填充 `host` / `port` /
+    /// `key_type` / `sha256_fingerprint` / `known_hosts_line` 并中止不落盘。
+    pub struct LocalHostsBootstrapResult {
+        req {
+            /// 引导结果状态。
+            status: LocalBootstrapStatus = "status",
+        }
+        opt {
+            /// 引导任务标识。
+            bootstrap_id: Option<String> = "bootstrap_id",
+            /// 未知主机密钥确认：主机名。
+            host: Option<String> = "host",
+            /// 未知主机密钥确认：端口。
+            port: Option<u16> = "port",
+            /// 未知主机密钥确认：密钥类型。
+            key_type: Option<String> = "key_type",
+            /// 未知主机密钥确认：SHA256 指纹。
+            sha256_fingerprint: Option<String> = "sha256_fingerprint",
+            /// 未知主机密钥确认：`known_hosts` 记录行。
+            known_hosts_line: Option<String> = "known_hosts_line",
+            /// 完成后的主机 id。
+            host_id: Option<String> = "host_id",
+            /// 锚定到的服务端 SPKI SHA-256。
+            pinned_spki_sha256: Option<String> = "pinned_spki_sha256",
+            /// 远端操作系统。
+            os: Option<LocalOs> = "os",
+            /// 建议端点列表。
+            suggested_endpoints: Option<Vec<LocalEndpointSpec>> = "suggested_endpoints",
+            /// 建议服务端 `daemon.toml` `listen` 列表。
+            suggested_listen: Option<Vec<String>> = "suggested_listen",
+            /// 收尾 `hosts check` 结果。
+            checks: Option<Vec<LocalEndpointCheck>> = "checks",
+            /// 现场一次性清单。
+            onsite_checklist: Option<Vec<String>> = "onsite_checklist",
+            /// 已执行步骤摘要。
+            steps: Option<Vec<String>> = "steps",
+        }
+    }
+}
+
+wire_struct! {
+    /// `hosts.cancel_bootstrap` 参数。
+    pub struct LocalCancelBootstrapParams {
+        req {}
+        opt {
+            /// 可选指定要取消的引导任务 id；省略则取消当前在途引导。
+            bootstrap_id: Option<String> = "bootstrap_id",
+        }
+    }
+}
+
+wire_struct! {
+    /// `hosts.cancel_bootstrap` 结果。
+    pub struct LocalCancelBootstrapResult {
+        req {
+            /// 是否有在途引导被取消。
+            cancelled: bool = "cancelled",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `channel.force` 参数。
+    pub struct LocalChannelForceParams {
+        req {
+            /// 目标主机 id。
+            host_id: String = "host_id",
+        }
+        opt {
+            /// 强制锁定的端点 id；省略则解除锁定恢复自动选路。
+            endpoint_id: Option<String> = "endpoint_id",
+        }
+    }
+}
+
+wire_struct! {
+    /// `channel.force` 结果。
+    pub struct LocalChannelForceResult {
+        req {
+            /// 目标主机 id。
+            host_id: String = "host_id",
+        }
+        opt {
+            /// 当前强制锁定的端点 id。
+            forced_endpoint_id: Option<String> = "forced_endpoint_id",
+            /// 当前 Active 端点 id。
+            active_endpoint_id: Option<String> = "active_endpoint_id",
+        }
+    }
+}
+
+wire_struct! {
+    /// `display.list` 参数。
+    pub struct LocalDisplayListParams {
+        req {}
+        opt {
+            /// 指定主机 id；省略返回本机与所有远端显示器。
+            host_id: Option<String> = "host_id",
+        }
+    }
+}
+
+wire_struct! {
+    /// `ws-local` 显示器状态条目（同时用于 `display.list` 与 `displays` 快照/增量）。
+    pub struct LocalDisplayState {
+        req {
+            /// 所属主机 id（主控端为 `"master-windows"`）。
+            host_id: String = "host_id",
+            /// 是否检测到 HPD。
+            hpd: bool = "hpd",
+            /// 是否支持 DDC/CI。
+            ddc_capable: bool = "ddc_capable",
+            /// 是否为本项目创建的虚拟屏。
+            is_virtual: bool = "is_virtual",
+        }
+        opt {
+            /// `displays.toml` 中匹配的 monitor id。
+            monitor_id: Option<String> = "monitor_id",
+            /// 跨端 EDID 标识。
+            edid_hash: Option<EdidHash> = "edid_hash",
+            /// 平台显示器 UUID。
+            uuid: Option<String> = "uuid",
+            /// 物理连接器名。
+            connector: Option<String> = "connector",
+            /// 推导出的当前视频源主机 `host_id`（64 位小写 hex）；未知时省略。
+            active_video_owner: Option<String> = "active_video_owner",
+            /// owner 推导置信度；未知时省略。
+            owner_confidence: Option<LocalOwnerConfidence> = "owner_confidence",
+            /// 该输入的 `0x60` 读回可靠性标注。
+            vcp_readback: Option<LocalVcpReadback> = "vcp_readback",
+        }
+    }
+}
+
+wire_struct! {
+    /// `display.list` 结果。
+    pub struct LocalDisplayListResult {
+        req {
+            /// 显示器列表。
+            displays: Vec<LocalDisplayState> = "displays",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `display.read_vcp` 参数。
+    pub struct LocalDisplayReadVcpParams {
+        req {
+            /// 目标主机 id（`"master-windows"` 表示主控端本机）。
+            host_id: String = "host_id",
+            /// 显示器 EDID 标识。
+            edid_hash: EdidHash = "edid_hash",
+            /// VCP feature code。
+            code: u8 = "code",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `display.set_vcp` 参数。
+    pub struct LocalDisplaySetVcpParams {
+        req {
+            /// 显示器 EDID 标识。
+            edid_hash: EdidHash = "edid_hash",
+            /// VCP feature code。
+            code: u8 = "code",
+            /// 目标值。
+            value: u16 = "value",
+        }
+        opt {
+            /// 指定写入主机 id；省略则由 agent 按当前视频源路由。
+            host_id: Option<String> = "host_id",
+            /// 切换冷却秒数；省略用 `displays.toml` 或默认 4 s。
+            switch_cooldown_s: Option<u32> = "switch_cooldown_s",
+            /// 是否先强制重探测各端状态再执行切换。
+            force_resync: Option<bool> = "force_resync",
+        }
+    }
+}
+
+wire_struct! {
+    /// `display.set_vcp` 结果。
+    pub struct LocalDisplaySetVcpResult {
+        req {
+            /// 3 s 内是否经 `active_only` 读回确认生效。
+            confirmed: bool = "confirmed",
+        }
+        opt {
+            /// 切换后推导的当前视频源主机 `host_id`。
+            active_video_owner: Option<String> = "active_video_owner",
+            /// 确认读回到的 VCP 值。
+            readback_value: Option<u16> = "readback_value",
+        }
+    }
+}
+
+wire_struct! {
+    /// `display.ensure_capture_target` 参数。
+    pub struct LocalDisplayEnsureCaptureTargetParams {
+        req {
+            /// 目标远端主机 id。
+            host_id: String = "host_id",
+            /// 采集目标类型。
+            target: CaptureTarget = "target",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `policy.list` 空参数。
+    pub struct LocalPolicyListParams {
+        req {}
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// 单条策略规则摘要。
+    pub struct LocalPolicyRuleSummary {
+        req {
+            /// 规则 id。
+            id: String = "id",
+            /// 触发器名。
+            trigger: String = "trigger",
+            /// 动作条数。
+            actions_count: u32 = "actions_count",
+        }
+        opt {
+            /// USB 匹配 VID/PID。
+            match_vid_pid: Option<String> = "match_vid_pid",
+            /// 防抖毫秒数。
+            coalesce_ms: Option<u64> = "coalesce_ms",
+            /// 最近触发时间（RFC 3339）。
+            last_triggered_at: Option<String> = "last_triggered_at",
+        }
+    }
+}
+
+wire_struct! {
+    /// `policy.list` 结果。
+    pub struct LocalPolicyListResult {
+        req {
+            /// 规则列表。
+            rules: Vec<LocalPolicyRuleSummary> = "rules",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `policy.reload` 空参数。
+    pub struct LocalPolicyReloadParams {
+        req {}
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `policy.reload` 结果。
+    pub struct LocalPolicyReloadResult {
+        req {
+            /// 成功加载的规则数。
+            rules_loaded: u32 = "rules_loaded",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `trust.list` 空参数。
+    pub struct LocalTrustListParams {
+        req {}
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// 单条受信客户端 / 锚定主机条目。
+    pub struct LocalTrustClient {
+        req {
+            /// 64 位小写 hex SPKI SHA-256。
+            spki_sha256: String = "spki_sha256",
+            /// 展示标签。
+            label: String = "label",
+            /// 添加时间（RFC 3339）。
+            added_at: String = "added_at",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `trust.list` 结果（agent 侧与 daemon 侧同形）。
+    pub struct LocalTrustListResult {
+        req {
+            /// 受信条目列表。
+            clients: Vec<LocalTrustClient> = "clients",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `trust.add_client` 参数（daemon 侧）。
+    pub struct LocalTrustAddClientParams {
+        req {
+            /// 64 位十六进制 SPKI SHA-256。
+            spki_sha256: String = "spki_sha256",
+            /// 展示标签。
+            label: String = "label",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `trust.add_client` 结果。
+    pub struct LocalTrustAddClientResult {
+        req {
+            /// 是否新建条目（更新已有标签时为 false）。
+            created: bool = "created",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `trust.remove` 参数（agent 侧与 daemon 侧同形）。
+    pub struct LocalTrustRemoveParams {
+        req {
+            /// 64 位十六进制 SPKI SHA-256。
+            spki_sha256: String = "spki_sha256",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `trust.remove` 结果。
+    pub struct LocalTrustRemoveResult {
+        req {
+            /// 是否移除了对应条目。
+            removed: bool = "removed",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `state.subscribe` 结果。
+    pub struct LocalSubscribeResult {
+        req {
+            /// 已订阅的主题列表。
+            subscribed: Vec<Topic> = "subscribed",
+        }
+        opt {}
+    }
+}
+
+// ---- state_snapshot 五节与 state_delta 载荷类型 ----
+
+wire_struct! {
+    /// `state_snapshot.hosts` 节。
+    pub struct SnapshotHosts {
+        req {
+            /// 主机摘要列表。
+            items: Vec<LocalHostSummary> = "items",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// 单台主机的信道快照条目。
+    pub struct LocalChannelSnapshot {
+        req {
+            /// 主机 id。
+            host_id: String = "host_id",
+            /// 当前信道状态。
+            state: LocalChannelState = "state",
+        }
+        opt {
+            /// Active 端点 id。
+            active_endpoint_id: Option<String> = "active_endpoint_id",
+            /// Standby 端点 id。
+            standby_endpoint_id: Option<String> = "standby_endpoint_id",
+            /// 强制锁定端点 id。
+            forced_endpoint_id: Option<String> = "forced_endpoint_id",
+            /// 当前 Active 出口链路类型。
+            active_kind: Option<LocalLinkKind> = "active_kind",
+            /// 当前 Active RTT（毫秒）。
+            rtt_ms: Option<u32> = "rtt_ms",
+        }
+    }
+}
+
+wire_struct! {
+    /// `state_snapshot.channels` 节。
+    pub struct SnapshotChannels {
+        req {
+            /// 信道快照列表。
+            items: Vec<LocalChannelSnapshot> = "items",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `state_snapshot.displays` 节。
+    pub struct SnapshotDisplays {
+        req {
+            /// 显示器状态列表。
+            items: Vec<LocalDisplayState> = "items",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// 剪贴板传输进度条目（R3 为空，R5 启用）。
+    pub struct LocalTransferSummary {
+        req {
+            /// 传输 id。
+            transfer_id: String = "transfer_id",
+            /// 所属主机 id。
+            host_id: String = "host_id",
+            /// 方向（`pull` / `push`）。
+            direction: String = "direction",
+            /// 已传输字节数。
+            bytes_done: u64 = "bytes_done",
+            /// 总字节数。
+            total_bytes: u64 = "total_bytes",
+            /// 状态文本。
+            status: String = "status",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `state_snapshot.transfers` 节。
+    pub struct SnapshotTransfers {
+        req {
+            /// 传输列表（R3 恒为空）。
+            items: Vec<LocalTransferSummary> = "items",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// 单条健康状态条目（`id` 为 `"agent"` 或主机 id）。
+    pub struct LocalHealthEntry {
+        req {
+            /// 组件或主机 id。
+            id: String = "id",
+            /// 健康状态。
+            status: HealthStatus = "status",
+        }
+        opt {
+            /// 可选说明。
+            message: Option<String> = "message",
+            /// 主控存在租约状态。
+            lease: Option<LocalLeaseState> = "lease",
+        }
+    }
+}
+
+wire_struct! {
+    /// `state_snapshot.health` 节。
+    pub struct SnapshotHealth {
+        req {
+            /// 健康状态列表。
+            items: Vec<LocalHealthEntry> = "items",
+        }
+        opt {}
     }
 }

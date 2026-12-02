@@ -70,7 +70,7 @@
 
 ### 1.5 载荷字段
 
-`request` 信封字段为 `request_id`（16 字节）、`delivery`（`at_least_once` 缺省 / `at_most_once`）、`method`、`params`；`request_id` 与 `delivery` 不重复出现在 params 中。`response` 信封字段为 `request_id`、`method`，且 `result` 与 `error` 恰有一个。`error` 形状为 `{ code, message }`。服务端能解析出信封的 `request_id` 与 `method`、但 `params` 缺失或类型 / 取值不合法时，回 `invalid_params`，Stream 0 继续读下一帧；信封本身无法解析（缺 `request_id` / `method`、任一顶层键重复（含未知键），或字段类型错误，含 `delivery`）按 § 1.1 关闭连接；没通过 § 1.1 结构检查（截断、深度超限、indefinite 长度）的帧不做信封辨认，同样关闭连接。响应编码后不合法、成功结果的类型与 `method` 不符，或超过 1 MiB 帧上限时，服务端改回同 `request_id`、同 `method` 的 `internal` 错误；Stream 0 写入失败按 § 1.1 关闭连接。
+`request` 信封字段为 `request_id`（16 字节）、`delivery`（`at_least_once` 缺省 / `at_most_once`）、`method`、`params`；`request_id` 与 `delivery` 不重复出现在 params 中。`response` 信封字段为 `request_id`、`method`，且 `result` 与 `error` 恰有一个。`error` 形状为 `{ code, message }`。服务端能解析出信封的 `request_id` 与 `method`、但 `params` 缺失或类型 / 取值不合法时，回 `invalid_params`，Stream 0 继续读下一帧；信封本身无法解析（缺 `request_id` / `method`、顶层键数量超过上限 **32**（含 `type` 与所有已知 / 未知键；读取 map 长度后即拒绝，不分配或写入去重表）、任一顶层键重复（含未知键），或字段类型错误，含 `delivery`）按 § 1.1 关闭连接；没通过 § 1.1 结构检查（截断、深度超限、indefinite 长度）的帧不做信封辨认，同样关闭连接。响应编码后不合法、成功结果的类型与 `method` 不符，或超过 1 MiB 帧上限时，服务端改回同 `request_id`、同 `method` 的 `internal` 错误；Stream 0 写入失败按 § 1.1 关闭连接。
 
 | 方法 | params | result |
 |---|---|---|
@@ -260,18 +260,21 @@ switch_cooldown_s = 4
   hpd_on_switch_away = "kept"       # E13 / E2：XMI27A1 切到 USB-C 后 Mac 的 HDMI 仍在线
 ```
 
-**`edid_hash` 定义**（R2 交付物 A，2026-12-01；§ 1.1 所说「由 R2 定义并回填」即本段）：同一台物理显示器在各主机、各输入口上的跨端标识，`displays.toml`、`display.*` RPC 与 `owner_changed` 事件里的 `edid_hash` 都是这个值。
+**`edid_hash` 定义**（R2 交付物 A 初版，2026-12-01；R3 交付物 B1 修订，2026-12-02，裁定门 #3）：同一台物理显示器在各主机、各输入口上的跨端标识，`displays.toml`、`display.*` RPC 与 `owner_changed` 事件里的 `edid_hash` 都是这个值，算法由 `ws-proto::edid` 统一提供。
 - **输入**：EDID 基本块（前 128 字节）。前 8 字节必须是 `00 FF FF FF FF FF FF 00`，否则该显示器没有 `edid_hash`。
-- **身份字段**：只用基本块的 bytes 8..18（共 10 字节）：制造商 ID（bytes 8–9）、产品码（bytes 10–11）、序列号（bytes 12–15）、生产周（byte 16）、生产年（byte 17）。
+- **身份摘要输入**：按顺序拼接：
+  1. `edid[8..12]`（制造商 ID 2 字节 + 产品码 2 字节）；
+  2. `edid[16..18]`（生产周 1 字节 + 生产年 1 字节）；
+  3. 序列号分枝：按顺序检查 4 个 18 字节描述符槽（`54..72`、`72..90`、`90..108`、`108..126`），若存在头部 tag 为 `00 00 00 FF 00` 的显示器序列号描述符，且其 13 字节载荷 `block[5..18]` 截断至首个 `\n`（`0x0A`）或 `\0`（`0x00`）并去首尾 ASCII 空白后为非空可打印 ASCII（`0x20..=0x7E`），取首个匹配槽拼入 `b"ascii:" + trimmed_serial`；否则回退拼入 `b"bin:" + edid[12..16]`。
 - **格式**：`<pnp><product>-<digest>`，全部小写 ASCII，共 24 字符，满足 `^[a-z]{3}[0-9a-f]{4}-[0-9a-f]{16}$`。
   - `pnp`：bytes 8–9 按大端读成 u16，自高位起每 5 位一个字母（1 → `a` … 26 → `z`），共 3 个字母；任一字母不在 1..26 内，则该显示器没有 `edid_hash`。
   - `product`：bytes 10–11 按小端读成 u16，写成 4 位十六进制。
-  - `digest`：`SHA-256(EDID[8..18])` 的前 8 字节，写成 16 位十六进制。
-  - 示例：XMI27A1 在 Mac HDMI 上是 `xmi27a1-9a5e19b758511d6b`。
-- **为什么不散列完整 EDID**：XMI27A1 不同输入口给出的完整 EDID 不同（E9：Windows 注册表里来自 USB‑C / DP 输入的 EDID 与 Mac 经 HDMI 读到的 EDID sha256 不同，后者的 CTA 块多了 HDMI VSDB），散列完整 EDID 会让同一台显示器在不同主机上得到不同标识。
+  - `digest`：`SHA-256(身份摘要输入)` 的前 8 字节，写成 16 位十六进制。
+  - 示例：XMI27A1（`pnp=xmi`、`product=27a1`、`week/year=0c23`、ASCII 序列号 `"5877500079568"`）在 Windows USB‑C 与 Mac HDMI 上均为 `xmi27a1-66a124b6238499cd`。
+- **为什么不散列完整 EDID、也不直接散列 `EDID[8..18]`**：XMI27A1 不同输入口给出的完整 EDID 不同（E9：Windows USB‑C / DP 与 Mac HDMI 的扩展块不同），且 2026-12-02 实测显示其基本块 `EDID[12..16]` 亦因输入口而异（Windows USB‑C 为 `13 00 00 00`，Mac HDMI 为 `12 01 00 00`），而 `0xFF` ASCII 序列号描述符 `"5877500079568"` 两端逐字节一致。
 - **没有 `edid_hash` 的显示器**：读不到 EDID 的显示器（虚拟屏、AirPlay），以及 EDID 头或制造商 ID 不合法的显示器。它们不参与 DDC 与 owner 推导。
-- **重复**：两台同型号、序列号也相同（例如序列号为 0）的显示器会得到同一个 `edid_hash`。服务端遇到一个 `edid_hash` 对应多台显示器时直接拒绝，不做猜测。
-- **跨主机一致是假设，待核对**：前提是同一台显示器在各输入口、各主机上报出的 bytes 8..18 相同。目前只在 Mac（HDMI，IOAVService 读 EDID）上实测过。待核对项：Windows 主控经 USB‑C 读到的 XMI27A1 基本块 bytes 8..18 与 Mac 侧是否逐字节一致（R3 `ws-agent` 落地时用同一算法计算并与 `xmi27a1-9a5e19b758511d6b` 比对）。不一致时先改本段，再改两端实现。
+- **重复**：两台同型号、序列号也相同（例如无 `0xFF` 描述符且二进制序列号为 0）的显示器会得到同一个 `edid_hash`。服务端遇到一个 `edid_hash` 对应多台显示器时直接拒绝，不做猜测。
+- **跨主机一致实测验证（2026-12-02 已通过）**：ROG Windows USB‑C 与 Mac mini M4 HDMI 实测读出的 XMI27A1 基本块经上述算法均产出 `xmi27a1-66a124b6238499cd`。
 
 ### 3.3 `policies.toml`
 ```toml
@@ -361,21 +364,42 @@ added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
 - **传输**：
   - Windows：命名管道 `\\.\pipe\workstation-hub.<用户SID>`。服务端设置仅当前用户 SID 的 DACL、`PIPE_REJECT_REMOTE_CLIENTS`，并以 `FILE_FLAG_FIRST_PIPE_INSTANCE` 创建首个实例，防止抢占。客户端用 `GetNamedPipeServerProcessId` 校验服务端进程映像路径是否为已安装的 agent。
   - mac/linux：`0600` UDS（`$XDG_RUNTIME_DIR/workstation-hub/ws.sock`、`~/Library/Application Support/WorkstationHub/ws.sock`）。daemon 启动时只删除该路径上属主为当前用户的陈旧 socket；路径上是其他类型的文件或属主不是当前用户时，拒绝启动，不删除。一条响应 10 s 内写不完（客户端不读）即关闭该连接。
-- **帧与版本**：与 `ws-proto` 相同（`[u32][CBOR]`，上限同为 1 MiB）。连接后先发 `LocalHello { api_revision, client_kind: ui|cli, pid }`。每个顶层消息同样由文本 key `type` 判别：`local_hello` / `request` / `response` / `state_snapshot` / `state_delta` / `resync_required`。`request` / `response` 的信封形状与控制连接相同；本地方法的 `params` / `result` 对 agent/daemon 是不透明 CBOR。
-- **方法**：
-  - 主机：`hosts.list|put|remove|check|bootstrap|cancel_bootstrap`、`channel.force`
-  - 显示：`display.*`
-  - 串流：`stream.pair|start|stop`
-  - 剪贴板与策略：`clipboard.pull|cancel|settings`、`policy.list|reload`
-  - 信任：`trust.list|add_client|remove|pair_open`（**仅本地可用**；daemon 侧的写入语义见 § 3.4「信任库」）
-    - `trust.list` `{}` → `{ clients: [{ spki_sha256, label, added_at }] }`，`added_at` 为 RFC 3339 文本；
-    - `trust.add_client` `{ spki_sha256, label }` → `{ created }`：`spki_sha256` 先去首尾空白、转小写，须为 64 位十六进制；`label` 去首尾空白后不得为空，不超过 128 字节，不含控制字符；不合法回 `invalid_params`。同一 SPKI 已存在时只更新 `label`，`created = false`；
-    - `trust.remove` `{ spki_sha256 }` → `{ removed }`；
-    - `trust.pair_open`：R6（CPace）前返回 `not_supported`。
-  - daemon 的 `ws-local` 只实现 `trust.*`：目录内的其他方法返回 `not_supported`；目录外的方法返回 `unknown_method`，response 的 `method` 写文本 `unknown`。
-  - 订阅：`state.subscribe { topics }`
+- **帧与版本**：与 `ws-proto` 相同（`[u32][CBOR]`，上限同为 1 MiB）。连接后先发 `LocalHello { api_revision, client_kind: ui|cli, pid }`。每个顶层消息同样由文本 key `type` 判别：`local_hello` / `request` / `response` / `state_snapshot` / `state_delta` / `resync_required`。`request` / `response` 的信封形状与控制连接相同；外层帧把 `params` / `result` 承载为完整 CBOR map，各方法载荷形状由下表定义（由 `ws-proto::local` 统一编解码；`Option` 字段为 `None` 时省略 key，未知 key 忽略，未知枚举映射为 `Unknown`）。
+- **方法目录与载荷（R3 补全）**：
+  - R3 未实现的方法返回 `not_supported`：`stream.pair|start|stop`（R4）、`clipboard.pull|cancel|settings`（R5）、`trust.pair_open`（R6，CPace）。
+  - daemon 的 `ws-local` 只实现 `trust.*`：目录内的其他方法返回 `not_supported`；目录外的方法返回 `unknown_method`，response 的 `method` 写文本 `unknown`。agent 侧实现下表 R3 方法（`trust.add_client` 属服务端信任写入，agent 侧返回 `not_supported`）。
+
+| 方法 | params | result | 语义说明 |
+|---|---|---|---|
+| `hosts.list` | `{}` | `{ hosts: [LocalHostSummary] }` | `LocalHostSummary = { id, label, os: macos\|linux\|windows, enabled, pinned_spki_sha256, ssh_bootstrap_target, state: connecting\|active\|disconnected\|disabled, endpoints: [LocalEndpointSummary], active_endpoint_id?, standby_endpoint_id?, rtt_ms? }`；`LocalEndpointSummary = { id, priority, addr, kind_hint: usb4_tb\|wired\|wifi\|other, runtime_kind?, egress_interface?, via_host?, bind_local_ip?, role?: active\|standby\|idle, rtt_ms? }` |
+| `hosts.put` | `{ id, endpoints: [LocalEndpointSpec], label?, enabled? }` | `{ host: LocalHostSummary, checks: [LocalEndpointCheck] }` | 仅限已建立信任的主机；`LocalEndpointSpec = { id, priority, addr, kind_hint, via_host?, bind_local_ip? }`；裸 IP 自动补 `:7443`，保存前先执行 `hosts.check` 并原子落盘 |
+| `hosts.remove` | `{ id, confirm_streaming? }` | `{ removed }` | 移除主机配置与本地锚定、Host Actor 优雅退出；正在串流且 `confirm_streaming != true` 时拒绝 |
+| `hosts.check` | `{ host_id? }` | `{ results: [{ host_id, endpoints: [LocalEndpointCheck] }] }` | 省略 `host_id` 时并发探测全部主机；`LocalEndpointCheck = { endpoint_id, addr, status: reachable\|pinned_key_mismatch\|not_reachable_from_here\|blocked_by_dependency\|down\|timeout\|version_incompatible, rtt_ms?, runtime_kind?, egress_interface?, peer_api_revision?, via_host?, message? }` |
+| `hosts.bootstrap` | `{ ssh_target, host_id?, label?, dry_run?, no_sunshine_pair?, artifact_path?, confirm_host_key? }` | `{ status: completed\|dry_run_ok\|host_key_confirmation_required\|cancelled, bootstrap_id?, host?, port?, key_type?, sha256_fingerprint?, known_hosts_line?, host_id?, pinned_spki_sha256?, os?, suggested_endpoints?, suggested_listen?, checks?, onsite_checklist?, steps? }` | **非阻塞两段式主机密钥确认**：后台 `ws-agent` 绝不阻塞读 stdin；首次遇到 `known_hosts` 中无记录的目标时，仅返回 `{ status: "host_key_confirmation_required", host, port, key_type, sha256_fingerprint, known_hosts_line }` 并立即中止、不落盘 `known_hosts`；人类核对指纹后，调用方携带 `confirm_host_key: { host, port, key_type, sha256_fingerprint, known_hosts_line }` 再次调用，agent 复核一致后写入 `known_hosts` 并继续流水线 |
+| `hosts.cancel_bootstrap` | `{ bootstrap_id? }` | `{ cancelled }` | 省略 `bootstrap_id` 取消当前在途引导；终止 `ssh.exe` 子进程并回滚清理远端 staging |
+| `channel.force` | `{ host_id, endpoint_id? }` | `{ host_id, forced_endpoint_id?, active_endpoint_id? }` | 指定 `endpoint_id` 强制切到该端点；省略则清除强制锁定、恢复自动选路 |
+| `display.list` | `{ host_id? }` | `{ displays: [LocalDisplayState] }` | 省略 `host_id` 返回本机（`"master-windows"`）与各远端汇总；`LocalDisplayState = { host_id, hpd, ddc_capable, is_virtual, monitor_id?, edid_hash?, uuid?, connector?, active_video_owner?, owner_confidence?: high\|medium\|low, vcp_readback?: active_only\|unreliable }` |
+| `display.read_vcp` | `{ host_id, edid_hash, code }` | `{ value, max }` | 读取指定主机上指定显示器的 VCP 值（本机走本地 DDC，远端转线协议 `display.read_vcp`） |
+| `display.set_vcp` | `{ edid_hash, code, value, host_id?, switch_cooldown_s?, force_resync? }` | `{ confirmed, active_video_owner?, readback_value? }` | 省略 `host_id` 按推导出的当前视频源路由；`force_resync = true` 时先重探测再切；`confirmed` 表示 3 s 内 `active_only` 读回确认生效 |
+| `display.ensure_capture_target` | `{ host_id, target: physical\|virtual }` | `{ target, display_id }` | 转发至目标主机的 `display.ensure_capture_target` |
+| `policy.list` | `{}` | `{ rules: [{ id, trigger, actions_count, match_vid_pid?, coalesce_ms?, last_triggered_at? }] }` | 列出已加载的 `policies.toml` 规则及最近触发时间（RFC 3339） |
+| `policy.reload` | `{}` | `{ rules_loaded }` | 重新加载并校验 `policies.toml`；校验失败保留旧规则并返回错误 |
+| `trust.list` | `{}` | `{ clients: [{ spki_sha256, label, added_at }] }` | **仅本地可用**（agent 侧与 daemon 侧同形）；`added_at` 为 RFC 3339 文本 |
+| `trust.add_client` | `{ spki_sha256, label }` | `{ created }` | **仅本地可用**（daemon 侧写入语义见 § 3.4「信任库」；agent 侧返回 `not_supported`）：`spki_sha256` 先去首尾空白、转小写，须为 64 位十六进制；`label` 去首尾空白后不得为空，不超过 128 字节，不含控制字符；不合法回 `invalid_params`。同一 SPKI 已存在时只更新 `label`，`created = false` |
+| `trust.remove` | `{ spki_sha256 }` | `{ removed }` | **仅本地可用**（agent 侧移除锚定到该 SPKI 的主机，daemon 侧移除受信客户端并断开连接） |
+| `trust.pair_open` | `{ ttl_s? }` | — | R6（CPace）前返回 `not_supported` |
+| `stream.pair\|start\|stop` | — | — | R4 前返回 `not_supported` |
+| `clipboard.pull\|cancel\|settings` | — | — | R5 前返回 `not_supported` |
+| `state.subscribe` | `{ topics: [hosts\|channels\|displays\|transfers\|health] }` | `{ subscribed: [Topic] }` | 成功后立即推送首份 `state_snapshot`，随后推送所订主题的 `state_delta` |
+
 - **订阅语义（保证不静默丢状态）**：
-  - 先推送 `state_snapshot { seq, hosts, channels, displays, transfers, health }`；五个状态节在 R3 定义前均为不透明 CBOR。之后推送 `state_delta { seq, ops }`，每条 op 为 `{ topic, op: upsert|remove, key, value? }`，其中 `value` 同样是不透明 CBOR；
+  - 先推送 `state_snapshot { seq, hosts, channels, displays, transfers, health }`，五节载荷结构如下（均由 `ws-proto::local` 定义）：
+    - `hosts`：`{ items: [LocalHostSummary] }`；对应 `state_delta` 为 `topic = "hosts"`、`key = host.id`、`value = LocalHostSummary`（`remove` 时省略 `value`）；
+    - `channels`：`{ items: [LocalChannelSnapshot] }`，其中 `LocalChannelSnapshot = { host_id, state, active_endpoint_id?, standby_endpoint_id?, forced_endpoint_id?, active_kind?, rtt_ms? }`；对应 `state_delta` 为 `topic = "channels"`、`key = host_id`、`value = LocalChannelSnapshot`；
+    - `displays`：`{ items: [LocalDisplayState] }`；对应 `state_delta` 为 `topic = "displays"`、`key = "<host_id>:<edid_hash_or_connector>"`、`value = LocalDisplayState`；
+    - `transfers`：`{ items: [LocalTransferSummary] }`，其中 `LocalTransferSummary = { transfer_id, host_id, direction, bytes_done, total_bytes, status }`（R3 恒为空列表 `[]`，R5 剪贴板启用后填充）；对应 `state_delta` 为 `topic = "transfers"`、`key = transfer_id`、`value = LocalTransferSummary`；
+    - `health`：`{ items: [LocalHealthEntry] }`，其中 `LocalHealthEntry = { id, status: healthy\|degraded, message?, lease?: none\|active\|expired }`（`id` 为 `"agent"` 或 `<host_id>`）；对应 `state_delta` 为 `topic = "health"`、`key = id`、`value = LocalHealthEntry`；
+  - 之后推送 `state_delta { seq, ops }`，每条 op 为 `{ topic, op: upsert|remove, key, value? }`；
   - 每个订阅者有一个有界队列（256）。溢出时丢弃积压的增量，发送 `resync_required`，然后重发快照；
   - 传输进度按传输合并，最多每秒推送 10 次。
 - **UI 事件循环**：`ws-ui` 对管道发起重叠读，配合 `MsgWaitForMultipleObjectsEx` 等待，不按帧轮询。托盘状态下仍能被及时唤醒。

@@ -1,0 +1,1477 @@
+//! `ws-local` 命名管道本地 IPC 服务端与有界状态订阅扇出（02 § 4.1、规则 7 / 12）。
+//!
+//! 关键安全与资源不变量：
+//! 1. **Windows 命名管道加固**：复用 `win32::ipc::create_pipe_instance`（单用户 SID DACL +
+//!    `PIPE_REJECT_REMOTE_CLIENTS` + 首实例 `FILE_FLAG_FIRST_PIPE_INSTANCE`防抢占）。
+//! 2. **有界并发与超时**：最多 [`MAX_LOCAL_CLIENTS`]（16）个并发客户端，超出即拒绝；
+//!    握手、帧体读取与写出均受超时保护，慢速或挂死客户端不会拖垮服务端。
+//! 3. **256 有界订阅队列与溢出重同步**：每订阅者维护长度上限为 [`SUBSCRIBER_QUEUE_LEN`]（256）的
+//!    增量队列；溢出时清空积压增量，按顺序下发 [`ResyncRequired`] 与最新全量 [`StateSnapshot`]，
+//!    慢速 UI 客户端绝不反压阻塞 `ws-agent`。
+//! 4. **R3 方法路由边界**：R4（`stream.*`）、R5（`clipboard.*`）、R6（`trust.pair_open`）及
+//!    daemon 专属 `trust.add_client` 一律返回 `ErrorCode::NotSupported`；未知方法返回 `UnknownMethod`。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Mutex as TokioMutex, Notify, Semaphore, watch};
+use ws_proto::RawCbor;
+use ws_proto::error_code::ErrorCode;
+use ws_proto::frame::{MAX_CONTROL_FRAME_LEN, decode_payload, encode_frame, parse_frame_header};
+use ws_proto::local::{
+    LocalCancelBootstrapParams, LocalCancelBootstrapResult, LocalChannelForceParams,
+    LocalChannelForceResult, LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams,
+    LocalDisplayListResult, LocalDisplayReadVcpParams, LocalDisplaySetVcpParams,
+    LocalDisplaySetVcpResult, LocalHello, LocalHostsBootstrapParams, LocalHostsBootstrapResult,
+    LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams,
+    LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult, LocalMessage, LocalMethod,
+    LocalPolicyListResult, LocalPolicyReloadResult, LocalRequest, LocalResponse,
+    LocalSubscribeResult, LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult,
+    ResyncRequired, SUBSCRIBER_QUEUE_LEN, StateDelta, StateSnapshot, Subscribe, Topic, decode_raw,
+    encode_raw,
+};
+use ws_proto::version::API_REVISION;
+use ws_proto::wire::rpc::{EnsureCaptureTargetResult, VcpValue, WireError};
+
+/// `ws-local` 允许的最大并发客户端连接数（规则 12）。
+pub const MAX_LOCAL_CLIENTS: usize = 16;
+/// `LocalHello` 握手默认超时。
+pub const DEFAULT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// 单帧读体（收到 4 字节头后）与写出的默认超时。
+pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 异步 Future 别名。
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// `ws-local` 服务端配置。
+#[derive(Clone, Debug)]
+pub struct LocalIpcConfig {
+    /// 并发客户端上限（默认 16）。
+    pub max_clients: usize,
+    /// 握手超时（默认 5 s）。
+    pub hello_timeout: Duration,
+    /// 帧体读取超时（默认 5 s）。
+    pub frame_read_timeout: Duration,
+    /// 帧写出超时（默认 5 s）。
+    pub write_timeout: Duration,
+}
+
+impl Default for LocalIpcConfig {
+    fn default() -> Self {
+        Self {
+            max_clients: MAX_LOCAL_CLIENTS,
+            hello_timeout: DEFAULT_HELLO_TIMEOUT,
+            frame_read_timeout: DEFAULT_IO_TIMEOUT,
+            write_timeout: DEFAULT_IO_TIMEOUT,
+        }
+    }
+}
+
+/// 本地 IPC 服务端启动错误。
+#[derive(Debug, Error)]
+pub enum LocalIpcError {
+    /// 底层命名管道或平台错误。
+    #[error("local IPC error: {0}")]
+    Transport(String),
+    /// 非 Windows 平台不可启动命名管道服务。
+    #[error("Windows named pipe IPC server is only available on Windows")]
+    UnsupportedPlatform,
+}
+
+/// 全量状态快照提供者（供 `state.subscribe` 首次下发与溢出重同步调用）。
+pub trait SnapshotProvider: Send + Sync {
+    /// 构建最新全量 [`StateSnapshot`]。
+    fn snapshot(&self) -> BoxFuture<'_, StateSnapshot>;
+}
+
+/// R3 `ws-local` 业务方法处理器接口。
+pub trait LocalService: SnapshotProvider {
+    /// `hosts.list`。
+    fn hosts_list(&self) -> BoxFuture<'_, Result<LocalHostsListResult, WireError>>;
+    /// `hosts.put`。
+    fn hosts_put(
+        &self,
+        params: LocalHostsPutParams,
+    ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>>;
+    /// `hosts.remove`。
+    fn hosts_remove(
+        &self,
+        params: LocalHostsRemoveParams,
+    ) -> BoxFuture<'_, Result<LocalHostsRemoveResult, WireError>>;
+    /// `hosts.check`。
+    fn hosts_check(
+        &self,
+        params: LocalHostsCheckParams,
+    ) -> BoxFuture<'_, Result<LocalHostsCheckResult, WireError>>;
+    /// `hosts.bootstrap`（Batch 3B 实现，默认返回 `not_supported`）。
+    fn hosts_bootstrap(
+        &self,
+        _params: LocalHostsBootstrapParams,
+    ) -> BoxFuture<'_, Result<LocalHostsBootstrapResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "hosts.bootstrap not wired",
+            ))
+        })
+    }
+    /// `hosts.cancel_bootstrap`（Batch 3B 实现，默认返回 `not_supported`）。
+    fn hosts_cancel_bootstrap(
+        &self,
+        _params: LocalCancelBootstrapParams,
+    ) -> BoxFuture<'_, Result<LocalCancelBootstrapResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "hosts.cancel_bootstrap not wired",
+            ))
+        })
+    }
+    /// `channel.force`。
+    fn channel_force(
+        &self,
+        params: LocalChannelForceParams,
+    ) -> BoxFuture<'_, Result<LocalChannelForceResult, WireError>>;
+    /// `display.list`。
+    fn display_list(
+        &self,
+        params: LocalDisplayListParams,
+    ) -> BoxFuture<'_, Result<LocalDisplayListResult, WireError>>;
+    /// `display.read_vcp`。
+    fn display_read_vcp(
+        &self,
+        params: LocalDisplayReadVcpParams,
+    ) -> BoxFuture<'_, Result<VcpValue, WireError>>;
+    /// `display.set_vcp`。
+    fn display_set_vcp(
+        &self,
+        params: LocalDisplaySetVcpParams,
+    ) -> BoxFuture<'_, Result<LocalDisplaySetVcpResult, WireError>>;
+    /// `display.ensure_capture_target`。
+    fn display_ensure_capture_target(
+        &self,
+        params: LocalDisplayEnsureCaptureTargetParams,
+    ) -> BoxFuture<'_, Result<EnsureCaptureTargetResult, WireError>>;
+    /// `policy.list`。
+    fn policy_list(&self) -> BoxFuture<'_, Result<LocalPolicyListResult, WireError>>;
+    /// `policy.reload`。
+    fn policy_reload(&self) -> BoxFuture<'_, Result<LocalPolicyReloadResult, WireError>>;
+    /// `trust.list`。
+    fn trust_list(&self) -> BoxFuture<'_, Result<LocalTrustListResult, WireError>>;
+    /// `trust.remove`。
+    fn trust_remove(
+        &self,
+        params: LocalTrustRemoveParams,
+    ) -> BoxFuture<'_, Result<LocalTrustRemoveResult, WireError>>;
+}
+
+fn wire_err(code: ErrorCode, msg: impl Into<String>) -> WireError {
+    WireError {
+        code,
+        message: msg.into(),
+    }
+}
+
+fn decode_required_params<T: for<'b> minicbor::Decode<'b, ()>>(
+    params: Option<&RawCbor>,
+) -> Result<T, WireError> {
+    let raw = params.ok_or_else(|| wire_err(ErrorCode::InvalidParams, "missing params"))?;
+    decode_raw(raw).map_err(|e| wire_err(ErrorCode::InvalidParams, format!("invalid params: {e}")))
+}
+
+fn encode_result<T: minicbor::Encode<()>>(value: &T) -> Result<RawCbor, WireError> {
+    encode_raw(value).map_err(|e| wire_err(ErrorCode::Internal, format!("encode result: {e}")))
+}
+
+/// 分发一条非订阅类 `LocalRequest` 到 [`LocalService`]。
+pub async fn dispatch_request<S: LocalService + ?Sized>(
+    service: &S,
+    req: LocalRequest,
+) -> LocalResponse {
+    let request_id = req.request_id;
+    let method = req.method;
+    let outcome: Result<RawCbor, WireError> = match method {
+        LocalMethod::HostsList => service.hosts_list().await.and_then(|r| encode_result(&r)),
+        LocalMethod::HostsPut => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service.hosts_put(p).await.and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::HostsRemove => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .hosts_remove(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::HostsCheck => {
+            let parsed = match req.params.as_ref() {
+                Some(raw) => decode_raw::<LocalHostsCheckParams>(raw).map_err(|e| {
+                    wire_err(ErrorCode::InvalidParams, format!("invalid params: {e}"))
+                }),
+                None => Ok(LocalHostsCheckParams { host_id: None }),
+            };
+            match parsed {
+                Ok(p) => service.hosts_check(p).await.and_then(|r| encode_result(&r)),
+                Err(e) => Err(e),
+            }
+        }
+        LocalMethod::HostsBootstrap => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .hosts_bootstrap(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::HostsCancelBootstrap => {
+            let parsed = match req.params.as_ref() {
+                Some(raw) => decode_raw::<LocalCancelBootstrapParams>(raw).map_err(|e| {
+                    wire_err(ErrorCode::InvalidParams, format!("invalid params: {e}"))
+                }),
+                None => Ok(LocalCancelBootstrapParams { bootstrap_id: None }),
+            };
+            match parsed {
+                Ok(p) => service
+                    .hosts_cancel_bootstrap(p)
+                    .await
+                    .and_then(|r| encode_result(&r)),
+                Err(e) => Err(e),
+            }
+        }
+        LocalMethod::ChannelForce => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .channel_force(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::DisplayList => {
+            let parsed = match req.params.as_ref() {
+                Some(raw) => decode_raw::<LocalDisplayListParams>(raw).map_err(|e| {
+                    wire_err(ErrorCode::InvalidParams, format!("invalid params: {e}"))
+                }),
+                None => Ok(LocalDisplayListParams { host_id: None }),
+            };
+            match parsed {
+                Ok(p) => service
+                    .display_list(p)
+                    .await
+                    .and_then(|r| encode_result(&r)),
+                Err(e) => Err(e),
+            }
+        }
+        LocalMethod::DisplayReadVcp => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .display_read_vcp(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::DisplaySetVcp => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .display_set_vcp(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::DisplayEnsureCaptureTarget => {
+            match decode_required_params(req.params.as_ref()) {
+                Ok(p) => service
+                    .display_ensure_capture_target(p)
+                    .await
+                    .and_then(|r| encode_result(&r)),
+                Err(e) => Err(e),
+            }
+        }
+        LocalMethod::PolicyList => service.policy_list().await.and_then(|r| encode_result(&r)),
+        LocalMethod::PolicyReload => service
+            .policy_reload()
+            .await
+            .and_then(|r| encode_result(&r)),
+        LocalMethod::TrustList => service.trust_list().await.and_then(|r| encode_result(&r)),
+        LocalMethod::TrustRemove => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .trust_remove(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        // 02 § 4.1 明确约定：R4 / R5 / R6 方法及 daemon 专属方法在 R3 agent 侧返回 not_supported。
+        LocalMethod::StreamPair
+        | LocalMethod::StreamStart
+        | LocalMethod::StreamStop
+        | LocalMethod::ClipboardPull
+        | LocalMethod::ClipboardCancel
+        | LocalMethod::ClipboardSettings
+        | LocalMethod::TrustPairOpen
+        | LocalMethod::TrustAddClient => Err(wire_err(
+            ErrorCode::NotSupported,
+            "method is not supported by ws-agent in this milestone",
+        )),
+        LocalMethod::StateSubscribe => Err(wire_err(
+            ErrorCode::Internal,
+            "state.subscribe must be handled by connection loop",
+        )),
+        LocalMethod::Unknown => Err(wire_err(ErrorCode::UnknownMethod, "unknown local method")),
+    };
+    LocalResponse {
+        request_id,
+        method,
+        outcome,
+    }
+}
+
+// ---- 256 有界订阅队列与溢出重同步（ResyncRequired + StateSnapshot）----
+
+struct SubscriberQueueState {
+    topics: HashSet<Topic>,
+    queue: VecDeque<StateDelta>,
+    resync_pending: bool,
+    paused: bool,
+    closed: bool,
+}
+
+struct SubscriberEntry {
+    state: Arc<StdMutex<SubscriberQueueState>>,
+    notify: Arc<Notify>,
+}
+
+/// 状态订阅广播中心；每个订阅者拥有独立 256 条有界增量队列，溢出自动触发重同步。
+#[derive(Clone)]
+pub struct StateBroadcaster {
+    next_id: Arc<AtomicU64>,
+    subscribers: Arc<StdMutex<HashMap<u64, SubscriberEntry>>>,
+}
+
+impl Default for StateBroadcaster {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StateBroadcaster {
+    /// 创建状态广播中心。
+    pub fn new() -> Self {
+        Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+            subscribers: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    /// 注册一个新订阅者（初始为暂停推送态，待首份基线快照下发完成后再恢复推送）。
+    fn register(
+        &self,
+        topics: HashSet<Topic>,
+    ) -> (u64, Arc<StdMutex<SubscriberQueueState>>, Arc<Notify>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let state = Arc::new(StdMutex::new(SubscriberQueueState {
+            topics,
+            queue: VecDeque::with_capacity(16),
+            resync_pending: false,
+            paused: true,
+            closed: false,
+        }));
+        let notify = Arc::new(Notify::new());
+        self.subscribers.lock().expect("subscribers").insert(
+            id,
+            SubscriberEntry {
+                state: state.clone(),
+                notify: notify.clone(),
+            },
+        );
+        (id, state, notify)
+    }
+
+    /// 更新已有订阅者的主题集合并暂停推送，待新基线快照发出后再恢复。
+    fn update_topics(&self, id: u64, topics: HashSet<Topic>) {
+        if let Some(entry) = self.subscribers.lock().expect("subscribers").get(&id) {
+            let mut q = entry.state.lock().expect("subscriber queue");
+            q.topics = topics;
+            q.resync_pending = false;
+            q.paused = true;
+            q.queue.clear();
+        }
+    }
+
+    /// 恢复订阅者增量推送并唤醒推送任务。
+    fn resume(&self, id: u64) {
+        if let Some(entry) = self.subscribers.lock().expect("subscribers").get(&id) {
+            entry.state.lock().expect("subscriber queue").paused = false;
+            entry.notify.notify_one();
+        }
+    }
+
+    /// 注销订阅者并唤醒其写任务退出。
+    fn unregister(&self, id: u64) {
+        if let Some(entry) = self.subscribers.lock().expect("subscribers").remove(&id) {
+            entry.state.lock().expect("subscriber queue").closed = true;
+            entry.notify.notify_waiters();
+        }
+    }
+
+    /// 向所有订阅了对应主题的客户端非阻塞广播一条增量。
+    ///
+    /// 若某订阅者积压已达到 [`SUBSCRIBER_QUEUE_LEN`]（256），则丢弃其积压增量、
+    /// 置位 `resync_pending`，由其推送任务发出 [`ResyncRequired`] + 最新 [`StateSnapshot`]。
+    pub fn broadcast_delta(&self, delta: StateDelta) {
+        let subs: Vec<(Arc<StdMutex<SubscriberQueueState>>, Arc<Notify>)> = self
+            .subscribers
+            .lock()
+            .expect("subscribers")
+            .values()
+            .map(|e| (e.state.clone(), e.notify.clone()))
+            .collect();
+
+        for (state_arc, notify) in subs {
+            let mut q = state_arc.lock().expect("subscriber queue");
+            if q.closed {
+                continue;
+            }
+            let filtered_ops: Vec<_> = delta
+                .ops
+                .iter()
+                .filter(|op| q.topics.contains(&op.topic))
+                .cloned()
+                .collect();
+            if filtered_ops.is_empty() {
+                continue;
+            }
+            if q.resync_pending {
+                // 已排定重同步，丢弃中间增量。
+                continue;
+            }
+            if q.queue.len() >= SUBSCRIBER_QUEUE_LEN {
+                q.queue.clear();
+                q.resync_pending = true;
+                notify.notify_one();
+            } else {
+                q.queue.push_back(StateDelta {
+                    seq: delta.seq,
+                    ops: filtered_ops,
+                });
+                notify.notify_one();
+            }
+        }
+    }
+
+    /// 当前活跃订阅者数量。
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers.lock().expect("subscribers").len()
+    }
+}
+
+enum NextPush {
+    Resync,
+    Delta(StateDelta),
+    Closed,
+}
+
+async fn write_local_frame<W: AsyncWrite + Unpin>(
+    writer: &TokioMutex<W>,
+    msg: &LocalMessage,
+    timeout: Duration,
+) -> Result<(), ()> {
+    let bytes = encode_frame(msg).map_err(|_| ())?;
+    let mut w = writer.lock().await;
+    tokio::time::timeout(timeout, async {
+        w.write_all(&bytes).await?;
+        w.flush().await
+    })
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())
+}
+
+async fn read_local_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    first_byte_timeout: Option<Duration>,
+    body_timeout: Duration,
+) -> Result<Option<LocalMessage>, ()> {
+    let mut hdr = [0u8; 4];
+    let head_res = match first_byte_timeout {
+        Some(t) => tokio::time::timeout(t, reader.read_exact(&mut hdr))
+            .await
+            .map_err(|_| ())?,
+        None => reader.read_exact(&mut hdr).await,
+    };
+    match head_res {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(_) => return Err(()),
+    }
+    let len = parse_frame_header(hdr, MAX_CONTROL_FRAME_LEN).map_err(|_| ())?;
+    let mut body = vec![0u8; len];
+    tokio::time::timeout(body_timeout, reader.read_exact(&mut body))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+    let msg: LocalMessage = decode_payload(&body).map_err(|_| ())?;
+    Ok(Some(msg))
+}
+
+/// 跨平台连接服务入口：在任意异步双工流（命名管道或测试 `DuplexStream`）上运行 `ws-local` 协议。
+pub async fn serve_connection<S, H>(
+    stream: S,
+    service: Arc<H>,
+    broadcaster: StateBroadcaster,
+    cfg: LocalIpcConfig,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: LocalService + 'static,
+{
+    let (mut reader, writer) = tokio::io::split(stream);
+    let writer = Arc::new(TokioMutex::new(writer));
+
+    // 1. 首帧必须是 LocalHello，带超时保护。
+    let hello_msg = tokio::select! {
+        res = read_local_frame(&mut reader, Some(cfg.hello_timeout), cfg.frame_read_timeout) => res,
+        _ = shutdown.wait_for(|v| *v) => return,
+    };
+    let Ok(Some(LocalMessage::LocalHello(LocalHello { api_revision, .. }))) = hello_msg else {
+        return;
+    };
+    if api_revision != API_REVISION {
+        // 版本号不匹配直接断开。
+        return;
+    }
+
+    let mut sub_id: Option<u64> = None;
+    let mut push_task: Option<tokio::task::JoinHandle<()>> = None;
+    let baseline_seq = Arc::new(AtomicU64::new(0));
+
+    // 2. 请求循环（空闲等待首字节不超时，允许 UI 订阅长连接；读体与写出均带严格超时）。
+    loop {
+        let next_msg = tokio::select! {
+            res = read_local_frame(&mut reader, None, cfg.frame_read_timeout) => res,
+            _ = shutdown.wait_for(|v| *v) => break,
+        };
+        let msg = match next_msg {
+            Ok(Some(m)) => m,
+            Ok(None) | Err(()) => break,
+        };
+
+        let LocalMessage::Request(req) = msg else {
+            break;
+        };
+
+        if req.method == LocalMethod::StateSubscribe {
+            let parsed = match req.params.as_ref() {
+                Some(raw) => decode_raw::<Subscribe>(raw).map_err(|e| {
+                    wire_err(ErrorCode::InvalidParams, format!("invalid params: {e}"))
+                }),
+                None => Ok(Subscribe { topics: Vec::new() }),
+            };
+            let parsed = match parsed {
+                Ok(s) => s,
+                Err(e) => {
+                    let resp = LocalMessage::Response(LocalResponse {
+                        request_id: req.request_id,
+                        method: req.method,
+                        outcome: Err(e),
+                    });
+                    if write_local_frame(&writer, &resp, cfg.write_timeout)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let topics_set: HashSet<Topic> = parsed
+                .topics
+                .iter()
+                .copied()
+                .filter(|t| *t != Topic::Unknown)
+                .collect();
+            let resp_payload = LocalSubscribeResult {
+                subscribed: parsed.topics.clone(),
+            };
+            let resp = LocalMessage::Response(LocalResponse {
+                request_id: req.request_id,
+                method: req.method,
+                outcome: encode_result(&resp_payload),
+            });
+            if write_local_frame(&writer, &resp, cfg.write_timeout)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            // 先于 snapshot() 注册或更新广播器，捕获快照生成期间产生的全部增量。
+            let newly_registered = if let Some(existing_id) = sub_id {
+                broadcaster.update_topics(existing_id, topics_set);
+                None
+            } else {
+                let (id, q_state, notify) = broadcaster.register(topics_set);
+                sub_id = Some(id);
+                Some((id, q_state, notify))
+            };
+
+            // 拉取基线 StateSnapshot 并记录其 seq，供推送任务过滤 <= baseline_seq 的重复增量。
+            let snap = service.snapshot().await;
+            baseline_seq.store(snap.seq, Ordering::Release);
+            if write_local_frame(
+                &writer,
+                &LocalMessage::StateSnapshot(snap),
+                cfg.write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+
+            if let Some((id, q_state, notify)) = newly_registered {
+                let w_clone = writer.clone();
+                let svc_clone = service.clone();
+                let baseline_clone = baseline_seq.clone();
+                let write_timeout = cfg.write_timeout;
+                let mut shut_rx = shutdown.clone();
+                push_task = Some(tokio::spawn(async move {
+                    loop {
+                        let next = {
+                            let mut q = q_state.lock().expect("subscriber queue");
+                            if q.closed {
+                                Some(NextPush::Closed)
+                            } else if q.paused {
+                                None
+                            } else if q.resync_pending {
+                                q.resync_pending = false;
+                                q.queue.clear();
+                                Some(NextPush::Resync)
+                            } else {
+                                let base = baseline_clone.load(Ordering::Acquire);
+                                let mut picked = None;
+                                while let Some(delta) = q.queue.pop_front() {
+                                    if delta.seq > base {
+                                        picked = Some(NextPush::Delta(delta));
+                                        break;
+                                    }
+                                }
+                                picked
+                            }
+                        };
+                        match next {
+                            Some(NextPush::Closed) => break,
+                            Some(NextPush::Resync) => {
+                                if write_local_frame(
+                                    &w_clone,
+                                    &LocalMessage::ResyncRequired(ResyncRequired {}),
+                                    write_timeout,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                                let fresh = svc_clone.snapshot().await;
+                                baseline_clone.store(fresh.seq, Ordering::Release);
+                                if write_local_frame(
+                                    &w_clone,
+                                    &LocalMessage::StateSnapshot(fresh),
+                                    write_timeout,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Some(NextPush::Delta(delta)) => {
+                                if write_local_frame(
+                                    &w_clone,
+                                    &LocalMessage::StateDelta(delta),
+                                    write_timeout,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            None => {
+                                tokio::select! {
+                                    _ = notify.notified() => {}
+                                    _ = shut_rx.wait_for(|v| *v) => break,
+                                }
+                            }
+                        }
+                    }
+                }));
+                broadcaster.resume(id);
+            } else if let Some(existing_id) = sub_id {
+                broadcaster.resume(existing_id);
+            }
+            continue;
+        }
+
+        let resp = dispatch_request(service.as_ref(), req).await;
+        if write_local_frame(&writer, &LocalMessage::Response(resp), cfg.write_timeout)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+
+    if let Some(id) = sub_id {
+        broadcaster.unregister(id);
+    }
+    if let Some(t) = push_task {
+        t.abort();
+    }
+}
+
+/// 带最大并发数（16）限制的连接接纳包装器（Windows 管道与测试通用）。
+pub struct ConnectionLimiter {
+    permits: Arc<Semaphore>,
+}
+
+impl ConnectionLimiter {
+    /// 创建并发上限守卫。
+    pub fn new(max_clients: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_clients.max(1))),
+        }
+    }
+
+    /// 非阻塞尝试占用一个客户端并发槽位；已满时返回 `None`。
+    pub fn try_acquire(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.permits.clone().try_acquire_owned().ok()
+    }
+}
+
+/// Windows 命名管道 `ws-local` 服务端句柄。
+pub struct LocalIpcServer {
+    pipe_name: String,
+    broadcaster: StateBroadcaster,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LocalIpcServer {
+    /// 在指定命名管道上启动 `ws-local` 服务端：
+    /// 首个实例使用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 防止重复实例或路径抢占，
+    /// 所有实例强制当前用户独占 SID DACL 与 `PIPE_REJECT_REMOTE_CLIENTS`。
+    #[cfg(windows)]
+    pub fn start<H: LocalService + 'static>(
+        pipe_name: String,
+        service: Arc<H>,
+        broadcaster: StateBroadcaster,
+        cfg: LocalIpcConfig,
+    ) -> Result<Self, LocalIpcError> {
+        use crate::win32::ipc::{create_pipe_instance, current_user_sid_string};
+
+        let user_sid =
+            current_user_sid_string().map_err(|e| LocalIpcError::Transport(e.to_string()))?;
+        let first_instance = create_pipe_instance(&pipe_name, &user_sid, true)
+            .map_err(|e| LocalIpcError::Transport(e.to_string()))?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let limiter = Arc::new(ConnectionLimiter::new(cfg.max_clients));
+        let pipe_for_loop = pipe_name.clone();
+        let broadcaster_for_loop = broadcaster.clone();
+
+        let accept_task = tokio::spawn(async move {
+            let mut current = first_instance;
+            let mut shut = shutdown_rx.clone();
+            loop {
+                let connected = tokio::select! {
+                    res = current.connect() => res,
+                    _ = shut.wait_for(|v| *v) => break,
+                };
+                if connected.is_err() {
+                    break;
+                }
+                let next_instance = match create_pipe_instance(&pipe_for_loop, &user_sid, false) {
+                    Ok(inst) => inst,
+                    Err(_) => {
+                        // 无法创建新监听实例：仍然处理已连接客户端后退出循环。
+                        if let Some(permit) = limiter.try_acquire() {
+                            let svc = service.clone();
+                            let bc = broadcaster_for_loop.clone();
+                            let c = cfg.clone();
+                            let s = shutdown_rx.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                serve_connection(current, svc, bc, c, s).await;
+                            });
+                        }
+                        break;
+                    }
+                };
+                let client_pipe = std::mem::replace(&mut current, next_instance);
+                if let Some(permit) = limiter.try_acquire() {
+                    let svc = service.clone();
+                    let bc = broadcaster_for_loop.clone();
+                    let c = cfg.clone();
+                    let s = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        serve_connection(client_pipe, svc, bc, c, s).await;
+                    });
+                } else {
+                    // 超出 MAX_LOCAL_CLIENTS（16）：立即释放管道实例拒绝连接。
+                    drop(client_pipe);
+                }
+            }
+        });
+
+        Ok(Self {
+            pipe_name,
+            broadcaster,
+            shutdown_tx,
+            accept_task: Some(accept_task),
+        })
+    }
+
+    /// 非 Windows 平台占位启动入口。
+    #[cfg(not(windows))]
+    pub fn start<H: LocalService + 'static>(
+        _pipe_name: String,
+        _service: Arc<H>,
+        _broadcaster: StateBroadcaster,
+        _cfg: LocalIpcConfig,
+    ) -> Result<Self, LocalIpcError> {
+        Err(LocalIpcError::UnsupportedPlatform)
+    }
+
+    /// 返回监听的命名管道路径。
+    pub fn pipe_name(&self) -> &str {
+        &self.pipe_name
+    }
+
+    /// 返回关联的状态广播中心句柄。
+    pub fn broadcaster(&self) -> StateBroadcaster {
+        self.broadcaster.clone()
+    }
+
+    /// 优雅停止接受循环并断开现有订阅连接。
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.accept_task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ws_proto::local::{
+        ClientKind, DeltaOp, DeltaOpKind, SnapshotChannels, SnapshotDisplays, SnapshotHealth,
+        SnapshotHosts, SnapshotTransfers,
+    };
+    use ws_proto::wire::ids::RequestId;
+    use ws_proto::wire::rpc::Delivery;
+
+    struct FakeLocalService {
+        seq: AtomicU64,
+    }
+
+    impl FakeLocalService {
+        fn new() -> Self {
+            Self {
+                seq: AtomicU64::new(1),
+            }
+        }
+    }
+
+    impl SnapshotProvider for FakeLocalService {
+        fn snapshot(&self) -> BoxFuture<'_, StateSnapshot> {
+            let seq = self.seq.load(Ordering::Relaxed);
+            Box::pin(async move {
+                StateSnapshot {
+                    seq,
+                    hosts: encode_raw(&SnapshotHosts { items: vec![] }).unwrap(),
+                    channels: encode_raw(&SnapshotChannels { items: vec![] }).unwrap(),
+                    displays: encode_raw(&SnapshotDisplays { items: vec![] }).unwrap(),
+                    transfers: encode_raw(&SnapshotTransfers { items: vec![] }).unwrap(),
+                    health: encode_raw(&SnapshotHealth { items: vec![] }).unwrap(),
+                }
+            })
+        }
+    }
+
+    impl LocalService for FakeLocalService {
+        fn hosts_list(&self) -> BoxFuture<'_, Result<LocalHostsListResult, WireError>> {
+            Box::pin(async { Ok(LocalHostsListResult { hosts: vec![] }) })
+        }
+        fn hosts_put(
+            &self,
+            _params: LocalHostsPutParams,
+        ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
+            Box::pin(async { Err(wire_err(ErrorCode::InvalidParams, "mock")) })
+        }
+        fn hosts_remove(
+            &self,
+            _params: LocalHostsRemoveParams,
+        ) -> BoxFuture<'_, Result<LocalHostsRemoveResult, WireError>> {
+            Box::pin(async { Ok(LocalHostsRemoveResult { removed: true }) })
+        }
+        fn hosts_check(
+            &self,
+            _params: LocalHostsCheckParams,
+        ) -> BoxFuture<'_, Result<LocalHostsCheckResult, WireError>> {
+            Box::pin(async { Ok(LocalHostsCheckResult { results: vec![] }) })
+        }
+        fn channel_force(
+            &self,
+            params: LocalChannelForceParams,
+        ) -> BoxFuture<'_, Result<LocalChannelForceResult, WireError>> {
+            Box::pin(async move {
+                Ok(LocalChannelForceResult {
+                    host_id: params.host_id,
+                    forced_endpoint_id: params.endpoint_id,
+                    active_endpoint_id: None,
+                })
+            })
+        }
+        fn display_list(
+            &self,
+            _params: LocalDisplayListParams,
+        ) -> BoxFuture<'_, Result<LocalDisplayListResult, WireError>> {
+            Box::pin(async { Ok(LocalDisplayListResult { displays: vec![] }) })
+        }
+        fn display_read_vcp(
+            &self,
+            _params: LocalDisplayReadVcpParams,
+        ) -> BoxFuture<'_, Result<VcpValue, WireError>> {
+            Box::pin(async { Ok(VcpValue { value: 16, max: 22 }) })
+        }
+        fn display_set_vcp(
+            &self,
+            _params: LocalDisplaySetVcpParams,
+        ) -> BoxFuture<'_, Result<LocalDisplaySetVcpResult, WireError>> {
+            Box::pin(async {
+                Ok(LocalDisplaySetVcpResult {
+                    confirmed: true,
+                    active_video_owner: None,
+                    readback_value: Some(16),
+                })
+            })
+        }
+        fn display_ensure_capture_target(
+            &self,
+            params: LocalDisplayEnsureCaptureTargetParams,
+        ) -> BoxFuture<'_, Result<EnsureCaptureTargetResult, WireError>> {
+            Box::pin(async move {
+                Ok(EnsureCaptureTargetResult {
+                    target: params.target,
+                    display_id: "1".into(),
+                })
+            })
+        }
+        fn policy_list(&self) -> BoxFuture<'_, Result<LocalPolicyListResult, WireError>> {
+            Box::pin(async { Ok(LocalPolicyListResult { rules: vec![] }) })
+        }
+        fn policy_reload(&self) -> BoxFuture<'_, Result<LocalPolicyReloadResult, WireError>> {
+            Box::pin(async { Ok(LocalPolicyReloadResult { rules_loaded: 0 }) })
+        }
+        fn trust_list(&self) -> BoxFuture<'_, Result<LocalTrustListResult, WireError>> {
+            Box::pin(async { Ok(LocalTrustListResult { clients: vec![] }) })
+        }
+        fn trust_remove(
+            &self,
+            _params: LocalTrustRemoveParams,
+        ) -> BoxFuture<'_, Result<LocalTrustRemoveResult, WireError>> {
+            Box::pin(async { Ok(LocalTrustRemoveResult { removed: false }) })
+        }
+    }
+
+    async fn send_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &LocalMessage) {
+        let frame = encode_frame(msg).unwrap();
+        w.write_all(&frame).await.unwrap();
+        w.flush().await.unwrap();
+    }
+
+    async fn recv_msg<R: AsyncRead + Unpin>(r: &mut R) -> LocalMessage {
+        let mut hdr = [0u8; 4];
+        r.read_exact(&mut hdr).await.unwrap();
+        let len = parse_frame_header(hdr, MAX_CONTROL_FRAME_LEN).unwrap();
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body).await.unwrap();
+        decode_payload(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dispatch_r3_methods_not_supported_and_unknown_method() {
+        let svc = Arc::new(FakeLocalService::new());
+        let bc = StateBroadcaster::new();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (shut_tx, shut_rx) = watch::channel(false);
+
+        let srv_task = tokio::spawn(serve_connection(
+            server,
+            svc,
+            bc,
+            LocalIpcConfig::default(),
+            shut_rx,
+        ));
+
+        send_msg(
+            &mut client,
+            &LocalMessage::LocalHello(LocalHello {
+                api_revision: API_REVISION,
+                client_kind: ClientKind::Cli,
+                pid: std::process::id(),
+            }),
+        )
+        .await;
+
+        // 1. R3 方法（hosts.list）正常返回 Ok。
+        send_msg(
+            &mut client,
+            &LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from([1u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::HostsList,
+                params: None,
+            }),
+        )
+        .await;
+        let LocalMessage::Response(resp) = recv_msg(&mut client).await else {
+            panic!("expected response");
+        };
+        assert!(resp.outcome.is_ok());
+
+        // 2. R4 / R5 / R6 与 daemon 专属方法一律返回 NotSupported。
+        for (idx, method) in [
+            LocalMethod::StreamStart,
+            LocalMethod::ClipboardPull,
+            LocalMethod::TrustPairOpen,
+            LocalMethod::TrustAddClient,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            send_msg(
+                &mut client,
+                &LocalMessage::Request(LocalRequest {
+                    request_id: RequestId::from([(idx as u8) + 2; 16]),
+                    delivery: Delivery::AtLeastOnce,
+                    method,
+                    params: None,
+                }),
+            )
+            .await;
+            let LocalMessage::Response(resp) = recv_msg(&mut client).await else {
+                panic!("expected response");
+            };
+            assert_eq!(resp.outcome.unwrap_err().code, ErrorCode::NotSupported);
+        }
+
+        // 3. Unknown 方法返回 UnknownMethod（直接经 dispatch_request 验证）。
+        let svc2 = FakeLocalService::new();
+        let unknown_resp = dispatch_request(
+            &svc2,
+            LocalRequest {
+                request_id: RequestId::from([9u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::Unknown,
+                params: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            unknown_resp.outcome.unwrap_err().code,
+            ErrorCode::UnknownMethod
+        );
+
+        let _ = shut_tx.send(true);
+        drop(client);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn subscriber_overflow_at_256_drops_deltas_sends_resync_required_and_fresh_snapshot() {
+        let svc = Arc::new(FakeLocalService::new());
+        let bc = StateBroadcaster::new();
+        // 使用较小缓冲区模拟慢消费客户端，并在同步推送 300 条增量期间暂不读客户端。
+        let (mut client, server) = tokio::io::duplex(4096);
+        let (shut_tx, shut_rx) = watch::channel(false);
+
+        let srv_task = tokio::spawn(serve_connection(
+            server,
+            svc.clone(),
+            bc.clone(),
+            LocalIpcConfig::default(),
+            shut_rx,
+        ));
+
+        send_msg(
+            &mut client,
+            &LocalMessage::LocalHello(LocalHello {
+                api_revision: API_REVISION,
+                client_kind: ClientKind::Ui,
+                pid: std::process::id(),
+            }),
+        )
+        .await;
+
+        send_msg(
+            &mut client,
+            &LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from([10u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::StateSubscribe,
+                params: Some(
+                    encode_raw(&Subscribe {
+                        topics: vec![Topic::Hosts, Topic::Channels],
+                    })
+                    .unwrap(),
+                ),
+            }),
+        )
+        .await;
+
+        // 读取 subscribe 响应与首份全量 StateSnapshot（seq = 1）。
+        assert!(matches!(
+            recv_msg(&mut client).await,
+            LocalMessage::Response(_)
+        ));
+        let LocalMessage::StateSnapshot(init_snap) = recv_msg(&mut client).await else {
+            panic!("expected initial StateSnapshot");
+        };
+        assert_eq!(init_snap.seq, 1);
+
+        // 等待订阅者注册就绪后，同步连推 300 条增量（超过 SUBSCRIBER_QUEUE_LEN = 256）并把最新快照序号推进到 301。
+        assert_eq!(bc.subscriber_count(), 1);
+        for seq in 2..=301u64 {
+            svc.seq.store(seq, Ordering::Relaxed);
+            bc.broadcast_delta(StateDelta {
+                seq,
+                ops: vec![DeltaOp {
+                    topic: Topic::Channels,
+                    op: DeltaOpKind::Upsert,
+                    key: format!("host-{seq}"),
+                    value: Some(RawCbor::from_bytes(vec![0xf6]).unwrap()),
+                }],
+            });
+        }
+
+        // 恢复读取：必然收到 ResyncRequired，紧接着收到最新全量 StateSnapshot(seq = 301)！
+        let mut saw_resync = false;
+        let mut resync_snapshot_seq = None;
+        for _ in 0..320 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), recv_msg(&mut client))
+                .await
+                .expect("timed out reading resync frames");
+            match msg {
+                LocalMessage::StateDelta(_) => {
+                    assert!(
+                        !saw_resync,
+                        "no stale delta should arrive between ResyncRequired and StateSnapshot"
+                    );
+                }
+                LocalMessage::ResyncRequired(_) => {
+                    saw_resync = true;
+                }
+                LocalMessage::StateSnapshot(snap) if saw_resync => {
+                    resync_snapshot_seq = Some(snap.seq);
+                    break;
+                }
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+        assert!(saw_resync, "expected ResyncRequired after >256 overflow");
+        assert_eq!(
+            resync_snapshot_seq,
+            Some(301),
+            "fresh StateSnapshot after ResyncRequired must reflect latest seq"
+        );
+
+        let _ = shut_tx.send(true);
+        drop(client);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn subscribe_registers_before_snapshot_and_deduplicates_by_seq() {
+        struct RaceSnapshotService {
+            inner: FakeLocalService,
+            bc: StateBroadcaster,
+        }
+
+        impl SnapshotProvider for RaceSnapshotService {
+            fn snapshot(&self) -> BoxFuture<'_, StateSnapshot> {
+                let bc = self.bc.clone();
+                Box::pin(async move {
+                    // 模拟在 snapshot() 期间并发产生已包含增量（seq=10）与新增量（seq=11）。
+                    for seq in [10u64, 11u64] {
+                        bc.broadcast_delta(StateDelta {
+                            seq,
+                            ops: vec![DeltaOp {
+                                topic: Topic::Channels,
+                                op: DeltaOpKind::Upsert,
+                                key: format!("host-{seq}"),
+                                value: Some(RawCbor::from_bytes(vec![0xf6]).unwrap()),
+                            }],
+                        });
+                    }
+                    tokio::task::yield_now().await;
+                    let empty = RawCbor::from_bytes(vec![0xa0]).unwrap();
+                    StateSnapshot {
+                        seq: 10,
+                        hosts: empty.clone(),
+                        channels: empty.clone(),
+                        displays: empty.clone(),
+                        transfers: empty.clone(),
+                        health: empty,
+                    }
+                })
+            }
+        }
+
+        impl LocalService for RaceSnapshotService {
+            fn hosts_list(&self) -> BoxFuture<'_, Result<LocalHostsListResult, WireError>> {
+                self.inner.hosts_list()
+            }
+            fn hosts_put(
+                &self,
+                p: LocalHostsPutParams,
+            ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
+                self.inner.hosts_put(p)
+            }
+            fn hosts_remove(
+                &self,
+                p: LocalHostsRemoveParams,
+            ) -> BoxFuture<'_, Result<LocalHostsRemoveResult, WireError>> {
+                self.inner.hosts_remove(p)
+            }
+            fn hosts_check(
+                &self,
+                p: LocalHostsCheckParams,
+            ) -> BoxFuture<'_, Result<LocalHostsCheckResult, WireError>> {
+                self.inner.hosts_check(p)
+            }
+            fn hosts_bootstrap(
+                &self,
+                p: LocalHostsBootstrapParams,
+            ) -> BoxFuture<'_, Result<LocalHostsBootstrapResult, WireError>> {
+                self.inner.hosts_bootstrap(p)
+            }
+            fn hosts_cancel_bootstrap(
+                &self,
+                p: LocalCancelBootstrapParams,
+            ) -> BoxFuture<'_, Result<LocalCancelBootstrapResult, WireError>> {
+                self.inner.hosts_cancel_bootstrap(p)
+            }
+            fn channel_force(
+                &self,
+                p: LocalChannelForceParams,
+            ) -> BoxFuture<'_, Result<LocalChannelForceResult, WireError>> {
+                self.inner.channel_force(p)
+            }
+            fn display_list(
+                &self,
+                p: LocalDisplayListParams,
+            ) -> BoxFuture<'_, Result<LocalDisplayListResult, WireError>> {
+                self.inner.display_list(p)
+            }
+            fn display_read_vcp(
+                &self,
+                p: LocalDisplayReadVcpParams,
+            ) -> BoxFuture<'_, Result<VcpValue, WireError>> {
+                self.inner.display_read_vcp(p)
+            }
+            fn display_set_vcp(
+                &self,
+                p: LocalDisplaySetVcpParams,
+            ) -> BoxFuture<'_, Result<LocalDisplaySetVcpResult, WireError>> {
+                self.inner.display_set_vcp(p)
+            }
+            fn display_ensure_capture_target(
+                &self,
+                p: LocalDisplayEnsureCaptureTargetParams,
+            ) -> BoxFuture<'_, Result<EnsureCaptureTargetResult, WireError>> {
+                self.inner.display_ensure_capture_target(p)
+            }
+            fn policy_list(&self) -> BoxFuture<'_, Result<LocalPolicyListResult, WireError>> {
+                self.inner.policy_list()
+            }
+            fn policy_reload(&self) -> BoxFuture<'_, Result<LocalPolicyReloadResult, WireError>> {
+                self.inner.policy_reload()
+            }
+            fn trust_list(&self) -> BoxFuture<'_, Result<LocalTrustListResult, WireError>> {
+                self.inner.trust_list()
+            }
+            fn trust_remove(
+                &self,
+                p: LocalTrustRemoveParams,
+            ) -> BoxFuture<'_, Result<LocalTrustRemoveResult, WireError>> {
+                self.inner.trust_remove(p)
+            }
+        }
+
+        let bc = StateBroadcaster::new();
+        let svc = Arc::new(RaceSnapshotService {
+            inner: FakeLocalService::new(),
+            bc: bc.clone(),
+        });
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv_task = tokio::spawn(serve_connection(
+            server,
+            svc,
+            bc,
+            LocalIpcConfig::default(),
+            shut_rx,
+        ));
+
+        send_msg(
+            &mut client,
+            &LocalMessage::LocalHello(LocalHello {
+                api_revision: API_REVISION,
+                client_kind: ClientKind::Ui,
+                pid: std::process::id(),
+            }),
+        )
+        .await;
+        send_msg(
+            &mut client,
+            &LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from([21u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::StateSubscribe,
+                params: Some(
+                    encode_raw(&Subscribe {
+                        topics: vec![Topic::Channels],
+                    })
+                    .unwrap(),
+                ),
+            }),
+        )
+        .await;
+
+        assert!(matches!(
+            recv_msg(&mut client).await,
+            LocalMessage::Response(_)
+        ));
+        let LocalMessage::StateSnapshot(snap) = recv_msg(&mut client).await else {
+            panic!("expected StateSnapshot(10) before deltas");
+        };
+        assert_eq!(snap.seq, 10);
+
+        let next = tokio::time::timeout(Duration::from_millis(400), recv_msg(&mut client))
+            .await
+            .expect("concurrent Delta(11) emitted during snapshot() must not be lost");
+        let LocalMessage::StateDelta(delta) = next else {
+            panic!("expected StateDelta(11), got {next:?}");
+        };
+        assert_eq!(
+            delta.seq, 11,
+            "Delta(10) <= baseline_seq must be deduplicated, leaving only Delta(11)"
+        );
+
+        let _ = shut_tx.send(true);
+        drop(client);
+        let _ = srv_task.await;
+    }
+
+    #[test]
+    fn max_16_concurrent_clients_limiter_enforces_cap() {
+        let limiter = ConnectionLimiter::new(MAX_LOCAL_CLIENTS);
+        let mut held = Vec::new();
+        for _ in 0..MAX_LOCAL_CLIENTS {
+            held.push(limiter.try_acquire().expect("permit within 16 cap"));
+        }
+        assert!(
+            limiter.try_acquire().is_none(),
+            "17th concurrent local client must be rejected"
+        );
+        held.pop();
+        assert!(
+            limiter.try_acquire().is_some(),
+            "releasing one client must allow next connection"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rog_live_named_pipe_ipc_server_roundtrip_and_first_instance_exclusivity() {
+        use crate::win32::ipc::{
+            connect_verified, current_user_sid_string, test_pipe_name_for_sid,
+        };
+
+        let sid = current_user_sid_string().expect("current SID");
+        let pipe_name = test_pipe_name_for_sid(
+            &sid,
+            &format!("srv-{}-{:016x}", std::process::id(), rand::random::<u64>()),
+        );
+        let svc = Arc::new(FakeLocalService::new());
+        let bc = StateBroadcaster::new();
+
+        let server = LocalIpcServer::start(
+            pipe_name.clone(),
+            svc.clone(),
+            bc.clone(),
+            LocalIpcConfig::default(),
+        )
+        .expect("start LocalIpcServer");
+
+        // 同名管道禁止第二个首实例抢占（FILE_FLAG_FIRST_PIPE_INSTANCE）。
+        let dup = LocalIpcServer::start(
+            pipe_name.clone(),
+            svc.clone(),
+            bc.clone(),
+            LocalIpcConfig::default(),
+        );
+        assert!(dup.is_err(), "second LocalIpcServer on same pipe must fail");
+
+        let current_exe = std::env::current_exe().unwrap();
+        let pipe_for_client = pipe_name.clone();
+        let roundtrip = tokio::task::spawn_blocking(move || {
+            let mut client =
+                connect_verified(&pipe_for_client, &current_exe).expect("verified connect");
+            client
+                .write_local_message(&LocalMessage::LocalHello(LocalHello {
+                    api_revision: API_REVISION,
+                    client_kind: ClientKind::Cli,
+                    pid: std::process::id(),
+                }))
+                .unwrap();
+            client
+                .write_local_message(&LocalMessage::Request(LocalRequest {
+                    request_id: RequestId::from([77u8; 16]),
+                    delivery: Delivery::AtLeastOnce,
+                    method: LocalMethod::HostsList,
+                    params: None,
+                }))
+                .unwrap();
+            let resp1 = client.read_local_message().unwrap();
+
+            client
+                .write_local_message(&LocalMessage::Request(LocalRequest {
+                    request_id: RequestId::from([78u8; 16]),
+                    delivery: Delivery::AtLeastOnce,
+                    method: LocalMethod::StreamStart,
+                    params: None,
+                }))
+                .unwrap();
+            let resp2 = client.read_local_message().unwrap();
+            (resp1, resp2)
+        })
+        .await
+        .unwrap();
+
+        match roundtrip.0 {
+            LocalMessage::Response(r) => assert!(r.outcome.is_ok()),
+            other => panic!("expected Response, got {other:?}"),
+        }
+        match roundtrip.1 {
+            LocalMessage::Response(r) => {
+                assert_eq!(r.outcome.unwrap_err().code, ErrorCode::NotSupported);
+            }
+            other => panic!("expected NotSupported Response, got {other:?}"),
+        }
+
+        server.shutdown().await;
+    }
+}
