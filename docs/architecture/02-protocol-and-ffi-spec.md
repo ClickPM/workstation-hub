@@ -364,21 +364,42 @@ added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
 - **传输**：
   - Windows：命名管道 `\\.\pipe\workstation-hub.<用户SID>`。服务端设置仅当前用户 SID 的 DACL、`PIPE_REJECT_REMOTE_CLIENTS`，并以 `FILE_FLAG_FIRST_PIPE_INSTANCE` 创建首个实例，防止抢占。客户端用 `GetNamedPipeServerProcessId` 校验服务端进程映像路径是否为已安装的 agent。
   - mac/linux：`0600` UDS（`$XDG_RUNTIME_DIR/workstation-hub/ws.sock`、`~/Library/Application Support/WorkstationHub/ws.sock`）。daemon 启动时只删除该路径上属主为当前用户的陈旧 socket；路径上是其他类型的文件或属主不是当前用户时，拒绝启动，不删除。一条响应 10 s 内写不完（客户端不读）即关闭该连接。
-- **帧与版本**：与 `ws-proto` 相同（`[u32][CBOR]`，上限同为 1 MiB）。连接后先发 `LocalHello { api_revision, client_kind: ui|cli, pid }`。每个顶层消息同样由文本 key `type` 判别：`local_hello` / `request` / `response` / `state_snapshot` / `state_delta` / `resync_required`。`request` / `response` 的信封形状与控制连接相同；本地方法的 `params` / `result` 对 agent/daemon 是不透明 CBOR。
-- **方法**：
-  - 主机：`hosts.list|put|remove|check|bootstrap|cancel_bootstrap`、`channel.force`
-  - 显示：`display.*`
-  - 串流：`stream.pair|start|stop`
-  - 剪贴板与策略：`clipboard.pull|cancel|settings`、`policy.list|reload`
-  - 信任：`trust.list|add_client|remove|pair_open`（**仅本地可用**；daemon 侧的写入语义见 § 3.4「信任库」）
-    - `trust.list` `{}` → `{ clients: [{ spki_sha256, label, added_at }] }`，`added_at` 为 RFC 3339 文本；
-    - `trust.add_client` `{ spki_sha256, label }` → `{ created }`：`spki_sha256` 先去首尾空白、转小写，须为 64 位十六进制；`label` 去首尾空白后不得为空，不超过 128 字节，不含控制字符；不合法回 `invalid_params`。同一 SPKI 已存在时只更新 `label`，`created = false`；
-    - `trust.remove` `{ spki_sha256 }` → `{ removed }`；
-    - `trust.pair_open`：R6（CPace）前返回 `not_supported`。
-  - daemon 的 `ws-local` 只实现 `trust.*`：目录内的其他方法返回 `not_supported`；目录外的方法返回 `unknown_method`，response 的 `method` 写文本 `unknown`。
-  - 订阅：`state.subscribe { topics }`
+- **帧与版本**：与 `ws-proto` 相同（`[u32][CBOR]`，上限同为 1 MiB）。连接后先发 `LocalHello { api_revision, client_kind: ui|cli, pid }`。每个顶层消息同样由文本 key `type` 判别：`local_hello` / `request` / `response` / `state_snapshot` / `state_delta` / `resync_required`。`request` / `response` 的信封形状与控制连接相同；外层帧把 `params` / `result` 承载为完整 CBOR map，各方法载荷形状由下表定义（由 `ws-proto::local` 统一编解码；`Option` 字段为 `None` 时省略 key，未知 key 忽略，未知枚举映射为 `Unknown`）。
+- **方法目录与载荷（R3 补全）**：
+  - R3 未实现的方法返回 `not_supported`：`stream.pair|start|stop`（R4）、`clipboard.pull|cancel|settings`（R5）、`trust.pair_open`（R6，CPace）。
+  - daemon 的 `ws-local` 只实现 `trust.*`：目录内的其他方法返回 `not_supported`；目录外的方法返回 `unknown_method`，response 的 `method` 写文本 `unknown`。agent 侧实现下表 R3 方法（`trust.add_client` 属服务端信任写入，agent 侧返回 `not_supported`）。
+
+| 方法 | params | result | 语义说明 |
+|---|---|---|---|
+| `hosts.list` | `{}` | `{ hosts: [LocalHostSummary] }` | `LocalHostSummary = { id, label, os: macos\|linux\|windows, enabled, pinned_spki_sha256, ssh_bootstrap_target, state: connecting\|active\|disconnected\|disabled, endpoints: [LocalEndpointSummary], active_endpoint_id?, standby_endpoint_id?, rtt_ms? }`；`LocalEndpointSummary = { id, priority, addr, kind_hint: usb4_tb\|wired\|wifi\|other, runtime_kind?, egress_interface?, via_host?, bind_local_ip?, role?: active\|standby\|idle, rtt_ms? }` |
+| `hosts.put` | `{ id, endpoints: [LocalEndpointSpec], label?, enabled? }` | `{ host: LocalHostSummary, checks: [LocalEndpointCheck] }` | 仅限已建立信任的主机；`LocalEndpointSpec = { id, priority, addr, kind_hint, via_host?, bind_local_ip? }`；裸 IP 自动补 `:7443`，保存前先执行 `hosts.check` 并原子落盘 |
+| `hosts.remove` | `{ id, confirm_streaming? }` | `{ removed }` | 移除主机配置与本地锚定、Host Actor 优雅退出；正在串流且 `confirm_streaming != true` 时拒绝 |
+| `hosts.check` | `{ host_id? }` | `{ results: [{ host_id, endpoints: [LocalEndpointCheck] }] }` | 省略 `host_id` 时并发探测全部主机；`LocalEndpointCheck = { endpoint_id, addr, status: reachable\|pinned_key_mismatch\|not_reachable_from_here\|blocked_by_dependency\|down\|timeout\|version_incompatible, rtt_ms?, runtime_kind?, egress_interface?, peer_api_revision?, via_host?, message? }` |
+| `hosts.bootstrap` | `{ ssh_target, host_id?, label?, dry_run?, no_sunshine_pair?, artifact_path?, confirm_host_key? }` | `{ status: completed\|dry_run_ok\|host_key_confirmation_required\|cancelled, bootstrap_id?, host?, port?, key_type?, sha256_fingerprint?, known_hosts_line?, host_id?, pinned_spki_sha256?, os?, suggested_endpoints?, suggested_listen?, checks?, onsite_checklist?, steps? }` | **非阻塞两段式主机密钥确认**：后台 `ws-agent` 绝不阻塞读 stdin；首次遇到 `known_hosts` 中无记录的目标时，仅返回 `{ status: "host_key_confirmation_required", host, port, key_type, sha256_fingerprint, known_hosts_line }` 并立即中止、不落盘 `known_hosts`；人类核对指纹后，调用方携带 `confirm_host_key: { host, port, key_type, sha256_fingerprint, known_hosts_line }` 再次调用，agent 复核一致后写入 `known_hosts` 并继续流水线 |
+| `hosts.cancel_bootstrap` | `{ bootstrap_id? }` | `{ cancelled }` | 省略 `bootstrap_id` 取消当前在途引导；终止 `ssh.exe` 子进程并回滚清理远端 staging |
+| `channel.force` | `{ host_id, endpoint_id? }` | `{ host_id, forced_endpoint_id?, active_endpoint_id? }` | 指定 `endpoint_id` 强制切到该端点；省略则清除强制锁定、恢复自动选路 |
+| `display.list` | `{ host_id? }` | `{ displays: [LocalDisplayState] }` | 省略 `host_id` 返回本机（`"master-windows"`）与各远端汇总；`LocalDisplayState = { host_id, hpd, ddc_capable, is_virtual, monitor_id?, edid_hash?, uuid?, connector?, active_video_owner?, owner_confidence?: high\|medium\|low, vcp_readback?: active_only\|unreliable }` |
+| `display.read_vcp` | `{ host_id, edid_hash, code }` | `{ value, max }` | 读取指定主机上指定显示器的 VCP 值（本机走本地 DDC，远端转线协议 `display.read_vcp`） |
+| `display.set_vcp` | `{ edid_hash, code, value, host_id?, switch_cooldown_s?, force_resync? }` | `{ confirmed, active_video_owner?, readback_value? }` | 省略 `host_id` 按推导出的当前视频源路由；`force_resync = true` 时先重探测再切；`confirmed` 表示 3 s 内 `active_only` 读回确认生效 |
+| `display.ensure_capture_target` | `{ host_id, target: physical\|virtual }` | `{ target, display_id }` | 转发至目标主机的 `display.ensure_capture_target` |
+| `policy.list` | `{}` | `{ rules: [{ id, trigger, actions_count, match_vid_pid?, coalesce_ms?, last_triggered_at? }] }` | 列出已加载的 `policies.toml` 规则及最近触发时间（RFC 3339） |
+| `policy.reload` | `{}` | `{ rules_loaded }` | 重新加载并校验 `policies.toml`；校验失败保留旧规则并返回错误 |
+| `trust.list` | `{}` | `{ clients: [{ spki_sha256, label, added_at }] }` | **仅本地可用**（agent 侧与 daemon 侧同形）；`added_at` 为 RFC 3339 文本 |
+| `trust.add_client` | `{ spki_sha256, label }` | `{ created }` | **仅本地可用**（daemon 侧写入语义见 § 3.4「信任库」；agent 侧返回 `not_supported`）：`spki_sha256` 先去首尾空白、转小写，须为 64 位十六进制；`label` 去首尾空白后不得为空，不超过 128 字节，不含控制字符；不合法回 `invalid_params`。同一 SPKI 已存在时只更新 `label`，`created = false` |
+| `trust.remove` | `{ spki_sha256 }` | `{ removed }` | **仅本地可用**（agent 侧移除锚定到该 SPKI 的主机，daemon 侧移除受信客户端并断开连接） |
+| `trust.pair_open` | `{ ttl_s? }` | — | R6（CPace）前返回 `not_supported` |
+| `stream.pair\|start\|stop` | — | — | R4 前返回 `not_supported` |
+| `clipboard.pull\|cancel\|settings` | — | — | R5 前返回 `not_supported` |
+| `state.subscribe` | `{ topics: [hosts\|channels\|displays\|transfers\|health] }` | `{ subscribed: [Topic] }` | 成功后立即推送首份 `state_snapshot`，随后推送所订主题的 `state_delta` |
+
 - **订阅语义（保证不静默丢状态）**：
-  - 先推送 `state_snapshot { seq, hosts, channels, displays, transfers, health }`；五个状态节在 R3 定义前均为不透明 CBOR。之后推送 `state_delta { seq, ops }`，每条 op 为 `{ topic, op: upsert|remove, key, value? }`，其中 `value` 同样是不透明 CBOR；
+  - 先推送 `state_snapshot { seq, hosts, channels, displays, transfers, health }`，五节载荷结构如下（均由 `ws-proto::local` 定义）：
+    - `hosts`：`{ items: [LocalHostSummary] }`；对应 `state_delta` 为 `topic = "hosts"`、`key = host.id`、`value = LocalHostSummary`（`remove` 时省略 `value`）；
+    - `channels`：`{ items: [LocalChannelSnapshot] }`，其中 `LocalChannelSnapshot = { host_id, state, active_endpoint_id?, standby_endpoint_id?, forced_endpoint_id?, active_kind?, rtt_ms? }`；对应 `state_delta` 为 `topic = "channels"`、`key = host_id`、`value = LocalChannelSnapshot`；
+    - `displays`：`{ items: [LocalDisplayState] }`；对应 `state_delta` 为 `topic = "displays"`、`key = "<host_id>:<edid_hash_or_connector>"`、`value = LocalDisplayState`；
+    - `transfers`：`{ items: [LocalTransferSummary] }`，其中 `LocalTransferSummary = { transfer_id, host_id, direction, bytes_done, total_bytes, status }`（R3 恒为空列表 `[]`，R5 剪贴板启用后填充）；对应 `state_delta` 为 `topic = "transfers"`、`key = transfer_id`、`value = LocalTransferSummary`；
+    - `health`：`{ items: [LocalHealthEntry] }`，其中 `LocalHealthEntry = { id, status: healthy\|degraded, message?, lease?: none\|active\|expired }`（`id` 为 `"agent"` 或 `<host_id>`）；对应 `state_delta` 为 `topic = "health"`、`key = id`、`value = LocalHealthEntry`；
+  - 之后推送 `state_delta { seq, ops }`，每条 op 为 `{ topic, op: upsert|remove, key, value? }`；
   - 每个订阅者有一个有界队列（256）。溢出时丢弃积压的增量，发送 `resync_required`，然后重发快照；
   - 传输进度按传输合并，最多每秒推送 10 次。
 - **UI 事件循环**：`ws-ui` 对管道发起重叠读，配合 `MsgWaitForMultipleObjectsEx` 等待，不按帧轮询。托盘状态下仍能被及时唤醒。
