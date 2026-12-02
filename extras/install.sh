@@ -416,11 +416,15 @@ do_install_macos() {
         exit 12
     fi
 
+    state_file="${STAGING_DIR}/.install_state"
     had_prev=0
     if [ -e "$app_final" ]; then
+        printf 'upgraded\n' >"$state_file"
         rm -rf "$app_bak"
         mv "$app_final" "$app_bak"
         had_prev=1
+    else
+        printf 'fresh\n' >"$state_file"
     fi
 
     if ! mv "$app_new" "$app_final"; then
@@ -466,14 +470,21 @@ do_install_linux() {
         mkdir -p "${INSTALL_ROOT}/.config" "${INSTALL_ROOT}/run"
         chmod 0700 "${INSTALL_ROOT}/run"
     fi
-    if [ -L "$cur_link" ]; then
-        readlink "$cur_link" >"$prev_file"
-    fi
 
     rm -rf "$ver_new"
     mkdir -p "$ver_new"
     cp "$artifact" "${ver_new}/ws-daemon"
     chmod 0755 "${ver_new}/ws-daemon"
+
+    state_file="${STAGING_DIR}/.install_state"
+    if [ -L "$cur_link" ] || [ -e "$ver_dir" ]; then
+        printf 'upgraded\n' >"$state_file"
+    else
+        printf 'fresh\n' >"$state_file"
+    fi
+    if [ -L "$cur_link" ]; then
+        readlink "$cur_link" >"$prev_file"
+    fi
 
     had_ver_prev=0
     if [ -e "$ver_dir" ]; then
@@ -524,51 +535,96 @@ do_install_linux() {
 }
 
 do_rollback_macos() {
+    state_file="${STAGING_DIR}/.install_state"
+    if [ ! -f "$state_file" ]; then
+        cleanup_staging_safe
+        echo "rollback=noop"
+        return 0
+    fi
+    install_state="$(cat "$state_file")"
     apps_dir="${INSTALL_ROOT}/Applications"
     app_final="${apps_dir}/WorkStationDaemon.app"
     app_new="${apps_dir}/WorkStationDaemon.app.new"
     app_bak="${apps_dir}/WorkStationDaemon.app.bak"
+    la_plist="${INSTALL_ROOT}/Library/LaunchAgents/dev.workstationhub.daemon.plist"
+    uid="$(id -u)"
     rm -rf "$app_new"
-    if [ -e "$app_bak" ]; then
+    if [ "$install_state" = "fresh" ]; then
+        if [ "$REGISTER_SERVICE" = "true" ]; then
+            launchctl bootout "gui/${uid}" "$la_plist" >/dev/null 2>&1 || true
+            rm -f "$la_plist"
+        fi
         rm -rf "$app_final"
-        mv "$app_bak" "$app_final"
+    elif [ "$install_state" = "upgraded" ]; then
+        if [ -e "$app_bak" ]; then
+            rm -rf "$app_final"
+            mv "$app_bak" "$app_final"
+        fi
+        if [ "$REGISTER_SERVICE" = "true" ] && [ -f "$la_plist" ] && launchctl print "gui/${uid}" >/dev/null 2>&1; then
+            launchctl bootout "gui/${uid}/dev.workstationhub.daemon" >/dev/null 2>&1 || true
+            launchctl bootstrap "gui/${uid}" "$la_plist" >/dev/null 2>&1 || true
+        fi
     fi
     cleanup_staging_safe
     echo "rollback=ok"
 }
 
 do_rollback_linux() {
+    state_file="${STAGING_DIR}/.install_state"
+    if [ ! -f "$state_file" ]; then
+        cleanup_staging_safe
+        echo "rollback=noop"
+        return 0
+    fi
+    install_state="$(cat "$state_file")"
     lib_base="${INSTALL_ROOT}/.local/lib/workstation-hub"
     cur_link="${lib_base}/current"
     prev_file="${lib_base}/.current.prev"
+    unit_path="${INSTALL_ROOT}/.config/systemd/user/ws-daemon.service"
     rm -rf "${lib_base}"/*.new.* 2>/dev/null || true
-    if [ -n "$VERSION" ]; then
-        ver_dir="${lib_base}/${VERSION}"
-        ver_bak="${lib_base}/${VERSION}.bak"
-        if [ -e "$ver_bak" ]; then
-            rm -rf "$ver_dir"
-            mv "$ver_bak" "$ver_dir"
-        elif [ ! -f "$prev_file" ] && [ -L "$cur_link" ] && [ "$(readlink "$cur_link")" = "$ver_dir" ]; then
-            rm -f "$cur_link"
-            rm -rf "$ver_dir"
+    if [ "$install_state" = "fresh" ]; then
+        if [ "$REGISTER_SERVICE" = "true" ]; then
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl --user disable --now ws-daemon.service >/dev/null 2>&1 || true
+            fi
+            rm -f "$unit_path"
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl --user daemon-reload >/dev/null 2>&1 || true
+            fi
         fi
-    fi
-    if [ -f "$prev_file" ]; then
-        prev_target="$(cat "$prev_file")"
-        case "$prev_target" in
-            "${lib_base}"/*)
-                if [ -d "$prev_target" ]; then
-                    tmp_link="${lib_base}/.current.rollback.$$"
-                    rm -f "$tmp_link"
-                    ln -s "$prev_target" "$tmp_link"
-                    mv -Tf "$tmp_link" "$cur_link"
-                fi
-                ;;
-        esac
-        rm -f "$prev_file"
-    fi
-    if [ "$REGISTER_SERVICE" = "true" ] && command -v systemctl >/dev/null 2>&1; then
-        systemctl --user try-restart ws-daemon.service >/dev/null 2>&1 || true
+        rm -f "$cur_link" "$prev_file"
+        if [ -n "$VERSION" ]; then
+            rm -rf "${lib_base}/${VERSION}"
+        fi
+    elif [ "$install_state" = "upgraded" ]; then
+        if [ -n "$VERSION" ]; then
+            ver_dir="${lib_base}/${VERSION}"
+            ver_bak="${lib_base}/${VERSION}.bak"
+            if [ -e "$ver_bak" ]; then
+                rm -rf "$ver_dir"
+                mv "$ver_bak" "$ver_dir"
+            elif [ ! -f "$prev_file" ] && [ -L "$cur_link" ] && [ "$(readlink "$cur_link")" = "$ver_dir" ]; then
+                rm -f "$cur_link"
+                rm -rf "$ver_dir"
+            fi
+        fi
+        if [ -f "$prev_file" ]; then
+            prev_target="$(cat "$prev_file")"
+            case "$prev_target" in
+                "${lib_base}"/*)
+                    if [ -d "$prev_target" ]; then
+                        tmp_link="${lib_base}/.current.rollback.$$"
+                        rm -f "$tmp_link"
+                        ln -s "$prev_target" "$tmp_link"
+                        mv -Tf "$tmp_link" "$cur_link"
+                    fi
+                    ;;
+            esac
+            rm -f "$prev_file"
+        fi
+        if [ "$REGISTER_SERVICE" = "true" ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl --user try-restart ws-daemon.service >/dev/null 2>&1 || true
+        fi
     fi
     cleanup_staging_safe
     echo "rollback=ok"
