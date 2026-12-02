@@ -121,6 +121,7 @@
   5. `[P2]` `crates/ws-agent/src/{main.rs,registry.rs,policy.rs,bootstrap.rs,display.rs}` 在 `worker_threads(2)` 上直接同步执行文件 I/O、`atomic` 重试休眠、`sha256_file_hex` 与 Win32 DDC 调用 → **采纳** → 用现有 `tokio::task::spawn_blocking` 包裹同步路径，补并发计时器不饿死单测先失败后通过。
   6. `[P2]` `crates/ws-agent/src/main.rs:615-627` `sensor_task` 串行 `.await` 远端策略 RPC 可能延迟后续 `NetworkChanged` / 亮屏取消 → **审查边界（非阻断机制项），记 `rounds/BACKLOG.md`（P1）** → 本轮不新增队列机制，第 2 轮 `--note` 提示勿重复报。
   7. `[P3]` `crates/ws-agent/src/win32/sensors.rs:240-264` `should_emit_net` 为前缘 100ms 限流而非后缘防抖 → **审查边界（非阻断机制项），记 `rounds/BACKLOG.md`（P5）** → 本轮不新增定时器机制，第 2 轮 `--note` 提示勿重复报。
+  - **第 1 轮整改与验证**：提交 `9532567`（R1-#1）、`19b9eba`（R1-#4）、`149c64a`（R1-#2）、`760f948`（R1-#3）、`829c31f`（R1-#5）；5 项先失败回归 / Arch `.bak` 回滚 / Mac BSD `awk` 复现全部先败后过，主控在 ROG 复核 `scripts/validate.sh`（7/7，`ws-agent` 44 + bin 3 / `ws-cli` 3）与 `--no-default-features` clippy 通过，Dev 在 Mac 与 Arch 同过 `validate.sh` 7/7 且三机零 `.ws-dev-*.lock` 残留。
 
 ## 失败处理
 
