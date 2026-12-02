@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::watch;
 use ws_core::channel::{Egress, NetEnvironment};
 use ws_proto::config::hosts::LinkKind;
+use ws_proto::local::LocalOutlets;
 
 /// 根据接口描述、别名与 NDIS 介质类型分类链路类型（`usb4_tb` 优先于 `wired`）。
 pub fn classify_link_kind(
@@ -229,6 +230,154 @@ mod imp {
                 luid: None,
             },
         }
+    }
+    pub fn probe_local_outlets() -> LocalOutlets {
+        let mut outlets = LocalOutlets {
+            tb: false,
+            wired: false,
+            wifi: false,
+        };
+        let mut table_ptr: *mut MIB_UNICASTIPADDRESS_TABLE = ptr::null_mut();
+        // SAFETY: `table_ptr` 由 `GetUnicastIpAddressTable` 写入并交由 `MibTableGuard` 释放。
+        if unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table_ptr) } != NO_ERROR
+            || table_ptr.is_null()
+        {
+            return outlets;
+        }
+        let _guard = MibTableGuard(table_ptr);
+        // SAFETY: `table_ptr` 非空且由 Windows 填充了 `NumEntries` 条连续 `MIB_UNICASTIPADDRESS_ROW`。
+        let rows = unsafe {
+            let count = (*table_ptr).NumEntries as usize;
+            std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count)
+        };
+        for entry in rows {
+            let Some(ip) = sockaddr_inet_to_ip(&entry.Address) else {
+                continue;
+            };
+            // 跳过回环与链路本地地址（169.254.0.0/16、fe80::/10），仅统计有效路由出口。
+            let usable = match ip {
+                IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified(),
+                IpAddr::V6(v6) => {
+                    !v6.is_loopback() && !v6.is_unicast_link_local() && !v6.is_unspecified()
+                }
+            };
+            if !usable {
+                continue;
+            }
+            let Some(row) = fetch_if_row_by_luid(entry.InterfaceLuid) else {
+                continue;
+            };
+            if row.OperStatus != IfOperStatusUp {
+                continue;
+            }
+            let alias = utf16_z_to_string(&row.Alias);
+            let desc = utf16_z_to_string(&row.Description);
+            match classify_link_kind(&desc, &alias, row.Type, row.PhysicalMediumType.0) {
+                LinkKind::Usb4Tb => outlets.tb = true,
+                LinkKind::Wired => outlets.wired = true,
+                LinkKind::Wifi => outlets.wifi = true,
+                LinkKind::Other => {}
+            }
+        }
+        outlets
+    }
+
+    pub fn local_os_version() -> String {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+            RegQueryValueExW,
+        };
+        use windows::core::PCWSTR;
+
+        let subkey: Vec<u16> = OsStr::new(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut hkey = HKEY::default();
+        // SAFETY: 以只读权限 `KEY_READ` 打开已存在系统版本注册表项，离开前 `RegCloseKey`。
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR::from_raw(subkey.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut hkey,
+            )
+        }
+        .0 != 0
+        {
+            return "Windows".into();
+        }
+        let val_name: Vec<u16> = OsStr::new("CurrentBuildNumber")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut buf = [0u16; 64];
+        let mut bytes = (buf.len() * 2) as u32;
+        // SAFETY: `hkey` 为有效只读句柄，`buf` 长度为 `bytes` 字节。
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR::from_raw(val_name.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
+        // SAFETY: `hkey` 由 `RegOpenKeyExW` 打开，只关闭一次。
+        let _ = unsafe { RegCloseKey(hkey) };
+        if rc.0 == 0 && val_type == REG_SZ {
+            let build_str = utf16_z_to_string(&buf[..(bytes as usize / 2).min(buf.len())]);
+            if let Ok(build) = build_str.trim().parse::<u32>() {
+                if build >= 22000 {
+                    return "Windows 11".into();
+                }
+                return "Windows 10".into();
+            }
+        }
+        "Windows".into()
+    }
+}
+
+/// 探测本机活动出口网卡类别（雷电 / 有线 / Wi-Fi），供 `ws-ui` 状态栏实时展示。
+pub fn probe_local_outlets() -> LocalOutlets {
+    #[cfg(windows)]
+    {
+        imp::probe_local_outlets()
+    }
+    #[cfg(not(windows))]
+    {
+        LocalOutlets {
+            tb: false,
+            wired: false,
+            wifi: false,
+        }
+    }
+}
+
+/// 返回本机主机名（如 `"CKROG14AIR"`）。
+pub fn local_hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Windows".into())
+}
+
+/// 返回本机操作系统展示版本（如 `"Windows 11"`）。
+pub fn local_os_version() -> String {
+    #[cfg(windows)]
+    {
+        imp::local_os_version()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::consts::OS.to_owned()
     }
 }
 

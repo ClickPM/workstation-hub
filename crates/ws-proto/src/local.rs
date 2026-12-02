@@ -4,7 +4,7 @@ use crate::codec::{RawCbor, decode_single};
 use crate::wire::event::HealthStatus;
 use crate::wire::ids::{EdidHash, RequestId};
 use crate::wire::message::{EnvelopePayload, encode_envelope, scan_type};
-use crate::wire::rpc::{CaptureTarget, Delivery, WireError};
+use crate::wire::rpc::{CaptureBackend, CaptureTarget, Delivery, WireError};
 use minicbor::{Decode, Decoder, Encode, Encoder, decode, encode};
 
 /// 将任意 `ws-local` 载荷类型编码为 `RawCbor`。
@@ -698,6 +698,82 @@ wire_struct! {
     }
 }
 
+wire_enum! {
+    /// `ws-local` 串流窗口显示模式（对应 moonlight-qt `--display-mode`）。
+    pub enum LocalStreamDisplayMode {
+        /// 独立窗口模式。
+        Windowed = "windowed",
+        /// 目标屏无边框全屏模式。
+        Borderless = "borderless",
+    }
+}
+
+wire_enum! {
+    /// `ws-local` 串流会话状态。
+    pub enum LocalStreamState {
+        /// 未串流。
+        Idle = "idle",
+        /// 正在执行自动配对。
+        Pairing = "pairing",
+        /// 正在启动本地 moonlight-qt。
+        Starting = "starting",
+        /// 正在串流。
+        Streaming = "streaming",
+        /// 信道切换导致正在切流恢复（`/resume`）。
+        Failover = "failover",
+        /// 正在停止串流。
+        Stopping = "stopping",
+        /// 最近一次配对 / 启动 / 切流失败。
+        Error = "error",
+    }
+}
+
+wire_struct! {
+    /// `ws-local` 远端主机的 Sunshine 摘要（嵌于 `LocalHostSummary.sunshine`）。
+    pub struct LocalSunshineSummary {
+        req {
+            /// Sunshine 管理 API 是否可达。
+            running: bool = "running",
+            /// 本机托管的 moonlight 身份是否已与该主机 Sunshine 完成配对。
+            paired: bool = "paired",
+        }
+        opt {
+            /// Sunshine 版本文本。
+            version: Option<String> = "version",
+            /// 探测到的编码器（多个以 `", "` 连接）。
+            encoder: Option<String> = "encoder",
+            /// 采集后端。
+            capture_backend: Option<CaptureBackend> = "capture_backend",
+        }
+    }
+}
+
+wire_struct! {
+    /// `ws-local` 远端主机的串流会话摘要（嵌于 `LocalHostSummary.stream`）。
+    pub struct LocalStreamSummary {
+        req {
+            /// 当前串流状态。
+            state: LocalStreamState = "state",
+        }
+        opt {
+            /// 当前或上次使用的窗口模式。
+            display_mode: Option<LocalStreamDisplayMode> = "display_mode",
+            /// 当前或默认分辨率（如 `"2880x1800"`）。
+            resolution: Option<String> = "resolution",
+            /// 当前或默认帧率（如 `120`）。
+            fps: Option<u32> = "fps",
+            /// 当前串流绑定的端点 id。
+            endpoint_id: Option<String> = "endpoint_id",
+            /// 当前串流实际锁定的端点地址。
+            addr: Option<String> = "addr",
+            /// 本地 moonlight-qt 版本文本（如 `"6.2.0"`）。
+            moonlight_version: Option<String> = "moonlight_version",
+            /// 最近一次错误信息（`state == error` 时填充）。
+            error: Option<String> = "error",
+        }
+    }
+}
+
 wire_struct! {
     /// `ws-local` 主机运行时摘要。
     pub struct LocalHostSummary {
@@ -726,6 +802,12 @@ wire_struct! {
             standby_endpoint_id: Option<String> = "standby_endpoint_id",
             /// 当前 Active 端点 RTT（毫秒）。
             rtt_ms: Option<u32> = "rtt_ms",
+            /// 远端操作系统版本描述（来自 `host.info`，如 `"macOS 27.2.1"`）。
+            os_version: Option<String> = "os_version",
+            /// 远端 Sunshine 状态与配对摘要。
+            sunshine: Option<LocalSunshineSummary> = "sunshine",
+            /// 当前串流会话摘要。
+            stream: Option<LocalStreamSummary> = "stream",
         }
     }
 }
@@ -1010,6 +1092,25 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// 已配置显示器的单个输入口描述（供 `ws-ui` 显示器卡渲染与 `display.set_vcp` 切换）。
+    pub struct LocalDisplayInput {
+        req {
+            /// 对应主机 id（主控端为 `"master-windows"`）。
+            host_id: String = "host_id",
+            /// 端口展示名（如 `"USB-C"` / `"HDMI-1"`）。
+            port_label: String = "port_label",
+            /// 切换输入源用的 VCP 码（通常为 `0x60`）。
+            vcp_code: u8 = "vcp_code",
+            /// 该输入口对应的 VCP 值（如 `16` / `17`）。
+            vcp_value: u16 = "vcp_value",
+            /// 当前是否被推导为激活输入源。
+            selected: bool = "selected",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
     /// `ws-local` 显示器状态条目（同时用于 `display.list` 与 `displays` 快照/增量）。
     pub struct LocalDisplayState {
         req {
@@ -1037,6 +1138,10 @@ wire_struct! {
             owner_confidence: Option<LocalOwnerConfidence> = "owner_confidence",
             /// 该输入的 `0x60` 读回可靠性标注。
             vcp_readback: Option<LocalVcpReadback> = "vcp_readback",
+            /// `displays.toml` 中配置的显示器展示名（如 `"工位主屏 4K"`）。
+            label: Option<String> = "label",
+            /// `displays.toml` 中配置的输入源列表及当前选中状态。
+            inputs: Option<Vec<LocalDisplayInput>> = "inputs",
         }
     }
 }
@@ -1258,6 +1363,137 @@ wire_struct! {
     }
 }
 
+// ---- R4 `stream.*` 方法载荷类型（02 § 4.1）----
+
+/// `stream.pair` 默认配对超时（秒），与 `sunshine.pair_begin` 上限一致。
+pub const DEFAULT_STREAM_PAIR_TIMEOUT_S: u32 = 30;
+
+wire_struct! {
+    /// `stream.pair` 参数。
+    pub struct LocalStreamPairParams {
+        req {
+            /// 目标远端主机 id。
+            host_id: String = "host_id",
+        }
+        opt {
+            /// 配对超时秒数；省略为 30，须满足 `1 <= timeout_s <= 30`。
+            timeout_s: Option<u32> = "timeout_s",
+        }
+    }
+}
+
+impl LocalStreamPairParams {
+    /// 返回生效的超时秒数（缺省 30）。
+    pub fn effective_timeout_s(&self) -> u32 {
+        self.timeout_s.unwrap_or(DEFAULT_STREAM_PAIR_TIMEOUT_S)
+    }
+
+    /// 校验参数语义。
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.host_id.trim().is_empty() {
+            return Err("host_id must not be empty");
+        }
+        if let Some(t) = self.timeout_s
+            && (t == 0 || t > DEFAULT_STREAM_PAIR_TIMEOUT_S)
+        {
+            return Err("timeout_s must be in 1..=30");
+        }
+        Ok(())
+    }
+}
+
+wire_struct! {
+    /// `stream.pair` 结果。
+    pub struct LocalStreamPairResult {
+        req {
+            /// 是否配对成功。
+            paired: bool = "paired",
+            /// 目标远端主机 id。
+            host_id: String = "host_id",
+            /// 执行配对所使用的端点 id。
+            endpoint_id: String = "endpoint_id",
+            /// 注册到 Sunshine 的客户端名称。
+            client_name: String = "client_name",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `stream.start` 参数。
+    pub struct LocalStreamStartParams {
+        req {
+            /// 目标远端主机 id。
+            host_id: String = "host_id",
+        }
+        opt {
+            /// 窗口模式；省略缺省为 `windowed`。
+            display_mode: Option<LocalStreamDisplayMode> = "display_mode",
+            /// 目标分辨率（如 `"2880x1800"` / `"3840x2160"`）。
+            resolution: Option<String> = "resolution",
+            /// 目标帧率（如 `60` / `120`）。
+            fps: Option<u32> = "fps",
+            /// 目标码率（Kbps）。
+            bitrate_kbps: Option<u32> = "bitrate_kbps",
+            /// 是否启用 `--absolute-mouse`（缺省 `false`）。
+            absolute_mouse: Option<bool> = "absolute_mouse",
+            /// 可选目标显示器 id（用于 E6 一次性 `SetWindowPos` 定位）。
+            monitor_id: Option<String> = "monitor_id",
+        }
+    }
+}
+
+wire_struct! {
+    /// `stream.start` 结果。
+    pub struct LocalStreamStartResult {
+        req {
+            /// 目标远端主机 id。
+            host_id: String = "host_id",
+            /// 当前串流状态。
+            state: LocalStreamState = "state",
+            /// 实际锁定的端点 id。
+            endpoint_id: String = "endpoint_id",
+            /// 实际锁定的端点地址。
+            addr: String = "addr",
+            /// 生效的窗口模式。
+            display_mode: LocalStreamDisplayMode = "display_mode",
+        }
+        opt {
+            /// 本地 moonlight-qt 进程 PID。
+            pid: Option<u32> = "pid",
+        }
+    }
+}
+
+wire_struct! {
+    /// `stream.stop` 参数。
+    pub struct LocalStreamStopParams {
+        req {
+            /// 目标远端主机 id。
+            host_id: String = "host_id",
+        }
+        opt {
+            /// 是否显式结束远端 Sunshine 会话（缺省 `false`，仅停止本地 moonlight-qt；切流严禁传 `true`）。
+            end_remote_session: Option<bool> = "end_remote_session",
+        }
+    }
+}
+
+wire_struct! {
+    /// `stream.stop` 结果。
+    pub struct LocalStreamStopResult {
+        req {
+            /// 目标远端主机 id。
+            host_id: String = "host_id",
+            /// 本地 moonlight-qt 进程是否已停止。
+            stopped: bool = "stopped",
+            /// 远端 Sunshine 会话是否已显式结束。
+            remote_ended: bool = "remote_ended",
+        }
+        opt {}
+    }
+}
+
 wire_struct! {
     /// `state.subscribe` 结果。
     pub struct LocalSubscribeResult {
@@ -1361,6 +1597,21 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// 本机出口网卡在线状态（供 `ws-ui` 底部状态栏展示雷电 / 有线 / Wi-Fi 出口图标）。
+    pub struct LocalOutlets {
+        req {
+            /// USB4 / Thunderbolt 出口是否在线。
+            tb: bool = "tb",
+            /// 有线以太网出口是否在线。
+            wired: bool = "wired",
+            /// Wi-Fi 出口是否在线。
+            wifi: bool = "wifi",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
     /// 单条健康状态条目（`id` 为 `"agent"` 或主机 id）。
     pub struct LocalHealthEntry {
         req {
@@ -1374,6 +1625,12 @@ wire_struct! {
             message: Option<String> = "message",
             /// 主控存在租约状态。
             lease: Option<LocalLeaseState> = "lease",
+            /// 本机主机名（仅 `id == "agent"` 时填充）。
+            hostname: Option<String> = "hostname",
+            /// 本机操作系统版本描述（仅 `id == "agent"` 时填充，如 `"Windows 11"`）。
+            os_version: Option<String> = "os_version",
+            /// 本机出口网卡在线状态（仅 `id == "agent"` 时填充）。
+            outlets: Option<LocalOutlets> = "outlets",
         }
     }
 }
