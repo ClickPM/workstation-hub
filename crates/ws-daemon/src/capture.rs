@@ -110,6 +110,26 @@ impl<H: SunshineHost> CaptureController<H> {
         }
     }
 
+    /// 已确认的采集状态；尚未确认或上次 ensure 失败（Dirty）时为 None。
+    pub fn confirmed(&self) -> Option<CaptureState> {
+        match *self
+            .confirm_state
+            .lock()
+            .expect("capture confirm-state mutex poisoned")
+        {
+            ConfirmState::Confirmed(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn seed_confirmed_for_test(&self, state: CaptureState) {
+        *self
+            .confirm_state
+            .lock()
+            .expect("capture confirm-state mutex poisoned") = ConfirmState::Confirmed(state);
+    }
+
     /// 保证 capture target；同方向重复调用不重建、不写 conf、不重启。
     pub async fn ensure(
         &self,
@@ -292,6 +312,41 @@ mod tests {
             false,
             ConfirmState::Confirmed(physical_state())
         ));
+    }
+
+    struct DummyHost;
+    impl crate::sunshine::SunshineHost for DummyHost {
+        fn verify_install(
+            &self,
+        ) -> Result<crate::sunshine::install::InstallInfo, crate::sunshine::install::InstallError>
+        {
+            unimplemented!()
+        }
+        fn set_credentials(
+            &self,
+            _: &crate::sunshine::creds::AdminCredentials,
+        ) -> Result<(), crate::sunshine::HostError> {
+            unimplemented!()
+        }
+        fn restart(&self) -> Result<(), crate::sunshine::HostError> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_ensure_invalidates_confirmed_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sunshine = Arc::new(crate::sunshine::Sunshine::new(
+            crate::sunshine::SunshinePaths::with_dirs(tmp.path().join("sc"), tmp.path().join("ss")),
+            Arc::new(DummyHost),
+        ));
+        let ctl = CaptureController::new(sunshine);
+        ctl.seed_confirmed_for_test(virtual_state(7));
+        assert_eq!(ctl.confirmed(), Some(virtual_state(7)));
+        // 单测没有主线程 run loop：on_main 立即失败 ⇒ Dirty ⇒ confirmed 失效。
+        let result = ctl.ensure(CaptureTarget::Virtual, Default::default()).await;
+        assert!(result.is_err());
+        assert_eq!(ctl.confirmed(), None);
     }
 
     #[test]

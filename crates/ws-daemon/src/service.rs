@@ -236,8 +236,6 @@ pub struct DaemonService<H: SunshineHost> {
     display_cache: StdMutex<Vec<DisplayInfo>>,
     refresh_lock: TokioMutex<()>,
     peer_states: Arc<PeerStates>,
-    #[cfg(target_os = "macos")]
-    capture_target: StdMutex<Option<crate::capture::CaptureState>>,
 }
 
 impl<H: SunshineHost> DaemonService<H> {
@@ -268,8 +266,6 @@ impl<H: SunshineHost> DaemonService<H> {
             display_cache: StdMutex::new(Vec::new()),
             refresh_lock: TokioMutex::new(()),
             peer_states,
-            #[cfg(target_os = "macos")]
-            capture_target: StdMutex::new(None),
         }
     }
 
@@ -485,7 +481,7 @@ impl<H: SunshineHost> DaemonService<H> {
             .get(&peer.host_id)
             .copied();
         #[cfg(target_os = "macos")]
-        let capture = *self.capture_target.lock().expect("capture target poisoned");
+        let capture = self.capture.as_ref().and_then(|c| c.confirmed());
         let mut keys = 3u64;
         if master.is_some() {
             keys += 1;
@@ -735,7 +731,6 @@ impl<H: SunshineHost> DaemonService<H> {
                     // 无论成败都刷新显示器缓存。
                     self.refresh_displays().await;
                     let state = result?;
-                    *self.capture_target.lock().expect("capture target poisoned") = Some(state);
                     let display_id = match state.display_id {
                         Some(id) => id.to_string(),
                         None => objc2_core_graphics::CGMainDisplayID().to_string(),
