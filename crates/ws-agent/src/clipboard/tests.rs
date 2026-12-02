@@ -436,7 +436,6 @@ mod coord_dispatch_tests {
     async fn clipboard_oversized_dib_offer_rejected_before_pull() {
         let (root, reg, coord, port, _seq, peer_id, route, handler, srv) =
             setup_live_clipboard_coord("dibcap").await;
-        assert_ne!(port.sequence(), 0);
         let big_image = ClipOffer {
             offer_id: OfferId::from([0x55; 16]),
             origin: ClipboardOrigin::Macos,
@@ -476,6 +475,35 @@ mod coord_dispatch_tests {
             .await;
         assert_eq!(handler.pulls.load(Ordering::SeqCst), 0);
         assert!(notify_rx.try_recv().is_err());
+
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn clipboard_valid_offer_reaches_server_pull_once() {
+        let (root, reg, coord, port, _seq, peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("pullok").await;
+        let (notify_tx, _notify_rx) = mpsc::channel(4);
+        coord
+            .process_inbound(
+                OfferJob {
+                    host_id: "mac".into(),
+                    peer: peer_id,
+                    session: route.session_id,
+                    instance: route.instance_id,
+                    offer: text_offer(1),
+                    expected_os_seq: port.sequence(),
+                },
+                &notify_tx,
+            )
+            .await;
+        assert_eq!(
+            handler.pulls.load(Ordering::SeqCst),
+            1,
+            "valid offer with matching baseline & proof must dispatch ClipboardPull once"
+        );
 
         reg.shutdown().await;
         srv.shutdown().await;
