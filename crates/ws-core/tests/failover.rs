@@ -1777,3 +1777,385 @@ async fn stale_hello_does_not_back_off_other_endpoint() {
     assert!(snap.is_ok(), "snapshot must be delivered within 3s");
     handle.shutdown().await;
 }
+
+// ---- R3 Batch 3A: update_endpoints / force_endpoint / shutdown LeaseDisarm / 20x 模拟雷电插拔 ----
+
+#[tokio::test]
+async fn update_endpoints_keeps_unaffected_active_and_closes_removed() {
+    let f = fixture(Duration::ZERO).await;
+    let ep0 = EndpointSpec {
+        id: "ep0".into(),
+        priority: 0,
+        addr: f.proxies[0].addr,
+        via_host: None,
+        bind: None,
+    };
+    let ep1 = EndpointSpec {
+        id: "ep1".into(),
+        priority: 1,
+        addr: f.proxies[1].addr,
+        via_host: None,
+        bind: None,
+    };
+    let ep2 = EndpointSpec {
+        id: "ep2".into(),
+        priority: 2,
+        addr: f.proxies[2].addr,
+        via_host: None,
+        bind: None,
+    };
+    let (handle, _events) =
+        channel_params(&f, ChannelParams::default(), vec![ep0.clone(), ep1.clone()]);
+    wait_active_standby(&handle, 0, 1).await;
+    wait_until(|| f.server.stats().live_connections == 2).await;
+
+    let session_before = handle.status().borrow().session_id;
+    let switches_before = handle.status().borrow().switches;
+
+    // 保留 ep0、移除 ep1、新增 ep2：ep0 必须保持 Active 不中断，ep1 被干净关闭，ep2 补建 Standby。
+    handle
+        .update_endpoints(vec![ep0.clone(), ep2.clone()])
+        .await
+        .expect("update_endpoints");
+    wait_active_standby(&handle, 0, 1).await;
+    wait_until(|| f.server.stats().live_connections == 2).await;
+    {
+        let st = handle.status();
+        let st = st.borrow();
+        assert_eq!(st.active_endpoint_id(), Some("ep0"));
+        assert_eq!(st.standby_endpoint_id(), Some("ep2"));
+        assert_eq!(st.session_id, session_before);
+        assert_eq!(
+            st.switches, switches_before,
+            "unaffected Active ep0 must not switch"
+        );
+    }
+    assert!(
+        handle
+            .call(
+                RpcCall::HostInfo(ws_proto::wire::rpc::HostInfoParams {}),
+                Delivery::AtLeastOnce
+            )
+            .await
+            .is_ok()
+    );
+
+    // 移除当前 Active ep0，仅留 ep2：必须立即切换到 ep2 且原连接关闭（live_connections == 1）。
+    handle
+        .update_endpoints(vec![ep2.clone()])
+        .await
+        .expect("remove active ep0");
+    wait_until(|| {
+        let st = handle.status();
+        let st = st.borrow();
+        st.active_endpoint_id() == Some("ep2") && st.standby.is_none()
+    })
+    .await;
+    assert_eq!(
+        handle
+            .status()
+            .borrow()
+            .last_switch
+            .as_ref()
+            .map(|s| s.reason),
+        Some(SwitchReason::ConfigChanged)
+    );
+    wait_until(|| f.server.stats().live_connections == 1).await;
+    assert!(
+        handle
+            .call(
+                RpcCall::HostInfo(ws_proto::wire::rpc::HostInfoParams {}),
+                Delivery::AtLeastOnce
+            )
+            .await
+            .is_ok()
+    );
+
+    handle.shutdown().await;
+    wait_until(|| f.server.stats().live_connections == 0).await;
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn force_endpoint_switches_blocks_autopromote_clears_and_rejects_unknown() {
+    use ws_core::channel::ForceEndpointError;
+
+    let f = fixture(Duration::ZERO).await;
+    let params = ChannelParams {
+        probe_interval: Duration::from_millis(100),
+        promote_k: 2,
+        promote_cooldown: Duration::from_millis(200),
+        connect_stagger: Duration::from_millis(50),
+        ..ChannelParams::default()
+    };
+    let endpoints = f
+        .proxies
+        .iter()
+        .enumerate()
+        .map(|(i, p)| EndpointSpec {
+            id: format!("ep{i}"),
+            priority: i as u32,
+            addr: p.addr,
+            via_host: None,
+            bind: None,
+        })
+        .collect();
+    let (handle, _events) = channel_params(&f, params, endpoints);
+    wait_active_standby(&handle, 0, 1).await;
+
+    // 1. 不存在的端点 id 返回明确错误且无任何副作用。
+    let switches_before = handle.status().borrow().switches;
+    let err = handle
+        .force_endpoint(Some("missing-ep".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ForceEndpointError::UnknownEndpoint("missing-ep".into())
+    );
+    {
+        let st = handle.status();
+        let st = st.borrow();
+        assert_eq!(st.active_endpoint_id(), Some("ep0"));
+        assert_eq!(st.forced_endpoint, None);
+        assert_eq!(st.switches, switches_before);
+    }
+
+    // 2. 强制切换到已连接的 Standby ep1：立即生效并禁止更高优先级 ep0 自动升档。
+    handle
+        .force_endpoint(Some("ep1".into()))
+        .await
+        .expect("force ep1");
+    {
+        let st = handle.status();
+        let st = st.borrow();
+        assert_eq!(st.active_endpoint_id(), Some("ep1"));
+        assert_eq!(st.standby_endpoint_id(), Some("ep0"));
+        assert_eq!(st.forced_endpoint.as_deref(), Some("ep1"));
+        assert_eq!(
+            st.last_switch.as_ref().map(|s| s.reason),
+            Some(SwitchReason::Forced)
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(
+        handle.status().borrow().active_endpoint_id(),
+        Some("ep1"),
+        "higher-priority ep0 must not auto-promote while ep1 is forced"
+    );
+
+    // 3. 强制切换到尚未连接的 ep2：立即发起建连并切换为 Active。
+    handle
+        .force_endpoint(Some("ep2".into()))
+        .await
+        .expect("force ep2");
+    wait_until(|| handle.status().borrow().active_endpoint_id() == Some("ep2")).await;
+    assert_eq!(
+        handle.status().borrow().forced_endpoint.as_deref(),
+        Some("ep2")
+    );
+    assert!(
+        handle
+            .call(
+                RpcCall::HostInfo(ws_proto::wire::rpc::HostInfoParams {}),
+                Delivery::AtLeastOnce
+            )
+            .await
+            .is_ok()
+    );
+
+    // 4. 解除强制（None）：恢复自动优先级选路，高优先级 ep0 自动升档回 Active。
+    handle.force_endpoint(None).await.expect("clear force");
+    assert_eq!(handle.status().borrow().forced_endpoint, None);
+    let (reason, _, _) = wait_switch(&handle, 0).await;
+    assert_eq!(reason, SwitchReason::Promote);
+    assert_eq!(handle.status().borrow().active_endpoint_id(), Some("ep0"));
+
+    handle.shutdown().await;
+    wait_until(|| f.server.stats().live_connections == 0).await;
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_sends_lease_disarm_and_does_not_hang_on_blackhole() {
+    // 场景 1：正常在线 Active，shutdown 必须发出 ttl_ms == 0（LeaseDisarm）并立即触发服务端租约到期。
+    let f = fixture(Duration::ZERO).await;
+    let params = ChannelParams {
+        lease_ttl: Duration::from_secs(15),
+        lease_renew: Duration::from_secs(3),
+        ..ChannelParams::default()
+    };
+    let endpoints = vec![EndpointSpec {
+        id: "ep0".into(),
+        priority: 0,
+        addr: f.proxies[0].addr,
+        via_host: None,
+        bind: None,
+    }];
+    let (handle, _events) = channel_params(&f, params.clone(), endpoints.clone());
+    wait_active(&handle, 0).await;
+    wait_until(|| f.handler.leases.load(std::sync::atomic::Ordering::Relaxed) >= 1).await;
+    assert_eq!(
+        f.handler
+            .lease_expired
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+
+    let t0 = Instant::now();
+    handle.shutdown().await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "healthy shutdown took too long: {:?}",
+        t0.elapsed()
+    );
+    wait_until(|| {
+        f.handler
+            .lease_ttls
+            .lock()
+            .expect("lease_ttls")
+            .contains(&Duration::ZERO)
+            && f.handler
+                .lease_expired
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1
+    })
+    .await;
+    wait_until(|| f.server.stats().live_connections == 0).await;
+
+    // 场景 2：Active 黑洞丢包时，shutdown 的 LeaseDisarm 必须受短超时约束、绝不挂起。
+    let (handle2, _events2) = channel_params(&f, params, endpoints);
+    wait_active(&handle2, 0).await;
+    f.proxies[0].drop_packets();
+    let t1 = Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), handle2.shutdown())
+        .await
+        .expect("shutdown hung on blackholed Active");
+    assert!(
+        t1.elapsed() < Duration::from_millis(1200),
+        "blackhole shutdown should complete quickly via short disarm timeout, took {:?}",
+        t1.elapsed()
+    );
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn simulated_20x_tb_replug_consistent_and_zero_leak() {
+    use ws_core::channel::Egress;
+    use ws_proto::config::hosts::LinkKind;
+
+    let f = fixture(Duration::ZERO).await;
+    let params = ChannelParams {
+        probe_interval: Duration::from_millis(60),
+        promote_k: 2,
+        promote_cooldown: Duration::from_millis(80),
+        connect_stagger: Duration::from_millis(30),
+        keep_alive: Duration::from_millis(300),
+        standby_keep_alive: Duration::from_millis(500),
+        liveness_timeout: Duration::from_millis(1200),
+        ..ChannelParams::default()
+    };
+    let tb_ep = EndpointSpec {
+        id: "tb".into(),
+        priority: 1,
+        addr: f.proxies[0].addr,
+        via_host: None,
+        bind: None,
+    };
+    let lan_ep = EndpointSpec {
+        id: "lan".into(),
+        priority: 2,
+        addr: f.proxies[1].addr,
+        via_host: None,
+        bind: None,
+    };
+    f.env.set_egress(
+        tb_ep.addr,
+        Egress::Interface {
+            name: "usb4-tb".into(),
+            kind: LinkKind::Usb4Tb,
+        },
+    );
+    f.env.set_egress(
+        lan_ep.addr,
+        Egress::Interface {
+            name: "lan".into(),
+            kind: LinkKind::Wired,
+        },
+    );
+
+    let (handle, _events) = channel_params(&f, params, vec![tb_ep.clone(), lan_ep.clone()]);
+    wait_until(|| {
+        let st = handle.status();
+        let st = st.borrow();
+        st.active_endpoint_id() == Some("tb") && st.standby_endpoint_id() == Some("lan")
+    })
+    .await;
+    let initial_session = handle.status().borrow().session_id;
+    assert!(initial_session.is_some());
+
+    // 连续 20 次模拟雷电拔插（交替覆盖 NetEnvironment 出口下线与 update_endpoints 动态增删）。
+    for cycle in 0..20usize {
+        if cycle % 2 == 0 {
+            f.env.set_egress(tb_ep.addr, Egress::NotReachableFromHere);
+        } else {
+            handle
+                .update_endpoints(vec![lan_ep.clone()])
+                .await
+                .expect("remove tb");
+        }
+        wait_until(|| handle.status().borrow().active_endpoint_id() == Some("lan")).await;
+        assert!(
+            handle
+                .call(
+                    RpcCall::HostInfo(ws_proto::wire::rpc::HostInfoParams {}),
+                    Delivery::AtLeastOnce
+                )
+                .await
+                .is_ok(),
+            "cycle {cycle}: RPC over lan failed"
+        );
+
+        if cycle % 2 == 0 {
+            f.env.set_egress(
+                tb_ep.addr,
+                Egress::Interface {
+                    name: "usb4-tb".into(),
+                    kind: LinkKind::Usb4Tb,
+                },
+            );
+        } else {
+            handle
+                .update_endpoints(vec![tb_ep.clone(), lan_ep.clone()])
+                .await
+                .expect("re-add tb");
+        }
+        wait_until(|| {
+            let st = handle.status();
+            let st = st.borrow();
+            st.active_endpoint_id() == Some("tb") && st.standby_endpoint_id() == Some("lan")
+        })
+        .await;
+    }
+
+    assert_eq!(
+        handle.status().borrow().session_id,
+        initial_session,
+        "20x replug must keep single session"
+    );
+    wait_until(|| f.server.stats().live_connections == 2).await;
+    let stats = f.server.stats();
+    println!(
+        "20x TB replug stats: sessions={}, live_connections={}, accepted={}",
+        stats.sessions, stats.live_connections, stats.connections_accepted
+    );
+    assert_eq!(stats.sessions, 1, "no duplicate sessions allowed");
+    assert_eq!(
+        stats.live_connections, 2,
+        "exactly active + standby must remain alive (zero connection leak)"
+    );
+
+    handle.shutdown().await;
+    wait_until(|| f.server.stats().live_connections == 0).await;
+    f.server.shutdown().await;
+}

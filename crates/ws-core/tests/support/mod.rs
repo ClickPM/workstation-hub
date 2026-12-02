@@ -15,6 +15,7 @@ pub struct TestHandler {
     pub executions: AtomicUsize,
     pub lease_expired: AtomicUsize,
     pub leases: AtomicUsize,
+    pub lease_ttls: std::sync::Mutex<Vec<Duration>>,
     pub delay: Duration,
     pub first_snapshot_delay: Duration,
     pub first_snapshot_invalid: bool,
@@ -29,6 +30,7 @@ impl Default for TestHandler {
             executions: AtomicUsize::new(0),
             lease_expired: AtomicUsize::new(0),
             leases: AtomicUsize::new(0),
+            lease_ttls: std::sync::Mutex::new(Vec::new()),
             delay: Duration::ZERO,
             first_snapshot_delay: Duration::ZERO,
             first_snapshot_invalid: false,
@@ -86,8 +88,9 @@ impl ServiceHandler for TestHandler {
     fn on_connected(&self, _peer: &ws_core::server::PeerInfo) {
         self.connected.fetch_add(1, Ordering::Relaxed);
     }
-    fn on_lease(&self, _peer: &ws_core::server::PeerInfo, _ttl: Duration) {
+    fn on_lease(&self, _peer: &ws_core::server::PeerInfo, ttl: Duration) {
         self.leases.fetch_add(1, Ordering::Relaxed);
+        self.lease_ttls.lock().expect("lease_ttls").push(ttl);
     }
     fn on_lease_expired(&self, _peer: &ws_core::server::PeerInfo) {
         self.lease_expired.fetch_add(1, Ordering::Relaxed);
