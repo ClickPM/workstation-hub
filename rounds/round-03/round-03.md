@@ -136,6 +136,8 @@
   4. `[P2]` `crates/ws-agent/src/main.rs:415-434, 524-540, 684-693, 850-862` `Topic::Displays` 在远端拔屏或删主机时未追踪发射 `DeltaOpKind::Remove` → **审查边界（非阻断状态追踪机制项），记 `rounds/BACKLOG.md`（P1）** → 本轮仅 `ws-cli` 未启用 UI 订阅，记入 BACKLOG 排入 R5 `ws-ui` 接线前补齐，第 4 轮 `--note` 提示勿重复报。
   5. `[P3]` `extras/install.sh:600-610` `do_rollback_linux` `upgraded` 分支残留 `elif [ ! -f "$prev_file" ]`，跨版本升级（如 `0.1.0 -> 0.2.0` 无 `0.2.0.bak`）回滚后未删新建 `0.2.0/` → **采纳** → 先还原 `$cur_link` 并删 `$prev_file`，当无 `$ver_bak` 且 `prev_target != ver_dir` 时删除 `$ver_dir`，在 Arch 先失败复现再修。
   - **第 3 轮整改与验证**：提交 `1da3a60`（R3-#1）、`66b4a2d`（R3-#2）、`ba176ee`（R3-#3）、`142a937`（R3-#5）；4 项先失败回归 / Arch `0.1.0 -> 0.2.0` 跨版本回滚复现全部先败后过，主控在 ROG 复核 `scripts/validate.sh`（7/7，`ws-agent` 46 + bin 7 / `ws-cli` 3）与 `--no-default-features` clippy 通过，Dev 在 Mac 与 Arch 同过 `validate.sh` 7/7 且三机零 `.ws-dev-*.lock` 残留。
+- **第 4 轮**（`65f9a21..9c9c8ad`，`--scope since --base 65f9a21`，`.review/runs/20261202-212520-687-review.out.md`，244 s，`gemini-4-hydrogen-tiered-xhigh`，审查前后 `git status --porcelain` 均为空）：**`findings: 1（high 0 / P2 1 / P3 0）`**
+  1. `[P2]` `crates/ws-agent/src/main.rs:323-361` `emit_bootstrap_delta` 用 `.entry(...).or_insert(is_active)` 未刷新重引导已有在线主机的 `host_active` / `remote_health`，且未向订阅者发射 `Topic::Health` 增量 → **采纳** → 在 `host` 存在分支改用 `insert` 同步 `host_active`、`!is_active` 时移除 `remote_health` 并追加该主机的 `Topic::Health` `Upsert`（避免 host 不存在时误发幽灵条目），先写先失败单测再修。
 
 ## 失败处理
 
