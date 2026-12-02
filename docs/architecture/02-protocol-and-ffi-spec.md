@@ -260,18 +260,21 @@ switch_cooldown_s = 4
   hpd_on_switch_away = "kept"       # E13 / E2：XMI27A1 切到 USB-C 后 Mac 的 HDMI 仍在线
 ```
 
-**`edid_hash` 定义**（R2 交付物 A，2026-12-01；§ 1.1 所说「由 R2 定义并回填」即本段）：同一台物理显示器在各主机、各输入口上的跨端标识，`displays.toml`、`display.*` RPC 与 `owner_changed` 事件里的 `edid_hash` 都是这个值。
+**`edid_hash` 定义**（R2 交付物 A 初版，2026-12-01；R3 交付物 B1 修订，2026-12-02，裁定门 #3）：同一台物理显示器在各主机、各输入口上的跨端标识，`displays.toml`、`display.*` RPC 与 `owner_changed` 事件里的 `edid_hash` 都是这个值，算法由 `ws-proto::edid` 统一提供。
 - **输入**：EDID 基本块（前 128 字节）。前 8 字节必须是 `00 FF FF FF FF FF FF 00`，否则该显示器没有 `edid_hash`。
-- **身份字段**：只用基本块的 bytes 8..18（共 10 字节）：制造商 ID（bytes 8–9）、产品码（bytes 10–11）、序列号（bytes 12–15）、生产周（byte 16）、生产年（byte 17）。
+- **身份摘要输入**：按顺序拼接：
+  1. `edid[8..12]`（制造商 ID 2 字节 + 产品码 2 字节）；
+  2. `edid[16..18]`（生产周 1 字节 + 生产年 1 字节）；
+  3. 序列号分枝：按顺序检查 4 个 18 字节描述符槽（`54..72`、`72..90`、`90..108`、`108..126`），若存在头部 tag 为 `00 00 00 FF 00` 的显示器序列号描述符，且其 13 字节载荷 `block[5..18]` 截断至首个 `\n`（`0x0A`）或 `\0`（`0x00`）并去首尾 ASCII 空白后为非空可打印 ASCII（`0x20..=0x7E`），取首个匹配槽拼入 `b"ascii:" + trimmed_serial`；否则回退拼入 `b"bin:" + edid[12..16]`。
 - **格式**：`<pnp><product>-<digest>`，全部小写 ASCII，共 24 字符，满足 `^[a-z]{3}[0-9a-f]{4}-[0-9a-f]{16}$`。
   - `pnp`：bytes 8–9 按大端读成 u16，自高位起每 5 位一个字母（1 → `a` … 26 → `z`），共 3 个字母；任一字母不在 1..26 内，则该显示器没有 `edid_hash`。
   - `product`：bytes 10–11 按小端读成 u16，写成 4 位十六进制。
-  - `digest`：`SHA-256(EDID[8..18])` 的前 8 字节，写成 16 位十六进制。
-  - 示例：XMI27A1 在 Mac HDMI 上是 `xmi27a1-9a5e19b758511d6b`。
-- **为什么不散列完整 EDID**：XMI27A1 不同输入口给出的完整 EDID 不同（E9：Windows 注册表里来自 USB‑C / DP 输入的 EDID 与 Mac 经 HDMI 读到的 EDID sha256 不同，后者的 CTA 块多了 HDMI VSDB），散列完整 EDID 会让同一台显示器在不同主机上得到不同标识。
+  - `digest`：`SHA-256(身份摘要输入)` 的前 8 字节，写成 16 位十六进制。
+  - 示例：XMI27A1（`pnp=xmi`、`product=27a1`、`week/year=0c23`、ASCII 序列号 `"5877500079568"`）在 Windows USB‑C 与 Mac HDMI 上均为 `xmi27a1-66a124b6238499cd`。
+- **为什么不散列完整 EDID、也不直接散列 `EDID[8..18]`**：XMI27A1 不同输入口给出的完整 EDID 不同（E9：Windows USB‑C / DP 与 Mac HDMI 的扩展块不同），且 2026-12-02 实测显示其基本块 `EDID[12..16]` 亦因输入口而异（Windows USB‑C 为 `13 00 00 00`，Mac HDMI 为 `12 01 00 00`），而 `0xFF` ASCII 序列号描述符 `"5877500079568"` 两端逐字节一致。
 - **没有 `edid_hash` 的显示器**：读不到 EDID 的显示器（虚拟屏、AirPlay），以及 EDID 头或制造商 ID 不合法的显示器。它们不参与 DDC 与 owner 推导。
-- **重复**：两台同型号、序列号也相同（例如序列号为 0）的显示器会得到同一个 `edid_hash`。服务端遇到一个 `edid_hash` 对应多台显示器时直接拒绝，不做猜测。
-- **跨主机一致是假设，待核对**：前提是同一台显示器在各输入口、各主机上报出的 bytes 8..18 相同。目前只在 Mac（HDMI，IOAVService 读 EDID）上实测过。待核对项：Windows 主控经 USB‑C 读到的 XMI27A1 基本块 bytes 8..18 与 Mac 侧是否逐字节一致（R3 `ws-agent` 落地时用同一算法计算并与 `xmi27a1-9a5e19b758511d6b` 比对）。不一致时先改本段，再改两端实现。
+- **重复**：两台同型号、序列号也相同（例如无 `0xFF` 描述符且二进制序列号为 0）的显示器会得到同一个 `edid_hash`。服务端遇到一个 `edid_hash` 对应多台显示器时直接拒绝，不做猜测。
+- **跨主机一致实测验证（2026-12-02 已通过）**：ROG Windows USB‑C 与 Mac mini M4 HDMI 实测读出的 XMI27A1 基本块经上述算法均产出 `xmi27a1-66a124b6238499cd`。
 
 ### 3.3 `policies.toml`
 ```toml

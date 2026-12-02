@@ -5,6 +5,7 @@
 mod codec;
 
 pub mod config;
+pub mod edid;
 pub mod error_code;
 pub mod frame;
 pub mod local;

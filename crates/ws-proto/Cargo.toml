@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 minicbor.workspace = true
 serde.workspace = true
+sha2.workspace = true
 toml.workspace = true
 thiserror.workspace = true
 
