@@ -77,9 +77,22 @@
 
 ## 代码审查
 
-- 审查器与模型见「角色」；按所有者裁定，阶段一封存并留草稿 PR，阶段二完成后统一独立审查。尚未发起审查，无 findings 或 PASS 结论。
-- 只读独立审查按 `docs/review-workflow.md`；前两轮 `--scope branch`，第 3 轮起 `--scope since --base <上一轮已审提交>`。采纳项整改后复审，0 high 才能收口。所有方向的合并时机由所有者决定。
+- 审查器与模型：Antigravity 隔离只读审查子 agent（每次审查新开独立 `invoke_subagent`，`TypeName: "research"`、`EnableWriteTools: false`、`Model: "pro"`，与开发者 `Gemini 4 Neon (High)` 模型独立且不进共享看板）。
+- 发起方式：`scripts/review.sh` 生成 `.review/runs/<时间戳>-review.prompt.md`，只读子代理输出保存至同名 `.out.md`（gitignored），审查前后核对 `git status --porcelain` 为空。
+- 只读独立审查按 `docs/review-workflow.md`；前两轮 `--scope branch`（`origin/main...HEAD`），第 3 轮起 `--scope since --base <上一轮已审提交>`。采纳项整改后复审，0 high 才能收口。所有方向的合并时机由所有者决定。
 - 2026-12-02 阶段一代码自查：已修正 C 绑定默认参数导致的 ABI 不匹配、帧延迟信号在隐藏 / resize 时丢失、诊断恢复调度、样例视频源与导航一致性及页面样式字面量；正常与诊断构建通过。此处不是独立审查结论。
+- **第 1 轮**（`origin/main...34487a24`，`--scope branch`，`.review/runs/20261203-004810-486-review.out.md`，`R4 Read-Only Reviewer R1` / `pro`，审查前后 `git status --porcelain` 均为空）：**`findings: 10（high 4 / P2 4 / P3 2）`**
+  1. `[high]` `client-odin/ipc/client.odin:670-696` `Resync_Input` 误发 `display.set_vcp` 写入过期缓存输入源导致物理切换被覆写 → **采纳** → `Resync_Input` 改一律发 `display.list {}`，且 `AgentLocalService::display_list` 在 `host_id.is_none()` 成功时广播 `Topic::Displays` 增量并触发 `on_display_owner_changed`。
+  2. `[high]` `crates/ws-agent/src/main.rs:784-800, 846` `DisplayChanged` 与远端初次 `Snapshot` 仅刷新单远端条目导致 `master-windows:*` 永久陈旧且缺 `on_display_owner_changed` → **采纳** → 改为 `list_displays(None)` 并在 `Snapshot` 刷新后联动 `notify_stream_owners_from_displays`。
+  3. `[high]` `crates/ws-agent/src/stream.rs:1558-1633` `launch_on_endpoint` 先 spawn `exit_task`/`place_task` 再加锁提交 `generation`/`Streaming`/`pid` 导致竞态丢定位或卡死状态 → **采纳** → 先查 `monitor_device_name`，`spawn_stream` 后先持锁提交 `generation`/`Streaming`/`pid`/`process` 并推增量，再 spawn 任务并校验 `generation`。
+  4. `[high]` `crates/ws-agent/src/stream.rs:1096-1118, 1403-1422, 1652-1658` `pair`/`on_active_endpoint_changed` 失败早退卡死 `Pairing`/`Failover`，且 `stop_local_only`/并发 `hosts.remove` 未取消飞中配对 → **采纳** → 补齐 `mark_error`/`mark_error_if_gen`，`pair` 绑定 `pair_gen` 并在落盘前后校验 `pair_gen` 与 `host_exists`，`stop_local_only` 纳入 `Pairing`。
+  5. `[P2]` `client-odin/ipc/pipe_windows.odin:374-378, 505-536` `on_frame` 回调重入断连致 `recv_buf` 清空下溢，且写超时 `CancelIoEx` 后未调 `GetOverlappedResult` → **采纳** → 回调后校验 `!pipe_client_is_connected(p) || consumed > len(recv_buf)` 并防下溢，写超时 `CancelIoEx` 后补调 `GetOverlappedResult(..., TRUE)`。
+  6. `[P2]` `crates/ws-agent/src/stream.rs:1039-1041, 1608` 在 `worker_threads(2)` 上同步执行 `Moonlight --version`/磁盘/DPAPI/`place_window` → **采纳** → 全部移入 `spawn_blocking` 并缓存 Moonlight 版本与路径。
+  7. `[P2]` `crates/ws-agent/src/main.rs:506, 572, 948-966` `hosts_put`/`reload`/`bootstrap` 发未装饰 `Host`/`Channel` 增量抹除 `os_version`/`sunshine`/`stream`/`rtt_ms`，离线时未清 `sunshine.running` → **采纳** → 改用 `decorate_host_summary`/`decorated_hosts_snapshot`/`decorated_channel_snapshots` 并在 `ChannelStateChanged(false)` 时将 `sunshine.running` 置为 `false`。
+  8. `[P2]` `client-odin/ipc/client.odin:924-929` `live_client_snapshot` 在 `Channel_Snapshot` 端点为空时错误回退到陈旧 `Host_Summary` 端点 → **采纳** → 只要 `ch != nil` 即直接以 `ch` 为准，仅 `ch == nil` 回退 `h`。
+  9. `[P3]` `client-odin/ipc/client.odin:711-722, 846-856` 侧边栏雷电图标忽略 `active_kind` 且双击 `Play` 覆盖 `pending_pair` → **采纳** → `ch != nil && ch.has_active_kind` 时只认 `ch.active_kind == .Usb4_Tb`，`Play` 加 `pending_pair.active` 防重入。
+  10. `[P3]` `client-odin/ipc/client.odin:37` Linux 主机无配置显示器输入时仍可进入空白「显示器」页 → **采纳** → 按是否存在匹配显示器输入动态选用 `live_linux_no_display_entries`（`{.Overview, .Stream}`）。
+  - **第 1 轮整改与验证**：提交 `cd138295`（`ws-ui` IPC 5 项 + `odin test` 9/9 通过、normal/`-Diagnostics` 构建 0 警告、`client-odin/ui` 零改动）、`b79b48a1`（`ws-agent` 6 项 + `validate.sh` 7/7、259 Rust tests 通过、release `ws-agent.exe` 重建通过）。
 
 ## 失败处理
 
