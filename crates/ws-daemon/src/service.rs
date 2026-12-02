@@ -85,7 +85,7 @@ fn wire_err(code: ErrorCode, message: impl Into<String>) -> WireError {
     }
 }
 
-struct HostLease {
+pub(crate) struct HostLease {
     session: ws_proto::wire::ids::SessionId,
     expired: bool,
     touched: Instant,
@@ -113,11 +113,41 @@ impl HandleSlot {
     }
 }
 
+/// 按 host 的租约与主控状态：TrustManager 与 DaemonService 共享，
+/// trust remove 时连同租约一起清除（02 § 1.3 health_changed）。
+pub struct PeerStates {
+    pub(crate) leases: StdMutex<HashMap<HostId, HostLease>>,
+    pub(crate) master_states: StdMutex<HashMap<HostId, rpc::MasterState>>,
+}
+
+impl PeerStates {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            leases: StdMutex::new(HashMap::new()),
+            master_states: StdMutex::new(HashMap::new()),
+        })
+    }
+
+    /// 移除该 host 的租约与主控状态。只有移除的是过期条目、且剩余无过期条目时，
+    /// 返回需要发布的 healthy 翻转。
+    pub fn forget(&self, host: &HostId) -> Option<(HealthStatus, &'static str)> {
+        let mut leases = self.leases.lock().expect("leases poisoned");
+        let flipped = lease_forget_locked(&mut leases, host);
+        drop(leases);
+        self.master_states
+            .lock()
+            .expect("master states poisoned")
+            .remove(host);
+        flipped
+    }
+}
+
 /// trust.toml 管理：文件 + TLS TrustStore + 断连；所有写经一把 tokio Mutex 串行。
 pub struct TrustManager {
     store: TokioMutex<crate::trust::TrustStore>,
     tls: ws_core::tls::TrustStore,
     handle: Arc<HandleSlot>,
+    peer_states: Arc<PeerStates>,
 }
 
 impl TrustManager {
@@ -130,11 +160,20 @@ impl TrustManager {
             store: TokioMutex::new(store),
             tls,
             handle,
+            peer_states: PeerStates::new(),
         }
     }
 
     pub fn tls(&self) -> ws_core::tls::TrustStore {
         self.tls.clone()
+    }
+
+    pub fn peer_states(&self) -> Arc<PeerStates> {
+        self.peer_states.clone()
+    }
+
+    pub fn is_trusted(&self, host: &HostId) -> bool {
+        self.tls.contains(host)
     }
 
     pub async fn list(&self) -> Vec<crate::trust::TrustedClient> {
@@ -169,6 +208,12 @@ impl TrustManager {
                 if let Some(handle) = self.handle.get() {
                     handle.disconnect_peer(&id);
                 }
+                if let Some((status, message)) = self.peer_states.forget(&id) {
+                    self.handle.publish(EventBody::HealthChanged(HealthChanged {
+                        status,
+                        message: Some(message.to_owned()),
+                    }));
+                }
             }
             let short: String = normalized.chars().take(8).collect();
             info!(spki = %short, "trust remove");
@@ -190,8 +235,7 @@ pub struct DaemonService<H: SunshineHost> {
     pub pairing: PairingCoordinator,
     display_cache: StdMutex<Vec<DisplayInfo>>,
     refresh_lock: TokioMutex<()>,
-    leases: StdMutex<HashMap<HostId, HostLease>>,
-    master_states: StdMutex<HashMap<HostId, rpc::MasterState>>,
+    peer_states: Arc<PeerStates>,
     #[cfg(target_os = "macos")]
     capture_target: StdMutex<Option<crate::capture::CaptureState>>,
 }
@@ -209,6 +253,7 @@ impl<H: SunshineHost> DaemonService<H> {
         trust: Arc<TrustManager>,
         pairing: PairingCoordinator,
     ) -> Self {
+        let peer_states = trust.peer_states();
         Self {
             displays,
             power,
@@ -222,8 +267,7 @@ impl<H: SunshineHost> DaemonService<H> {
             pairing,
             display_cache: StdMutex::new(Vec::new()),
             refresh_lock: TokioMutex::new(()),
-            leases: StdMutex::new(HashMap::new()),
-            master_states: StdMutex::new(HashMap::new()),
+            peer_states,
             #[cfg(target_os = "macos")]
             capture_target: StdMutex::new(None),
         }
@@ -320,7 +364,12 @@ impl<H: SunshineHost> DaemonService<H> {
 
     /// 续租：写入（或覆盖）该 host 的会话条目并标记未过期。
     fn lease_renew(&self, host: HostId, session: ws_proto::wire::ids::SessionId) {
-        let mut leases = self.leases.lock().expect("leases poisoned");
+        let mut leases = self.peer_states.leases.lock().expect("leases poisoned");
+        // 竞态护栏：已撤销的 host 不得重新插入（tls 锁在 leases 锁内取，
+        // remove 路径不在持有 tls 锁时取 leases，无反向嵌套）。
+        if !self.trust.is_trusted(&host) {
+            return;
+        }
         let publish_status = lease_renew_locked(&mut leases, host, session);
         drop(leases);
         self.publish_health(publish_status);
@@ -328,7 +377,7 @@ impl<H: SunshineHost> DaemonService<H> {
 
     /// 租约到期：只有条目会话匹配才生效；旧会话的到期不离线已在新会话续租的 host。
     fn lease_expire(&self, host: HostId, session: ws_proto::wire::ids::SessionId) {
-        let mut leases = self.leases.lock().expect("leases poisoned");
+        let mut leases = self.peer_states.leases.lock().expect("leases poisoned");
         let publish_status = lease_expire_locked(&mut leases, host, session);
         drop(leases);
         self.publish_health(publish_status);
@@ -420,7 +469,7 @@ impl<H: SunshineHost> DaemonService<H> {
     fn encode_snapshot(&self, peer: &PeerInfo) -> RawCbor {
         use minicbor::Encoder;
         let displays = self.display_cache.lock().expect("cache poisoned").clone();
-        let leases = self.leases.lock().expect("leases poisoned");
+        let leases = self.peer_states.leases.lock().expect("leases poisoned");
         let any_expired = leases.values().any(|v| v.expired);
         let lease_state = match leases.get(&peer.host_id) {
             None => "none",
@@ -429,6 +478,7 @@ impl<H: SunshineHost> DaemonService<H> {
         };
         drop(leases);
         let master = self
+            .peer_states
             .master_states
             .lock()
             .expect("master states poisoned")
@@ -552,6 +602,22 @@ fn lease_expire_locked(
         return Some((HealthStatus::Degraded, "presence lease expired"));
     }
     None
+}
+
+/// 撤销状态机（锁内）：移除该 host 的租约条目；
+/// 只有它已过期且移除后无其他过期条目时，返回 healthy 翻转。
+fn lease_forget_locked(
+    leases: &mut HashMap<HostId, HostLease>,
+    host: &HostId,
+) -> Option<(HealthStatus, &'static str)> {
+    let entry = leases.remove(host)?;
+    if !entry.expired {
+        return None;
+    }
+    if leases.values().any(|v| v.expired) {
+        return None;
+    }
+    Some((HealthStatus::Healthy, "presence lease removed"))
 }
 
 /// PairError → 线协议错误码与消息（不含 cleanup 后缀）。
@@ -694,7 +760,8 @@ impl<H: SunshineHost> DaemonService<H> {
                 if params.state == rpc::MasterState::Unknown {
                     return Err(wire_err(ErrorCode::InvalidParams, "unknown master state"));
                 }
-                self.master_states
+                self.peer_states
+                    .master_states
                     .lock()
                     .expect("master states poisoned")
                     .insert(peer.host_id, params.state);
@@ -840,6 +907,54 @@ mod tests {
         assert!(lease_expire_locked(&mut leases, h, s1).is_some());
         let flipped = lease_renew_locked(&mut leases, h, s2);
         assert_eq!(flipped.map(|(s, _)| s), Some(HealthStatus::Healthy));
+    }
+
+    #[test]
+    fn lease_forget_only_expired_recovers() {
+        let mut leases = HashMap::new();
+        let s1 = SessionId::from([1u8; 16]);
+        let h = host();
+        lease_renew_locked(&mut leases, h, s1);
+        assert!(lease_expire_locked(&mut leases, h, s1).is_some());
+        let flipped = lease_forget_locked(&mut leases, &h);
+        assert_eq!(
+            flipped.map(|(s, _)| s),
+            Some(HealthStatus::Healthy),
+            "removing the only expired entry must recover health"
+        );
+        assert!(!leases.contains_key(&h));
+    }
+
+    #[test]
+    fn lease_forget_active_entry_no_flip() {
+        let mut leases = HashMap::new();
+        let s1 = SessionId::from([1u8; 16]);
+        let h = host();
+        lease_renew_locked(&mut leases, h, s1);
+        assert!(lease_forget_locked(&mut leases, &h).is_none());
+        assert!(!leases.contains_key(&h));
+    }
+
+    #[test]
+    fn lease_forget_other_expired_no_flip() {
+        let mut leases = HashMap::new();
+        let s1 = SessionId::from([1u8; 16]);
+        let h = host();
+        let h2: HostId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            .parse()
+            .unwrap();
+        lease_renew_locked(&mut leases, h, s1);
+        lease_renew_locked(&mut leases, h2, s1);
+        lease_expire_locked(&mut leases, h, s1);
+        lease_expire_locked(&mut leases, h2, s1);
+        assert!(lease_forget_locked(&mut leases, &h).is_none());
+    }
+
+    #[test]
+    fn lease_forget_unknown_host_none() {
+        let mut leases = HashMap::new();
+        let h = host();
+        assert!(lease_forget_locked(&mut leases, &h).is_none());
     }
 
     #[test]

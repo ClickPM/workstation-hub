@@ -700,3 +700,108 @@ async fn snapshot_shape() {
     assert_eq!(keys.get("lease_value").map(String::as_str), Some("none"));
     assert_eq!(keys.get("master_value").map(String::as_str), Some("idle"));
 }
+
+// (13) trust remove 清除被撤销 host 的租约：degraded 恢复 healthy，迟到的回调不再计入。
+#[tokio::test]
+async fn trust_remove_clears_lease_and_restores_health() {
+    use ws_core::server::ServiceHandler;
+    let fx = fixture(Duration::ZERO, false).await;
+    let a = new_client().await;
+    let b = new_client().await;
+    trust(&fx, &a).await;
+    trust(&fx, &b).await;
+    let conn_a = connect(&fx, &a).await;
+    let conn_b = connect(&fx, &b).await;
+    let mut rx = conn_a.take_stream1().await.expect("stream1");
+    // 排掉 A 的快照；B 的快照不需要管。
+    let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, Stream1Message::Snapshot(_)));
+
+    // A 长租，B 短租后停 ⇒ degraded。
+    conn_a.send_lease(Duration::from_secs(10)).await.unwrap();
+    conn_b.send_lease(Duration::from_millis(300)).await.unwrap();
+    let mut saw_degraded = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_degraded {
+        if let Ok(Some(Stream1Message::Event(event))) =
+            tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
+            && let EventBody::HealthChanged(h) = &event.body
+            && h.status == ws_proto::wire::event::HealthStatus::Degraded
+        {
+            saw_degraded = true;
+        }
+    }
+    assert!(saw_degraded, "expected degraded after B's lease expires");
+
+    // trust remove B ⇒ 2 s 内 healthy "presence lease removed"。
+    fx.trust_manager
+        .remove(&b.host_id.to_string())
+        .await
+        .unwrap();
+    let mut recovered: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && recovered.is_none() {
+        if let Ok(Some(Stream1Message::Event(event))) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+            && let EventBody::HealthChanged(h) = &event.body
+            && h.status == ws_proto::wire::event::HealthStatus::Healthy
+        {
+            recovered = h.message.clone();
+        }
+    }
+    assert_eq!(
+        recovered.as_deref(),
+        Some("presence lease removed"),
+        "trust remove must restore health"
+    );
+
+    // 迟到的 B 回调被忽略：500 ms 内无 health_changed。
+    let peer_b = ws_core::server::PeerInfo {
+        host_id: b.host_id,
+        remote_addr: "192.0.2.1:9999".parse().unwrap(),
+        session_id: ws_proto::wire::ids::SessionId::from([9u8; 16]),
+        connection_id: 999,
+    };
+    ServiceHandler::on_lease(&*fx.service, &peer_b, Duration::from_millis(300));
+    ServiceHandler::on_lease_expired(&*fx.service, &peer_b);
+    let mut unexpected = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Stream1Message::Event(event))) =
+            tokio::time::timeout(Duration::from_millis(150), rx.recv()).await
+            && let EventBody::HealthChanged(_) = &event.body
+        {
+            unexpected = true;
+        }
+    }
+    assert!(
+        !unexpected,
+        "late callbacks for revoked host must be ignored"
+    );
+
+    // A 自身的翻转仍然工作：短租停 ⇒ degraded；续租 ⇒ healthy。
+    conn_a.send_lease(Duration::from_millis(300)).await.unwrap();
+    let mut saw_degraded2 = false;
+    let mut saw_healthy2 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && !(saw_degraded2 && saw_healthy2) {
+        if let Ok(Some(Stream1Message::Event(event))) =
+            tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
+            && let EventBody::HealthChanged(h) = &event.body
+        {
+            match h.status {
+                ws_proto::wire::event::HealthStatus::Degraded => {
+                    saw_degraded2 = true;
+                    conn_a.send_lease(Duration::from_secs(2)).await.unwrap();
+                }
+                ws_proto::wire::event::HealthStatus::Healthy => saw_healthy2 = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_degraded2, "A expiry must degrade");
+    assert!(saw_healthy2, "A renewal must recover");
+}
