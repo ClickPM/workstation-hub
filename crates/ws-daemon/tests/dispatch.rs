@@ -805,3 +805,26 @@ async fn trust_remove_clears_lease_and_restores_health() {
     assert!(saw_degraded2, "A expiry must degrade");
     assert!(saw_healthy2, "A renewal must recover");
 }
+
+// (C2 #4) capture: None 时 ensure_capture_target ⇒ not_supported（macOS）。
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn ensure_capture_target_without_controller_is_not_supported() {
+    let fx = fixture(Duration::from_secs(4), false).await;
+    let client = new_client().await;
+    trust(&fx, &client).await;
+    let conn = connect(&fx, &client).await;
+    let err = conn
+        .call(
+            RpcCall::DisplayEnsureCaptureTarget(EnsureCaptureTargetParams {
+                target: CaptureTarget::Virtual,
+            }),
+            Delivery::AtLeastOnce,
+        )
+        .await
+        .unwrap_err();
+    let ws_core::client::CallError::Remote(w) = err else {
+        panic!("expected remote error");
+    };
+    assert_eq!(w.code, ws_proto::error_code::ErrorCode::NotSupported);
+}

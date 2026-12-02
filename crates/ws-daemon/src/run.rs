@@ -108,26 +108,36 @@ async fn run_inner() -> i32 {
         }
     };
     let sunshine = Arc::new(Sunshine::new(sunshine_paths, host));
-    if cfg.sunshine.manage {
-        if let Err(e) = sunshine.verify_install() {
-            warn!(error = %e, "sunshine install verification failed");
-        } else if let Err(e) = sunshine.enforce() {
-            warn!(error = %e, "sunshine config enforce failed");
-        } else if let Err(e) = sunshine.ensure_admin_credentials().await {
-            warn!(error = %e, "sunshine admin credentials ensure failed");
-        }
-        #[cfg(target_os = "macos")]
+    let managed = cfg.sunshine.manage
+        && match sunshine.ensure_managed().await {
+            Ok(()) => {
+                info!("sunshine managed: enforce confirmed live");
+                true
+            }
+            Err(e) => {
+                warn!(error = %e, "sunshine manage chain failed; capture control unavailable");
+                false
+            }
+        };
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = managed;
+    #[cfg(target_os = "macos")]
+    let capture =
+        managed.then(|| Arc::new(crate::capture::CaptureController::new(sunshine.clone())));
+
+    #[cfg(target_os = "macos")]
+    if managed {
+        // 上一进程的虚拟采集目标随 CGVirtualDisplay 死亡而失效；conf 里的残留 output_name 需要清回物理屏。
+        if let Ok(Some(_)) = crate::sunshine::conf::read_output_name(&sunshine.paths)
+            && let Some(cap) = &capture
         {
-            // 上一进程的虚拟采集目标随 CGVirtualDisplay 死亡而失效；conf 里的残留 output_name 需要清回物理屏。
-            if let Ok(Some(_)) = crate::sunshine::conf::read_output_name(&sunshine.paths) {
-                let cap = crate::capture::CaptureController::new(sunshine.clone());
-                match cap
-                    .ensure(crate::capture::CaptureTarget::Physical, Default::default())
-                    .await
-                {
-                    Ok(_) => info!("cleared stale virtual capture target from previous process"),
-                    Err(e) => warn!(error = %e, "failed to clear stale capture target"),
-                }
+            match cap
+                .ensure(crate::capture::CaptureTarget::Physical, Default::default())
+                .await
+            {
+                Ok(_) => info!("cleared stale virtual capture target from previous process"),
+                Err(e) => warn!(error = %e, "failed to clear stale capture target"),
             }
         }
     }
@@ -152,17 +162,14 @@ async fn run_inner() -> i32 {
     #[cfg(target_os = "linux")]
     let power: Arc<dyn crate::service::PowerControl> = Arc::new(crate::service::LinuxPower);
 
-    #[cfg(target_os = "macos")]
-    let capture = Some(Arc::new(crate::capture::CaptureController::new(
-        sunshine.clone(),
-    )));
-
     // pairing 协调器：post_grace 从 conf 读。
     let post_grace = crate::sunshine::conf::SunshineConf::read(&sunshine.paths.conf_file)
         .map(|conf| PairingCoordinator::post_grace_from_conf(&conf))
         .unwrap_or(Duration::from_secs(12));
     let pairing = PairingCoordinator::new(post_grace);
 
+    #[cfg(target_os = "macos")]
+    let capture_control = capture.is_some();
     let service = Arc::new(DaemonService::new(
         displays,
         power,
@@ -196,13 +203,16 @@ async fn run_inner() -> i32 {
     };
 
     // 8. QUIC server。
-    let capabilities = vec![
+    #[allow(unused_mut)]
+    let mut capabilities = vec![
         Capability::Ddc,
         Capability::PowerDisplay,
         Capability::Sunshine,
-        #[cfg(target_os = "macos")]
-        Capability::VirtualDisplay,
     ];
+    #[cfg(target_os = "macos")]
+    if capture_control {
+        capabilities.push(Capability::VirtualDisplay);
+    }
     let server_cfg = ws_core::server::ServerConfig {
         listen: cfg.network.listen.clone(),
         identity,

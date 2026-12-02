@@ -104,6 +104,8 @@ pub enum SunshineError {
     CredentialsUnavailable,
     #[error("restart timed out")]
     RestartTimeout,
+    #[error("enforced values not confirmed live: {0:?}")]
+    EnforceUnconfirmed(Vec<&'static str>),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -112,6 +114,19 @@ pub enum SunshineError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CredsOutcome {
     pub rotated: bool,
+}
+
+/// 托管重启判定：conf 有改动或运行中取值不符且本轮没有轮换凭据（轮换已自带重启）时重启。
+pub fn needs_restart(changed: bool, rotated: bool, live_ok: bool) -> bool {
+    !rotated && (changed || !live_ok)
+}
+
+/// 三个强制键里取值与强制值不符（或缺失）的键名。
+pub fn enforced_mismatches(get: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    conf::ENFORCED
+        .iter()
+        .filter_map(|(k, v)| (get(k).as_deref() != Some(*v)).then_some(*k))
+        .collect()
 }
 
 /// 汇总状态；所有字段尽力而为，不让单点失败使整体失败。
@@ -251,6 +266,52 @@ impl<H: SunshineHost> Sunshine<H> {
         Ok(CredsOutcome { rotated: true })
     }
 
+    /// 托管生效链：校验安装 → 强制配置 → 凭据 → 必要时重启 → API 与日志双路读回确认。
+    pub async fn ensure_managed(&self) -> Result<(), SunshineError> {
+        self.verify_install()?;
+        let outcome = self.enforce()?;
+        let creds = self.ensure_admin_credentials().await?;
+        let live_ok = self.live_enforced().await.unwrap_or(false);
+        if needs_restart(!outcome.changed_keys.is_empty(), creds.rotated, live_ok) {
+            self.restart_and_wait().await?;
+        }
+        let cfg = self.api()?.get_config().await?;
+        let mut mismatches =
+            enforced_mismatches(|k| cfg.get(k).and_then(|v| v.as_str()).map(str::to_owned));
+        let run = self.read_run().await;
+        for key in match run.as_deref() {
+            Some(run) => enforced_mismatches(|k| log::configured_value(run, k).map(str::to_owned)),
+            None => conf::ENFORCED.iter().map(|(k, _)| *k).collect(),
+        } {
+            if !mismatches.contains(&key) {
+                mismatches.push(key);
+            }
+        }
+        if !mismatches.is_empty() {
+            return Err(SunshineError::EnforceUnconfirmed(mismatches));
+        }
+        Ok(())
+    }
+
+    /// 当前一次启动日志里三个强制键是否全部符合（有界读取；读不到为 None）。
+    async fn live_enforced(&self) -> Option<bool> {
+        self.read_run().await.map(|run| {
+            conf::ENFORCED
+                .iter()
+                .all(|(k, v)| log::configured_value(&run, k) == Some(*v))
+        })
+    }
+
+    /// 有界读取当前一次启动日志，移出工作线程。
+    async fn read_run(&self) -> Option<String> {
+        let conf = conf::SunshineConf::read(&self.paths.conf_file).unwrap_or_default();
+        let log_file = self.paths.log_file(&conf);
+        tokio::task::spawn_blocking(move || log::read_current_run(&log_file).ok().flatten())
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// 尽力而为的 Sunshine 状态摘要，永不返回 Err。
     pub async fn status(&self) -> SunshineStatus {
         let host = Arc::clone(&self.host);
@@ -308,5 +369,50 @@ impl<H: SunshineHost> Sunshine<H> {
             encoders,
             capture_backend,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_restart_decision_table() {
+        // conf 有改动且没有轮换凭据 → 重启。
+        assert!(needs_restart(true, false, true));
+        // 运行中取值不符且没有轮换 → 重启。
+        assert!(needs_restart(false, false, false));
+        // 无改动、运行中取值正确 → 不重启。
+        assert!(!needs_restart(false, false, true));
+        // 轮换凭据已自带重启 → 不再重启。
+        assert!(!needs_restart(true, true, true));
+        assert!(!needs_restart(false, true, false));
+    }
+
+    #[test]
+    fn enforced_mismatches_reports_wrong_and_missing() {
+        let all_ok = |k: &str| {
+            conf::ENFORCED
+                .iter()
+                .find(|(ek, _)| *ek == k)
+                .map(|(_, v)| v.to_string())
+        };
+        assert_eq!(enforced_mismatches(all_ok), Vec::<&'static str>::new());
+        let one_wrong = |k: &str| {
+            if k == conf::ENFORCED[0].0 {
+                Some("0".to_string())
+            } else {
+                all_ok(k)
+            }
+        };
+        assert_eq!(enforced_mismatches(one_wrong), vec![conf::ENFORCED[0].0]);
+        let one_missing = |k: &str| {
+            if k == conf::ENFORCED[1].0 {
+                None
+            } else {
+                all_ok(k)
+            }
+        };
+        assert_eq!(enforced_mismatches(one_missing), vec![conf::ENFORCED[1].0]);
     }
 }
