@@ -1350,6 +1350,87 @@ fn request_envelope_rejects_duplicate_unknown_keys() {
     );
 }
 
+fn request_envelope_with_top_level_keys(host_info: bool, total_keys: usize) -> Vec<u8> {
+    assert!(total_keys >= 5, "standard request envelope has 5 keys");
+    let extra = total_keys - 5;
+    let mut buf = Vec::new();
+    let mut e = Encoder::new(&mut buf);
+    e.map(total_keys as u64).unwrap();
+    e.str("type").unwrap().str("request").unwrap();
+    e.str("request_id").unwrap().bytes(&[9u8; 16]).unwrap();
+    e.str("delivery").unwrap().str("at_least_once").unwrap();
+    let method = if host_info {
+        "host.info"
+    } else {
+        "display.set_vcp"
+    };
+    e.str("method").unwrap().str(method).unwrap();
+    e.str("params").unwrap();
+    e.map(0).unwrap();
+    for i in 0..extra {
+        let key = format!("k{i:02}");
+        e.str(&key).unwrap().u64(i as u64).unwrap();
+    }
+    buf
+}
+
+#[test]
+fn request_envelope_decode_rejects_more_than_32_top_level_keys() {
+    let over_valid = request_envelope_with_top_level_keys(true, 33);
+    let err = decode_payload::<ControlMessage>(&over_valid).unwrap_err();
+    assert!(
+        err.to_string().contains("32"),
+        "expected top-level key limit error, got: {err}"
+    );
+
+    // 仅含 map(1_000_000) 头部、无正文：直接调用 Request::decode 必须在读键 / 分配前即拒绝。
+    let huge_header = [0xba, 0x00, 0x0f, 0x42, 0x40];
+    let mut d = minicbor::Decoder::new(&huge_header);
+    let err = Request::decode(&mut d, &mut ()).unwrap_err();
+    assert!(
+        err.to_string().contains("32"),
+        "huge map header must fail on key count limit before reading body, got: {err}"
+    );
+}
+
+#[test]
+fn request_envelope_peek_head_rejects_more_than_32_top_level_keys() {
+    let over_valid = request_envelope_with_top_level_keys(true, 33);
+    assert!(
+        Request::peek_head(&over_valid).is_none(),
+        "peek_head must reject request envelope with 33 top-level keys"
+    );
+
+    // 即使 params 非法，信封超限也必须由 peek_head 拒绝（关闭连接，而非回 invalid_params）。
+    let over_bad_params = request_envelope_with_top_level_keys(false, 33);
+    assert!(
+        Request::peek_head(&over_bad_params).is_none(),
+        "peek_head must reject 33-key envelope even when params are invalid"
+    );
+}
+
+#[test]
+fn request_envelope_accepts_exactly_32_top_level_keys() {
+    assert_eq!(MAX_REQUEST_ENVELOPE_KEYS, 32);
+    let exact_valid =
+        request_envelope_with_top_level_keys(true, MAX_REQUEST_ENVELOPE_KEYS as usize);
+    let decoded =
+        decode_payload::<ControlMessage>(&exact_valid).expect("32 top-level keys must be accepted");
+    assert!(matches!(decoded, ControlMessage::Request(_)));
+    assert_eq!(
+        Request::peek_head(&exact_valid).map(|(_, m)| m),
+        Some(RpcMethod::HostInfo)
+    );
+
+    let exact_bad_params =
+        request_envelope_with_top_level_keys(false, MAX_REQUEST_ENVELOPE_KEYS as usize);
+    assert!(decode_payload::<ControlMessage>(&exact_bad_params).is_err());
+    assert_eq!(
+        Request::peek_head(&exact_bad_params).map(|(_, m)| m),
+        Some(RpcMethod::DisplaySetVcp)
+    );
+}
+
 #[test]
 fn response_encode_rejects_result_method_mismatch() {
     use ws_proto::frame::encode_frame;
@@ -1404,4 +1485,309 @@ fn response_encode_rejects_result_method_mismatch() {
         ))
         .is_ok()
     );
+}
+
+#[test]
+fn local_r3_payloads_and_snapshots_roundtrip() {
+    fn rt<T>(value: &T)
+    where
+        T: Encode<()> + for<'b> Decode<'b, ()> + PartialEq + std::fmt::Debug,
+    {
+        let raw = encode_raw(value).expect("encode_raw");
+        let decoded: T = decode_raw(&raw).expect("decode_raw");
+        assert_eq!(&decoded, value);
+    }
+
+    let ep_spec = LocalEndpointSpec {
+        id: "tb".into(),
+        priority: 1,
+        addr: "10.0.0.2:7443".into(),
+        kind_hint: LocalLinkKind::Usb4Tb,
+        via_host: None,
+        bind_local_ip: Some("10.0.0.1".into()),
+    };
+    let ep_sum = LocalEndpointSummary {
+        id: "tb".into(),
+        priority: 1,
+        addr: "10.0.0.2:7443".into(),
+        kind_hint: LocalLinkKind::Usb4Tb,
+        runtime_kind: Some(LocalLinkKind::Usb4Tb),
+        egress_interface: Some("以太网 4".into()),
+        via_host: None,
+        bind_local_ip: Some("10.0.0.1".into()),
+        role: Some(LocalEndpointRole::Active),
+        rtt_ms: Some(1),
+    };
+    let host_sum = LocalHostSummary {
+        id: "mac-mini-m4".into(),
+        label: "Mac mini M4".into(),
+        os: LocalOs::Macos,
+        enabled: true,
+        pinned_spki_sha256: "ab".repeat(32),
+        ssh_bootstrap_target: "mac".into(),
+        state: LocalChannelState::Active,
+        endpoints: vec![ep_sum],
+        active_endpoint_id: Some("tb".into()),
+        standby_endpoint_id: Some("lan".into()),
+        rtt_ms: Some(1),
+    };
+    let check = LocalEndpointCheck {
+        endpoint_id: "tb".into(),
+        addr: "10.0.0.2:7443".into(),
+        status: LocalCheckStatus::Reachable,
+        rtt_ms: Some(1),
+        runtime_kind: Some(LocalLinkKind::Usb4Tb),
+        egress_interface: Some("以太网 4".into()),
+        peer_api_revision: Some(1),
+        via_host: None,
+        message: None,
+    };
+
+    rt(&LocalHostsListParams {});
+    rt(&LocalHostsListResult {
+        hosts: vec![host_sum.clone()],
+    });
+    rt(&LocalHostsPutParams {
+        id: "mac-mini-m4".into(),
+        endpoints: vec![ep_spec.clone()],
+        label: Some("Mac".into()),
+        enabled: Some(true),
+    });
+    rt(&LocalHostsPutResult {
+        host: host_sum.clone(),
+        checks: vec![check.clone()],
+    });
+    rt(&LocalHostsRemoveParams {
+        id: "mac-mini-m4".into(),
+        confirm_streaming: Some(false),
+    });
+    rt(&LocalHostsRemoveResult { removed: true });
+    rt(&LocalHostsCheckParams {
+        host_id: Some("mac-mini-m4".into()),
+    });
+    rt(&LocalHostsCheckResult {
+        results: vec![LocalHostCheckResult {
+            host_id: "mac-mini-m4".into(),
+            endpoints: vec![check.clone()],
+        }],
+    });
+
+    // 非阻塞两段式主机密钥确认：第一段返回精确 6 字段；第二段携带 confirm_host_key。
+    let host_key = LocalHostKeyConfirmation {
+        host: "192.168.100.169".into(),
+        port: 22,
+        key_type: "ssh-ed25519".into(),
+        sha256_fingerprint: "SHA256:testfingerprint".into(),
+        known_hosts_line: "192.168.100.169 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA".into(),
+    };
+    rt(&LocalHostsBootstrapParams {
+        ssh_target: "mac".into(),
+        host_id: Some("mac-mini-m4".into()),
+        label: Some("Mac".into()),
+        dry_run: Some(false),
+        no_sunshine_pair: Some(true),
+        artifact_path: None,
+        confirm_host_key: Some(host_key),
+    });
+    let confirm_needed = LocalHostsBootstrapResult {
+        status: LocalBootstrapStatus::HostKeyConfirmationRequired,
+        bootstrap_id: None,
+        host: Some("192.168.100.169".into()),
+        port: Some(22),
+        key_type: Some("ssh-ed25519".into()),
+        sha256_fingerprint: Some("SHA256:testfingerprint".into()),
+        known_hosts_line: Some("192.168.100.169 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA".into()),
+        host_id: None,
+        pinned_spki_sha256: None,
+        os: None,
+        suggested_endpoints: None,
+        suggested_listen: None,
+        checks: None,
+        onsite_checklist: None,
+        steps: None,
+    };
+    let confirm_raw = encode_raw(&confirm_needed).unwrap();
+    for key in [
+        "status",
+        "host",
+        "port",
+        "key_type",
+        "sha256_fingerprint",
+        "known_hosts_line",
+    ] {
+        assert!(cbor_has_key(confirm_raw.as_bytes(), key), "missing {key}");
+    }
+    assert!(!cbor_has_key(confirm_raw.as_bytes(), "host_id"));
+    rt(&confirm_needed);
+    rt(&LocalHostsBootstrapResult {
+        status: LocalBootstrapStatus::Completed,
+        bootstrap_id: Some("bs-1".into()),
+        host: None,
+        port: None,
+        key_type: None,
+        sha256_fingerprint: None,
+        known_hosts_line: None,
+        host_id: Some("mac-mini-m4".into()),
+        pinned_spki_sha256: Some("ab".repeat(32)),
+        os: Some(LocalOs::Macos),
+        suggested_endpoints: Some(vec![ep_spec]),
+        suggested_listen: Some(vec!["10.0.0.2:7443".into()]),
+        checks: Some(vec![check]),
+        onsite_checklist: Some(vec!["grant screen recording".into()]),
+        steps: Some(vec!["probe".into(), "install".into()]),
+    });
+    rt(&LocalCancelBootstrapParams {
+        bootstrap_id: Some("bs-1".into()),
+    });
+    rt(&LocalCancelBootstrapResult { cancelled: true });
+
+    rt(&LocalChannelForceParams {
+        host_id: "mac-mini-m4".into(),
+        endpoint_id: Some("lan".into()),
+    });
+    rt(&LocalChannelForceResult {
+        host_id: "mac-mini-m4".into(),
+        forced_endpoint_id: Some("lan".into()),
+        active_endpoint_id: Some("lan".into()),
+    });
+
+    let disp = LocalDisplayState {
+        host_id: "master-windows".into(),
+        hpd: true,
+        ddc_capable: true,
+        is_virtual: false,
+        monitor_id: Some("main-4k".into()),
+        edid_hash: Some(EdidHash::from("xmi27a1-66a124b6238499cd")),
+        uuid: None,
+        connector: Some("DISPLAY6".into()),
+        active_video_owner: Some("ab".repeat(32)),
+        owner_confidence: Some(LocalOwnerConfidence::High),
+        vcp_readback: Some(LocalVcpReadback::ActiveOnly),
+    };
+    rt(&LocalDisplayListParams { host_id: None });
+    rt(&LocalDisplayListResult {
+        displays: vec![disp.clone()],
+    });
+    rt(&LocalDisplayReadVcpParams {
+        host_id: "master-windows".into(),
+        edid_hash: EdidHash::from("xmi27a1-66a124b6238499cd"),
+        code: 0x60,
+    });
+    rt(&LocalDisplaySetVcpParams {
+        edid_hash: EdidHash::from("xmi27a1-66a124b6238499cd"),
+        code: 0x60,
+        value: 16,
+        host_id: Some("mac-mini-m4".into()),
+        switch_cooldown_s: Some(4),
+        force_resync: Some(true),
+    });
+    rt(&LocalDisplaySetVcpResult {
+        confirmed: true,
+        active_video_owner: Some("ab".repeat(32)),
+        readback_value: Some(16),
+    });
+    rt(&LocalDisplayEnsureCaptureTargetParams {
+        host_id: "mac-mini-m4".into(),
+        target: CaptureTarget::Physical,
+    });
+
+    rt(&LocalPolicyListParams {});
+    rt(&LocalPolicyListResult {
+        rules: vec![LocalPolicyRuleSummary {
+            id: "usb-hub-switch-to-master".into(),
+            trigger: "master_usb_arrived".into(),
+            actions_count: 1,
+            match_vid_pid: Some("VID_1A86&PID_8091".into()),
+            coalesce_ms: Some(1200),
+            last_triggered_at: Some("2026-12-02T16:00:00Z".into()),
+        }],
+    });
+    rt(&LocalPolicyReloadParams {});
+    rt(&LocalPolicyReloadResult { rules_loaded: 3 });
+
+    rt(&LocalTrustListParams {});
+    rt(&LocalTrustListResult {
+        clients: vec![LocalTrustClient {
+            spki_sha256: "ab".repeat(32),
+            label: "ROG".into(),
+            added_at: "2026-12-02T16:00:00Z".into(),
+        }],
+    });
+    rt(&LocalTrustAddClientParams {
+        spki_sha256: "ab".repeat(32),
+        label: "ROG".into(),
+    });
+    rt(&LocalTrustAddClientResult { created: true });
+    rt(&LocalTrustRemoveParams {
+        spki_sha256: "ab".repeat(32),
+    });
+    rt(&LocalTrustRemoveResult { removed: true });
+    rt(&LocalSubscribeResult {
+        subscribed: vec![
+            Topic::Hosts,
+            Topic::Channels,
+            Topic::Displays,
+            Topic::Transfers,
+            Topic::Health,
+        ],
+    });
+
+    // state_snapshot 五节与 state_delta 组合往返。
+    let snap = StateSnapshot {
+        seq: 10,
+        hosts: encode_raw(&SnapshotHosts {
+            items: vec![host_sum.clone()],
+        })
+        .unwrap(),
+        channels: encode_raw(&SnapshotChannels {
+            items: vec![LocalChannelSnapshot {
+                host_id: "mac-mini-m4".into(),
+                state: LocalChannelState::Active,
+                active_endpoint_id: Some("tb".into()),
+                standby_endpoint_id: Some("lan".into()),
+                forced_endpoint_id: None,
+                active_kind: Some(LocalLinkKind::Usb4Tb),
+                rtt_ms: Some(1),
+            }],
+        })
+        .unwrap(),
+        displays: encode_raw(&SnapshotDisplays {
+            items: vec![disp.clone()],
+        })
+        .unwrap(),
+        transfers: encode_raw(&SnapshotTransfers { items: vec![] }).unwrap(),
+        health: encode_raw(&SnapshotHealth {
+            items: vec![LocalHealthEntry {
+                id: "mac-mini-m4".into(),
+                status: HealthStatus::Healthy,
+                message: None,
+                lease: Some(LocalLeaseState::Active),
+            }],
+        })
+        .unwrap(),
+    };
+    let frame = encode_frame(&LocalMessage::StateSnapshot(snap.clone())).unwrap();
+    let decoded: LocalMessage = decode_payload(&frame[4..]).unwrap();
+    assert_eq!(decoded, LocalMessage::StateSnapshot(snap));
+
+    let delta = StateDelta {
+        seq: 11,
+        ops: vec![
+            DeltaOp {
+                topic: Topic::Hosts,
+                op: DeltaOpKind::Upsert,
+                key: "mac-mini-m4".into(),
+                value: Some(encode_raw(&host_sum).unwrap()),
+            },
+            DeltaOp {
+                topic: Topic::Displays,
+                op: DeltaOpKind::Remove,
+                key: "master-windows:xmi27a1-66a124b6238499cd".into(),
+                value: None,
+            },
+        ],
+    };
+    let frame = encode_frame(&LocalMessage::StateDelta(delta.clone())).unwrap();
+    let decoded: LocalMessage = decode_payload(&frame[4..]).unwrap();
+    assert_eq!(decoded, LocalMessage::StateDelta(delta));
 }

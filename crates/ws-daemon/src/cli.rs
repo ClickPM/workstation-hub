@@ -9,6 +9,7 @@ const USAGE: &str = "usage:
   ws-daemon trust add-client --label <name>     (spki hex from stdin)
   ws-daemon trust list
   ws-daemon trust remove <spki>
+  ws-daemon net list --json
 ";
 
 pub enum Command {
@@ -17,6 +18,7 @@ pub enum Command {
     TrustAddClient { label: String },
     TrustList,
     TrustRemove { spki: String },
+    NetListJson,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Command, String> {
@@ -29,6 +31,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "run" if rest.is_empty() => Ok(Command::Run),
         "identity" if rest.first() == Some(&"show") && rest.len() == 1 => Ok(Command::IdentityShow),
         "trust" => parse_trust(&rest),
+        "net" if rest == ["list", "--json"] => Ok(Command::NetListJson),
         _ => Err(USAGE.to_owned()),
     }
 }
@@ -407,6 +410,63 @@ fn decode_removed(raw: &ws_proto::RawCbor) -> bool {
     false
 }
 
+#[derive(serde::Serialize)]
+struct JsonNetList<'a> {
+    interfaces: Vec<JsonInterface<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct JsonInterface<'a> {
+    name: &'a str,
+    kind: &'a str,
+    addrs: &'a [String],
+    bridge_members: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listening: Option<bool>,
+}
+
+pub fn format_net_list_json(
+    result: &ws_proto::wire::rpc::HostNetworkInterfacesResult,
+) -> Result<String, serde_json::Error> {
+    let payload = JsonNetList {
+        interfaces: result
+            .interfaces
+            .iter()
+            .map(|iface| JsonInterface {
+                name: &iface.name,
+                kind: iface.kind.as_str(),
+                addrs: &iface.addrs,
+                bridge_members: &iface.bridge_members,
+                listening: iface.listening,
+            })
+            .collect(),
+    };
+    serde_json::to_string(&payload)
+}
+
+pub fn net_list_json() -> i32 {
+    let listen = crate::config::daemon_config_path()
+        .and_then(|p| crate::config::load_daemon_config(&p).ok())
+        .map(|cfg| cfg.network.listen)
+        .unwrap_or_default();
+    match crate::net::network_interfaces(&listen) {
+        Ok(result) => match format_net_list_json(&result) {
+            Ok(json) => {
+                println!("{json}");
+                0
+            }
+            Err(e) => {
+                eprintln!("ws-daemon: net list serialize: {e}");
+                1
+            }
+        },
+        Err(e) => {
+            eprintln!("ws-daemon: net list: {}", e.message);
+            1
+        }
+    }
+}
+
 impl std::fmt::Debug for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -415,6 +475,7 @@ impl std::fmt::Debug for Command {
             Command::TrustAddClient { label } => write!(f, "TrustAddClient({label})"),
             Command::TrustList => write!(f, "TrustList"),
             Command::TrustRemove { spki } => write!(f, "TrustRemove({spki})"),
+            Command::NetListJson => write!(f, "NetListJson"),
         }
     }
 }
@@ -461,5 +522,53 @@ mod tests {
             other => panic!("bad parse: {other:?}"),
         }
         assert!(parse_args(&args(&["trust", "remove"])).is_err());
+    }
+
+    #[test]
+    fn parse_net_list_json() {
+        assert!(matches!(
+            parse_args(&args(&["net", "list", "--json"])),
+            Ok(Command::NetListJson)
+        ));
+        assert!(parse_args(&args(&["net"])).is_err());
+        assert!(parse_args(&args(&["net", "list"])).is_err());
+        assert!(parse_args(&args(&["net", "list", "--json", "extra"])).is_err());
+        assert!(parse_args(&args(&["net", "show", "--json"])).is_err());
+    }
+
+    #[test]
+    fn net_list_json_output_shape() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use ws_proto::wire::rpc::InterfaceKind;
+        let raw = vec![
+            crate::net::RawInterface {
+                name: "bridge0".into(),
+                kind: InterfaceKind::Bridge,
+                addrs: vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 24)],
+                bridge_members: vec!["en7".into(), "en0".into()],
+                loopback: false,
+            },
+            crate::net::RawInterface {
+                name: "en7".into(),
+                kind: InterfaceKind::UsbEthernet,
+                addrs: vec![],
+                bridge_members: vec![],
+                loopback: false,
+            },
+        ];
+        let listen = vec!["10.0.0.2:7443".parse().unwrap()];
+        let built = crate::net::build_network_interfaces(raw, &listen);
+        let json = format_net_list_json(&built).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        let arr = parsed["interfaces"].as_array().expect("interfaces array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["name"], "bridge0");
+        assert_eq!(arr[0]["kind"], "bridge");
+        assert_eq!(arr[0]["addrs"], serde_json::json!(["10.0.0.2/24"]));
+        assert_eq!(arr[0]["bridge_members"], serde_json::json!(["en0", "en7"]));
+        assert_eq!(arr[0]["listening"], true);
+        assert_eq!(arr[1]["name"], "en7");
+        assert_eq!(arr[1]["kind"], "usb_ethernet");
+        assert_eq!(arr[1]["listening"], false);
     }
 }

@@ -18,6 +18,7 @@ fn main() {
         }
         ws_daemon::cli::Command::TrustList => ws_daemon::cli::trust_list(),
         ws_daemon::cli::Command::TrustRemove { spki } => ws_daemon::cli::trust_remove(&spki),
+        ws_daemon::cli::Command::NetListJson => ws_daemon::cli::net_list_json(),
     };
     std::process::exit(code);
 }

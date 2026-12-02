@@ -943,7 +943,10 @@ impl<C> Encode<C> for Request {
     }
 }
 
-/// 请求信封解码：重复键报错，request_id / method 必填，delivery 缺省 at_least_once。
+/// `request` 信封顶层键数量上限（含 `type` 与所有已知 / 未知键；02 § 1.5）。
+pub const MAX_REQUEST_ENVELOPE_KEYS: u64 = 32;
+
+/// 请求信封解码：顶层键数超限或重复键报错，request_id / method 必填，delivery 缺省 at_least_once。
 /// `type` 键由上游 scan_type 校验，这里跳过。
 fn decode_request_envelope<'b, C>(
     d: &mut Decoder<'b>,
@@ -952,11 +955,17 @@ fn decode_request_envelope<'b, C>(
     let len = d
         .map()?
         .ok_or_else(|| decode::Error::message("indefinite maps are not supported"))?;
+    if len > MAX_REQUEST_ENVELOPE_KEYS {
+        return Err(decode::Error::message(format!(
+            "request envelope has {len} top-level keys, exceeding limit {MAX_REQUEST_ENVELOPE_KEYS}"
+        )));
+    }
     let mut request_id = None;
     let mut delivery = None;
     let mut method = None;
     let mut params = None;
-    // 不用对端声明的 len 预分配（02 禁止按声明长度预分配）。
+    // 不用对端声明的 len 预分配（02 禁止按声明长度预分配）；
+    // len 已受 MAX_REQUEST_ENVELOPE_KEYS 限制，此处最坏仅插入 32 个键。
     let mut seen = std::collections::HashSet::new();
     for _ in 0..len {
         let key = d.str()?;
