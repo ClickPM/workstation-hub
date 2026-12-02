@@ -466,6 +466,48 @@ mod tests {
     use super::*;
     use ws_proto::local::{LocalMethod, LocalRequest};
 
+    async fn read_closed_without_bytes(stream: &mut UnixStream) -> Result<(), String> {
+        let mut byte = [0u8; 1];
+        match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte)).await {
+            Ok(Ok(0)) => Ok(()),
+            Ok(Err(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                Ok(())
+            }
+            Ok(Ok(n)) => Err(format!(
+                "server sent {n} unexpected byte(s) ({:#x}) instead of closing",
+                byte[0]
+            )),
+            Ok(Err(e)) => Err(format!("unexpected read error: {e}")),
+            Err(_) => Err("timed out waiting for server to close connection".to_owned()),
+        }
+    }
+
+    async fn assert_closed_without_bytes(stream: &mut UnixStream, context: &str) {
+        if let Err(msg) = read_closed_without_bytes(stream).await {
+            panic!("{context}: {msg}");
+        }
+    }
+
+    // (review-2 #15) 发送非法 0 长度帧且不关连接时，关闭检查必须判失败。
+    #[tokio::test]
+    async fn close_check_rejects_invalid_frame_bytes() {
+        let (mut server_end, mut client_end) = tokio::net::UnixStream::pair().unwrap();
+        server_end.write_all(&[0u8; 4]).await.unwrap();
+        // 旧断言 read_frame_async 会因 InvalidData 误判为已关闭；新断言必须判失败。
+        assert!(
+            read_closed_without_bytes(&mut client_end).await.is_err(),
+            "sending bytes without closing must not count as closed"
+        );
+        drop(server_end);
+    }
+
     fn request(method: LocalMethod, params: Option<ws_proto::RawCbor>) -> LocalRequest {
         LocalRequest {
             request_id: ws_proto::wire::ids::RequestId::from([1u8; 16]),
@@ -572,18 +614,15 @@ mod tests {
             resp.outcome.as_ref().unwrap_err().code,
             ws_proto::error_code::ErrorCode::InvalidParams
         );
-        // 非 hello 首帧 ⇒ 关闭
+        // 非 hello 首帧 ⇒ 关闭（不得发送任何响应字节）
         {
             let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
             let req = request(LocalMethod::TrustList, None);
             let frame = ws_proto::local::LocalMessage::Request(req);
             write_frame_async(&mut stream, &frame).await.unwrap();
-            let result =
-                tokio::time::timeout(Duration::from_secs(2), read_frame_async(&mut stream)).await;
-            let closed = matches!(result, Ok(Err(_)));
-            assert!(closed, "invalid first frame must close the connection");
+            assert_closed_without_bytes(&mut stream, "invalid first frame").await;
         }
-        // hello 之后的非 Request 帧 ⇒ 关闭
+        // hello 之后的非 Request 帧 ⇒ 关闭（不得发送任何响应字节）
         {
             let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
             let hello = ws_proto::local::LocalMessage::LocalHello(ws_proto::local::LocalHello {
@@ -595,10 +634,7 @@ mod tests {
             let bogus =
                 ws_proto::local::LocalMessage::ResyncRequired(ws_proto::local::ResyncRequired {});
             write_frame_async(&mut stream, &bogus).await.unwrap();
-            let result =
-                tokio::time::timeout(Duration::from_secs(2), read_frame_async(&mut stream)).await;
-            let closed = matches!(result, Ok(Err(_)));
-            assert!(closed, "non-request frame must close the connection");
+            assert_closed_without_bytes(&mut stream, "non-request frame").await;
         }
         let _ = stop_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
