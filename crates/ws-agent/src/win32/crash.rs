@@ -152,6 +152,16 @@ mod imp {
 
     static DUMP_PATH_WIDE: OnceLock<Vec<u16>> = OnceLock::new();
     static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+    static CLIPBOARD_CONTENT_EXPOSED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    pub fn suppress_memory_dumps_for_clipboard() {
+        CLIPBOARD_CONTENT_EXPOSED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn clipboard_exposed() -> bool {
+        CLIPBOARD_CONTENT_EXPOSED.load(std::sync::atomic::Ordering::SeqCst)
+    }
 
     fn wide_null(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
@@ -160,6 +170,10 @@ mod imp {
     unsafe extern "system" fn unhandled_exception_filter(
         exception_pointers: *const EXCEPTION_POINTERS,
     ) -> i32 {
+        if clipboard_exposed() {
+            // 剪贴板正文曾进入进程内存：绝不写 minidump，避免正文随转储备持久化。
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         if let Some(path_w) = DUMP_PATH_WIDE.get() {
             // SAFETY: `path_w` 是进程生命周期内有效的 NUL 结尾 UTF-16 路径。
             if let Ok(file_handle) = unsafe {
@@ -220,6 +234,22 @@ mod imp {
                 .location()
                 .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
                 .unwrap_or_else(|| "<unknown>".into());
+            if clipboard_exposed() {
+                // 剪贴板正文曾进入进程：panic payload 可能携正文片段，
+                // 只写静态消息与位置，绝不调用可能未脱敏的上游 hook，也不持久化 payload。
+                let record =
+                    format!("panic at {loc}: <payload suppressed after clipboard access>\n");
+                if let Some(log_path) = LOG_PATH.get()
+                    && let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(log_path)
+                {
+                    let _ = f.write_all(record.as_bytes());
+                    let _ = f.flush();
+                }
+                return;
+            }
             let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
                 (*s).to_owned()
             } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -246,6 +276,14 @@ mod imp {
         }
         Ok(())
     }
+}
+
+/// 剪贴板正文首次访问后调用：进程剩余生命周期内单调抑制 minidump 与未脱敏 panic payload。
+///
+/// 不改动任何 OS 级转储设置；仅影响本进程自身的 `MiniDumpWriteDump` 与 panic hook 行为。
+pub fn suppress_memory_dumps_for_clipboard() {
+    #[cfg(windows)]
+    imp::suppress_memory_dumps_for_clipboard();
 }
 
 /// 安装脱敏 panic hook 与 Win32 未处理异常 minidump 过滤器。

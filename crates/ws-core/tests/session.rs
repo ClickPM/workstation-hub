@@ -8,12 +8,15 @@ use ws_core::client::{ConnectOptions, Stream1Message, connect_control};
 use ws_core::identity::Identity;
 use ws_core::server::{ServerConfig, serve};
 use ws_core::tls::TrustStore;
+use ws_proto::clipboard::TEXT_MIME;
 use ws_proto::error_code::ErrorCode;
+use ws_proto::wire::Capability;
 use ws_proto::wire::event::{EventBody, HealthChanged, HealthStatus};
 use ws_proto::wire::hello::{Resume, ResumeResult};
 use ws_proto::wire::ids::RequestId;
 use ws_proto::wire::rpc::{
-    Delivery, ExecActionParams, HostInfoParams, PowerAction, Request, Response, RpcCall,
+    ClipOffer, ClipboardKind, ClipboardOrigin, Delivery, ExecActionParams, HostInfoParams,
+    PowerAction, Request, Response, RpcCall,
 };
 
 fn loopback() -> SocketAddr {
@@ -602,7 +605,7 @@ impl ws_core::server::ServiceHandler for DataConnHandler {
     async fn state_snapshot(&self, peer: &ws_core::server::PeerInfo) -> ws_proto::RawCbor {
         self.inner.state_snapshot(peer).await
     }
-    fn on_data_connection(
+    async fn on_data_connection(
         &self,
         _host_id: ws_core::HostId,
         _remote_addr: SocketAddr,
@@ -1987,4 +1990,70 @@ async fn shutdown_through_arc_releases_listener() {
     .expect("serve must finish within 1s")
     .expect("serve on same address");
     assert_eq!(restart.local_addrs()[0], addr);
+}
+
+fn clip_offer() -> ClipOffer {
+    ClipOffer {
+        offer_id: ws_proto::wire::ids::OfferId::from([8; 16]),
+        origin: ClipboardOrigin::Macos,
+        seq: 1,
+        kind: ClipboardKind::Text,
+        mimes: vec![TEXT_MIME.into()],
+        total_bytes: 4,
+        entries: vec![],
+        image: None,
+    }
+}
+
+#[tokio::test]
+async fn clipboard_publish_and_session_gate_require_declared_capability() {
+    let sid = Identity::generate().unwrap();
+    let cid = Identity::generate().unwrap();
+    let (server, _) = start_with(cfg(sid.clone(), cid.clone())).await;
+    let addr = server.local_addrs()[0];
+
+    let mut opts = ConnectOptions::new(addr, cid.clone(), sid.host_id());
+    opts.capabilities = vec![Capability::Clipboard];
+    let mut capable = connect_control(opts).await.unwrap();
+    assert!(matches!(
+        capable.next_stream1().await,
+        Some(Stream1Message::Snapshot(_))
+    ));
+    let session = capable.server_hello().session_id;
+    assert!(server.clipboard_session_connected(&cid.host_id(), session));
+    assert!(server.clipboard_peer_connected(&cid.host_id()));
+
+    server.publish_clipboard_to(&cid.host_id(), clip_offer());
+    let got = tokio::time::timeout(Duration::from_secs(1), next_event(&mut capable))
+        .await
+        .expect("capable connection must receive clip offer");
+    assert!(matches!(got.body, EventBody::ClipOffer(_)));
+    capable.close();
+    wait_until(|| !server.clipboard_session_connected(&cid.host_id(), session)).await;
+    assert!(!server.clipboard_peer_connected(&cid.host_id()));
+
+    let mut flip_opts = ConnectOptions::new(addr, cid.clone(), sid.host_id());
+    flip_opts.resume = Some(Resume {
+        session_id: session,
+        last_event_seq: 1,
+    });
+    assert!(
+        connect_control(flip_opts).await.is_err(),
+        "clipboard capability flip on resumed session must be rejected"
+    );
+
+    let no_cap = connect(addr, cid.clone(), sid.host_id(), None).await;
+    assert!(matches!(
+        no_cap.next_stream1().await,
+        Some(Stream1Message::Snapshot(_))
+    ));
+    let no_cap_session = no_cap.server_hello().session_id;
+    assert!(!server.clipboard_session_connected(&cid.host_id(), no_cap_session));
+    server.publish_clipboard_to(&cid.host_id(), clip_offer());
+    let unexpected = tokio::time::timeout(Duration::from_millis(150), no_cap.next_stream1()).await;
+    assert!(
+        unexpected.is_err(),
+        "non-capable connection must not receive offer"
+    );
+    server.shutdown().await;
 }

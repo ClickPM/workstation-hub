@@ -4,6 +4,8 @@ pub mod ipc;
 
 #[cfg(feature = "agent")]
 pub mod atomic;
+#[cfg(all(windows, feature = "agent"))]
+pub mod clipboard;
 #[cfg(feature = "agent")]
 pub mod crash;
 #[cfg(feature = "agent")]

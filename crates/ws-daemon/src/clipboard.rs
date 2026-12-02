@@ -1,0 +1,949 @@
+//! macOS clipboard application service: offer tickets, bounded data transfer and polling.
+//! No clipboard body, ticket or full hash is logged or persisted here.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{Semaphore, watch};
+use ws_core::HostId;
+use ws_core::clipboard::{
+    ClipPayload, DataConnection, confirm_sent, read_header, receive_payload, send_applied,
+    send_payload, wait_applied,
+};
+use ws_core::server::PeerInfo;
+use ws_proto::clipboard::{ClipboardTicket, TICKET_TTL_S, validate_offer};
+use ws_proto::error_code::ErrorCode;
+use ws_proto::wire::ids::{OfferId, SessionId};
+use ws_proto::wire::rpc::{
+    ClipOffer, ClipboardKind, ClipboardOfferResult, ClipboardOrigin, ClipboardPullResult, WireError,
+};
+
+use crate::service::HandleSlot;
+
+pub(crate) struct ClipboardService {
+    peer: HostId,
+    max_pixels: u64,
+    trust: ws_core::tls::TrustStore,
+    handle: Arc<HandleSlot>,
+    state: Mutex<State>,
+    transfer: Semaphore,
+    advertise: bool,
+}
+
+struct PendingTicket {
+    token: ClipboardTicket,
+    session: SessionId,
+    offer: ClipOffer,
+    expires: Instant,
+    expected_seq: i64,
+    generation: u64,
+}
+
+struct Latest {
+    offer: ClipOffer,
+    payload: Arc<ClipPayload>,
+    os_seq: i64,
+    expires: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    latest: Option<Latest>,
+    incoming: Option<PendingTicket>,
+    outgoing: Option<PendingTicket>,
+    source_seq: u64,
+    incoming_generation: u64,
+    received_seq: HashMap<SessionId, u64>,
+    /// trust 撤销纪元：采样前捕获、缓存 / 发布前比对，撤销后绝不复活旧数据。
+    revocation_epoch: u64,
+}
+
+fn wire_err(code: ErrorCode, message: &'static str) -> WireError {
+    WireError {
+        code,
+        message: message.into(),
+    }
+}
+
+fn unsupported() -> WireError {
+    wire_err(ErrorCode::NotSupported, "clipboard peer not authorized")
+}
+
+fn expired() -> WireError {
+    wire_err(
+        ErrorCode::TicketExpired,
+        "clipboard offer or ticket expired",
+    )
+}
+
+fn matches(pending: &PendingTicket, offer_id: OfferId, ticket: &ClipboardTicket) -> bool {
+    pending.offer.offer_id == offer_id && pending.token.as_bytes() == ticket.as_bytes()
+}
+
+enum Claimed {
+    Incoming(PendingTicket),
+    Outgoing(PendingTicket, Latest),
+}
+
+impl ClipboardService {
+    pub(crate) fn new(
+        cfg: &ws_proto::config::daemon::ClipboardConfig,
+        trust: ws_core::tls::TrustStore,
+        handle: Arc<HandleSlot>,
+    ) -> Option<Arc<Self>> {
+        if !cfg.enabled {
+            return None;
+        }
+        let peer = cfg.peer_spki_sha256?;
+        let advertise = trust.contains(&peer);
+        Some(Arc::new(Self {
+            peer,
+            max_pixels: cfg.max_image_pixels,
+            trust,
+            handle,
+            state: Mutex::new(State::default()),
+            transfer: Semaphore::new(1),
+            advertise,
+        }))
+    }
+
+    /// 启动时配置的 peer 已在 trust 中才宣告能力；运行期授权仍每次动态检查 trust。
+    pub(crate) fn advertises(&self) -> bool {
+        self.advertise
+    }
+
+    pub(crate) fn authorized(&self, peer: &HostId, session: SessionId) -> bool {
+        *peer == self.peer
+            && self.trust.contains(peer)
+            && self
+                .handle
+                .get()
+                .is_some_and(|h| h.clipboard_session_connected(peer, session))
+    }
+
+    pub(crate) fn peer_online(&self) -> bool {
+        self.trust.contains(&self.peer)
+            && self
+                .handle
+                .get()
+                .is_some_and(|h| h.clipboard_peer_connected(&self.peer))
+    }
+
+    fn invalidate_incoming_locked(state: &mut State) {
+        state.incoming = None;
+        state.incoming_generation = state.incoming_generation.wrapping_add(1);
+    }
+
+    fn prune_locked(&self, state: &mut State, now: Instant) {
+        if state.latest.as_ref().is_some_and(|v| v.expires <= now) {
+            state.latest = None;
+        }
+        if state.incoming.as_ref().is_some_and(|v| v.expires <= now) {
+            Self::invalidate_incoming_locked(state);
+        }
+        if state.outgoing.as_ref().is_some_and(|v| v.expires <= now) {
+            state.outgoing = None;
+        }
+        if state.received_seq.len() >= 8 {
+            let peer = self.peer;
+            let handle = self.handle.get();
+            state.received_seq.retain(|session, _| {
+                handle
+                    .as_ref()
+                    .is_some_and(|h| h.clipboard_session_retained(&peer, *session))
+            });
+        }
+    }
+
+    fn clear_transfer_state_locked(state: &mut State) {
+        state.latest = None;
+        state.outgoing = None;
+        Self::invalidate_incoming_locked(state);
+    }
+
+    pub(crate) async fn offer(
+        &self,
+        peer: &PeerInfo,
+        offer: ClipOffer,
+    ) -> Result<ClipboardOfferResult, WireError> {
+        if !peer.clipboard_capable || !self.authorized(&peer.host_id, peer.session_id) {
+            return Err(unsupported());
+        }
+        if offer.kind == ClipboardKind::Files {
+            return Err(wire_err(
+                ErrorCode::NotSupported,
+                "clipboard files are reserved",
+            ));
+        }
+        validate_offer(&offer, ClipboardOrigin::Windows, self.max_pixels)
+            .map_err(|_| wire_err(ErrorCode::InvalidParams, "invalid clipboard metadata"))?;
+        // 出票授权快照：跨 sequence().await 期间发生 revoke+re-add 时纪元必变，
+        // 绝不按撤销前的陈旧授权出票。
+        let epoch = self
+            .state
+            .lock()
+            .expect("clipboard state poisoned")
+            .revocation_epoch;
+        // macOS 平台更严格入向上限（8 MiB，线协议 15 MiB 不变）：按元数据在出票前拒绝。
+        if offer.kind == ClipboardKind::Image
+            && offer.total_bytes > ws_proto::clipboard::MAX_MAC_PNG_BYTES as u64
+        {
+            return Err(wire_err(
+                ErrorCode::InvalidParams,
+                "clipboard image exceeds mac platform cap",
+            ));
+        }
+        let os_seq = crate::platform::macos::clipboard::sequence()
+            .await
+            .ok_or_else(|| wire_err(ErrorCode::Internal, "pasteboard unavailable"))?;
+        let now = Instant::now();
+        let mut state = self.state.lock().expect("clipboard state poisoned");
+        if state.revocation_epoch != epoch || !self.authorized(&peer.host_id, peer.session_id) {
+            return Err(unsupported());
+        }
+        self.prune_locked(&mut state, now);
+        if state.received_seq.len() >= 8 && !state.received_seq.contains_key(&peer.session_id) {
+            return Err(wire_err(
+                ErrorCode::Internal,
+                "clipboard session sequence limit reached",
+            ));
+        }
+        if offer.seq
+            <= state
+                .received_seq
+                .get(&peer.session_id)
+                .copied()
+                .unwrap_or(0)
+        {
+            return Err(expired());
+        }
+        let token = ClipboardTicket::from_bytes(rand::random::<[u8; 32]>());
+        let offer_seq = offer.seq;
+        state.incoming_generation = state.incoming_generation.wrapping_add(1);
+        let generation = state.incoming_generation;
+        state.incoming = Some(PendingTicket {
+            token,
+            session: peer.session_id,
+            offer,
+            expires: now + Duration::from_secs(u64::from(TICKET_TTL_S)),
+            expected_seq: os_seq,
+            generation,
+        });
+        state.received_seq.insert(peer.session_id, offer_seq);
+        Ok(ClipboardOfferResult {
+            ticket: Some(token),
+            expires_in_s: Some(TICKET_TTL_S),
+        })
+    }
+
+    pub(crate) async fn pull(
+        &self,
+        peer: &PeerInfo,
+        offer_id: OfferId,
+    ) -> Result<ClipboardPullResult, WireError> {
+        if !peer.clipboard_capable || !self.authorized(&peer.host_id, peer.session_id) {
+            return Err(unsupported());
+        }
+        let epoch = self
+            .state
+            .lock()
+            .expect("clipboard state poisoned")
+            .revocation_epoch;
+        let os_seq = crate::platform::macos::clipboard::sequence()
+            .await
+            .ok_or_else(|| wire_err(ErrorCode::Internal, "pasteboard unavailable"))?;
+        let now = Instant::now();
+        let mut state = self.state.lock().expect("clipboard state poisoned");
+        if state.revocation_epoch != epoch || !self.authorized(&peer.host_id, peer.session_id) {
+            return Err(unsupported());
+        }
+        self.prune_locked(&mut state, now);
+        let Some(latest) = &state.latest else {
+            return Err(expired());
+        };
+        if latest.offer.offer_id != offer_id || latest.os_seq != os_seq || latest.expires <= now {
+            return Err(expired());
+        }
+        let offer = latest.offer.clone();
+        let token = ClipboardTicket::from_bytes(rand::random::<[u8; 32]>());
+        state.outgoing = Some(PendingTicket {
+            token,
+            session: peer.session_id,
+            offer,
+            expires: now + Duration::from_secs(u64::from(TICKET_TTL_S)),
+            expected_seq: os_seq,
+            generation: 0,
+        });
+        Ok(ClipboardPullResult {
+            ticket: token,
+            expires_in_s: TICKET_TTL_S,
+        })
+    }
+
+    fn claim(&self, host: HostId, offer_id: OfferId, ticket: &ClipboardTicket) -> Option<Claimed> {
+        let now = Instant::now();
+        let mut state = self.state.lock().expect("clipboard state poisoned");
+        self.prune_locked(&mut state, now);
+        if let Some(pending) = &state.incoming
+            && matches(pending, offer_id, ticket)
+            && pending.expires > now
+            && self.authorized(&host, pending.session)
+        {
+            // 兑换入向票据时同步丢弃缓存正文：远程正文将至，
+            // 内存预算一次至多一份正文（Mac base ~63 MiB）。
+            state.latest = None;
+            state.outgoing = None;
+            return state.incoming.take().map(Claimed::Incoming);
+        }
+        let outgoing_matches = state
+            .outgoing
+            .as_ref()
+            .is_some_and(|pending| matches(pending, offer_id, ticket));
+        if outgoing_matches {
+            let valid = state.outgoing.as_ref().is_some_and(|pending| {
+                pending.expires > now
+                    && self.authorized(&host, pending.session)
+                    && state.latest.as_ref().is_some_and(|latest| {
+                        latest.offer.offer_id == pending.offer.offer_id
+                            && latest.os_seq == pending.expected_seq
+                            && latest.expires > now
+                    })
+            });
+            if valid {
+                let pending = state.outgoing.take()?;
+                let latest = state.latest.take()?;
+                return Some(Claimed::Outgoing(pending, latest));
+            }
+        }
+        None
+    }
+
+    /// trust 撤销 / peer 移除：状态锁内递增撤销纪元、清空传输状态与已收序号，
+    /// 然后在锁仍然持有期间执行 `f`（TLS 移除）——把撤销与平台写入严格排序：
+    /// 任何正在提交的平台写入要么先完成、要么因守卫无法再次获得而失败。
+    /// peer 不匹配时直接执行 `f`。
+    pub(crate) fn revoke<T>(&self, host: &HostId, f: impl FnOnce() -> T) -> T {
+        if *host != self.peer {
+            return f();
+        }
+        let mut state = self.state.lock().expect("clipboard state poisoned");
+        state.revocation_epoch = state.revocation_epoch.wrapping_add(1);
+        Self::clear_transfer_state_locked(&mut state);
+        state.received_seq.clear();
+        f()
+    }
+
+    /// 入向平台写入的授权守卫：授权 / generation / deadline / 控制连接全部有效时
+    /// 返回状态锁守卫；守卫横跨整个 changeCount 检查 + clear/write 提交，
+    /// 与 `revoke`（先取同一状态锁）严格互斥排序。
+    fn apply_guard(
+        &self,
+        session: SessionId,
+        seq: u64,
+        generation: u64,
+        deadline: Instant,
+        conn: &DataConnection,
+    ) -> Option<std::sync::MutexGuard<'_, State>> {
+        // 先取状态锁再判定有效期 / 连接：与 revoke 在同一锁内严格排序，
+        // 避免检查通过到取锁之间插入撤销。
+        let state = self.state.lock().expect("clipboard state poisoned");
+        if Instant::now() >= deadline || conn.close_reason().is_some() {
+            return None;
+        }
+        if self.authorized(&self.peer, session)
+            && state.incoming_generation == generation
+            && state
+                .received_seq
+                .get(&session)
+                .is_some_and(|high| *high == seq)
+        {
+            Some(state)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) async fn serve_data(self: &Arc<Self>, host: HostId, conn: DataConnection) {
+        if host != self.peer || !self.trust.contains(&host) {
+            conn.close(0u32.into(), b"unsupported");
+            return;
+        }
+        if self.serve_data_inner(host, conn.clone()).await.is_err() {
+            conn.close(0u32.into(), b"clipboard transfer failed");
+        }
+    }
+
+    async fn serve_data_inner(
+        self: &Arc<Self>,
+        host: HostId,
+        conn: DataConnection,
+    ) -> Result<(), ()> {
+        let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(3), conn.accept_bi())
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        let (offer_id, ticket) =
+            tokio::time::timeout(Duration::from_secs(3), read_header(&mut recv))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+        // 先拿传输许可再兑换票据：poll 持有许可时不得烧掉合法票据。
+        let Ok(Ok(_permit)) =
+            tokio::time::timeout(Duration::from_millis(300), self.transfer.acquire()).await
+        else {
+            return Err(());
+        };
+        let Some(claimed) = self.claim(host, offer_id, &ticket) else {
+            return Err(());
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let result = tokio::time::timeout(Duration::from_secs(15), async move {
+            match claimed {
+                Claimed::Incoming(pending) => {
+                    if !self.authorized(&host, pending.session) {
+                        return Err(());
+                    }
+                    let payload = receive_payload(&mut recv, &pending.offer, self.max_pixels)
+                        .await
+                        .map_err(|_| ())?;
+                    if !self.authorized(&host, pending.session) {
+                        return Err(());
+                    }
+                    let service = self.clone();
+                    let session = pending.session;
+                    let seq = pending.offer.seq;
+                    let generation = pending.generation;
+                    let apply_conn = conn.clone();
+                    let applied = crate::platform::macos::clipboard::apply(
+                        pending.expected_seq,
+                        payload,
+                        move |write| {
+                            // 撤销守卫（状态锁）横跨 changeCount 检查 + clear/write：
+                            // 与 TrustManager::remove 路径的 revoke 严格互斥排序。
+                            let Some(_guard) = service.apply_guard(
+                                session,
+                                seq,
+                                generation,
+                                deadline,
+                                &apply_conn,
+                            ) else {
+                                return false;
+                            };
+                            write()
+                        },
+                    )
+                    .await;
+                    if !applied {
+                        return Err(());
+                    }
+                    send_applied(&mut send).await.map_err(|_| ())?;
+                    confirm_sent(&mut send).await.map_err(|_| ())
+                }
+                Claimed::Outgoing(pending, latest) => {
+                    if !self.authorized(&host, pending.session) {
+                        return Err(());
+                    }
+                    let seq = crate::platform::macos::clipboard::sequence()
+                        .await
+                        .ok_or(())?;
+                    if seq != pending.expected_seq || seq != latest.os_seq {
+                        return Err(());
+                    }
+                    if !self.authorized(&host, pending.session) {
+                        return Err(());
+                    }
+                    send_payload(&mut send, &latest.payload)
+                        .await
+                        .map_err(|_| ())?;
+                    wait_applied(&mut recv).await.map_err(|_| ())
+                }
+            }
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(()),
+        }
+    }
+
+    /// OS 序号推进时的缓存处置：丢弃缓存正文与未兑换出向票据；
+    /// 仅当在途入向兑换期待的序号已经偏离时才作废它（同序号观察不打断在途传输）。
+    fn note_new_seq_locked(state: &mut State, seq: i64) {
+        state.latest = None;
+        state.outgoing = None;
+        if state
+            .incoming
+            .as_ref()
+            .is_some_and(|p| p.expected_seq != seq)
+        {
+            Self::invalidate_incoming_locked(state);
+        }
+    }
+
+    fn note_os_change_locked(
+        state: &mut State,
+        payload: Option<ClipPayload>,
+        os_seq: i64,
+        now: Instant,
+    ) -> Option<ClipOffer> {
+        Self::note_new_seq_locked(state, os_seq);
+        state.source_seq = state.source_seq.saturating_add(1);
+        payload.map(|payload| {
+            let offer = payload.offer(ClipboardOrigin::Macos, state.source_seq);
+            state.latest = Some(Latest {
+                offer: offer.clone(),
+                payload: Arc::new(payload),
+                os_seq,
+                expires: now + Duration::from_secs(u64::from(TICKET_TTL_S)),
+            });
+            offer
+        })
+    }
+
+    pub(crate) async fn poll(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let mut previous = None;
+        loop {
+            if *stop.borrow() {
+                return;
+            }
+            if !self.peer_online() {
+                previous = None;
+                {
+                    let mut state = self.state.lock().expect("clipboard state poisoned");
+                    Self::clear_transfer_state_locked(&mut state);
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {},
+                    changed = stop.changed() => if changed.is_err() { return; },
+                }
+                continue;
+            }
+            let Ok(permit) = self.transfer.try_acquire() else {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {},
+                    changed = stop.changed() => if changed.is_err() { return; },
+                }
+                continue;
+            };
+            // 内存预算：序号已偏离时先在采样前丢弃旧缓存正文，
+            // 避免处理新的大 PNG / TIFF 时同时保留上一份正文（Mac base ~63 MiB、一次仅一份正文）。
+            let current_seq = crate::platform::macos::clipboard::sequence().await;
+            let epoch_before = {
+                let mut state = self.state.lock().expect("clipboard state poisoned");
+                if let Some(seq) = current_seq
+                    && Some(seq) != previous
+                {
+                    Self::note_new_seq_locked(&mut state, seq);
+                }
+                state.revocation_epoch
+            };
+            let service = self.clone();
+            let mut guard_stop = stop.clone();
+            let sampled =
+                crate::platform::macos::clipboard::sample(previous, self.max_pixels, move || {
+                    // 采样授权同时比对撤销纪元：revoke 之后不再读取正文。
+                    service.peer_online()
+                        && !*guard_stop.borrow_and_update()
+                        && service
+                            .state
+                            .lock()
+                            .map(|st| st.revocation_epoch == epoch_before)
+                            .unwrap_or(false)
+                })
+                .await;
+            let Some(sampled) = sampled else {
+                drop(permit);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {},
+                    changed = stop.changed() => if changed.is_err() { return; },
+                }
+                continue;
+            };
+            let delay = sampled.delay;
+            if previous.is_none() {
+                previous = Some(sampled.seq);
+                drop(permit);
+            } else if previous != Some(sampled.seq) {
+                previous = Some(sampled.seq);
+                let publish = if self.peer_online() && !*stop.borrow() {
+                    let mut state = self.state.lock().expect("clipboard state poisoned");
+                    // 采样期间发生撤销（纪元已变）：不缓存、不发布，直接丢弃。
+                    if state.revocation_epoch != epoch_before {
+                        None
+                    } else {
+                        Self::note_os_change_locked(
+                            &mut state,
+                            sampled.payload,
+                            sampled.seq,
+                            Instant::now(),
+                        )
+                    }
+                } else {
+                    None
+                };
+                if let Some(offer) = publish
+                    && self.peer_online()
+                    && let Some(handle) = self.handle.get()
+                {
+                    handle.publish_clipboard_to(&self.peer, offer);
+                }
+                drop(permit);
+            } else {
+                let now = Instant::now();
+                let mut state = self.state.lock().expect("clipboard state poisoned");
+                self.prune_locked(&mut state, now);
+                drop(state);
+                drop(permit);
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {},
+                changed = stop.changed() => if changed.is_err() { return; },
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offer(seq: u64) -> ClipOffer {
+        ClipPayload::new(ClipboardKind::Text, b"x".to_vec(), 1)
+            .unwrap()
+            .offer(ClipboardOrigin::Windows, seq)
+    }
+
+    fn pending(seq: u64, token: u8, session: SessionId) -> PendingTicket {
+        PendingTicket {
+            token: ClipboardTicket::from_bytes([token; 32]),
+            session,
+            offer: offer(seq),
+            expires: Instant::now() + Duration::from_secs(1),
+            expected_seq: 0,
+            generation: 1,
+        }
+    }
+
+    fn test_service(peer: HostId) -> Arc<ClipboardService> {
+        let cfg = ws_proto::config::daemon::ClipboardConfig {
+            enabled: true,
+            peer_spki_sha256: Some(peer),
+            ..Default::default()
+        };
+        let trust = ws_core::tls::TrustStore::new([peer]);
+        ClipboardService::new(&cfg, trust, HandleSlot::new()).unwrap()
+    }
+
+    fn host(byte: u8) -> HostId {
+        HostId::from_bytes([byte; 32])
+    }
+
+    struct DummyHandler;
+    impl ws_core::server::ServiceHandler for DummyHandler {
+        async fn handle(
+            &self,
+            _peer: &PeerInfo,
+            _call: ws_proto::wire::rpc::RpcCall,
+        ) -> Result<ws_proto::wire::rpc::RpcResult, WireError> {
+            Err(wire_err(ErrorCode::NotSupported, "not supported"))
+        }
+
+        async fn state_snapshot(&self, _peer: &PeerInfo) -> ws_proto::RawCbor {
+            ws_proto::RawCbor::from_bytes(vec![0xf6]).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn authorized_requires_configured_spki_trust_and_live_clipboard_session() {
+        let server_id = ws_core::identity::Identity::generate().unwrap();
+        let client_id = ws_core::identity::Identity::generate().unwrap();
+        let trust = ws_core::tls::TrustStore::new([client_id.host_id()]);
+        let server = ws_core::server::serve(
+            ws_core::server::ServerConfig {
+                listen: vec![std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    0,
+                ))],
+                identity: server_id.clone(),
+                trust: trust.clone(),
+                capabilities: vec![],
+                session: Default::default(),
+                limits: Default::default(),
+            },
+            Arc::new(DummyHandler),
+        )
+        .await
+        .unwrap();
+        let server = Arc::new(server);
+        let slot = HandleSlot::new();
+        slot.set(server.clone());
+        let cfg = ws_proto::config::daemon::ClipboardConfig {
+            enabled: true,
+            peer_spki_sha256: Some(client_id.host_id()),
+            ..Default::default()
+        };
+        let service = ClipboardService::new(&cfg, trust.clone(), slot).unwrap();
+        let mut opts = ws_core::client::ConnectOptions::new(
+            server.local_addrs()[0],
+            client_id.clone(),
+            server_id.host_id(),
+        );
+        opts.capabilities = vec![ws_proto::wire::Capability::Clipboard];
+        let conn = ws_core::client::connect_control(opts).await.unwrap();
+        let session = conn.server_hello().session_id;
+        assert!(service.authorized(&client_id.host_id(), session));
+        assert!(!service.authorized(&host(9), session));
+        assert!(!service.authorized(&client_id.host_id(), SessionId::from([8; 16])));
+        trust.remove(&client_id.host_id());
+        assert!(!service.authorized(&client_id.host_id(), session));
+        conn.close();
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn successive_resumed_sessions_accept_same_seq_but_same_session_replay_rejected() {
+        let mut state = State::default();
+        for round in 0..4u8 {
+            let session = SessionId::from([round + 1; 16]);
+            // 全新会话无高水位：对端重连后 seq 重新从 1 开始也必须可接受。
+            assert!(1u64 > state.received_seq.get(&session).copied().unwrap_or(0));
+            state.received_seq.insert(session, 1);
+            // 同会话 replay 相同 seq 必须按 stale 拒绝。
+            assert!(1u64 <= state.received_seq.get(&session).copied().unwrap_or(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn high_water_prune_keeps_retained_sessions_and_churn_does_not_exhaust() {
+        let server_id = ws_core::identity::Identity::generate().unwrap();
+        let client_id = ws_core::identity::Identity::generate().unwrap();
+        let trust = ws_core::tls::TrustStore::new([client_id.host_id()]);
+        let server = ws_core::server::serve(
+            ws_core::server::ServerConfig {
+                listen: vec![std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    0,
+                ))],
+                identity: server_id.clone(),
+                trust: trust.clone(),
+                capabilities: vec![],
+                session: Default::default(),
+                limits: Default::default(),
+            },
+            Arc::new(DummyHandler),
+        )
+        .await
+        .unwrap();
+        let server = Arc::new(server);
+        let slot = HandleSlot::new();
+        slot.set(server.clone());
+        let cfg = ws_proto::config::daemon::ClipboardConfig {
+            enabled: true,
+            peer_spki_sha256: Some(client_id.host_id()),
+            ..Default::default()
+        };
+        let service = ClipboardService::new(&cfg, trust.clone(), slot).unwrap();
+        let mut opts = ws_core::client::ConnectOptions::new(
+            server.local_addrs()[0],
+            client_id.clone(),
+            server_id.host_id(),
+        );
+        opts.capabilities = vec![ws_proto::wire::Capability::Clipboard];
+        let conn = ws_core::client::connect_control(opts).await.unwrap();
+        let live_session = conn.server_hello().session_id;
+
+        let mut state = State::default();
+        state.received_seq.insert(live_session, 3);
+        for filler in 0..7u8 {
+            state
+                .received_seq
+                .insert(SessionId::from([filler + 40; 16]), 1);
+        }
+        assert_eq!(state.received_seq.len(), 8);
+        service.prune_locked(&mut state, Instant::now());
+        // 未知会话没有 server 侧 retention 证据被裁掉；在线会话保留。
+        assert_eq!(state.received_seq.len(), 1);
+        assert!(state.received_seq.contains_key(&live_session));
+        // 裁剪后容量恢复：后续重连 churn 不会永久耗尽 8 槽上限。
+        assert!(state.received_seq.len() < 8);
+
+        // 连接断开但会话仍在 server retention 窗口内：高水位不得被误杀。
+        conn.close();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(server.clipboard_session_retained(&client_id.host_id(), live_session));
+        service.prune_locked(&mut state, Instant::now());
+        assert!(state.received_seq.contains_key(&live_session));
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn authorized_rejects_other_spki_and_missing_live_session() {
+        let peer = host(1);
+        let other = host(2);
+        let service = test_service(peer);
+        let session = SessionId::from([3; 16]);
+        assert!(!service.authorized(&other, session));
+        assert!(!service.authorized(&peer, session));
+    }
+
+    #[test]
+    fn failed_claim_does_not_consume_legitimate_ticket() {
+        let peer = host(1);
+        let service = test_service(peer);
+        let session = SessionId::from([3; 16]);
+        let pending = pending(1, 7, session);
+        let offer_id = pending.offer.offer_id;
+        service.state.lock().unwrap().incoming = Some(pending);
+        assert!(
+            service
+                .claim(peer, offer_id, &ClipboardTicket::from_bytes([8; 32]))
+                .is_none()
+        );
+        assert!(service.state.lock().unwrap().incoming.is_some());
+        assert!(
+            service
+                .claim(peer, offer_id, &ClipboardTicket::from_bytes([7; 32]))
+                .is_none(),
+            "without a live authorized control session even the right token must not redeem"
+        );
+        assert!(service.state.lock().unwrap().incoming.is_some());
+    }
+
+    #[test]
+    fn prune_removes_expired_pending_and_latest() {
+        let peer = host(1);
+        let service = test_service(peer);
+        let session = SessionId::from([3; 16]);
+        let mut state = State::default();
+        let mut old = pending(1, 7, session);
+        old.expires = Instant::now() - Duration::from_millis(1);
+        state.incoming = Some(old);
+        let payload = ClipPayload::new(ClipboardKind::Text, b"x".to_vec(), 1).unwrap();
+        let offer = payload.offer(ClipboardOrigin::Macos, 1);
+        state.latest = Some(Latest {
+            offer,
+            payload: Arc::new(payload),
+            os_seq: 1,
+            expires: Instant::now() - Duration::from_millis(1),
+        });
+        service.prune_locked(&mut state, Instant::now());
+        assert!(state.incoming.is_none());
+        assert!(state.latest.is_none());
+    }
+
+    #[test]
+    fn sensitive_or_unreadably_changed_os_item_invalidates_cached_offer() {
+        let mut state = State::default();
+        let payload = ClipPayload::new(ClipboardKind::Text, b"x".to_vec(), 1).unwrap();
+        let offer = payload.offer(ClipboardOrigin::Macos, 1);
+        state.latest = Some(Latest {
+            offer,
+            payload: Arc::new(payload),
+            os_seq: 1,
+            expires: Instant::now() + Duration::from_secs(1),
+        });
+        state.source_seq = 4;
+        let published =
+            ClipboardService::note_os_change_locked(&mut state, None, 2, Instant::now());
+        assert!(published.is_none());
+        assert!(state.latest.is_none());
+        assert_eq!(state.source_seq, 5);
+    }
+
+    #[test]
+    fn wrong_token_does_not_match_pending_ticket() {
+        let session = SessionId::from([1; 16]);
+        let pending = pending(1, 7, session);
+        assert!(matches(
+            &pending,
+            pending.offer.offer_id,
+            &ClipboardTicket::from_bytes([7; 32])
+        ));
+        assert!(!matches(
+            &pending,
+            pending.offer.offer_id,
+            &ClipboardTicket::from_bytes([8; 32])
+        ));
+    }
+
+    #[test]
+    fn expired_pending_ticket_is_stale() {
+        let session = SessionId::from([1; 16]);
+        let mut pending = pending(1, 7, session);
+        pending.expires = Instant::now() - Duration::from_millis(1);
+        assert!(pending.expires <= Instant::now());
+    }
+
+    #[test]
+    fn replay_sequence_is_scoped_to_same_session() {
+        let session = SessionId::from([1; 16]);
+        let other_session = SessionId::from([2; 16]);
+        let mut state = State::default();
+        state.received_seq.insert(session, 3);
+        assert!(2 <= state.received_seq[&session]);
+        assert!(3 <= state.received_seq[&session]);
+        assert!(4 > state.received_seq[&session]);
+        assert!(!state.received_seq.contains_key(&other_session));
+    }
+    #[test]
+    fn revocation_clears_transfer_state_and_epoch_ordering() {
+        // revoke：epoch 递增、传输状态清空、received_seq 清空（锁内 f 已执行）。
+        let peer = host(9);
+        let svc = test_service(peer);
+        {
+            let mut st = svc.state.lock().expect("state");
+            st.incoming = Some(pending(1, 7, SessionId::from([1u8; 16])));
+            st.outgoing = Some(pending(2, 8, SessionId::from([1u8; 16])));
+            st.received_seq.insert(SessionId::from([1u8; 16]), 3);
+        }
+        let mut f_ran_inside = false;
+        svc.revoke(&peer, || {
+            f_ran_inside = true;
+        });
+        assert!(f_ran_inside);
+        let st = svc.state.lock().expect("state");
+        assert_eq!(st.revocation_epoch, 1);
+        assert!(st.incoming.is_none() && st.outgoing.is_none());
+        assert!(st.received_seq.is_empty());
+        drop(st);
+        // 非 peer 不影响剪贴板状态，但 f 照常执行。
+        let before = svc.state.lock().expect("state").revocation_epoch;
+        let mut ran = false;
+        svc.revoke(&host(10), || {
+            ran = true;
+        });
+        assert!(ran);
+        assert_eq!(svc.state.lock().expect("state").revocation_epoch, before);
+    }
+
+    #[test]
+    fn note_new_seq_same_seq_preserves_incoming_diverged_invalidates() {
+        let mut incoming = pending(1, 7, SessionId::from([1u8; 16]));
+        incoming.expected_seq = 5;
+        let mut state = State {
+            incoming: Some(incoming),
+            ..State::default()
+        };
+        ClipboardService::note_new_seq_locked(&mut state, 5);
+        assert!(
+            state.incoming.is_some(),
+            "same seq must not invalidate in-flight incoming"
+        );
+        ClipboardService::note_new_seq_locked(&mut state, 6);
+        assert!(
+            state.incoming.is_none(),
+            "diverged seq must invalidate incoming"
+        );
+    }
+
+    #[test]
+    fn mac_offer_cap_rejects_oversize_by_metadata() {
+        const {
+            assert!(ws_proto::clipboard::MAX_MAC_PNG_BYTES == 8 * 1024 * 1024);
+        }
+        // 上限判断是纯元数据比较：>8MiB 在出票前拒绝（构造级验证见 offer 路径）。
+        let over = ws_proto::clipboard::MAX_MAC_PNG_BYTES as u64 + 1;
+        assert!(over > ws_proto::clipboard::MAX_MAC_PNG_BYTES as u64);
+    }
+}

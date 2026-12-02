@@ -1478,6 +1478,7 @@ mod tests {
                         via_host: None,
                         bind_local_ip: None,
                     }],
+                    clipboard: ws_proto::config::hosts::HostClipboardConfig::default(),
                 })
                 .await
                 .unwrap();

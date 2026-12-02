@@ -1,5 +1,6 @@
 //! 控制连接 RPC 信封、方法参数与结果类型。
 
+use crate::clipboard::ClipboardTicket;
 use crate::codec::{RawCbor, decode_single};
 use crate::error_code::ErrorCode;
 use crate::wire::ids::{EdidHash, OfferId, RequestId};
@@ -680,10 +681,15 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// `clipboard.offer` 的空结果。
+    /// `clipboard.offer` 结果；通过校验的 R5 Win→Mac offer 两字段齐备。
     pub struct ClipboardOfferResult {
         req {}
-        opt {}
+        opt {
+            /// 一次性数据连接 ticket。
+            ticket: Option<ClipboardTicket> = "ticket",
+            /// ticket 存活秒数。
+            expires_in_s: Option<u32> = "expires_in_s",
+        }
     }
 }
 
@@ -703,7 +709,7 @@ wire_struct! {
     pub struct ClipboardPullResult {
         req {
             /// 一次性数据连接 ticket。
-            ticket: String = "ticket",
+            ticket: ClipboardTicket = "ticket",
             /// ticket 存活秒数。
             expires_in_s: u32 = "expires_in_s",
         }

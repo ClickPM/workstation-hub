@@ -18,7 +18,7 @@ use crate::win32::watch::SelfWriteSuppressor;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use thiserror::Error;
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 use ws_core::HostId;
@@ -27,16 +27,18 @@ use ws_core::channel::{
     EndpointSpec, ForceEndpointError, ManualEnvironment, NetEnvironment, spawn_channel,
 };
 use ws_core::identity::Identity;
-use ws_proto::config::hosts::{EndpointConfig, HostConfig, HostsFile, LinkKind};
+use ws_proto::config::hosts::{EndpointConfig, HostConfig, HostsFile, LinkKind, Os};
 use ws_proto::error_code::ErrorCode;
 use ws_proto::local::{
-    LocalChannelForceResult, LocalChannelSnapshot, LocalChannelState, LocalEndpointRole,
-    LocalEndpointSpec, LocalEndpointSummary, LocalHostSummary, LocalHostsCheckResult,
-    LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams,
-    LocalHostsRemoveResult, LocalLinkKind, LocalOs, LocalTrustClient, LocalTrustListResult,
-    LocalTrustRemoveResult, SnapshotChannels, SnapshotHosts,
+    LocalChannelForceResult, LocalChannelSnapshot, LocalChannelState, LocalClipboardSettingsParams,
+    LocalEndpointRole, LocalEndpointSpec, LocalEndpointSummary, LocalHostSummary,
+    LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult,
+    LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLinkKind, LocalOs, LocalTrustClient,
+    LocalTrustListResult, LocalTrustRemoveResult, SnapshotChannels, SnapshotHosts,
 };
 use ws_proto::wire::Capability;
+use ws_proto::wire::ids::{InstanceId, SessionId};
+use ws_proto::wire::rpc::ClipOffer;
 
 /// 注册表网络环境抽象（同时支持 Windows 实机 [`Win32NetEnvironment`] 与跨平台测试 [`ManualEnvironment`]）。
 pub trait RegistryEnvironment: NetEnvironment {
@@ -143,6 +145,19 @@ pub enum RegistryNotification {
         /// 控制信道事件。
         event: ChannelEvent,
     },
+    /// 远端剪贴板 offer（仅元数据）；路由证明在事件 relay 捕获，actor 替换即失效。
+    ClipboardOffer {
+        /// 主机 id。
+        host_id: String,
+        /// 对端 SPKI 身份。
+        peer: HostId,
+        /// 捕获时的控制会话 id。
+        session: SessionId,
+        /// 捕获时的服务端实例 id。
+        instance: InstanceId,
+        /// offer 元数据（绝不含正文）。
+        offer: ClipOffer,
+    },
     /// 外部编辑校验失败并触发回滚告警。
     ConfigRollbackAlert {
         /// 配置文件名。
@@ -173,11 +188,63 @@ pub struct RegistryConfig {
     pub notifications: Option<mpsc::Sender<RegistryNotification>>,
 }
 
+/// 剪贴板租约：registry reconciliation 唯一权威失效点。
+///
+/// `watch::Sender<bool>` 外面套 `StdMutex`：`invalidate` 与 `lock_live` 通过同一把锁排序——
+/// 持有 `lock_live` 守卫期间 invalidate 必然阻塞在锁上，因此平台提交（EmptyClipboard +
+/// SetClipboardData）与取消 / 设置变更 / 主机替换严格互斥，无锁跨 await 持有。
+#[derive(Clone)]
+pub struct ClipboardLease(Arc<StdMutex<tokio::sync::watch::Sender<bool>>>);
+
+impl ClipboardLease {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(StdMutex::new(tokio::sync::watch::channel(true).0)))
+    }
+
+    /// 已失效租约（用于缺失 actor 的兜底，绝不误授权）。
+    pub(crate) fn dead() -> Self {
+        let lease = Self::new();
+        lease.invalidate();
+        lease
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.0.lock().expect("clipboard lease").send_replace(false);
+    }
+
+    /// 同一租约实例判定（active 清理时避免误清他人任务）。
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn live(&self) -> bool {
+        *self.0.lock().expect("clipboard lease").borrow()
+    }
+
+    /// 加锁并仅在 live 时返回守卫；持有守卫可将 invalidate 排序到提交之后。
+    #[cfg(windows)]
+    pub(crate) fn lock_live(
+        &self,
+    ) -> Option<std::sync::MutexGuard<'_, tokio::sync::watch::Sender<bool>>> {
+        let guard = self.0.lock().expect("clipboard lease");
+        if *guard.borrow() { Some(guard) } else { None }
+    }
+
+    /// 等待租约失效（订阅即快照，不持锁跨 await）。
+    #[cfg(windows)]
+    pub(crate) async fn invalidated(&self) {
+        let mut rx = self.0.lock().expect("clipboard lease").subscribe();
+        let _ = rx.wait_for(|live| !*live).await;
+    }
+}
+
 struct HostActorEntry {
     config: HostConfig,
     handle: Option<ChannelHandle>,
     relay_task: Option<tokio::task::JoinHandle<()>>,
     event_task: Option<tokio::task::JoinHandle<()>>,
+    clipboard_lease: ClipboardLease,
 }
 
 struct RegistryState {
@@ -379,7 +446,16 @@ impl HostRegistry {
     ) -> Result<LocalHostSummary, RegistryError> {
         let mut st = self.state.lock().await;
         let mut candidate = st.file.clone();
+        let mut host = host;
         if let Some(existing) = candidate.hosts.iter_mut().find(|h| h.id == host.id) {
+            if existing.pinned_spki_sha256 == host.pinned_spki_sha256
+                && existing.os == ws_proto::config::hosts::Os::Macos
+                && host.os == ws_proto::config::hosts::Os::Macos
+            {
+                host.clipboard = existing.clipboard;
+            } else {
+                host.clipboard = Default::default();
+            }
             *existing = host.clone();
         } else {
             candidate.hosts.push(host.clone());
@@ -400,6 +476,27 @@ impl HostRegistry {
         Ok(summary)
     }
 
+    /// 剪贴板行发布的代际守卫：在 registry 状态锁内比对当前 actor 租约与观察租约
+    /// （双双缺失视为匹配），同步执行 publish；回调内不得 await。
+    /// 用于防止主机替换 / 删除后过期行复活。
+    pub async fn publish_clipboard_if_current(
+        &self,
+        host_id: &str,
+        observed: Option<&ClipboardLease>,
+        publish: impl FnOnce(),
+    ) {
+        let st = self.state.lock().await;
+        let current = st.actors.get(host_id).map(|e| &e.clipboard_lease);
+        let matches = match (current, observed) {
+            (Some(c), Some(o)) => c.same(o),
+            (None, None) => true,
+            _ => false,
+        };
+        if matches {
+            publish();
+        }
+    }
+
     /// 更新已存在受信任主机的端点、标签或启停状态（`hosts.put`，04 § 二）。
     ///
     /// 严禁通过本接口凭空新增未信任主机或修改 `pinned_spki_sha256`。
@@ -410,12 +507,15 @@ impl HostRegistry {
         let new_endpoints = parse_local_endpoints(&params.endpoints)?;
 
         // 先在锁内构造候选配置并完成全量 Schema 校验（不提前持锁做网络探测）。
-        let (candidate, pinned_spki, host_id) = {
+        let put_label = params.label.clone();
+        let put_enabled = params.enabled;
+        let (pinned_spki, host_id, original_os, original_spki) = {
             let st = self.state.lock().await;
             let mut candidate = st.file.clone();
             let Some(target) = candidate.hosts.iter_mut().find(|h| h.id == params.id) else {
                 return Err(RegistryError::HostNotFound(params.id));
             };
+            let original_os = target.os;
             if let Some(label) = params.label {
                 target.label = label;
             }
@@ -425,8 +525,10 @@ impl HostRegistry {
             target.endpoints = new_endpoints.clone();
             let pinned = HostId::from_bytes(*target.pinned_spki_sha256.as_bytes());
             let host_id = target.id.clone();
+            let spki_clone = target.pinned_spki_sha256;
+            // 候选仅用于保存前 Schema 校验，不在探测后保留覆盖（见下方身份复核）。
             let _ = validate_and_serialize(&candidate)?;
-            (candidate, pinned, host_id)
+            (pinned, host_id, original_os, spki_clone)
         };
 
         // 临时登记候选端点的 bind_local_ip 并执行保存前并发诊断（不阻断保存，结果随返回回传）。
@@ -443,18 +545,25 @@ impl HostRegistry {
         )
         .await;
 
-        // 再次取锁复核目标主机仍存在并原子落盘 + 差量协调。
+        // 再次取锁复核目标主机仍存在且身份未在探测期间被并发修改：
+        // 绝不保留完整候选覆盖当前行，只在最新配置上应用请求字段。
         let mut st = self.state.lock().await;
         let mut final_file = st.file.clone();
         let Some(target) = final_file.hosts.iter_mut().find(|h| h.id == host_id) else {
             return Err(RegistryError::HostNotFound(host_id));
         };
-        let updated_host = candidate
-            .hosts
-            .into_iter()
-            .find(|h| h.id == host_id)
-            .expect("candidate host");
-        *target = updated_host;
+        if target.pinned_spki_sha256 != original_spki || target.os != original_os {
+            return Err(RegistryError::InvalidParams(
+                "host identity changed during probe".into(),
+            ));
+        }
+        if let Some(label) = put_label {
+            target.label = label;
+        }
+        if let Some(enabled) = put_enabled {
+            target.enabled = enabled;
+        }
+        target.endpoints = new_endpoints.clone();
 
         let serialized = validate_and_serialize(&final_file)?;
         self.write_hosts_toml(&serialized).await?;
@@ -525,6 +634,67 @@ impl HostRegistry {
         )
         .await;
         Ok(LocalHostsCheckResult { results })
+    }
+
+    /// 全部主机配置、活跃信道句柄与剪贴板租约快照（同一状态锁内克隆，供剪贴板协调器）。
+    pub async fn clipboard_hosts(
+        &self,
+    ) -> Vec<(HostConfig, Option<ChannelHandle>, ClipboardLease)> {
+        let st = self.state.lock().await;
+        st.file
+            .hosts
+            .iter()
+            .map(|h| {
+                (
+                    h.clone(),
+                    st.actors.get(&h.id).and_then(|e| e.handle.clone()),
+                    st.actors
+                        .get(&h.id)
+                        .map(|e| e.clipboard_lease.clone())
+                        .unwrap_or_else(ClipboardLease::dead),
+                )
+            })
+            .collect()
+    }
+
+    /// 更新单台 macOS 主机的剪贴板开关（`clipboard.settings`）。
+    ///
+    /// 至少一项设置必须存在；非 macOS 主机由 `LocalService` 层映射 `not_supported`，
+    /// 此处按无效参数拒绝。仅 `text`/`image` 翻转而有效 hello 不变时信道保持不断。
+    pub async fn set_clipboard(
+        &self,
+        params: LocalClipboardSettingsParams,
+    ) -> Result<HostConfig, RegistryError> {
+        if params.enabled.is_none() && params.text.is_none() && params.image.is_none() {
+            return Err(RegistryError::InvalidParams(
+                "at least one clipboard setting is required".into(),
+            ));
+        }
+        let mut st = self.state.lock().await;
+        let mut candidate = st.file.clone();
+        let Some(target) = candidate.hosts.iter_mut().find(|h| h.id == params.host_id) else {
+            return Err(RegistryError::HostNotFound(params.host_id));
+        };
+        if target.os != Os::Macos {
+            return Err(RegistryError::InvalidParams(
+                "clipboard settings are macOS-only".into(),
+            ));
+        }
+        if let Some(v) = params.enabled {
+            target.clipboard.enabled = v;
+        }
+        if let Some(v) = params.text {
+            target.clipboard.text = v;
+        }
+        if let Some(v) = params.image {
+            target.clipboard.image = v;
+        }
+        let updated = target.clone();
+        let serialized = validate_and_serialize(&candidate)?;
+        self.write_hosts_toml(&serialized).await?;
+        st.last_good_toml = serialized;
+        self.reconcile_locked(&mut st, candidate).await;
+        Ok(updated)
     }
 
     /// 强制切换某主机的活动端点或解除强制（`channel.force`）。
@@ -607,6 +777,10 @@ impl HostRegistry {
             let mut st = self.state.lock().await;
             st.actors.drain().collect()
         };
+        // 先失效全部剪贴板租约，再停 actor：在途传输在下一阶段判定即失败。
+        for (_, entry) in &drained {
+            entry.clipboard_lease.invalidate();
+        }
         for (host_id, entry) in drained {
             stop_actor_entry(entry).await;
             self.cfg.env.set_host_up(&host_id, false);
@@ -667,6 +841,8 @@ impl HostRegistry {
                 for ep in &entry.config.endpoints {
                     self.cfg.env.register_bind_ip(ep.addr, None);
                 }
+                // 主机移除：在任何 await 之前先失效剪贴板租约。
+                entry.clipboard_lease.invalidate();
                 stop_actor_entry(entry).await;
                 self.cfg.env.set_host_up(&id, false);
                 removed.push(id);
@@ -688,9 +864,22 @@ impl HostRegistry {
                 let spki_changed = existing.config.pinned_spki_sha256 != host.pinned_spki_sha256;
                 let enabled_changed = existing.config.enabled != host.enabled;
                 let endpoints_changed = existing.config.endpoints != host.endpoints;
+                let clipboard_hello_changed =
+                    Self::clipboard_effective(&existing.config) != Self::clipboard_effective(host);
 
-                if !spki_changed && !enabled_changed && !endpoints_changed {
+                if !spki_changed
+                    && !enabled_changed
+                    && !endpoints_changed
+                    && !clipboard_hello_changed
+                {
                     // 仅修改了 label / os / ssh_bootstrap_target 等展示元数据：不断开信道。
+                    // 但 os / 剪贴板设置（未翻转有效 hello 的 text/image 组合）变化仍须
+                    // 立即失效旧租约：保留同一 actor 时换入新租约，旧 lease 全部作废。
+                    if existing.config.os != host.os || existing.config.clipboard != host.clipboard
+                    {
+                        existing.clipboard_lease.invalidate();
+                        existing.clipboard_lease = ClipboardLease::new();
+                    }
                     existing.config = host.clone();
                     updated.push(host.id.clone());
                     continue;
@@ -698,6 +887,7 @@ impl HostRegistry {
 
                 if !spki_changed
                     && !enabled_changed
+                    && !clipboard_hello_changed
                     && host.enabled
                     && let Some(handle) = existing.handle.clone()
                 {
@@ -705,6 +895,10 @@ impl HostRegistry {
                     let specs: Vec<EndpointSpec> =
                         host.endpoints.iter().map(EndpointSpec::from).collect();
                     if handle.update_endpoints(specs).await.is_ok() {
+                        if existing.config.clipboard != host.clipboard {
+                            existing.clipboard_lease.invalidate();
+                            existing.clipboard_lease = ClipboardLease::new();
+                        }
                         existing.config = host.clone();
                         updated.push(host.id.clone());
                         continue;
@@ -713,6 +907,8 @@ impl HostRegistry {
 
                 // 其余情形（SPKI 变更、启停切换或信道意外关闭）：安全停旧建新。
                 let old_entry = st.actors.remove(&host.id).expect("existing entry");
+                // actor 替换：在任何 await 之前先失效旧租约。
+                old_entry.clipboard_lease.invalidate();
                 stop_actor_entry(old_entry).await;
                 if !host.enabled {
                     self.cfg.env.set_host_up(&host.id, false);
@@ -736,6 +932,14 @@ impl HostRegistry {
         }
     }
 
+    /// 主机剪贴板能力的有效 hello 断言。
+    fn clipboard_effective(host: &HostConfig) -> bool {
+        host.enabled
+            && host.os == Os::Macos
+            && host.clipboard.enabled
+            && (host.clipboard.text || host.clipboard.image)
+    }
+
     fn spawn_actor_entry(&self, host: HostConfig) -> HostActorEntry {
         if !host.enabled {
             self.cfg.env.set_host_up(&host.id, false);
@@ -744,16 +948,21 @@ impl HostRegistry {
                 handle: None,
                 relay_task: None,
                 event_task: None,
+                clipboard_lease: ClipboardLease::new(),
             };
         }
 
         let peer = HostId::from_bytes(*host.pinned_spki_sha256.as_bytes());
         let endpoints: Vec<EndpointSpec> = host.endpoints.iter().map(EndpointSpec::from).collect();
+        let mut capabilities = self.cfg.capabilities.clone();
+        if !Self::clipboard_effective(&host) {
+            capabilities.retain(|c| *c != Capability::Clipboard);
+        }
         let (handle, mut event_rx) = spawn_channel(ChannelConfig {
             identity: self.cfg.identity.clone(),
             peer,
             endpoints,
-            capabilities: self.cfg.capabilities.clone(),
+            capabilities,
             params: self.cfg.channel_params.clone(),
             env: self.cfg.env.clone(),
         });
@@ -808,8 +1017,29 @@ impl HostRegistry {
 
         let event_host_id = host.id.clone();
         let event_notify = self.cfg.notifications.clone();
+        let event_peer = peer;
         let event_task = tokio::spawn(async move {
             while let Some(event) = event_rx.recv().await {
+                // ClipOffer：排序器已在来源连接的已认证 server_hello 上同步捕获
+                // 路由证明（session/instance），不再异步采样路由；
+                // actor 被替换后证明不再匹配，旧 offer 在协调器侧自然失效（fail closed）。
+                if let ChannelEvent::ClipboardOffer {
+                    offer,
+                    session,
+                    instance,
+                } = event
+                {
+                    if let Some(tx) = &event_notify {
+                        let _ = tx.try_send(RegistryNotification::ClipboardOffer {
+                            host_id: event_host_id.clone(),
+                            peer: event_peer,
+                            session,
+                            instance,
+                            offer,
+                        });
+                    }
+                    continue;
+                }
                 if let Some(tx) = &event_notify {
                     let _ = tx.try_send(RegistryNotification::RemoteEvent {
                         host_id: event_host_id.clone(),
@@ -824,6 +1054,7 @@ impl HostRegistry {
             handle: Some(handle),
             relay_task: Some(relay_task),
             event_task: Some(event_task),
+            clipboard_lease: ClipboardLease::new(),
         }
     }
 }
@@ -1034,7 +1265,7 @@ mod tests {
     use ws_core::server::{PeerInfo, ServerConfig, ServiceHandler, serve};
     use ws_core::tls::TrustStore;
     use ws_proto::RawCbor;
-    use ws_proto::config::hosts::{Os, SpkiSha256};
+    use ws_proto::config::hosts::{HostClipboardConfig, Os, SpkiSha256};
     use ws_proto::wire::rpc::{RpcCall, RpcResult, WireError};
 
     struct LeaseTrackerHandler {
@@ -1141,6 +1372,7 @@ mod tests {
                         via_host: None,
                         bind_local_ip: None,
                     }],
+                    clipboard: Default::default(),
                 },
                 HostConfig {
                     id: "host-b".into(),
@@ -1157,6 +1389,7 @@ mod tests {
                         via_host: None,
                         bind_local_ip: None,
                     }],
+                    clipboard: Default::default(),
                 },
             ],
         };
@@ -1258,6 +1491,7 @@ mod tests {
                     via_host: None,
                     bind_local_ip: None,
                 }],
+                clipboard: Default::default(),
             }],
         };
         let valid_toml = valid.to_toml_string().unwrap();
@@ -1344,6 +1578,7 @@ mod tests {
                         via_host: None,
                         bind_local_ip: None,
                     }],
+                    clipboard: Default::default(),
                 },
                 HostConfig {
                     id: "arch".into(),
@@ -1370,6 +1605,7 @@ mod tests {
                             bind_local_ip: None,
                         },
                     ],
+                    clipboard: Default::default(),
                 },
             ],
         };
@@ -1520,6 +1756,7 @@ mod tests {
                 via_host: None,
                 bind_local_ip: None,
             }],
+            clipboard: Default::default(),
         })
         .await
         .unwrap();
@@ -1563,6 +1800,223 @@ mod tests {
         );
         assert_eq!(restored.hosts[0].endpoints[0].addr.port(), 19993);
 
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn upsert_host(spki: [u8; 32], os: Os) -> HostConfig {
+        HostConfig {
+            id: "mac".into(),
+            label: "Mac".into(),
+            os,
+            enabled: false,
+            pinned_spki_sha256: SpkiSha256::from_bytes(spki),
+            ssh_bootstrap_target: "mac".into(),
+            endpoints: vec![EndpointConfig {
+                id: "lan".into(),
+                priority: 1,
+                addr: "127.0.0.1:19991".parse().unwrap(),
+                kind_hint: LinkKind::Wired,
+                via_host: None,
+                bind_local_ip: None,
+            }],
+            clipboard: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn upsert_preserves_clipboard_only_for_same_mac_spki() {
+        let (root, paths) = temp_paths("clipboard-preserve");
+        let spki = [7; 32];
+        let mut initial = upsert_host(spki, Os::Macos);
+        initial.clipboard = HostClipboardConfig {
+            enabled: true,
+            text: false,
+            image: true,
+        };
+        let file = HostsFile {
+            hosts: vec![initial],
+        };
+        std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths: paths.clone(),
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+
+        reg.upsert_trusted_host(upsert_host(spki, Os::Macos))
+            .await
+            .unwrap();
+        let stored =
+            HostsFile::from_toml_str(&std::fs::read_to_string(paths.hosts_toml()).unwrap())
+                .unwrap();
+        assert_eq!(
+            stored.hosts[0].clipboard,
+            HostClipboardConfig {
+                enabled: true,
+                text: false,
+                image: true,
+            }
+        );
+
+        reg.upsert_trusted_host(upsert_host([8; 32], Os::Macos))
+            .await
+            .unwrap();
+        let stored =
+            HostsFile::from_toml_str(&std::fs::read_to_string(paths.hosts_toml()).unwrap())
+                .unwrap();
+        assert_eq!(stored.hosts[0].clipboard, HostClipboardConfig::default());
+
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn clipboard_test_host() -> HostConfig {
+        let mut host = upsert_host([7; 32], Os::Macos);
+        host.clipboard = HostClipboardConfig {
+            enabled: true,
+            text: true,
+            image: true,
+        };
+        host
+    }
+
+    async fn clipboard_test_registry(tag: &str) -> (std::path::PathBuf, AgentPaths, HostRegistry) {
+        let (root, paths) = temp_paths(tag);
+        let file = HostsFile {
+            hosts: vec![clipboard_test_host()],
+        };
+        std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths: paths.clone(),
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+        (root, paths, reg)
+    }
+
+    async fn lease_of(reg: &HostRegistry, host_id: &str) -> ClipboardLease {
+        reg.clipboard_hosts()
+            .await
+            .into_iter()
+            .find(|(h, _, _)| h.id == host_id)
+            .map(|(_, _, l)| l)
+            .expect("lease present")
+    }
+
+    #[tokio::test]
+    async fn clipboard_lease_invalidated_on_settings_toggle() {
+        let (root, _paths, reg) = clipboard_test_registry("lease-toggle").await;
+        let before = lease_of(&reg, "mac").await;
+        assert!(before.live());
+        reg.set_clipboard(LocalClipboardSettingsParams {
+            host_id: "mac".into(),
+            enabled: None,
+            text: Some(false),
+            image: None,
+        })
+        .await
+        .unwrap();
+        assert!(!before.live(), "text off must invalidate prior lease");
+        let after = lease_of(&reg, "mac").await;
+        assert!(after.live(), "retained actor must receive a fresh lease");
+        assert!(!before.same(&after));
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn clipboard_lease_invalidated_on_external_reload_and_removal() {
+        let (root, paths, reg) = clipboard_test_registry("lease-reload").await;
+        let before = lease_of(&reg, "mac").await;
+        // 外部编辑：关闭 image（有效 hello 可能仍开）后触发 reload。
+        let mut file =
+            HostsFile::from_toml_str(&std::fs::read_to_string(paths.hosts_toml()).unwrap())
+                .unwrap();
+        file.hosts[0].clipboard.image = false;
+        std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+        let outcome = reg.reload_from_disk().await;
+        assert!(matches!(outcome, ReloadOutcome::Applied { .. }));
+        assert!(
+            !before.live(),
+            "external reload clipboard change must invalidate"
+        );
+        let mid = lease_of(&reg, "mac").await;
+        assert!(mid.live());
+
+        // 主机移除：租约失效且无新租约。
+        let id_change = lease_of(&reg, "mac").await;
+        reg.remove_host(LocalHostsRemoveParams {
+            id: "mac".into(),
+            confirm_streaming: None,
+        })
+        .await
+        .unwrap();
+        assert!(!id_change.live(), "host removal must invalidate lease");
+        assert!(
+            reg.clipboard_hosts()
+                .await
+                .into_iter()
+                .all(|(h, _, _)| h.id != "mac"),
+            "removed host must vanish from clipboard_hosts"
+        );
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn clipboard_lease_survives_pure_label_change() {
+        let (root, paths, reg) = clipboard_test_registry("lease-label").await;
+        let before = lease_of(&reg, "mac").await;
+        // 纯 label 变更（无剪贴板 / os / enabled / spki 变化）：租约保留。
+        let mut file =
+            HostsFile::from_toml_str(&std::fs::read_to_string(paths.hosts_toml()).unwrap())
+                .unwrap();
+        file.hosts[0].label = "renamed".into();
+        std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+        let outcome = reg.reload_from_disk().await;
+        assert!(matches!(outcome, ReloadOutcome::Applied { .. }));
+        assert!(
+            before.live(),
+            "pure metadata change must not invalidate lease"
+        );
+        let after = lease_of(&reg, "mac").await;
+        assert!(before.same(&after));
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn clipboard_settings_serde_roundtrip_post_disable() {
+        let (root, paths, reg) = clipboard_test_registry("lease-serde").await;
+        reg.set_clipboard(LocalClipboardSettingsParams {
+            host_id: "mac".into(),
+            enabled: Some(false),
+            text: None,
+            image: None,
+        })
+        .await
+        .unwrap();
+        let stored =
+            HostsFile::from_toml_str(&std::fs::read_to_string(paths.hosts_toml()).unwrap())
+                .unwrap();
+        assert!(!stored.hosts[0].clipboard.enabled);
+        assert!(stored.hosts[0].clipboard.text);
+        assert!(stored.hosts[0].clipboard.image);
         reg.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -3,6 +3,7 @@
 
 pub mod channel;
 pub mod client;
+pub mod clipboard;
 pub mod identity;
 pub mod logic;
 pub mod server;

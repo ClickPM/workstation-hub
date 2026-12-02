@@ -5,6 +5,8 @@
 pub mod capture;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod cli;
+#[cfg(target_os = "macos")]
+pub mod clipboard;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod config;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

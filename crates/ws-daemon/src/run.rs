@@ -251,6 +251,14 @@ async fn run_inner() -> i32 {
     if capture_control {
         capabilities.push(Capability::VirtualDisplay);
     }
+    #[cfg(target_os = "macos")]
+    if service
+        .clipboard()
+        .as_ref()
+        .is_some_and(|clipboard| clipboard.advertises())
+    {
+        capabilities.push(Capability::Clipboard);
+    }
     let server_cfg = ws_core::server::ServerConfig {
         listen: cfg.network.listen.clone(),
         identity,
@@ -271,8 +279,12 @@ async fn run_inner() -> i32 {
     info!(listen = ?server.local_addrs(), "listening");
     drop(server);
 
-    // 9. UDS accept loop。
+    // 9. UDS accept loop；剪贴板轮询在 HandleSlot 安装后才启动。
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    #[cfg(target_os = "macos")]
+    let clipboard_task = service
+        .clipboard()
+        .map(|clipboard| tokio::spawn(clipboard.poll(stop_rx.clone())));
     let uds_task = tokio::spawn(uds_server.run(trust_manager.clone(), stop_rx));
 
     // 10. macOS 热插拔监听（事件驱动，无轮询）。不丢当前值：初扫期间的变化也要补刷新。
@@ -314,6 +326,15 @@ async fn run_inner() -> i32 {
     let _ = stop_tx.send(true);
     if let Err(e) = uds_task.await {
         warn!(error = %e, "uds server task join error during shutdown");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(mut task) = clipboard_task
+        && tokio::time::timeout(Duration::from_secs(1), &mut task)
+            .await
+            .is_err()
+    {
+        warn!("clipboard polling task did not stop within 1s; aborting");
+        task.abort();
     }
     if let Some(server) = handle_slot.take() {
         server.shutdown().await;

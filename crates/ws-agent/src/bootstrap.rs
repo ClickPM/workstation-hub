@@ -1427,6 +1427,7 @@ impl BootstrapManager {
             pinned_spki_sha256: remote_spki,
             ssh_bootstrap_target: target.raw.clone(),
             endpoints: endpoint_configs.clone(),
+            clipboard: Default::default(),
         };
         self.registry
             .upsert_trusted_host(host_cfg)
@@ -2304,6 +2305,7 @@ mod tests {
                 via_host: None,
                 bind_local_ip: Some("10.0.0.1".parse().unwrap()),
             }],
+            clipboard: Default::default(),
         };
 
         let arch_ifaces = vec![

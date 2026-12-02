@@ -8,6 +8,8 @@ pub mod win32;
 pub mod bootstrap;
 #[cfg(feature = "agent")]
 pub mod check;
+#[cfg(all(windows, feature = "agent"))]
+pub mod clipboard;
 #[cfg(feature = "agent")]
 pub mod display;
 #[cfg(feature = "agent")]

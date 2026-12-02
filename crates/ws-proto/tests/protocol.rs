@@ -1,6 +1,10 @@
 use minicbor::{Decode, Encode, Encoder};
 use std::io::Read;
 use ws_proto::RawCbor;
+use ws_proto::clipboard::{
+    ClipboardTicket, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_TEXT_BYTES, PNG_MIME, TEXT_MIME,
+    validate_offer,
+};
 use ws_proto::config::daemon::DaemonConfig;
 use ws_proto::config::displays::DisplaysFile;
 use ws_proto::config::hosts::HostsFile;
@@ -614,6 +618,7 @@ fn local_method_catalog_complete() {
         "stream.pair",
         "stream.start",
         "stream.stop",
+        "clipboard.status",
         "clipboard.pull",
         "clipboard.cancel",
         "clipboard.settings",
@@ -658,6 +663,7 @@ fn local_messages_roundtrip() {
             displays: raw.clone(),
             transfers: raw.clone(),
             health: raw.clone(),
+            clipboard: None,
         }),
         LocalMessage::StateDelta(StateDelta {
             seq: 2,
@@ -982,9 +988,19 @@ fn error_codes_pair_cancelled_busy_roundtrip() {
 }
 
 #[test]
+fn clipboard_offer_empty_result_remains_compatible() {
+    let empty = ClipboardOfferResult {
+        ticket: None,
+        expires_in_s: None,
+    };
+    assert_eq!(cbor(&empty), vec![0xa0]);
+    assert_eq!(decode_cbor::<ClipboardOfferResult>(&[0xa0]), empty);
+}
+
+#[test]
 fn clipboard_pull_result_uses_expires_in_s() {
     let result = ClipboardPullResult {
-        ticket: "t".into(),
+        ticket: ClipboardTicket::from_bytes([7; 32]),
         expires_in_s: 30,
     };
     let bytes = cbor(&result);
@@ -1734,6 +1750,7 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
             Topic::Displays,
             Topic::Transfers,
             Topic::Health,
+            Topic::Clipboard,
         ],
     });
 
@@ -1773,6 +1790,7 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
             }],
         })
         .unwrap(),
+        clipboard: None,
     };
     let frame = encode_frame(&LocalMessage::StateSnapshot(snap.clone())).unwrap();
     let decoded: LocalMessage = decode_payload(&frame[4..]).unwrap();
@@ -1798,6 +1816,178 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
     let frame = encode_frame(&LocalMessage::StateDelta(delta.clone())).unwrap();
     let decoded: LocalMessage = decode_payload(&frame[4..]).unwrap();
     assert_eq!(decoded, LocalMessage::StateDelta(delta));
+}
+
+#[test]
+fn clipboard_ticket_roundtrip_rejects_noncanonical_and_debug_redacts() {
+    let ticket = ClipboardTicket::from_bytes([0x5a; 32]);
+    let bytes = cbor(&ticket);
+    assert_eq!(decode_cbor::<ClipboardTicket>(&bytes), ticket);
+    assert_eq!(format!("{ticket:?}"), "ClipboardTicket(***)");
+    assert!(!format!("{ticket:?}").contains("5a5a"));
+
+    let upper = cbor(&"AA".repeat(32));
+    let short = cbor(&"aa".repeat(31));
+    let mut d = minicbor::Decoder::new(&upper);
+    assert!(ClipboardTicket::decode(&mut d, &mut ()).is_err());
+    let mut d = minicbor::Decoder::new(&short);
+    assert!(ClipboardTicket::decode(&mut d, &mut ()).is_err());
+}
+
+fn valid_text_offer() -> ClipOffer {
+    ClipOffer {
+        offer_id: OfferId::from([1; 16]),
+        origin: ClipboardOrigin::Windows,
+        seq: 1,
+        kind: ClipboardKind::Text,
+        mimes: vec![TEXT_MIME.into()],
+        total_bytes: 1,
+        entries: vec![],
+        image: None,
+    }
+}
+
+#[test]
+fn clipboard_offer_validation_bounds() {
+    let valid = valid_text_offer();
+    assert!(validate_offer(&valid, ClipboardOrigin::Windows, MAX_IMAGE_PIXELS).is_ok());
+
+    let mut zero_seq = valid_text_offer();
+    zero_seq.seq = 0;
+    assert!(validate_offer(&zero_seq, ClipboardOrigin::Windows, MAX_IMAGE_PIXELS).is_err());
+
+    let mut wrong_direction = valid_text_offer();
+    assert!(validate_offer(&wrong_direction, ClipboardOrigin::Macos, MAX_IMAGE_PIXELS).is_err());
+    wrong_direction.mimes = vec!["text/plain".into()];
+    assert!(validate_offer(&wrong_direction, ClipboardOrigin::Windows, MAX_IMAGE_PIXELS).is_err());
+
+    let mut zero = valid_text_offer();
+    zero.total_bytes = 0;
+    assert!(validate_offer(&zero, ClipboardOrigin::Windows, MAX_IMAGE_PIXELS).is_err());
+    let mut over = valid_text_offer();
+    over.total_bytes = MAX_TEXT_BYTES as u64 + 1;
+    assert!(validate_offer(&over, ClipboardOrigin::Windows, MAX_IMAGE_PIXELS).is_err());
+
+    let mut image = valid_text_offer();
+    image.kind = ClipboardKind::Image;
+    image.mimes = vec![PNG_MIME.into()];
+    image.image = Some(ClipImageInfo { w: 2, h: 1 });
+    image.total_bytes = 32;
+    assert!(validate_offer(&image, ClipboardOrigin::Windows, MAX_IMAGE_PIXELS).is_ok());
+    image.total_bytes = MAX_IMAGE_BYTES as u64 + 1;
+    assert!(validate_offer(&image, ClipboardOrigin::Windows, MAX_IMAGE_PIXELS).is_err());
+    image.total_bytes = 32;
+    image.image = Some(ClipImageInfo { w: 16_385, h: 1 });
+    assert!(validate_offer(&image, ClipboardOrigin::Windows, MAX_IMAGE_PIXELS).is_err());
+    image.image = Some(ClipImageInfo {
+        w: 10_001,
+        h: 10_001,
+    });
+    assert!(validate_offer(&image, ClipboardOrigin::Windows, MAX_IMAGE_PIXELS).is_err());
+    image.image = None;
+    assert!(validate_offer(&image, ClipboardOrigin::Windows, MAX_IMAGE_PIXELS).is_err());
+
+    let mut entries = valid_text_offer();
+    entries.entries = vec![ClipEntry {
+        name: "x".into(),
+        size: 1,
+        mtime: 0,
+    }];
+    assert!(validate_offer(&entries, ClipboardOrigin::Windows, MAX_IMAGE_PIXELS).is_err());
+}
+
+#[test]
+fn clipboard_host_and_daemon_config_validation() {
+    let parsed = HostsFile::from_toml_str(&valid_hosts_toml()).unwrap();
+    assert!(!parsed.hosts[0].clipboard.enabled);
+    assert!(parsed.hosts[0].clipboard.text);
+    assert!(parsed.hosts[0].clipboard.image);
+
+    let linux_enabled = valid_hosts_toml().replace(
+        "ssh_bootstrap_target = \"arch\"",
+        "ssh_bootstrap_target = \"arch\"\n[hosts.clipboard]\nenabled = true",
+    );
+    assert!(HostsFile::from_toml_str(&linux_enabled).is_err());
+
+    let base = daemon_with_listen("\"127.0.0.1:7443\"");
+    assert!(
+        DaemonConfig::from_toml_str(&(base.clone() + "[clipboard]\nauto_fetch_files = true\n"))
+            .is_err()
+    );
+    assert!(
+        DaemonConfig::from_toml_str(&(base.clone() + "[clipboard]\nmax_image_pixels = 0\n"))
+            .is_err()
+    );
+    assert!(
+        DaemonConfig::from_toml_str(&(base + "[clipboard]\nmax_image_pixels = 100000001\n"))
+            .is_err()
+    );
+}
+
+#[test]
+fn old_snapshot_without_clipboard_decodes_and_none_is_absent() {
+    let raw = empty_raw();
+    let snap = StateSnapshot {
+        seq: 1,
+        hosts: raw.clone(),
+        channels: raw.clone(),
+        displays: raw.clone(),
+        transfers: raw.clone(),
+        health: raw,
+        clipboard: None,
+    };
+    let bytes = cbor(&snap);
+    assert!(!cbor_has_key(&bytes, "clipboard"));
+    let decoded: StateSnapshot = decode_cbor(&bytes);
+    assert_eq!(decoded, snap);
+}
+
+#[test]
+fn local_clipboard_types_roundtrip() {
+    let entry = LocalClipboardEntry {
+        kind: ClipboardKind::Image,
+        direction: ClipboardDirection::Incoming,
+        timestamp_ms: 123,
+        total_bytes: 456,
+        hash_prefix: Some("0123abcd".into()),
+    };
+    let state = LocalClipboardState {
+        host_id: "mac".into(),
+        enabled: true,
+        text: true,
+        image: true,
+        supported: true,
+        recent: vec![entry],
+    };
+    let snap = SnapshotClipboard { items: vec![state] };
+    assert_eq!(decode_cbor::<SnapshotClipboard>(&cbor(&snap)), snap);
+    let status = LocalClipboardStatusParams { host_id: None };
+    assert_eq!(
+        decode_cbor::<LocalClipboardStatusParams>(&cbor(&status)),
+        status
+    );
+    let settings = LocalClipboardSettingsParams {
+        host_id: "mac".into(),
+        enabled: Some(true),
+        text: None,
+        image: None,
+    };
+    assert_eq!(
+        decode_cbor::<LocalClipboardSettingsParams>(&cbor(&settings)),
+        settings
+    );
+    let cancel = LocalClipboardCancelParams {
+        host_id: "mac".into(),
+    };
+    assert_eq!(
+        decode_cbor::<LocalClipboardCancelParams>(&cbor(&cancel)),
+        cancel
+    );
+    let cancelled = LocalClipboardCancelResult { cancelled: true };
+    assert_eq!(
+        decode_cbor::<LocalClipboardCancelResult>(&cbor(&cancelled)),
+        cancelled
+    );
 }
 
 #[test]
@@ -2123,6 +2313,7 @@ fn local_r4_snapshot_extensions_and_r3_compat() {
             items: vec![agent_health],
         })
         .unwrap(),
+        clipboard: None,
     };
     let frame = encode_frame(&LocalMessage::StateSnapshot(snap.clone())).unwrap();
     let decoded: LocalMessage = decode_payload(&frame[4..]).unwrap();

@@ -1,3 +1,4 @@
+pub mod clipboard;
 pub mod ddc;
 pub mod sunshine;
 

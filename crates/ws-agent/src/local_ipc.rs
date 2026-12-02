@@ -8,7 +8,7 @@
 //! 3. **256 有界订阅队列与溢出重同步**：每订阅者维护长度上限为 [`SUBSCRIBER_QUEUE_LEN`]（256）的
 //!    增量队列；溢出时清空积压增量，按顺序下发 [`ResyncRequired`] 与最新全量 [`StateSnapshot`]，
 //!    慢速 UI 客户端绝不反压阻塞 `ws-agent`。
-//! 4. **R4 方法路由边界**：`stream.*` 已在 R4 接入 `LocalService`；R5（`clipboard.*`）、R6（`trust.pair_open`）及
+//! 4. **R4 / R5 方法路由边界**：`stream.*`（R4）与 `clipboard.status|settings|cancel`（R5）已接入 `LocalService`；R6（`clipboard.pull`、`trust.pair_open`）及
 //!    daemon 专属 `trust.add_client` 一律返回 `ErrorCode::NotSupported`；未知方法返回 `UnknownMethod`。
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -25,7 +25,9 @@ use ws_proto::error_code::ErrorCode;
 use ws_proto::frame::{MAX_CONTROL_FRAME_LEN, decode_payload, encode_frame, parse_frame_header};
 use ws_proto::local::{
     LocalCancelBootstrapParams, LocalCancelBootstrapResult, LocalChannelForceParams,
-    LocalChannelForceResult, LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams,
+    LocalChannelForceResult, LocalClipboardCancelParams, LocalClipboardCancelResult,
+    LocalClipboardSettingsParams, LocalClipboardState, LocalClipboardStatusParams,
+    LocalClipboardStatusResult, LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams,
     LocalDisplayListResult, LocalDisplayReadVcpParams, LocalDisplaySetVcpParams,
     LocalDisplaySetVcpResult, LocalHello, LocalHostsBootstrapParams, LocalHostsBootstrapResult,
     LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams,
@@ -169,6 +171,42 @@ pub trait LocalService: SnapshotProvider {
         &self,
         params: LocalTrustRemoveParams,
     ) -> BoxFuture<'_, Result<LocalTrustRemoveResult, WireError>>;
+    /// `clipboard.status`（R5 实现，默认返回 `not_supported` 供旧 mock 复用）。
+    fn clipboard_status(
+        &self,
+        _params: LocalClipboardStatusParams,
+    ) -> BoxFuture<'_, Result<LocalClipboardStatusResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "clipboard.status not wired",
+            ))
+        })
+    }
+    /// `clipboard.settings`（R5 实现，默认返回 `not_supported`）。
+    fn clipboard_settings(
+        &self,
+        _params: LocalClipboardSettingsParams,
+    ) -> BoxFuture<'_, Result<LocalClipboardState, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "clipboard.settings not wired",
+            ))
+        })
+    }
+    /// `clipboard.cancel`（R5 实现，默认返回 `not_supported`）。
+    fn clipboard_cancel(
+        &self,
+        _params: LocalClipboardCancelParams,
+    ) -> BoxFuture<'_, Result<LocalClipboardCancelResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "clipboard.cancel not wired",
+            ))
+        })
+    }
     /// `stream.pair`（R4）。
     fn stream_pair(
         &self,
@@ -322,6 +360,35 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
                 .and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
         },
+        LocalMethod::ClipboardStatus => {
+            let parsed = match req.params.as_ref() {
+                Some(raw) => decode_raw::<LocalClipboardStatusParams>(raw).map_err(|e| {
+                    wire_err(ErrorCode::InvalidParams, format!("invalid params: {e}"))
+                }),
+                None => Ok(LocalClipboardStatusParams { host_id: None }),
+            };
+            match parsed {
+                Ok(p) => service
+                    .clipboard_status(p)
+                    .await
+                    .and_then(|r| encode_result(&r)),
+                Err(e) => Err(e),
+            }
+        }
+        LocalMethod::ClipboardSettings => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .clipboard_settings(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::ClipboardCancel => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .clipboard_cancel(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
         LocalMethod::StreamPair => match decode_required_params(req.params.as_ref()) {
             Ok(p) => service.stream_pair(p).await.and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
@@ -337,15 +404,13 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
             Ok(p) => service.stream_stop(p).await.and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
         },
-        // 02 § 4.1 明确约定：R5 / R6 方法及 daemon 专属方法在 R4 agent 侧返回 not_supported。
-        LocalMethod::ClipboardPull
-        | LocalMethod::ClipboardCancel
-        | LocalMethod::ClipboardSettings
-        | LocalMethod::TrustPairOpen
-        | LocalMethod::TrustAddClient => Err(wire_err(
-            ErrorCode::NotSupported,
-            "method is not supported by ws-agent in this milestone",
-        )),
+        // 02 § 4.1 明确约定：R6 方法及 daemon 专属方法在 R5 agent 侧返回 not_supported。
+        LocalMethod::ClipboardPull | LocalMethod::TrustPairOpen | LocalMethod::TrustAddClient => {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "method is not supported by ws-agent in this milestone",
+            ))
+        }
         LocalMethod::StateSubscribe => Err(wire_err(
             ErrorCode::Internal,
             "state.subscribe must be handled by connection loop",
@@ -928,6 +993,7 @@ mod tests {
                     displays: encode_raw(&SnapshotDisplays { items: vec![] }).unwrap(),
                     transfers: encode_raw(&SnapshotTransfers { items: vec![] }).unwrap(),
                     health: encode_raw(&SnapshotHealth { items: vec![] }).unwrap(),
+                    clipboard: None,
                 }
             })
         }
@@ -1282,6 +1348,7 @@ mod tests {
                         displays: empty.clone(),
                         transfers: empty.clone(),
                         health: empty,
+                        clipboard: None,
                     }
                 })
             }
