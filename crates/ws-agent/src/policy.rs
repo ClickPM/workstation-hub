@@ -1,0 +1,954 @@
+//! 环境感知策略引擎（`policies.toml`、M1 三条核心规则、`custom_hook` `at_most_once`、
+//! `initial = true` 抑制、`coalesce_ms` 防抖、`policy.report_master_state`，02 § 3.3）。
+//!
+//! 关键不变量：
+//! 1. 所有带 `initial = true` 的 Win32 注册即回调事件（`DisplayState` / `LidState` / `NetworkChanged`）
+//!    只用于初始化内部状态，**绝不触发任何策略动作**。
+//! 2. `master_display_off` 带 `coalesce_ms` 防抖：窗口内若收到亮屏（`DisplayState { state: 1 }`）
+//!    或解锁（`SessionUnlocked`），立即取消待执行的熄屏动作。
+//! 3. `custom_hook` 强制使用 `Delivery::AtMostOnce`（Schema 校验 + 运行时双保险）。
+//! 4. 远端因 `allow_remote_display_sleep = false` 返回 `ErrorCode::NotSupported` 属预期非致命响应，
+//!    不中断其余动作执行。
+
+use crate::display::DisplayCoordinator;
+use crate::paths::AgentPaths;
+use crate::registry::HostRegistry;
+use crate::win32::sensors::{DeviceInterfaceClass, SensorEvent};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+use tokio::sync::Mutex as TokioMutex;
+use ws_core::client::CallError;
+use ws_proto::config::policies::{Action, PoliciesFile, PolicyDelivery, Rule, Trigger};
+use ws_proto::error_code::ErrorCode;
+use ws_proto::local::{LocalPolicyListResult, LocalPolicyReloadResult, LocalPolicyRuleSummary};
+use ws_proto::wire::rpc::{
+    Delivery, ExecActionParams, MasterState, PowerAction, ReportMasterStateParams, RpcCall,
+};
+
+/// 策略加载与执行错误。
+#[derive(Debug, Error)]
+pub enum PolicyError {
+    /// `policies.toml` 解析或 Schema 校验失败。
+    #[error("invalid policies.toml: {0}")]
+    InvalidConfig(String),
+    /// 磁盘读取错误。
+    #[error("failed to read policies.toml: {0}")]
+    Io(String),
+}
+
+impl PolicyError {
+    /// 映射为协议错误码。
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::InvalidConfig(_) => ErrorCode::InvalidParams,
+            Self::Io(_) => ErrorCode::Internal,
+        }
+    }
+}
+
+/// 策略动作单次执行错误。
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PolicyExecError {
+    /// 对端未启用或不支持（如 `allow_remote_display_sleep = false`）。
+    #[error("action not supported: {0}")]
+    NotSupported(String),
+    /// 其他执行或通信错误。
+    #[error("action execution failed: {0}")]
+    Failed(String),
+}
+
+/// 异步 Future 别名。
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// 策略动作执行后端抽象（生产环境接线 `HostRegistry` + `DisplayCoordinator`，单测可注入 mock）。
+pub trait PolicyExecutor: Send + Sync {
+    /// 执行显示器 DDC 切换动作。
+    fn ddc_switch(
+        &self,
+        monitor_id: &str,
+        target_host: &str,
+    ) -> BoxFuture<'_, Result<(), PolicyExecError>>;
+    /// 向远端主机下发电源或自定义 hook 动作（`policy.exec_action`）。
+    fn exec_action(
+        &self,
+        host_id: &str,
+        action: PowerAction,
+        hook_name: Option<String>,
+        delivery: Delivery,
+    ) -> BoxFuture<'_, Result<(), PolicyExecError>>;
+    /// 向远端主机上报主控端电源状态（`policy.report_master_state`）。
+    fn report_master_state(
+        &self,
+        host_id: &str,
+        state: MasterState,
+    ) -> BoxFuture<'_, Result<(), PolicyExecError>>;
+    /// 返回当前已启用/活跃的远端主机 id 列表。
+    fn active_hosts(&self) -> BoxFuture<'_, Vec<String>>;
+}
+
+/// 生产环境策略执行器：委托给 [`HostRegistry`] 与 [`DisplayCoordinator`]。
+pub struct LivePolicyExecutor {
+    registry: Arc<HostRegistry>,
+    display: Arc<DisplayCoordinator>,
+}
+
+impl LivePolicyExecutor {
+    /// 构造生产环境策略执行器。
+    pub fn new(registry: Arc<HostRegistry>, display: Arc<DisplayCoordinator>) -> Self {
+        Self { registry, display }
+    }
+}
+
+impl PolicyExecutor for LivePolicyExecutor {
+    fn ddc_switch(
+        &self,
+        monitor_id: &str,
+        target_host: &str,
+    ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+        let monitor_id = monitor_id.to_owned();
+        let target_host = target_host.to_owned();
+        Box::pin(async move {
+            self.display
+                .switch_monitor_to_host(&monitor_id, &target_host, false)
+                .await
+                .map(|_| ())
+                .map_err(|e| match e.error_code() {
+                    ErrorCode::NotSupported => PolicyExecError::NotSupported(e.to_string()),
+                    _ => PolicyExecError::Failed(e.to_string()),
+                })
+        })
+    }
+
+    fn exec_action(
+        &self,
+        host_id: &str,
+        action: PowerAction,
+        hook_name: Option<String>,
+        delivery: Delivery,
+    ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move {
+            let Some(handle) = self.registry.channel_handle(&host_id).await else {
+                return Err(PolicyExecError::Failed(format!(
+                    "host '{host_id}' has no active channel"
+                )));
+            };
+            handle
+                .call(
+                    RpcCall::PolicyExecAction(ExecActionParams { action, hook_name }),
+                    delivery,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|err| match err {
+                    CallError::Remote(w) if w.code == ErrorCode::NotSupported => {
+                        PolicyExecError::NotSupported(w.message)
+                    }
+                    other => PolicyExecError::Failed(other.to_string()),
+                })
+        })
+    }
+
+    fn report_master_state(
+        &self,
+        host_id: &str,
+        state: MasterState,
+    ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move {
+            let Some(handle) = self.registry.channel_handle(&host_id).await else {
+                return Ok(());
+            };
+            handle
+                .call(
+                    RpcCall::PolicyReportMasterState(ReportMasterStateParams { state }),
+                    Delivery::AtLeastOnce,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| PolicyExecError::Failed(e.to_string()))
+        })
+    }
+
+    fn active_hosts(&self) -> BoxFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            self.registry
+                .list_hosts()
+                .await
+                .hosts
+                .into_iter()
+                .filter(|h| h.enabled && h.state == ws_proto::local::LocalChannelState::Active)
+                .map(|h| h.id)
+                .collect()
+        })
+    }
+}
+
+struct PolicyState {
+    file: PoliciesFile,
+    last_triggered_at: HashMap<String, String>,
+    pending_display_off: HashMap<String, tokio::task::AbortHandle>,
+    last_master_state: Option<MasterState>,
+    last_display_state: Option<u32>,
+    last_lid_open: Option<bool>,
+}
+
+/// 策略引擎：负责规则加载、热重载、防抖调度与 `SensorEvent` 驱动执行。
+pub struct PolicyEngine {
+    paths: AgentPaths,
+    executor: Arc<dyn PolicyExecutor>,
+    state: Arc<TokioMutex<PolicyState>>,
+}
+
+impl PolicyEngine {
+    /// 从 `paths.policies_toml()` 加载规则；文件不存在时初始化为空规则表。
+    pub fn load(paths: AgentPaths, executor: Arc<dyn PolicyExecutor>) -> Result<Self, PolicyError> {
+        let file = load_policies_file(&paths)?;
+        Ok(Self {
+            paths,
+            executor,
+            state: Arc::new(TokioMutex::new(PolicyState {
+                file,
+                last_triggered_at: HashMap::new(),
+                pending_display_off: HashMap::new(),
+                last_master_state: None,
+                last_display_state: None,
+                last_lid_open: None,
+            })),
+        })
+    }
+
+    /// 使用内存中的 [`PoliciesFile`] 直接构造引擎（用于测试）。
+    pub fn from_file(
+        paths: AgentPaths,
+        file: PoliciesFile,
+        executor: Arc<dyn PolicyExecutor>,
+    ) -> Self {
+        Self {
+            paths,
+            executor,
+            state: Arc::new(TokioMutex::new(PolicyState {
+                file,
+                last_triggered_at: HashMap::new(),
+                pending_display_off: HashMap::new(),
+                last_master_state: None,
+                last_display_state: None,
+                last_lid_open: None,
+            })),
+        }
+    }
+
+    /// 重新加载并校验 `policies.toml`（`policy.reload`）；失败时保留原有规则不破坏运行态。
+    pub async fn reload_from_disk(&self) -> Result<LocalPolicyReloadResult, PolicyError> {
+        let new_file = load_policies_file(&self.paths)?;
+        let count = u32::try_from(new_file.rules.len()).unwrap_or(u32::MAX);
+        let mut st = self.state.lock().await;
+        for (_, h) in st.pending_display_off.drain() {
+            h.abort();
+        }
+        st.file = new_file;
+        Ok(LocalPolicyReloadResult {
+            rules_loaded: count,
+        })
+    }
+
+    /// 列出当前加载的策略规则摘要（`policy.list`）。
+    pub async fn list_rules(&self) -> LocalPolicyListResult {
+        let st = self.state.lock().await;
+        let rules = st
+            .file
+            .rules
+            .iter()
+            .map(|r| LocalPolicyRuleSummary {
+                id: r.id.clone(),
+                trigger: trigger_name(r.trigger).to_owned(),
+                actions_count: u32::try_from(r.actions.len()).unwrap_or(u32::MAX),
+                match_vid_pid: r.match_vid_pid.clone(),
+                coalesce_ms: r.coalesce_ms,
+                last_triggered_at: st.last_triggered_at.get(&r.id).cloned(),
+            })
+            .collect();
+        LocalPolicyListResult { rules }
+    }
+
+    /// 处理一条来自 Win32 感知子系统的 [`SensorEvent`]。
+    pub async fn on_sensor_event(&self, event: SensorEvent) {
+        // 1. 严格抑制注册即回调的 initial = true 电源/合盖/网络事件（只初始化状态，绝不触发动作）。
+        match event {
+            SensorEvent::DisplayState {
+                state,
+                initial: true,
+            } => {
+                self.state.lock().await.last_display_state = Some(state);
+                return;
+            }
+            SensorEvent::LidState {
+                open,
+                initial: true,
+            } => {
+                self.state.lock().await.last_lid_open = Some(open);
+                return;
+            }
+            SensorEvent::NetworkChanged { .. } | SensorEvent::DeviceRemoval { .. } => {
+                return;
+            }
+            _ => {}
+        }
+
+        // 2. 推导并上报主控端电源状态（`policy.report_master_state`）。
+        if let Some(next_master_state) = derive_master_state(&event) {
+            let should_report = {
+                let mut st = self.state.lock().await;
+                if st.last_master_state != Some(next_master_state) {
+                    st.last_master_state = Some(next_master_state);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_report {
+                let hosts = self.executor.active_hosts().await;
+                for host_id in hosts {
+                    if let Err(err) = self
+                        .executor
+                        .report_master_state(&host_id, next_master_state)
+                        .await
+                    {
+                        tracing::debug!(
+                            host = %host_id,
+                            state = ?next_master_state,
+                            error = %err,
+                            "report_master_state failed"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. 匹配规则并调度执行。
+        match event {
+            SensorEvent::DeviceArrival {
+                class: DeviceInterfaceClass::UsbHub | DeviceInterfaceClass::UsbDevice,
+                symbolic_link,
+            } => {
+                let matched = {
+                    let st = self.state.lock().await;
+                    st.file
+                        .rules
+                        .iter()
+                        .filter(|r| {
+                            r.trigger == Trigger::MasterUsbArrived
+                                && usb_link_matches(&symbolic_link, r.match_vid_pid.as_deref())
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                for rule in matched {
+                    self.execute_rule(&rule).await;
+                }
+            }
+            SensorEvent::DisplayState {
+                state: 0,
+                initial: false,
+            } => {
+                self.state.lock().await.last_display_state = Some(0);
+                let matched = {
+                    let st = self.state.lock().await;
+                    st.file
+                        .rules
+                        .iter()
+                        .filter(|r| r.trigger == Trigger::MasterDisplayOff)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                for rule in matched {
+                    let delay_ms = rule.coalesce_ms.unwrap_or(0);
+                    if delay_ms == 0 {
+                        self.execute_rule(&rule).await;
+                    } else {
+                        self.schedule_debounced_display_off(rule, Duration::from_millis(delay_ms))
+                            .await;
+                    }
+                }
+            }
+            SensorEvent::DisplayState {
+                state,
+                initial: false,
+            } => {
+                let mut st = self.state.lock().await;
+                st.last_display_state = Some(state);
+                if state == 1 {
+                    // 显示器重新亮起：立即取消尚在 coalesce_ms 窗口内的熄屏防抖任务。
+                    for (_, h) in st.pending_display_off.drain() {
+                        h.abort();
+                    }
+                }
+            }
+            SensorEvent::SessionUnlocked => {
+                let matched = {
+                    let mut st = self.state.lock().await;
+                    for (_, h) in st.pending_display_off.drain() {
+                        h.abort();
+                    }
+                    st.file
+                        .rules
+                        .iter()
+                        .filter(|r| r.trigger == Trigger::MasterSessionUnlocked)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                for rule in matched {
+                    self.execute_rule(&rule).await;
+                }
+            }
+            SensorEvent::SessionLocked => {
+                let matched = {
+                    let st = self.state.lock().await;
+                    st.file
+                        .rules
+                        .iter()
+                        .filter(|r| r.trigger == Trigger::MasterSessionLocked)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                for rule in matched {
+                    self.execute_rule(&rule).await;
+                }
+            }
+            SensorEvent::LidState {
+                open,
+                initial: false,
+            } => {
+                self.state.lock().await.last_lid_open = Some(open);
+            }
+            SensorEvent::Suspend { .. }
+            | SensorEvent::ResumeAutomatic { .. }
+            | SensorEvent::ResumeSuspend { .. }
+            | SensorEvent::DeviceArrival {
+                class: DeviceInterfaceClass::Monitor,
+                ..
+            }
+            | SensorEvent::DeviceRemoval { .. }
+            | SensorEvent::NetworkChanged { .. }
+            | SensorEvent::DisplayState { initial: true, .. }
+            | SensorEvent::LidState { initial: true, .. } => {}
+        }
+    }
+
+    /// 优雅停止全部尚未触发的防抖定时器。
+    pub async fn shutdown(&self) {
+        let mut st = self.state.lock().await;
+        for (_, h) in st.pending_display_off.drain() {
+            h.abort();
+        }
+    }
+
+    async fn schedule_debounced_display_off(&self, rule: Rule, delay: Duration) {
+        let state_ref = self.state.clone();
+        let executor = self.executor.clone();
+        let rule_id = rule.id.clone();
+
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            {
+                let mut st = state_ref.lock().await;
+                st.pending_display_off.remove(&rule.id);
+                st.last_triggered_at
+                    .insert(rule.id.clone(), now_rfc3339_utc());
+            }
+            run_actions(executor.as_ref(), &rule).await;
+        });
+
+        let mut st = self.state.lock().await;
+        if let Some(prev) = st.pending_display_off.insert(rule_id, task.abort_handle()) {
+            prev.abort();
+        }
+    }
+
+    async fn execute_rule(&self, rule: &Rule) {
+        self.state
+            .lock()
+            .await
+            .last_triggered_at
+            .insert(rule.id.clone(), now_rfc3339_utc());
+        run_actions(self.executor.as_ref(), rule).await;
+    }
+}
+
+async fn run_actions(executor: &dyn PolicyExecutor, rule: &Rule) {
+    for action in &rule.actions {
+        let res = match action {
+            Action::DdcSwitch {
+                monitor_id,
+                target_host,
+            } => executor.ddc_switch(monitor_id, target_host).await,
+            Action::DisplaySleep { host } => {
+                executor
+                    .exec_action(host, PowerAction::DisplaySleep, None, Delivery::AtLeastOnce)
+                    .await
+            }
+            Action::DisplayWake { host } => {
+                executor
+                    .exec_action(host, PowerAction::DisplayWake, None, Delivery::AtLeastOnce)
+                    .await
+            }
+            Action::CustomHook {
+                host,
+                name,
+                delivery,
+            } => {
+                // 双重保险：Schema 已校验且运行时强制 `custom_hook` 走 `Delivery::AtMostOnce`。
+                let wire_delivery = match delivery {
+                    PolicyDelivery::AtMostOnce | PolicyDelivery::AtLeastOnce => {
+                        Delivery::AtMostOnce
+                    }
+                };
+                executor
+                    .exec_action(
+                        host,
+                        PowerAction::CustomHook,
+                        Some(name.clone()),
+                        wire_delivery,
+                    )
+                    .await
+            }
+        };
+        match res {
+            Ok(()) => {}
+            Err(PolicyExecError::NotSupported(msg)) => {
+                // 例如远端 `allow_remote_display_sleep = false`：非致命，记日志继续后续动作。
+                tracing::info!(
+                    rule = %rule.id,
+                    detail = %msg,
+                    "policy action not supported by remote host (ignored)"
+                );
+            }
+            Err(PolicyExecError::Failed(msg)) => {
+                tracing::warn!(rule = %rule.id, detail = %msg, "policy action failed");
+            }
+        }
+    }
+}
+
+fn load_policies_file(paths: &AgentPaths) -> Result<PoliciesFile, PolicyError> {
+    let path = paths.policies_toml();
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            PoliciesFile::from_toml_str(&raw).map_err(|e| PolicyError::InvalidConfig(e.to_string()))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(PoliciesFile { rules: Vec::new() })
+        }
+        Err(err) => Err(PolicyError::Io(err.to_string())),
+    }
+}
+
+fn usb_link_matches(symbolic_link: &str, match_vid_pid: Option<&str>) -> bool {
+    match match_vid_pid {
+        None => true,
+        Some(pattern) => {
+            let link_upper = symbolic_link.to_ascii_uppercase();
+            let pat_upper = pattern.trim().to_ascii_uppercase();
+            !pat_upper.is_empty() && link_upper.contains(&pat_upper)
+        }
+    }
+}
+
+fn derive_master_state(event: &SensorEvent) -> Option<MasterState> {
+    match event {
+        SensorEvent::Suspend { .. } => Some(MasterState::Sleeping),
+        SensorEvent::LidState {
+            open: false,
+            initial: false,
+        } => Some(MasterState::LidClosed),
+        SensorEvent::DisplayState {
+            state: 0,
+            initial: false,
+        } => Some(MasterState::Idle),
+        SensorEvent::SessionUnlocked
+        | SensorEvent::ResumeAutomatic { .. }
+        | SensorEvent::ResumeSuspend { .. }
+        | SensorEvent::LidState {
+            open: true,
+            initial: false,
+        }
+        | SensorEvent::DisplayState {
+            state: 1,
+            initial: false,
+        } => Some(MasterState::Awake),
+        _ => None,
+    }
+}
+
+fn trigger_name(t: Trigger) -> &'static str {
+    match t {
+        Trigger::MasterUsbArrived => "master_usb_arrived",
+        Trigger::MasterDisplayOff => "master_display_off",
+        Trigger::MasterSessionUnlocked => "master_session_unlocked",
+        Trigger::MasterSessionLocked => "master_session_locked",
+    }
+}
+
+fn now_rfc3339_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_unix_rfc3339(secs)
+}
+
+fn format_unix_rfc3339(unix_secs: u64) -> String {
+    // 简洁无外部依赖的 Howard Hinnant civil-from-days 算法，输出标准 UTC RFC 3339。
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum RecordedCall {
+        DdcSwitch {
+            monitor_id: String,
+            target_host: String,
+        },
+        ExecAction {
+            host_id: String,
+            action: PowerAction,
+            hook_name: Option<String>,
+            delivery: Delivery,
+        },
+        ReportMasterState {
+            host_id: String,
+            state: MasterState,
+        },
+    }
+
+    struct MockExecutor {
+        hosts: Vec<String>,
+        calls: StdMutex<Vec<RecordedCall>>,
+        sleep_not_supported: bool,
+    }
+
+    impl MockExecutor {
+        fn new(hosts: Vec<String>, sleep_not_supported: bool) -> Self {
+            Self {
+                hosts,
+                calls: StdMutex::new(Vec::new()),
+                sleep_not_supported,
+            }
+        }
+
+        fn snapshot(&self) -> Vec<RecordedCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl PolicyExecutor for MockExecutor {
+        fn ddc_switch(
+            &self,
+            monitor_id: &str,
+            target_host: &str,
+        ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+            self.calls.lock().unwrap().push(RecordedCall::DdcSwitch {
+                monitor_id: monitor_id.to_owned(),
+                target_host: target_host.to_owned(),
+            });
+            Box::pin(async { Ok(()) })
+        }
+
+        fn exec_action(
+            &self,
+            host_id: &str,
+            action: PowerAction,
+            hook_name: Option<String>,
+            delivery: Delivery,
+        ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+            self.calls.lock().unwrap().push(RecordedCall::ExecAction {
+                host_id: host_id.to_owned(),
+                action,
+                hook_name,
+                delivery,
+            });
+            let not_sup = self.sleep_not_supported && action == PowerAction::DisplaySleep;
+            Box::pin(async move {
+                if not_sup {
+                    Err(PolicyExecError::NotSupported(
+                        "allow_remote_display_sleep = false".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn report_master_state(
+            &self,
+            host_id: &str,
+            state: MasterState,
+        ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::ReportMasterState {
+                    host_id: host_id.to_owned(),
+                    state,
+                });
+            Box::pin(async { Ok(()) })
+        }
+
+        fn active_hosts(&self) -> BoxFuture<'_, Vec<String>> {
+            let hosts = self.hosts.clone();
+            Box::pin(async move { hosts })
+        }
+    }
+
+    const SAMPLE_POLICIES: &str = r#"
+[[rules]]
+id = "usb-hub-switch-to-master"
+trigger = "master_usb_arrived"
+match_vid_pid = "VID_1A86&PID_8091"
+actions = [{ type = "ddc_switch", monitor_id = "main-4k", target_host = "master-windows" }]
+
+[[rules]]
+id = "master-sleep-save-display"
+trigger = "master_display_off"
+coalesce_ms = 120
+actions = [
+  { host = "mac-mini-m4", type = "display_sleep" },
+  { host = "arch-130", type = "display_sleep" },
+]
+
+[[rules]]
+id = "master-unlock-wake"
+trigger = "master_session_unlocked"
+actions = [{ host = "mac-mini-m4", type = "display_wake" }]
+
+[[rules]]
+id = "custom-lock-hook"
+trigger = "master_session_locked"
+actions = [{ host = "arch-130", type = "custom_hook", name = "pause-jobs", delivery = "at_most_once" }]
+"#;
+
+    #[tokio::test]
+    async fn initial_sensor_events_are_strictly_suppressed() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-init-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        let file = PoliciesFile::from_toml_str(SAMPLE_POLICIES).unwrap();
+        let exec = Arc::new(MockExecutor::new(vec!["mac-mini-m4".into()], false));
+        let engine = PolicyEngine::from_file(paths, file, exec.clone());
+
+        engine
+            .on_sensor_event(SensorEvent::DisplayState {
+                state: 0,
+                initial: true,
+            })
+            .await;
+        engine
+            .on_sensor_event(SensorEvent::LidState {
+                open: false,
+                initial: true,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            exec.snapshot().is_empty(),
+            "initial = true callbacks must never trigger rules or master_state reports"
+        );
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn m1_three_core_rules_coalesce_cancel_and_custom_hook_at_most_once() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-m1-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        let file = PoliciesFile::from_toml_str(SAMPLE_POLICIES).unwrap();
+        // 模拟远端 allow_remote_display_sleep = false（返回 NotSupported 不中断后续动作）。
+        let exec = Arc::new(MockExecutor::new(
+            vec!["mac-mini-m4".into(), "arch-130".into()],
+            true,
+        ));
+        let engine = PolicyEngine::from_file(paths, file, exec.clone());
+
+        // 1. USB Hub 到达：不匹配的 VID/PID 忽略，匹配的触发 ddc_switch。
+        engine
+            .on_sensor_event(SensorEvent::DeviceArrival {
+                class: DeviceInterfaceClass::UsbHub,
+                symbolic_link: r"\\?\USB#VID_0000&PID_0001#other".into(),
+            })
+            .await;
+        assert!(exec.snapshot().is_empty());
+
+        engine
+            .on_sensor_event(SensorEvent::DeviceArrival {
+                class: DeviceInterfaceClass::UsbHub,
+                symbolic_link: r"\\?\USB#vid_1a86&pid_8091#5&1234#{f18a0e88}".into(),
+            })
+            .await;
+        assert_eq!(
+            exec.snapshot(),
+            vec![RecordedCall::DdcSwitch {
+                monitor_id: "main-4k".into(),
+                target_host: "master-windows".into(),
+            }]
+        );
+
+        // 2. master_display_off 在 coalesce_ms (120 ms) 内亮屏取消，不发 display_sleep。
+        engine
+            .on_sensor_event(SensorEvent::DisplayState {
+                state: 0,
+                initial: false,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        engine
+            .on_sensor_event(SensorEvent::DisplayState {
+                state: 1,
+                initial: false,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            !exec.snapshot().iter().any(|c| matches!(
+                c,
+                RecordedCall::ExecAction {
+                    action: PowerAction::DisplaySleep,
+                    ..
+                }
+            )),
+            "cancelled display_off debounce must not fire DisplaySleep"
+        );
+
+        // 3. master_display_off 持续超过 coalesce_ms：依次向 mac 与 arch 发送 DisplaySleep（即使前者 NotSupported）。
+        engine
+            .on_sensor_event(SensorEvent::DisplayState {
+                state: 0,
+                initial: false,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sleep_targets: Vec<String> = exec
+            .snapshot()
+            .into_iter()
+            .filter_map(|c| match c {
+                RecordedCall::ExecAction {
+                    host_id,
+                    action: PowerAction::DisplaySleep,
+                    delivery: Delivery::AtLeastOnce,
+                    ..
+                } => Some(host_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sleep_targets, vec!["mac-mini-m4", "arch-130"]);
+
+        // 4. master_session_unlocked 触发 DisplayWake 且上报 MasterState::Awake。
+        engine.on_sensor_event(SensorEvent::SessionUnlocked).await;
+        assert!(exec.snapshot().iter().any(|c| {
+            matches!(
+                c,
+                RecordedCall::ExecAction {
+                    host_id,
+                    action: PowerAction::DisplayWake,
+                    delivery: Delivery::AtLeastOnce,
+                    ..
+                } if host_id == "mac-mini-m4"
+            )
+        }));
+        assert!(exec.snapshot().iter().any(|c| {
+            matches!(
+                c,
+                RecordedCall::ReportMasterState {
+                    host_id,
+                    state: MasterState::Awake,
+                } if host_id == "mac-mini-m4"
+            )
+        }));
+
+        // 5. master_session_locked 触发 custom_hook 且强制 Delivery::AtMostOnce。
+        engine.on_sensor_event(SensorEvent::SessionLocked).await;
+        assert!(exec.snapshot().iter().any(|c| {
+            matches!(
+                c,
+                RecordedCall::ExecAction {
+                    host_id,
+                    action: PowerAction::CustomHook,
+                    hook_name: Some(name),
+                    delivery: Delivery::AtMostOnce,
+                } if host_id == "arch-130" && name == "pause-jobs"
+            )
+        }));
+
+        // 6. policy.list 展示已触发时间戳。
+        let listed = engine.list_rules().await;
+        assert_eq!(listed.rules.len(), 4);
+        assert!(listed.rules[0].last_triggered_at.is_some());
+
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn policy_reload_rejects_invalid_and_preserves_last_good() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-reload-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        std::fs::write(paths.policies_toml(), SAMPLE_POLICIES).unwrap();
+
+        let exec = Arc::new(MockExecutor::new(vec![], false));
+        let engine = PolicyEngine::load(paths.clone(), exec).unwrap();
+        assert_eq!(engine.list_rules().await.rules.len(), 4);
+
+        // 写入非法策略（custom_hook 试图用 at_least_once）：reload 必须失败且保留原 4 条规则。
+        std::fs::write(
+            paths.policies_toml(),
+            r#"
+[[rules]]
+id = "bad"
+trigger = "master_session_locked"
+actions = [{ host = "arch-130", type = "custom_hook", name = "x", delivery = "at_least_once" }]
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            engine.reload_from_disk().await,
+            Err(PolicyError::InvalidConfig(_))
+        ));
+        assert_eq!(engine.list_rules().await.rules.len(), 4);
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

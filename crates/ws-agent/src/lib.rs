@@ -7,6 +7,12 @@ pub mod win32;
 #[cfg(feature = "agent")]
 pub mod check;
 #[cfg(feature = "agent")]
+pub mod display;
+#[cfg(feature = "agent")]
+pub mod local_ipc;
+#[cfg(feature = "agent")]
 pub mod paths;
+#[cfg(feature = "agent")]
+pub mod policy;
 #[cfg(feature = "agent")]
 pub mod registry;
