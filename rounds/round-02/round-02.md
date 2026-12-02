@@ -1685,6 +1685,27 @@ systemctl --user daemon-reload && systemctl --user enable --now ws-daemon
 - **失败项**：无。
 - **待现场**：无新增。仍是 Mac `0x60` 读回、虚拟屏画面目视确认，以及验收 9 Mac 真机熄屏 → 唤醒（排在 R2 最后）。
 
+### 2026-12-01 · 第十一批：审查第 5 轮整改
+
+范围：只修「代码审查 · 第 5 轮」第 2 条（1 处 P2）。第 1 条不采纳未动；不做同类自查；未碰两台已安装服务，不需要真机实测。起点 `978afe4`，未 push。证据：Mac `/tmp/ws-r2b11/`，Arch `~/ws-r2b11/`。
+
+**提交**
+- `3397736` `round-02: review-5 #2 same-display retry after failure stays unconfirmed`（改 `crates/ws-daemon/src/sunshine/log.rs` 与 `crates/ws-daemon/src/capture.rs` 单测）。
+
+**改法 / 测试 / 修复前是否失败**
+- **改法**：`sunshine/log.rs` 的 `last_selected_display` 增加返回上一次选择的编号及两次选择之间的日志切片（`LastSelection`）；`confirm_selected_display` 新增判定：当最近一次选择之后的日志切片为空（`after.trim().is_empty()`）且同一块屏的前一次选择与本次选择之间出现捕获失败（`has_capture_failure`）时，返回 `Err(ConfirmError::CaptureFailed)`，由 `capture.rs` 的 `VerifyOrRestart` 沿现有 `Unknown` 路径返回未确认、不重启。其他情况行为不变。
+- **测试**：
+  - `sunshine::log::tests::same_display_retry_after_failure_stays_unconfirmed_until_result`（枚举 `3` → 选择 `3` → `Video setup failed.` → 再次选择 `3` 且无后续结果 → 断言 `Err(ConfirmError::CaptureFailed)`；对照：再次选择 `3` 后出现 `SCCapture stream configured: 3840x2160 @ 60 fps` → 断言 `Ok(())`）；
+  - `capture::tests::verify_or_restart_same_display_retry_after_failure_does_not_confirm_or_restart`（同上序列断言返回 `Unconfirmed` + `ConfirmState::Unknown` 且重启次数 0；对照出现成功标记后确认且重启次数 0）。
+- **修复前**：两项均失败（`log` 侧 `left: Ok(()), right: Err(CaptureFailed)`；`capture` 侧 `called Result::unwrap_err() on an Ok value: ()`）。
+
+**门禁（`3397736`）**
+- 提交单独通过 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --locked -- -D warnings`。
+- 两台机器均持测试锁跑完整 `scripts/validate.sh`，7 步全过：
+  - Mac：373 个测试（`ws-daemon` 177 + 16；`Z-mac-validate.txt`）。
+  - Arch：360 个测试（`ws-daemon` 165 + 15；`~/ws-r2b11/Z-arch-validate.txt`），差额为 macOS 专有测试。
+- Windows 交叉检查：`cargo check -p ws-daemon --target x86_64-pc-windows-msvc --locked` 通过。
+
 ## 现场批次（待所有者就绪）
 
 1. **Mac 读回 `0x60` 的可靠性（验收 5 后半，决定 Mac HDMI 输入的 `vcp_readback`）**
