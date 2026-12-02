@@ -20,7 +20,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::{Mutex as TokioMutex, watch};
 use ws_core::HostId;
@@ -446,6 +447,14 @@ fn base64_encode_no_pad(data: &[u8]) -> String {
     out
 }
 
+fn base64_encode_standard(data: &[u8]) -> String {
+    let mut out = base64_encode_no_pad(data);
+    while !out.len().is_multiple_of(4) {
+        out.push('=');
+    }
+    out
+}
+
 /// 按 OpenSSH 规范计算 Base64 公钥的 `SHA256:...` 指纹（无尾随 `=` 填充）。
 pub fn openssh_sha256_fingerprint(key_base64: &str) -> Result<String, BootstrapError> {
     let raw = base64_decode(key_base64)?;
@@ -634,7 +643,7 @@ pub fn suggest_endpoints_and_listen(
 
     for iface in interfaces {
         let iface_kind = iface.kind.to_ascii_lowercase();
-        if iface_kind == "virtual" {
+        if iface_kind == "virtual" || is_virtual_container_bridge(iface, &iface_kind) {
             continue;
         }
         let is_wifi_iface = iface_kind == "wifi";
@@ -727,6 +736,27 @@ pub fn suggest_endpoints_and_listen(
     }
 
     (endpoints, suggested_listen)
+}
+
+fn is_virtual_container_bridge(iface: &RemoteNetInterface, iface_kind: &str) -> bool {
+    if iface_kind != "bridge" {
+        return false;
+    }
+    let lower = iface.name.to_ascii_lowercase();
+    if lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("virbr")
+        || lower.starts_with("cni")
+        || lower.starts_with("podman")
+        || lower.starts_with("lxcbr")
+    {
+        return true;
+    }
+    !iface.bridge_members.is_empty()
+        && iface
+            .bridge_members
+            .iter()
+            .all(|m| m.to_ascii_lowercase().starts_with("veth"))
 }
 
 fn is_routable_candidate_ip(ip: IpAddr) -> bool {
@@ -1668,9 +1698,223 @@ async fn scan_host_key(
             }
         }
     }
+    // Windows 11 自带 OpenSSH 9.5p2 的 ssh-keyscan.exe 对 OpenSSH 10.x 服务端会因
+    // `choose_kex: unsupported KEX method sntrup761x25519-sha512@openssh.com` 失败；
+    // 回退到纯 Rust RFC 8731 (curve25519-sha256) 只读公钥读取（不认证、不改 known_hosts）。
+    scan_host_key_rfc8731(host, port, timeout, cancel_rx).await
+}
+
+fn put_ssh_string(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn encode_ssh_packet(payload: &[u8]) -> Vec<u8> {
+    let unpadded = 5 + payload.len();
+    let mut pad_len = (8 - (unpadded % 8)) % 8;
+    if pad_len < 4 {
+        pad_len += 8;
+    }
+    let packet_len = (1 + payload.len() + pad_len) as u32;
+    let mut out = Vec::with_capacity(4 + packet_len as usize);
+    out.extend_from_slice(&packet_len.to_be_bytes());
+    out.push(pad_len as u8);
+    out.extend_from_slice(payload);
+    out.resize(out.len() + pad_len, 0u8);
+    out
+}
+
+async fn read_ssh_packet(stream: &mut TcpStream) -> Result<Vec<u8>, BootstrapError> {
+    const MAX_SSH_PACKET: usize = 65_536;
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| BootstrapError::Remote(format!("ssh host-key scan read len: {e}")))?;
+    let packet_len = u32::from_be_bytes(len_buf) as usize;
+    if !(6..=MAX_SSH_PACKET).contains(&packet_len) {
+        return Err(BootstrapError::Remote(format!(
+            "ssh host-key scan invalid packet length: {packet_len}"
+        )));
+    }
+    let mut body = vec![0u8; packet_len];
+    stream
+        .read_exact(&mut body)
+        .await
+        .map_err(|e| BootstrapError::Remote(format!("ssh host-key scan read body: {e}")))?;
+    let pad_len = body[0] as usize;
+    if pad_len < 4 || 1 + pad_len > body.len() {
+        return Err(BootstrapError::Remote(
+            "ssh host-key scan invalid packet padding".into(),
+        ));
+    }
+    Ok(body[1..body.len() - pad_len].to_vec())
+}
+
+fn extract_host_key_from_ecdh_reply(
+    payload: &[u8],
+    host: &str,
+    port: u16,
+) -> Result<ParsedHostKey, BootstrapError> {
+    if payload.first() != Some(&31) || payload.len() < 5 {
+        return Err(BootstrapError::Remote(
+            "ssh host-key scan: invalid KEX_ECDH_REPLY".into(),
+        ));
+    }
+    let ks_len = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+    if ks_len < 4 || 5usize.saturating_add(ks_len) > payload.len() {
+        return Err(BootstrapError::Remote(
+            "ssh host-key scan: truncated host key blob".into(),
+        ));
+    }
+    let ks = &payload[5..5 + ks_len];
+    let kt_len = u32::from_be_bytes([ks[0], ks[1], ks[2], ks[3]]) as usize;
+    if kt_len == 0 || 4usize.saturating_add(kt_len) > ks.len() {
+        return Err(BootstrapError::Remote(
+            "ssh host-key scan: invalid key type in host key blob".into(),
+        ));
+    }
+    let key_type = std::str::from_utf8(&ks[4..4 + kt_len])
+        .map_err(|_| BootstrapError::Remote("ssh host-key scan: non-utf8 key type".into()))?;
+    let host_token = known_hosts_lookup_token(host, port);
+    let key_b64 = base64_encode_standard(ks);
+    parse_known_hosts_line(&format!("{host_token} {key_type} {key_b64}"))
+}
+
+async fn scan_host_key_rfc8731_inner(
+    host: &str,
+    port: u16,
+) -> Result<ParsedHostKey, BootstrapError> {
+    let mut stream = TcpStream::connect((host, port)).await.map_err(|e| {
+        BootstrapError::Remote(format!("ssh host-key scan connect {host}:{port}: {e}"))
+    })?;
+
+    stream
+        .write_all(b"SSH-2.0-WorkstationHub_KeyScan\r\n")
+        .await
+        .map_err(|e| BootstrapError::Remote(format!("ssh host-key scan write banner: {e}")))?;
+
+    // 读取对端版本标识行（最多 32 行、每行最多 256 字节）。
+    let mut saw_banner = false;
+    for _ in 0..32 {
+        let mut line = Vec::with_capacity(64);
+        let mut byte = [0u8; 1];
+        loop {
+            stream
+                .read_exact(&mut byte)
+                .await
+                .map_err(|e| BootstrapError::Remote(format!("ssh host-key scan banner: {e}")))?;
+            if byte[0] == b'\n' {
+                break;
+            }
+            if byte[0] != b'\r' {
+                line.push(byte[0]);
+            }
+            if line.len() > 256 {
+                return Err(BootstrapError::Remote(
+                    "ssh host-key scan banner line too long".into(),
+                ));
+            }
+        }
+        if line.starts_with(b"SSH-2.0-") {
+            saw_banner = true;
+            break;
+        }
+    }
+    if !saw_banner {
+        return Err(BootstrapError::Remote(format!(
+            "ssh host-key scan did not receive SSH-2.0 banner from {host}:{port}"
+        )));
+    }
+
+    // 发送 SSH_MSG_KEXINIT (20)，协商 curve25519-sha256 + 标准主机密钥类型。
+    let mut kexinit = Vec::with_capacity(256);
+    kexinit.push(20u8);
+    kexinit.extend_from_slice(&rand::random::<[u8; 16]>());
+    put_ssh_string(
+        &mut kexinit,
+        b"curve25519-sha256,curve25519-sha256@libssh.org",
+    );
+    put_ssh_string(
+        &mut kexinit,
+        b"ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256,ssh-rsa",
+    );
+    let ciphers =
+        b"chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes128-ctr";
+    put_ssh_string(&mut kexinit, ciphers);
+    put_ssh_string(&mut kexinit, ciphers);
+    let macs = b"hmac-sha2-256-etm@openssh.com,hmac-sha2-256";
+    put_ssh_string(&mut kexinit, macs);
+    put_ssh_string(&mut kexinit, macs);
+    put_ssh_string(&mut kexinit, b"none");
+    put_ssh_string(&mut kexinit, b"none");
+    put_ssh_string(&mut kexinit, b"");
+    put_ssh_string(&mut kexinit, b"");
+    kexinit.push(0u8); // first_kex_packet_follows = false
+    kexinit.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    stream
+        .write_all(&encode_ssh_packet(&kexinit))
+        .await
+        .map_err(|e| BootstrapError::Remote(format!("ssh host-key scan write kexinit: {e}")))?;
+
+    let mut saw_server_kexinit = false;
+    for _ in 0..16 {
+        let pkt = read_ssh_packet(&mut stream).await?;
+        if pkt.first() == Some(&20) {
+            saw_server_kexinit = true;
+            break;
+        }
+    }
+    if !saw_server_kexinit {
+        return Err(BootstrapError::Remote(format!(
+            "ssh host-key scan did not receive server KEXINIT from {host}:{port}"
+        )));
+    }
+
+    // 发送 SSH_MSG_KEX_ECDH_INIT (30)，携带标准 X25519 生成元 u=9（仅读取公开主机公钥，不建立会话）。
+    let mut ecdh_init = Vec::with_capacity(37);
+    ecdh_init.push(30u8);
+    let mut qc = [0u8; 32];
+    qc[0] = 9;
+    put_ssh_string(&mut ecdh_init, &qc);
+    stream
+        .write_all(&encode_ssh_packet(&ecdh_init))
+        .await
+        .map_err(|e| BootstrapError::Remote(format!("ssh host-key scan write ecdh_init: {e}")))?;
+
+    for _ in 0..16 {
+        let pkt = read_ssh_packet(&mut stream).await?;
+        if pkt.first() == Some(&31) {
+            return extract_host_key_from_ecdh_reply(&pkt, host, port);
+        }
+    }
     Err(BootstrapError::Remote(format!(
-        "ssh-keyscan returned no valid host key for {host}:{port}"
+        "ssh-keyscan and RFC 8731 scan returned no valid host key for {host}:{port}"
     )))
+}
+
+async fn scan_host_key_rfc8731(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<ParsedHostKey, BootstrapError> {
+    if *cancel_rx.borrow() {
+        return Err(BootstrapError::Cancelled);
+    }
+    let fut = scan_host_key_rfc8731_inner(host, port);
+    tokio::select! {
+        res = tokio::time::timeout(timeout, fut) => {
+            match res {
+                Ok(inner) => inner,
+                Err(_) => Err(BootstrapError::Remote(format!(
+                    "ssh host-key scan timed out after {}s for {host}:{port}",
+                    timeout.as_secs()
+                ))),
+            }
+        }
+        _ = cancel_rx.wait_for(|v| *v) => Err(BootstrapError::Cancelled),
+    }
 }
 
 async fn run_ssh(
@@ -2044,6 +2288,20 @@ mod tests {
                 listening: None,
             },
             RemoteNetInterface {
+                name: "docker0".into(),
+                kind: "bridge".into(),
+                addrs: vec!["172.17.0.1/16".into()],
+                bridge_members: vec![],
+                listening: None,
+            },
+            RemoteNetInterface {
+                name: "br-52f9fda94f21".into(),
+                kind: "bridge".into(),
+                addrs: vec!["172.21.0.1/16".into()],
+                bridge_members: vec!["veth4c37d9e".into()],
+                listening: None,
+            },
+            RemoteNetInterface {
                 name: "enp0s20f0u1".into(),
                 kind: "usb_ethernet".into(),
                 addrs: vec!["10.0.0.3/24".into()],
@@ -2113,5 +2371,39 @@ mod tests {
 
         reg.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rfc8731_packet_encoding_and_ecdh_reply_host_key_extraction() {
+        let pkt = encode_ssh_packet(&[20, 1, 2, 3]);
+        assert!(pkt.len().is_multiple_of(8));
+        let pkt_len = u32::from_be_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]) as usize;
+        assert_eq!(pkt_len + 4, pkt.len());
+        assert!(pkt[4] >= 4);
+
+        // 构造合法的 ssh-ed25519 K_S 公钥块并封装为 SSH_MSG_KEX_ECDH_REPLY (31)
+        let mut ks = Vec::new();
+        put_ssh_string(&mut ks, b"ssh-ed25519");
+        put_ssh_string(&mut ks, &[0x42u8; 32]);
+        let mut reply = vec![31u8];
+        put_ssh_string(&mut reply, &ks);
+        put_ssh_string(&mut reply, &[0u8; 32]); // Q_S
+        put_ssh_string(&mut reply, &[0u8; 64]); // sig
+
+        let parsed = extract_host_key_from_ecdh_reply(&reply, "192.168.100.169", 22).unwrap();
+        assert_eq!(parsed.host_token, "192.168.100.169");
+        assert_eq!(parsed.key_type, "ssh-ed25519");
+        assert!(parsed.sha256_fingerprint.starts_with("SHA256:"));
+        assert_eq!(
+            parsed.canonical_line,
+            format!(
+                "192.168.100.169 ssh-ed25519 {}",
+                base64_encode_standard(&ks)
+            )
+        );
+
+        let parsed_custom_port =
+            extract_host_key_from_ecdh_reply(&reply, "192.168.100.169", 2222).unwrap();
+        assert_eq!(parsed_custom_port.host_token, "[192.168.100.169]:2222");
     }
 }
