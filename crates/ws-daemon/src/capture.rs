@@ -18,7 +18,7 @@ pub enum CaptureTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureState {
     pub target: CaptureTarget,
-    pub display_id: Option<u32>,
+    pub display_id: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,12 +85,22 @@ fn virtual_needs_restart_and_confirm(
         || state
             != ConfirmState::Confirmed(CaptureState {
                 target: CaptureTarget::Virtual,
-                display_id: Some(id),
+                display_id: id,
             })
 }
 
-fn physical_needs_restart_and_confirm(changed: bool, state: ConfirmState) -> bool {
-    changed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhysicalConfirmAction {
+    /// 已在当前主屏上确认且配置未改。
+    AlreadyConfirmed,
+    /// 配置未改但尚未确认当前主屏（首次请求或主屏编号变更）：先读日志确认，不符再重启。
+    VerifyOrRestart,
+    /// 配置有改、或前态为 Virtual / Dirty：必须重启并读回确认。
+    RestartAndConfirm,
+}
+
+fn physical_confirm_action(changed: bool, state: ConfirmState, main: u32) -> PhysicalConfirmAction {
+    if changed
         || state == ConfirmState::Dirty
         || matches!(
             state,
@@ -99,6 +109,19 @@ fn physical_needs_restart_and_confirm(changed: bool, state: ConfirmState) -> boo
                 ..
             })
         )
+    {
+        return PhysicalConfirmAction::RestartAndConfirm;
+    }
+    if state
+        == ConfirmState::Confirmed(CaptureState {
+            target: CaptureTarget::Physical,
+            display_id: main,
+        })
+    {
+        PhysicalConfirmAction::AlreadyConfirmed
+    } else {
+        PhysicalConfirmAction::VerifyOrRestart
+    }
 }
 
 impl<H: SunshineHost> CaptureController<H> {
@@ -170,7 +193,7 @@ impl<H: SunshineHost> CaptureController<H> {
         let changed = sunshine::conf::set_output_name(&self.sunshine.paths, Some(&id.to_string()))?;
         let state = CaptureState {
             target: CaptureTarget::Virtual,
-            display_id: Some(id),
+            display_id: id,
         };
         let needs_confirm = {
             let confirm_state = self
@@ -185,6 +208,33 @@ impl<H: SunshineHost> CaptureController<H> {
                 .map_err(|e| CaptureError::Unconfirmed(format!("{e:?}")))?;
         }
         Ok(state)
+    }
+
+    async fn confirm_physical_selection(
+        &self,
+        action: PhysicalConfirmAction,
+        main: u32,
+    ) -> Result<(), CaptureError> {
+        match action {
+            PhysicalConfirmAction::AlreadyConfirmed => Ok(()),
+            PhysicalConfirmAction::VerifyOrRestart => {
+                let already_selected =
+                    self.sunshine.read_run().await.is_some_and(|run| {
+                        sunshine::log::confirm_selected_display(&run, main).is_ok()
+                    });
+                if already_selected {
+                    return Ok(());
+                }
+                let run = self.sunshine.restart_and_wait().await?;
+                sunshine::log::confirm_selected_display(&run, main)
+                    .map_err(|e| CaptureError::Unconfirmed(format!("{e:?}")))
+            }
+            PhysicalConfirmAction::RestartAndConfirm => {
+                let run = self.sunshine.restart_and_wait().await?;
+                sunshine::log::confirm_selected_display(&run, main)
+                    .map_err(|e| CaptureError::Unconfirmed(format!("{e:?}")))
+            }
+        }
     }
 
     async fn ensure_physical(&self) -> Result<CaptureState, CaptureError> {
@@ -202,20 +252,16 @@ impl<H: SunshineHost> CaptureController<H> {
         sunshine::conf::clear_owned_output_name(&self.sunshine.paths)?;
         let state = CaptureState {
             target: CaptureTarget::Physical,
-            display_id: None,
+            display_id: main,
         };
-        let needs_confirm = {
+        let action = {
             let confirm_state = self
                 .confirm_state
                 .lock()
                 .expect("capture confirm-state mutex poisoned");
-            physical_needs_restart_and_confirm(changed, *confirm_state)
+            physical_confirm_action(changed, *confirm_state, main)
         };
-        if needs_confirm {
-            let run = self.sunshine.restart_and_wait().await?;
-            sunshine::log::confirm_selected_display(&run, main)
-                .map_err(|e| CaptureError::Unconfirmed(format!("{e:?}")))?;
-        }
+        self.confirm_physical_selection(action, main).await?;
         Ok(state)
     }
 }
@@ -227,14 +273,14 @@ mod tests {
     fn virtual_state(id: u32) -> CaptureState {
         CaptureState {
             target: CaptureTarget::Virtual,
-            display_id: Some(id),
+            display_id: id,
         }
     }
 
-    fn physical_state() -> CaptureState {
+    fn physical_state(id: u32) -> CaptureState {
         CaptureState {
             target: CaptureTarget::Physical,
-            display_id: None,
+            display_id: id,
         }
     }
 
@@ -273,7 +319,7 @@ mod tests {
         assert!(virtual_needs_restart_and_confirm(
             false,
             false,
-            ConfirmState::Confirmed(physical_state()),
+            ConfirmState::Confirmed(physical_state(3)),
             7
         ));
         assert!(!virtual_needs_restart_and_confirm(
@@ -286,32 +332,114 @@ mod tests {
 
     #[test]
     fn physical_confirmation_decision() {
-        assert!(physical_needs_restart_and_confirm(
-            true,
-            ConfirmState::Unknown
-        ));
-        assert!(physical_needs_restart_and_confirm(
-            false,
-            ConfirmState::Confirmed(virtual_state(7))
-        ));
+        assert_eq!(
+            physical_confirm_action(true, ConfirmState::Unknown, 3),
+            PhysicalConfirmAction::RestartAndConfirm
+        );
+        assert_eq!(
+            physical_confirm_action(false, ConfirmState::Confirmed(virtual_state(7)), 3),
+            PhysicalConfirmAction::RestartAndConfirm
+        );
         // 上次失败后即使 conf 已是目标状态（changed=false）也必须重新 restart+confirm。
-        assert!(physical_needs_restart_and_confirm(
-            false,
-            ConfirmState::Dirty
+        assert_eq!(
+            physical_confirm_action(false, ConfirmState::Dirty, 3),
+            PhysicalConfirmAction::RestartAndConfirm
+        );
+        assert_eq!(
+            physical_confirm_action(true, ConfirmState::Dirty, 3),
+            PhysicalConfirmAction::RestartAndConfirm
+        );
+        // (review-2 #5) 首次请求（Unknown）或主屏编号变化后不得跳过确认：先读日志，不符再重启。
+        assert_eq!(
+            physical_confirm_action(false, ConfirmState::Unknown, 3),
+            PhysicalConfirmAction::VerifyOrRestart
+        );
+        assert_eq!(
+            physical_confirm_action(false, ConfirmState::Confirmed(physical_state(3)), 5),
+            PhysicalConfirmAction::VerifyOrRestart
+        );
+        // 已确认同一物理主屏且 conf 未改 ⇒ 幂等跳过。
+        assert_eq!(
+            physical_confirm_action(false, ConfirmState::Confirmed(physical_state(3)), 3),
+            PhysicalConfirmAction::AlreadyConfirmed
+        );
+    }
+
+    fn log_with_selected(id: u32) -> String {
+        format!(
+            "[2026-12-01 01:00:00.000]: Info: Sunshine version: 2026.1128.53041 commit: abc\n\
+             [2026-12-01 01:00:00.001]: Info: Currently available display devices:\n\
+             [\n  {{\n    \"display_name\": \"3\"\n  }},\n  {{\n    \"display_name\": \"7\"\n  }}\n]\n\
+             [2026-12-01 01:00:00.002]: Info: Configuring selected display ({id}) to stream\n\
+             [2026-12-01 01:00:00.003]: Info: Starting main loop\n"
+        )
+    }
+
+    struct RestartingHost {
+        log_path: std::path::PathBuf,
+        after_restart_id: u32,
+        restarts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::sunshine::SunshineHost for RestartingHost {
+        fn verify_install(
+            &self,
+        ) -> Result<crate::sunshine::install::InstallInfo, crate::sunshine::install::InstallError>
+        {
+            unimplemented!()
+        }
+        fn set_credentials(
+            &self,
+            _: &crate::sunshine::creds::AdminCredentials,
+        ) -> Result<(), crate::sunshine::HostError> {
+            unimplemented!()
+        }
+        fn restart(&self) -> Result<(), crate::sunshine::HostError> {
+            self.restarts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // 原子替换以改变 inode，模拟 Sunshine 重启后新日志。
+            crate::fsutil::atomic_write(
+                &self.log_path,
+                log_with_selected(self.after_restart_id).as_bytes(),
+                0o600,
+            )
+            .map_err(|e| crate::sunshine::HostError::Process(e.to_string()))
+        }
+    }
+
+    // (review-2 #5) 首次请求物理屏：日志里实际选中的是副屏 7 ⇒ 触发重启并确认主屏 3；
+    // 日志里已选中主屏 3 ⇒ 直接确认、不重启。
+    #[tokio::test]
+    async fn verify_or_restart_checks_live_log_before_confirming() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sc = tmp.path().join("sc");
+        let ss = tmp.path().join("ss");
+        std::fs::create_dir_all(&sc).unwrap();
+        std::fs::create_dir_all(&ss).unwrap();
+        let log_path = sc.join("sunshine.log");
+        std::fs::write(&log_path, log_with_selected(7)).unwrap();
+        let host = Arc::new(RestartingHost {
+            log_path: log_path.clone(),
+            after_restart_id: 3,
+            restarts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let sunshine = Arc::new(crate::sunshine::Sunshine::new(
+            crate::sunshine::SunshinePaths::with_dirs(sc, ss),
+            Arc::clone(&host),
         ));
-        assert!(physical_needs_restart_and_confirm(
-            true,
-            ConfirmState::Dirty
-        ));
-        // 新进程 + output_name 已缺省 → 物理默认即主屏，保持 no-op。
-        assert!(!physical_needs_restart_and_confirm(
-            false,
-            ConfirmState::Unknown
-        ));
-        assert!(!physical_needs_restart_and_confirm(
-            false,
-            ConfirmState::Confirmed(physical_state())
-        ));
+        let ctl = CaptureController::new(sunshine);
+
+        // 1. 运行中 Sunshine 实际选中副屏 7（与主屏 3 不符）⇒ 必须重启并确认 3。
+        ctl.confirm_physical_selection(PhysicalConfirmAction::VerifyOrRestart, 3)
+            .await
+            .unwrap();
+        assert_eq!(host.restarts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. 现在日志已确认选中 3 ⇒ VerifyOrRestart 直接通过，不再重启。
+        ctl.confirm_physical_selection(PhysicalConfirmAction::VerifyOrRestart, 3)
+            .await
+            .unwrap();
+        assert_eq!(host.restarts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     struct DummyHost;

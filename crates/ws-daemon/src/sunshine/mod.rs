@@ -305,7 +305,7 @@ impl<H: SunshineHost> Sunshine<H> {
     }
 
     /// 有界读取当前一次启动日志，移出工作线程。
-    async fn read_run(&self) -> Option<String> {
+    pub(crate) async fn read_run(&self) -> Option<String> {
         let conf = conf::SunshineConf::read(&self.paths.conf_file).unwrap_or_default();
         let log_file = self.paths.log_file(&conf);
         tokio::task::spawn_blocking(move || log::read_current_run(&log_file).ok().flatten())

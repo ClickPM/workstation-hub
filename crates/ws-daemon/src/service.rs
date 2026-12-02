@@ -639,10 +639,7 @@ impl<H: SunshineHost> DaemonService<H> {
                 crate::capture::CaptureTarget::Virtual => "virtual",
             });
             let _ = enc.str("display_id");
-            let id = match state.display_id {
-                Some(v) => v.to_string(),
-                None => objc2_core_graphics::CGMainDisplayID().to_string(),
-            };
+            let id = state.display_id.to_string();
             let _ = enc.str(&id);
         }
         RawCbor::from_bytes(buf).unwrap_or_else(|_| RawCbor::from_bytes(vec![0xf6]).expect("null"))
@@ -837,10 +834,7 @@ impl<H: SunshineHost> DaemonService<H> {
                     // 无论成败都刷新显示器缓存。
                     let _ = self.refresh_displays().await;
                     let state = result?;
-                    let display_id = match state.display_id {
-                        Some(id) => id.to_string(),
-                        None => objc2_core_graphics::CGMainDisplayID().to_string(),
-                    };
+                    let display_id = state.display_id.to_string();
                     Ok(RpcResult::DisplayEnsureCaptureTarget(
                         rpc::EnsureCaptureTargetResult {
                             target: params.target,
@@ -1252,6 +1246,106 @@ mod tests {
         assert_eq!(
             states.master_states.lock().unwrap().get(&h),
             Some(&rpc::MasterState::Awake)
+        );
+    }
+
+    // (review-2 #5) 快照使用已确认保存的物理屏 display_id，不再现调 CGMainDisplayID()。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn snapshot_uses_stored_confirmed_physical_display_id() {
+        struct DummyHost;
+        impl SunshineHost for DummyHost {
+            fn verify_install(
+                &self,
+            ) -> Result<crate::sunshine::install::InstallInfo, crate::sunshine::install::InstallError>
+            {
+                unimplemented!()
+            }
+            fn set_credentials(
+                &self,
+                _: &crate::sunshine::creds::AdminCredentials,
+            ) -> Result<(), crate::sunshine::HostError> {
+                unimplemented!()
+            }
+            fn restart(&self) -> Result<(), crate::sunshine::HostError> {
+                unimplemented!()
+            }
+        }
+        struct DummyDdc;
+        impl crate::display::DdcBackend for DummyDdc {
+            fn list(&self) -> Result<Vec<crate::display::DisplayInfo>, crate::display::DdcError> {
+                Ok(Vec::new())
+            }
+            fn read_vcp(
+                &self,
+                _: &str,
+                _: u8,
+            ) -> Result<crate::display::VcpValue, crate::display::DdcError> {
+                unimplemented!()
+            }
+            fn write_vcp(&self, _: &str, _: u8, _: u16) -> Result<(), crate::display::DdcError> {
+                unimplemented!()
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let sunshine = Arc::new(Sunshine::new(
+            crate::sunshine::SunshinePaths::with_dirs(tmp.path().join("sc"), tmp.path().join("ss")),
+            Arc::new(DummyHost),
+        ));
+        let capture = Arc::new(crate::capture::CaptureController::new(sunshine.clone()));
+        // 故意写入一个不可能是当前 CGMainDisplayID() 的编号。
+        capture.seed_confirmed_for_test(crate::capture::CaptureState {
+            target: crate::capture::CaptureTarget::Physical,
+            display_id: 987_654,
+        });
+        let store = crate::trust::TrustStore::load(&tmp.path().join("trust.toml")).unwrap();
+        let tls = ws_core::tls::TrustStore::new(vec![]);
+        let slot = HandleSlot::new();
+        let tm = Arc::new(TrustManager::new(store, tls, slot.clone()));
+        let cfg = crate::config::parse_daemon_config("[network]\nlisten = [\"127.0.0.1:7443\"]\n")
+            .unwrap();
+        let svc = DaemonService::new(
+            Arc::new(DisplayService::new(Arc::new(DummyDdc), host().to_string())),
+            Arc::new(MacPower),
+            sunshine,
+            Some(capture),
+            cfg,
+            host(),
+            slot,
+            tm,
+            PairingCoordinator::new(Duration::from_secs(1)),
+        );
+        let peer = PeerInfo {
+            host_id: host(),
+            remote_addr: "127.0.0.1:9999".parse().unwrap(),
+            session_id: SessionId::from([1u8; 16]),
+            connection_id: 1,
+        };
+        let raw = svc.encode_snapshot(&peer);
+        let mut d = minicbor::Decoder::new(raw.as_bytes());
+        let len = d.map().unwrap().unwrap();
+        let mut found = None;
+        for _ in 0..len {
+            let k = d.str().unwrap().to_owned();
+            if k == "capture_target" {
+                let inner = d.map().unwrap().unwrap();
+                let mut target = None;
+                let mut id = None;
+                for _ in 0..inner {
+                    match d.str().unwrap() {
+                        "target" => target = Some(d.str().unwrap().to_owned()),
+                        "display_id" => id = Some(d.str().unwrap().to_owned()),
+                        _ => d.skip().unwrap(),
+                    }
+                }
+                found = Some((target, id));
+            } else {
+                d.skip().unwrap();
+            }
+        }
+        assert_eq!(
+            found,
+            Some((Some("physical".to_owned()), Some("987654".to_owned())))
         );
     }
 }

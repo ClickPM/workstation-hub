@@ -449,7 +449,7 @@ mod imp {
             .await
             .map_err(|e| format!("virtual ensure failed: {e}"))?;
         let virtual_ms = start.elapsed().as_millis();
-        let id = state.display_id.ok_or("virtual state lacks display id")?;
+        let id = state.display_id;
         let uuid = vdisplay::uuid_for_display(id).unwrap_or_default();
         let identity_virtual = log_identity(&controller.sunshine);
         println!("virtual_created_id: {id}");
@@ -544,7 +544,7 @@ mod imp {
             .await
             .map_err(|e| format!("second virtual ensure failed: {e}"))?;
         require(
-            state2.display_id == Some(id),
+            state2.display_id == id,
             "second virtual returned a different id",
         )?;
         require(
