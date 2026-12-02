@@ -122,6 +122,12 @@
   6. `[P2]` `crates/ws-agent/src/main.rs:615-627` `sensor_task` 串行 `.await` 远端策略 RPC 可能延迟后续 `NetworkChanged` / 亮屏取消 → **审查边界（非阻断机制项），记 `rounds/BACKLOG.md`（P1）** → 本轮不新增队列机制，第 2 轮 `--note` 提示勿重复报。
   7. `[P3]` `crates/ws-agent/src/win32/sensors.rs:240-264` `should_emit_net` 为前缘 100ms 限流而非后缘防抖 → **审查边界（非阻断机制项），记 `rounds/BACKLOG.md`（P5）** → 本轮不新增定时器机制，第 2 轮 `--note` 提示勿重复报。
   - **第 1 轮整改与验证**：提交 `9532567`（R1-#1）、`19b9eba`（R1-#4）、`149c64a`（R1-#2）、`760f948`（R1-#3）、`829c31f`（R1-#5）；5 项先失败回归 / Arch `.bak` 回滚 / Mac BSD `awk` 复现全部先败后过，主控在 ROG 复核 `scripts/validate.sh`（7/7，`ws-agent` 44 + bin 3 / `ws-cli` 3）与 `--no-default-features` clippy 通过，Dev 在 Mac 与 Arch 同过 `validate.sh` 7/7 且三机零 `.ws-dev-*.lock` 残留。
+- **第 2 轮**（`408567c...86affc8`，`--scope branch`，`.review/runs/20261202-201129-1840-review.out.md`，927 s，`gemini-4-hydrogen-tiered-xhigh`，审查前后 `git status --porcelain` 均为空）：**`findings: 5（high 3 / P2 1 / P3 1）`**
+  1. `[high]` `crates/ws-agent/src/registry.rs:566-586` `HostRegistry::rollback_to_last_good` 优先调用 `rollback_file(&path)` 用旧 `.bak` 覆盖磁盘导致 `SelfWriteSuppressor` 失配并把运行态悄然回退到更早版本 → **采纳** → 删除 `.bak` 回滚分支，直接原子写回内存权威快照 `last_good`，先写先失败单测再修。
+  2. `[high]` `extras/install.sh:380-413,430-462,487-536,554-558` 与 `crates/ws-agent/src/bootstrap.rs:1209-1228` 未清理历史 `.bak`/`.current.prev` 且预检失败后无条件回滚会将正常在线 daemon 降级，且 macOS/Linux 首次安装与 macOS 升级回滚缺少服务卸载/重载 → **采纳** → 在 `$STAGING_DIR/.install_state` 落状态标记，无标记不回滚，`fresh` 卸载移除新建应用/服务，macOS 升级回滚配对 `bootout` + `bootstrap`，在 Mac/Arch 隔离验证先败后过。
+  3. `[high]` `crates/ws-agent/src/main.rs:224-345,375-412,547-557` `AgentLocalService` 丢弃 `RemoteEvent` 载荷（覆盖远端健康/租约降级状态、忽略 `DisplayChanged`/`OwnerChanged`）并漏发 `ChannelStateChanged`、`Applied` 告警清除/`added`/`removed`、`hosts_remove`、`trust_remove` 等 `state_delta` → **采纳** → `HealthTracker` 合并远端健康态、显示事件刷新并推 `Topic::Displays`、补齐各处 `Hosts`/`Channels`/`Health` 增量，先写单测再修。
+  4. `[P2]` `crates/ws-agent/src/local_ipc.rs:593-610` `state.subscribe` 在 `snapshot()` 与管线写出之后才注册广播器，窗口期内增量静默丢失 → **采纳** → 改为在 `snapshot().await` 之前注册广播器并按 `seq <= baseline_seq` 去重（含 `Resync` 重设基准），先写先失败并发单测再修。
+  5. `[P3]` `extras/install.sh:127-223` 无 `python3` 走 POSIX `awk` 降级分支时缺少 `VERSION` / `ARTIFACT_NAME` / `EXPECTED_SHA256` / `REGISTER_SERVICE` / `LISTEN_PORT` 的 shell 二次校验 → **采纳** → 在 shell 二次防御段用 POSIX `case` 补齐 5 字段格式与范围校验并测通先败后过。
 
 ## 失败处理
 
