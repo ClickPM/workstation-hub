@@ -318,13 +318,10 @@ impl<H: SunshineHost> Sunshine<H> {
         Ok(())
     }
 
-    /// 当前一次启动日志里三个强制键是否全部符合（有界读取；读不到为 None）。
+    /// 当前一次启动日志里三个强制键的运行态：明确有不符值返回 Some(false)，
+    /// 三项全齐且相符返回 Some(true)，读不到日志或缺项返回 None（无法确认，不触发重启）。
     async fn live_enforced(&self) -> Option<bool> {
-        self.read_run().await.map(|run| {
-            conf::ENFORCED
-                .iter()
-                .all(|(k, v)| log::configured_value(&run, k) == Some(*v))
-        })
+        self.read_run().await.as_deref().and_then(run_live_enforced)
     }
 
     /// 有界读取当前一次启动日志，移出工作线程。
@@ -361,11 +358,7 @@ impl<H: SunshineHost> Sunshine<H> {
             let output_name = conf.get("output_name").map(str::to_owned);
             let log_file = paths.log_file(&conf);
             let run = log::read_current_run(&log_file).ok().flatten();
-            let live_enforced = run.as_deref().map(|run| {
-                conf::ENFORCED
-                    .iter()
-                    .all(|(k, v)| log::configured_value(run, k) == Some(*v))
-            });
+            let live_enforced = run.as_deref().and_then(run_live_enforced);
             let encoders = run.as_deref().map(log::found_encoders).unwrap_or_default();
             let capture_backend = run
                 .as_deref()
@@ -414,6 +407,18 @@ impl<H: SunshineHost> Sunshine<H> {
             capture_backend,
         }
     }
+}
+
+fn run_live_enforced(run: &str) -> Option<bool> {
+    let mut all_present = true;
+    for (k, v) in conf::ENFORCED {
+        match log::configured_value(run, k) {
+            Some(actual) if actual != v => return Some(false),
+            Some(_) => {}
+            None => all_present = false,
+        }
+    }
+    all_present.then_some(true)
 }
 
 fn build_api(paths: &SunshinePaths) -> Result<SunshineApi, SunshineError> {
@@ -519,5 +524,73 @@ mod tests {
             sunshine.api_async().await,
             Err(SunshineError::CredentialsUnavailable)
         ));
+    }
+
+    // (review-3 #4) 日志保留版本标记但缺少某项强制记录时，live_enforced 必须返回 None（未知，不重启）；
+    // 只有明确读到不同值时才返回 Some(false)。
+    #[tokio::test]
+    async fn live_enforced_missing_key_returns_none_and_mismatch_returns_some_false() {
+        struct NoRestartHost;
+        impl SunshineHost for NoRestartHost {
+            fn verify_install(&self) -> Result<InstallInfo, install::InstallError> {
+                unimplemented!()
+            }
+            fn set_credentials(&self, _: &creds::AdminCredentials) -> Result<(), HostError> {
+                unimplemented!()
+            }
+            fn restart(&self) -> Result<(), HostError> {
+                panic!("must not restart when a mandatory key is missing from log");
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let sc = tmp.path().join("sc");
+        let ss = tmp.path().join("ss");
+        std::fs::create_dir_all(&sc).unwrap();
+        std::fs::create_dir_all(&ss).unwrap();
+        let log_path = sc.join("sunshine.log");
+        let sunshine = Sunshine::new(SunshinePaths::with_dirs(sc, ss), Arc::new(NoRestartHost));
+
+        // 1. 缺少 wan_encryption_mode，其余两项符合 → None，不触发重启。
+        std::fs::write(
+            &log_path,
+            "[a]: Info: Sunshine version: 2026.1128.53041\n\
+             [a]: Info: config: 'origin_web_ui_allowed' = pc\n\
+             [a]: Info: config: 'lan_encryption_mode' = 2\n\
+             [a]: Info: Starting main loop\n",
+        )
+        .unwrap();
+        let live = sunshine.live_enforced().await;
+        assert_eq!(
+            live, None,
+            "missing mandatory config line must be unknown (None), not mismatch"
+        );
+        assert!(!needs_restart(false, false, live));
+
+        // 2. 明确读到不符值（即使同时缺另一项）→ Some(false)，触发重启。
+        std::fs::write(
+            &log_path,
+            "[a]: Info: Sunshine version: 2026.1128.53041\n\
+             [a]: Info: config: 'origin_web_ui_allowed' = pc\n\
+             [a]: Info: config: 'lan_encryption_mode' = 0\n\
+             [a]: Info: Starting main loop\n",
+        )
+        .unwrap();
+        let live = sunshine.live_enforced().await;
+        assert_eq!(live, Some(false));
+        assert!(needs_restart(false, false, live));
+
+        // 3. 三项齐全且全部符合 → Some(true)，不触发重启。
+        std::fs::write(
+            &log_path,
+            "[a]: Info: Sunshine version: 2026.1128.53041\n\
+             [a]: Info: config: 'origin_web_ui_allowed' = pc\n\
+             [a]: Info: config: 'lan_encryption_mode' = 2\n\
+             [a]: Info: config: 'wan_encryption_mode' = 2\n\
+             [a]: Info: Starting main loop\n",
+        )
+        .unwrap();
+        let live = sunshine.live_enforced().await;
+        assert_eq!(live, Some(true));
+        assert!(!needs_restart(false, false, live));
     }
 }
