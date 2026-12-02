@@ -77,6 +77,7 @@ mod daemon {
     use tokio::sync::mpsc;
     use ws_agent::bootstrap::{BootstrapManager, BootstrapOptions};
     use ws_agent::check::CheckOptions;
+    use ws_agent::clipboard::ClipboardCoordinator;
     use ws_agent::display::{
         DisplayCoordinator, DisplayCoordinatorConfig, RegistryRemoteDisplay, Win32DdcBackend,
     };
@@ -108,6 +109,10 @@ mod daemon {
         LocalHostsRemoveResult, LocalLeaseState, LocalPolicyListResult, LocalPolicyReloadResult,
         LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult, SnapshotHealth,
         SnapshotTransfers, StateDelta, StateSnapshot, Topic, encode_raw,
+    };
+    use ws_proto::local::{
+        LocalClipboardCancelParams, LocalClipboardCancelResult, LocalClipboardSettingsParams,
+        LocalClipboardStatusParams, LocalClipboardStatusResult,
     };
     use ws_proto::wire::Capability;
     use ws_proto::wire::event::{EventBody, HealthStatus};
@@ -247,6 +252,7 @@ mod daemon {
         broadcaster: StateBroadcaster,
         seq: Arc<AtomicU64>,
         health: Arc<StdMutex<HealthTracker>>,
+        clipboard: Arc<ClipboardCoordinator>,
     }
 
     impl AgentLocalService {
@@ -320,6 +326,38 @@ mod daemon {
             }
         }
 
+        async fn emit_clipboard_upsert(&self, host_id: &str) {
+            // 快照与发布同代际：snapshot_row 观察租约，publish 在 registry 锁内
+            // 比对当前代后同步发射；替换 / 删除后的过期行绝不复活。
+            let (row, lease) = self.clipboard.snapshot_row(host_id).await;
+            let encoded = row.and_then(|state| encode_raw(&state).ok());
+            let key = host_id.to_owned();
+            self.registry
+                .publish_clipboard_if_current(host_id, lease.as_ref(), || {
+                    if let Some(raw) = encoded {
+                        self.emit_topic_upsert(Topic::Clipboard, key, Some(raw));
+                    } else {
+                        self.emit_topic_remove(Topic::Clipboard, key);
+                    }
+                })
+                .await;
+        }
+
+        /// 主机移除路径的剪贴板行清除：observed=None 仅当当前无 actor 时发布，
+        /// 主机被立即重加（新租约）时不清除新行。
+        async fn emit_clipboard_remove_guarded(&self, host_id: &str) {
+            let key = host_id.to_owned();
+            self.registry
+                .publish_clipboard_if_current(host_id, None, || {
+                    // 历史清除与移除事件在同一 registry 状态快照内：
+                    // 仅当主机当前确实不存在（或身份已替换）才清理，
+                    // 避免过期 purge 删掉更新身份的记录。
+                    self.clipboard.purge_host(&key);
+                    self.emit_topic_remove(Topic::Clipboard, key);
+                })
+                .await;
+        }
+
         async fn emit_bootstrap_delta(&self, res: &LocalHostsBootstrapResult) {
             if res.status != LocalBootstrapStatus::Completed {
                 return;
@@ -372,6 +410,17 @@ mod daemon {
                         value: Some(raw),
                     });
                 }
+                let clip_snap = self.clipboard.snapshot(Some(host_id)).await;
+                if let Some(clip) = clip_snap.items.into_iter().next()
+                    && let Ok(raw) = encode_raw(&clip)
+                {
+                    ops.push(DeltaOp {
+                        topic: Topic::Clipboard,
+                        op: DeltaOpKind::Upsert,
+                        key: host_id.clone(),
+                        value: Some(raw),
+                    });
+                }
             }
             self.emit_ops(ops);
         }
@@ -404,6 +453,14 @@ mod daemon {
                     let channels_by_id: HashMap<String, _> = self
                         .registry
                         .channel_snapshots()
+                        .await
+                        .items
+                        .into_iter()
+                        .map(|c| (c.host_id.clone(), c))
+                        .collect();
+                    let clipboard_by_id: HashMap<String, _> = self
+                        .clipboard
+                        .snapshot(None)
                         .await
                         .items
                         .into_iter()
@@ -450,6 +507,16 @@ mod daemon {
                                 value: Some(raw),
                             });
                         }
+                        if let Some(clip) = clipboard_by_id.get(&id)
+                            && let Ok(raw) = encode_raw(clip)
+                        {
+                            ops.push(DeltaOp {
+                                topic: Topic::Clipboard,
+                                op: DeltaOpKind::Upsert,
+                                key: id.clone(),
+                                value: Some(raw),
+                            });
+                        }
                         let health_entry = self.health_entry_for(&id);
                         if let Ok(raw) = encode_raw(&health_entry) {
                             ops.push(DeltaOp {
@@ -460,7 +527,9 @@ mod daemon {
                             });
                         }
                     }
+                    let mut clip_removed = Vec::new();
                     for id in removed {
+                        clip_removed.push(id.clone());
                         ops.push(DeltaOp {
                             topic: Topic::Hosts,
                             op: DeltaOpKind::Remove,
@@ -476,11 +545,14 @@ mod daemon {
                         ops.push(DeltaOp {
                             topic: Topic::Health,
                             op: DeltaOpKind::Remove,
-                            key: id,
+                            key: id.clone(),
                             value: None,
                         });
                     }
                     self.emit_ops(ops);
+                    for id in &clip_removed {
+                        self.emit_clipboard_remove_guarded(id).await;
+                    }
                 }
                 ReloadOutcome::RolledBack { reason, .. } => {
                     tracing::warn!(reason = %reason, "hosts.toml hot reload rolled back");
@@ -542,11 +614,13 @@ mod daemon {
                         ops.push(DeltaOp {
                             topic: Topic::Health,
                             op: DeltaOpKind::Upsert,
-                            key: host_id,
+                            key: host_id.clone(),
                             value: Some(raw),
                         });
                     }
                     self.emit_ops(ops);
+                    // 信道状态翻转影响 negotiated clipboard 路由与 supported。
+                    self.emit_clipboard_upsert(&host_id).await;
                 }
                 RegistryNotification::ConfigRollbackAlert { file_name, reason } => {
                     self.health.lock().expect("health").agent_alert =
@@ -555,6 +629,17 @@ mod daemon {
                     if let Ok(raw) = encode_raw(&entry) {
                         self.emit_topic_upsert(Topic::Health, "agent".into(), Some(raw));
                     }
+                }
+                RegistryNotification::ClipboardOffer {
+                    host_id,
+                    peer,
+                    session,
+                    instance,
+                    offer,
+                } => {
+                    // 仅元数据入队；绝不在这里 await 传输或读取正文。
+                    self.clipboard
+                        .offer(host_id, peer, session, instance, offer);
                 }
                 RegistryNotification::RemoteEvent { host_id, event } => match event {
                     ChannelEvent::Event(ev) => match ev.body {
@@ -609,6 +694,8 @@ mod daemon {
                         }
                         EventBody::ClipOffer(_) | EventBody::Unknown { .. } => {}
                     },
+                    // offer 走 RegistryNotification::ClipboardOffer 专用路径；此处不再出现。
+                    ChannelEvent::ClipboardOffer { .. } => {}
                     ChannelEvent::Snapshot(snap) => {
                         let mut ops = Vec::new();
                         if let Some((status, msg)) = parse_snapshot_health(&snap.state) {
@@ -687,6 +774,7 @@ mod daemon {
                 let displays = self.display.displays_snapshot().await;
                 let transfers = SnapshotTransfers { items: Vec::new() };
                 let health = self.build_health_snapshot();
+                let clipboard = self.clipboard.snapshot(None).await;
 
                 StateSnapshot {
                     seq,
@@ -695,6 +783,7 @@ mod daemon {
                     displays: encode_raw(&displays).expect("encode displays snapshot"),
                     transfers: encode_raw(&transfers).expect("encode transfers snapshot"),
                     health: encode_raw(&health).expect("encode health snapshot"),
+                    clipboard: Some(encode_raw(&clipboard).expect("encode clipboard snapshot")),
                 }
             })
         }
@@ -744,6 +833,7 @@ mod daemon {
                         value: Some(raw),
                     });
                 }
+                self.emit_clipboard_upsert(&res.host.id).await;
                 if !res.host.enabled || prev_active != Some(is_active) {
                     let health_entry = self.health_entry_for(&res.host.id);
                     if let Ok(raw) = encode_raw(&health_entry) {
@@ -779,7 +869,8 @@ mod daemon {
                     }
                     self.emit_topic_remove(Topic::Hosts, id.clone());
                     self.emit_topic_remove(Topic::Channels, id.clone());
-                    self.emit_topic_remove(Topic::Health, id);
+                    self.emit_topic_remove(Topic::Health, id.clone());
+                    self.emit_clipboard_remove_guarded(&id).await;
                 }
                 Ok(res)
             })
@@ -914,6 +1005,73 @@ mod daemon {
             })
         }
 
+        fn clipboard_status(
+            &self,
+            params: LocalClipboardStatusParams,
+        ) -> BoxFuture<'_, Result<LocalClipboardStatusResult, WireError>> {
+            Box::pin(async move {
+                if let Some(ref id) = params.host_id
+                    && self.registry.get_host_config(id).await.is_none()
+                {
+                    return Err(wire_err(ErrorCode::InvalidParams, "host not found"));
+                }
+                Ok(self.clipboard.snapshot(params.host_id.as_deref()).await)
+            })
+        }
+
+        fn clipboard_settings(
+            &self,
+            params: LocalClipboardSettingsParams,
+        ) -> BoxFuture<'_, Result<ws_proto::local::LocalClipboardState, WireError>> {
+            Box::pin(async move {
+                if params.enabled.is_none() && params.text.is_none() && params.image.is_none() {
+                    return Err(wire_err(
+                        ErrorCode::InvalidParams,
+                        "at least one clipboard setting is required",
+                    ));
+                }
+                let Some(before) = self.registry.get_host_config(&params.host_id).await else {
+                    return Err(wire_err(ErrorCode::InvalidParams, "host not found"));
+                };
+                if before.os != ws_proto::config::hosts::Os::Macos {
+                    return Err(wire_err(
+                        ErrorCode::NotSupported,
+                        "clipboard settings are macOS-only",
+                    ));
+                }
+                let updated = self
+                    .registry
+                    .set_clipboard(params.clone())
+                    .await
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
+                // 租约失效由 registry reconcile_locked 权威执行（写盘 + 协调完成、
+                // 先于本响应返回）；此处仅广播状态增量。
+                self.emit_clipboard_upsert(&updated.id).await;
+                let snap = self.clipboard.snapshot(Some(&updated.id)).await;
+                snap.items.into_iter().next().ok_or_else(|| {
+                    wire_err(ErrorCode::Internal, "clipboard state missing after update")
+                })
+            })
+        }
+
+        fn clipboard_cancel(
+            &self,
+            params: LocalClipboardCancelParams,
+        ) -> BoxFuture<'_, Result<LocalClipboardCancelResult, WireError>> {
+            Box::pin(async move {
+                if self
+                    .registry
+                    .get_host_config(&params.host_id)
+                    .await
+                    .is_none()
+                {
+                    return Err(wire_err(ErrorCode::InvalidParams, "host not found"));
+                }
+                let cancelled = self.clipboard.cancel(&params.host_id);
+                Ok(LocalClipboardCancelResult { cancelled })
+            })
+        }
+
         fn trust_list(&self) -> BoxFuture<'_, Result<LocalTrustListResult, WireError>> {
             Box::pin(async move { Ok(self.registry.trust_list().await) })
         }
@@ -947,7 +1105,8 @@ mod daemon {
                     }
                     self.emit_topic_remove(Topic::Hosts, id.clone());
                     self.emit_topic_remove(Topic::Channels, id.clone());
-                    self.emit_topic_remove(Topic::Health, id);
+                    self.emit_topic_remove(Topic::Health, id.clone());
+                    self.emit_clipboard_remove_guarded(&id).await;
                 }
                 Ok(res)
             })
@@ -1032,12 +1191,28 @@ mod daemon {
         let broadcaster = StateBroadcaster::new();
         let (reg_notify_tx, mut reg_notify_rx) = mpsc::channel::<RegistryNotification>(128);
 
+        // 感知先于注册表启动：剪贴板能力宣告取决于 ClipboardPort 是否可用。
+        // AddClipboardFormatListener 失败时 port 为 None，仅降级剪贴板、不影响 R3 功能。
+        let (sensor_hub, mut sensor_rx, clipboard_port) =
+            match SensorHub::start_with_clipboard(SensorConfig::default()) {
+                Ok(tuple) => tuple,
+                Err(err) => {
+                    eprintln!("ws-agent: failed to start Win32 SensorHub: {err}");
+                    return 1;
+                }
+            };
+
+        let mut capabilities = vec![Capability::Ddc, Capability::PowerDisplay];
+        if clipboard_port.is_some() {
+            capabilities.push(Capability::Clipboard);
+        }
+
         let registry = match HostRegistry::load_and_start(RegistryConfig {
             paths: paths.clone(),
             identity: identity.clone(),
             env: env.clone(),
             channel_params: ChannelParams::default(),
-            capabilities: vec![Capability::Ddc, Capability::PowerDisplay],
+            capabilities,
             check_options: CheckOptions::default(),
             self_write_suppressor: Some(suppressor.clone()),
             notifications: Some(reg_notify_tx),
@@ -1047,6 +1222,7 @@ mod daemon {
             Ok(reg) => Arc::new(reg),
             Err(err) => {
                 eprintln!("ws-agent: failed to load hosts.toml: {err}");
+                let _ = tokio::task::spawn_blocking(move || sensor_hub.shutdown()).await;
                 return 1;
             }
         };
@@ -1077,16 +1253,6 @@ mod daemon {
             BootstrapOptions::default(),
         ));
 
-        let (sensor_hub, mut sensor_rx) = match SensorHub::start(SensorConfig::default()) {
-            Ok(pair) => pair,
-            Err(err) => {
-                eprintln!("ws-agent: failed to start Win32 SensorHub: {err}");
-                policy.shutdown().await;
-                registry.shutdown().await;
-                return 1;
-            }
-        };
-
         let mut watch_cfg = WatchConfig::new(
             paths.config_dir().to_path_buf(),
             vec![
@@ -1114,6 +1280,8 @@ mod daemon {
             remote_health: HashMap::new(),
         }));
 
+        let clipboard = ClipboardCoordinator::new(registry.clone(), clipboard_port);
+
         let service = Arc::new(AgentLocalService {
             registry: registry.clone(),
             display: display.clone(),
@@ -1122,6 +1290,7 @@ mod daemon {
             broadcaster: broadcaster.clone(),
             seq: seq.clone(),
             health: health.clone(),
+            clipboard: clipboard.clone(),
         });
 
         let pipe_name = match cli.pipe_suffix {
@@ -1229,6 +1398,19 @@ mod daemon {
             }
         });
 
+        // 剪贴板协调器 worker + 元数据变更桥接（仅有界 host_id，绝无正文）。
+        let (clip_notify_tx, mut clip_notify_rx) = mpsc::channel::<String>(64);
+        let clip_runner = clipboard.clone();
+        let clipboard_task = tokio::spawn(async move {
+            clip_runner.run(clip_notify_tx).await;
+        });
+        let clip_bridge_service = service.clone();
+        let clip_bridge_task = tokio::spawn(async move {
+            while let Some(host_id) = clip_notify_rx.recv().await {
+                clip_bridge_service.emit_clipboard_upsert(&host_id).await;
+            }
+        });
+
         tracing::info!(pipe = %pipe_name, "ws-agent listening");
 
         // 等待 Ctrl+C 信号并逆序优雅关停全部组件（含尽力 LeaseDisarm）。
@@ -1241,10 +1423,18 @@ mod daemon {
         sensor_task.abort();
         watch_task.abort();
         bridge_task.abort();
+        clip_bridge_task.abort();
+        // 剪贴板关停顺序：先失效当前任务租约与 registry 租约（在途传输下一阶段即失败），
+        // 再 abort worker 并等待其退出，最后才销毁 Win32 窗口——
+        // 确保 pending spawn_blocking 不会在 hwnd 销毁后触碰它
+        // （平台提交前的 lock_live 判定此刻必然失败，读取路径对失效 hwnd 仅 OpenClipboard 失败）。
+        clipboard.shutdown();
+        registry.shutdown().await;
+        clipboard_task.abort();
+        let _ = clipboard_task.await;
         let _ = tokio::task::spawn_blocking(move || watcher.shutdown()).await;
         let _ = tokio::task::spawn_blocking(move || sensor_hub.shutdown()).await;
         policy.shutdown().await;
-        registry.shutdown().await;
         0
     }
 
@@ -1443,6 +1633,7 @@ mod daemon {
                         via_host: None,
                         bind_local_ip: None,
                     }],
+                    clipboard: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -1486,6 +1677,7 @@ hpd_on_switch_away = "kept"
             ));
             let broadcaster = StateBroadcaster::new();
             let service = Arc::new(AgentLocalService {
+                clipboard: ClipboardCoordinator::new(registry.clone(), None),
                 registry,
                 display,
                 policy,
@@ -2025,6 +2217,7 @@ hpd_on_switch_away = "kept"
                         via_host: None,
                         bind_local_ip: None,
                     }],
+                    clipboard: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -2149,6 +2342,7 @@ hpd_on_switch_away = "kept"
                         via_host: None,
                         bind_local_ip: None,
                     }],
+                    clipboard: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -2169,6 +2363,7 @@ hpd_on_switch_away = "kept"
                         via_host: None,
                         bind_local_ip: None,
                     }],
+                    clipboard: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -2253,6 +2448,7 @@ hpd_on_switch_away = "kept"
                         via_host: None,
                         bind_local_ip: None,
                     }],
+                    clipboard: Default::default(),
                 })
                 .await
                 .unwrap();

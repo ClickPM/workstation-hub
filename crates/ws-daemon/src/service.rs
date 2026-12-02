@@ -225,6 +225,8 @@ pub struct TrustManager {
     handle: Arc<HandleSlot>,
     peer_states: Arc<PeerStates>,
     pairing: StdMutex<Option<Arc<PairingCoordinator>>>,
+    #[cfg(target_os = "macos")]
+    clipboard: StdMutex<Option<std::sync::Weak<crate::clipboard::ClipboardService>>>,
 }
 
 impl TrustManager {
@@ -239,7 +241,16 @@ impl TrustManager {
             handle,
             peer_states: PeerStates::new(),
             pairing: StdMutex::new(None),
+            #[cfg(target_os = "macos")]
+            clipboard: StdMutex::new(None),
         }
+    }
+
+    /// 绑定剪贴板服务：trust remove 先经 `ClipboardService::revoke` 在状态锁内
+    /// 递增撤销纪元并清空传输状态，再在锁内移除 TLS，最后断连。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn attach_clipboard(&self, clipboard: &Arc<crate::clipboard::ClipboardService>) {
+        *self.clipboard.lock().expect("clipboard slot poisoned") = Some(Arc::downgrade(clipboard));
     }
 
     /// 绑定配对协调器：trust remove 成功时同步取消该 host_id 的在途配对。
@@ -328,7 +339,26 @@ impl TrustManager {
         if matches!(outcome, Ok(true) | Err(_)) {
             let normalized = crate::trust::normalize_spki(spki);
             if let Ok(id) = normalized.parse::<HostId>() {
-                self.tls.remove(&id);
+                #[cfg(target_os = "macos")]
+                {
+                    // 锁序：app state → sessions → TLS；TLS 移除在剪贴板状态锁内执行，
+                    // disconnect 在守卫释放后（绝不嵌套）。
+                    let upgraded = self
+                        .clipboard
+                        .lock()
+                        .expect("clipboard slot poisoned")
+                        .as_ref()
+                        .and_then(|w| w.upgrade());
+                    if let Some(clipboard) = upgraded {
+                        clipboard.revoke(&id, || self.tls.remove(&id));
+                    } else {
+                        self.tls.remove(&id);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.tls.remove(&id);
+                }
                 if let Some(pairing) = self.pairing.lock().expect("pairing slot poisoned").clone() {
                     pairing.pair_cancel(&id);
                 }
@@ -351,6 +381,8 @@ pub struct DaemonService<H: SunshineHost> {
     #[cfg(target_os = "macos")]
     pub capture: Option<Arc<crate::capture::CaptureController<H>>>,
     pub cfg: ws_proto::config::daemon::DaemonConfig,
+    #[cfg(target_os = "macos")]
+    clipboard: Option<Arc<crate::clipboard::ClipboardService>>,
     pub own_host: HostId,
     pub handle: Arc<HandleSlot>,
     pub trust: Arc<TrustManager>,
@@ -376,6 +408,16 @@ impl<H: SunshineHost> DaemonService<H> {
         let peer_states = trust.peer_states();
         let pairing = Arc::new(pairing);
         trust.attach_pairing(Arc::clone(&pairing));
+        #[cfg(target_os = "macos")]
+        let clipboard = crate::clipboard::ClipboardService::new(
+            &cfg.clipboard,
+            trust.tls.clone(),
+            handle.clone(),
+        );
+        #[cfg(target_os = "macos")]
+        if let Some(cb) = &clipboard {
+            trust.attach_clipboard(cb);
+        }
         Self {
             displays,
             power,
@@ -383,6 +425,8 @@ impl<H: SunshineHost> DaemonService<H> {
             #[cfg(target_os = "macos")]
             capture,
             cfg,
+            #[cfg(target_os = "macos")]
+            clipboard,
             own_host,
             handle,
             trust,
@@ -391,6 +435,11 @@ impl<H: SunshineHost> DaemonService<H> {
             refresh_lock: TokioMutex::new(()),
             peer_states,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn clipboard(&self) -> Option<Arc<crate::clipboard::ClipboardService>> {
+        self.clipboard.clone()
     }
 
     fn publish(&self, body: EventBody) {
@@ -971,10 +1020,36 @@ impl<H: SunshineHost> DaemonService<H> {
                 end_session_outcome(ended)
             }
             RpcCall::SessionPing(_) => Ok(RpcResult::SessionPing(rpc::SessionPingResult {})),
-            RpcCall::ClipboardOffer(_) | RpcCall::ClipboardPull(_) => Err(wire_err(
-                ErrorCode::NotSupported,
-                "clipboard sync not implemented in this round",
-            )),
+            RpcCall::ClipboardOffer(offer) => {
+                #[cfg(not(target_os = "macos"))]
+                let _ = offer;
+                #[cfg(target_os = "macos")]
+                if let Some(clipboard) = self.clipboard() {
+                    return clipboard
+                        .offer(peer, offer)
+                        .await
+                        .map(RpcResult::ClipboardOffer);
+                }
+                Err(wire_err(
+                    ErrorCode::NotSupported,
+                    "clipboard sync not configured",
+                ))
+            }
+            RpcCall::ClipboardPull(params) => {
+                #[cfg(not(target_os = "macos"))]
+                let _ = params;
+                #[cfg(target_os = "macos")]
+                if let Some(clipboard) = self.clipboard() {
+                    return clipboard
+                        .pull(peer, params.offer_id)
+                        .await
+                        .map(RpcResult::ClipboardPull);
+                }
+                Err(wire_err(
+                    ErrorCode::NotSupported,
+                    "clipboard sync not configured",
+                ))
+            }
             RpcCall::Unknown { method, .. } => Err(wire_err(
                 ErrorCode::UnknownMethod,
                 format!("unknown method: {method}"),
@@ -1037,6 +1112,20 @@ impl<H: SunshineHost> ServiceHandler for DaemonService<H> {
 
     fn on_lease_expired(&self, peer: &PeerInfo) {
         self.lease_expire(peer.host_id, peer.session_id);
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn on_data_connection(
+        &self,
+        host_id: HostId,
+        _remote_addr: std::net::SocketAddr,
+        conn: ws_core::clipboard::DataConnection,
+    ) {
+        if let Some(clipboard) = self.clipboard() {
+            clipboard.serve_data(host_id, conn).await;
+        } else {
+            conn.close(0u32.into(), b"unsupported");
+        }
     }
 }
 
@@ -1412,6 +1501,7 @@ mod tests {
             remote_addr: "127.0.0.1:9999".parse().unwrap(),
             session_id: SessionId::from([1u8; 16]),
             connection_id: 1,
+            clipboard_capable: false,
         };
         let raw = svc.encode_snapshot(&peer);
         let mut d = minicbor::Decoder::new(raw.as_bytes());
@@ -1555,6 +1645,7 @@ mod tests {
             remote_addr: "127.0.0.1:9999".parse().unwrap(),
             session_id: SessionId::from([1u8; 16]),
             connection_id: 1,
+            clipboard_capable: false,
         };
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -1776,6 +1867,7 @@ mod tests {
             remote_addr: "127.0.0.1:9999".parse().unwrap(),
             session_id: SessionId::from([2u8; 16]),
             connection_id: 2,
+            clipboard_capable: false,
         };
         let in_discovery = Arc::new(tokio::sync::Notify::new());
         let api = DiscoveryPinApi {

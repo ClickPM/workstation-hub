@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
+#[cfg(windows)]
+use tokio::sync::watch;
 
 /// 感知事件有界通道默认容量（规则 12）。
 pub const SENSOR_CHANNEL_CAPACITY: usize = 256;
@@ -198,9 +200,9 @@ mod imp {
         GetMessageW, GetWindowLongPtrW, IsWindowVisible, MSG, PBT_APMRESUMEAUTOMATIC,
         PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW,
         PostQuitMessage, PostThreadMessageW, REGISTER_NOTIFICATION_FLAGS, RegisterClassW,
-        SetWindowLongPtrW, TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_DESTROY,
-        WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
-        WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+        SetWindowLongPtrW, TranslateMessage, UnregisterClassW, WM_APP, WM_CLIPBOARDUPDATE,
+        WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
     use windows::core::{GUID, Interface, PCWSTR, implement};
 
@@ -271,6 +273,7 @@ mod imp {
 
     struct WindowState {
         ctx: Arc<CallbackContext>,
+        clipboard_tx: Option<watch::Sender<u32>>,
         seen_display_initial: bool,
         seen_lid_initial: bool,
     }
@@ -340,6 +343,18 @@ mod imp {
                     _ => {}
                 }
                 LRESULT(1)
+            }
+            WM_CLIPBOARDUPDATE if !ptr.is_null() => {
+                // 绝不读取内容：仅转发最新系统序列号（send_replace 天然合并高频更新）。
+                // SAFETY: `ptr` 指向本线程有效的 `WindowState`。
+                let state = unsafe { &mut *ptr };
+                if let Some(tx) = &state.clipboard_tx {
+                    // SAFETY: 仅查询系统序列号，无前置不变量。
+                    tx.send_replace(unsafe {
+                        windows::Win32::System::DataExchange::GetClipboardSequenceNumber()
+                    });
+                }
+                LRESULT(0)
             }
             WM_APP_SHUTDOWN | WM_CLOSE => {
                 // 先退出消息循环，让 run_window_thread 在 hwnd 仍有效时逆序注销 WTS/Power 通知，再 DestroyWindow。
@@ -608,6 +623,7 @@ mod imp {
     struct WindowThreadReady {
         hwnd_raw: isize,
         diagnostics: WindowDiagnostics,
+        clipboard_registered: bool,
     }
 
     /// 正在运行的 Win32 感知子系统句柄；`shutdown` 或 `Drop` 时完整注销所有通知并 join 线程。
@@ -624,6 +640,43 @@ mod imp {
         pub fn start(
             config: SensorConfig,
         ) -> Result<(Self, mpsc::Receiver<SensorEvent>), SensorError> {
+            let (hub, rx, _) = Self::start_inner(config, false)?;
+            Ok((hub, rx))
+        }
+
+        /// 启动感知并附带剪贴板监听端口；`AddClipboardFormatListener` 失败仅降级为 `None`，不影响 R3 功能。
+        pub fn start_with_clipboard(
+            config: SensorConfig,
+        ) -> Result<
+            (
+                Self,
+                mpsc::Receiver<SensorEvent>,
+                Option<crate::win32::clipboard::ClipboardPort>,
+            ),
+            SensorError,
+        > {
+            Self::start_inner(config, true)
+        }
+
+        fn start_inner(
+            config: SensorConfig,
+            with_clipboard: bool,
+        ) -> Result<
+            (
+                Self,
+                mpsc::Receiver<SensorEvent>,
+                Option<crate::win32::clipboard::ClipboardPort>,
+            ),
+            SensorError,
+        > {
+            let clipboard_pair = with_clipboard.then(|| {
+                let (tx, rx) = watch::channel(0u32);
+                let state = std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::win32::clipboard::WinWriteState::default(),
+                ));
+                (tx, rx, state)
+            });
+            let clipboard_tx = clipboard_pair.as_ref().map(|(tx, _, _)| tx.clone());
             let (tx, rx) = mpsc::channel(config.channel_capacity.max(16));
             let shared_ctx = Arc::new(CallbackContext {
                 tx,
@@ -638,10 +691,11 @@ mod imp {
             let (ready_tx, ready_rx) =
                 std_mpsc::sync_channel::<Result<WindowThreadReady, String>>(1);
             let win_ctx = shared_ctx.clone();
+            let win_clipboard_tx = clipboard_tx.clone();
             let win_thread = match std::thread::Builder::new()
                 .name("ws-sensor-win32".into())
                 .spawn(move || {
-                    run_window_thread(win_ctx, ready_tx);
+                    run_window_thread(win_ctx, ready_tx, win_clipboard_tx);
                 }) {
                 Ok(t) => t,
                 Err(e) => {
@@ -654,16 +708,24 @@ mod imp {
             };
 
             match ready_rx.recv() {
-                Ok(Ok(ready)) => Ok((
-                    Self {
-                        hwnd_raw: Some(ready.hwnd_raw),
-                        win_thread: Some(win_thread),
-                        nlm_tid: Some(nlm_tid),
-                        nlm_thread: Some(nlm_thread),
-                        diagnostics: ready.diagnostics,
-                    },
-                    rx,
-                )),
+                Ok(Ok(ready)) => {
+                    let port = clipboard_pair.and_then(|(_, crx, state)| {
+                        ready.clipboard_registered.then(|| {
+                            crate::win32::clipboard::ClipboardPort::new(ready.hwnd_raw, crx, state)
+                        })
+                    });
+                    Ok((
+                        Self {
+                            hwnd_raw: Some(ready.hwnd_raw),
+                            win_thread: Some(win_thread),
+                            nlm_tid: Some(nlm_tid),
+                            nlm_thread: Some(nlm_thread),
+                            diagnostics: ready.diagnostics,
+                        },
+                        rx,
+                        port,
+                    ))
+                }
                 Ok(Err(e)) => {
                     let _ = win_thread.join();
                     // SAFETY: 清理已启动的 STA 线程。
@@ -721,6 +783,7 @@ mod imp {
     fn run_window_thread(
         ctx: Arc<CallbackContext>,
         ready_tx: std_mpsc::SyncSender<Result<WindowThreadReady, String>>,
+        clipboard_tx: Option<watch::Sender<u32>>,
     ) {
         let seq = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
         let class_name = format!("WorkstationHubSensorWindow_{}_{}", std::process::id(), seq);
@@ -781,6 +844,7 @@ mod imp {
 
         let mut win_state = Box::new(WindowState {
             ctx: ctx.clone(),
+            clipboard_tx,
             seen_display_initial: false,
             seen_lid_initial: false,
         });
@@ -926,9 +990,16 @@ mod imp {
             Ok(())
         })();
 
+        // 剪贴板监听在全部感知注册成功后、ready 前注册一次；失败仅降级（port=None），不影响 R3。
+        let mut clipboard_registered = false;
+        if reg_result.is_ok() && win_state.clipboard_tx.is_some() {
+            clipboard_registered = crate::win32::clipboard::imp::add_listener(hwnd.0 as isize);
+        }
+
         if let Err(err) = reg_result {
             teardown_all(
                 hwnd,
+                clipboard_registered,
                 wts_registered,
                 display_notify,
                 lid_notify,
@@ -949,6 +1020,7 @@ mod imp {
         let _ = ready_tx.send(Ok(WindowThreadReady {
             hwnd_raw: hwnd.0 as isize,
             diagnostics,
+            clipboard_registered,
         }));
 
         let mut msg = MSG::default();
@@ -964,6 +1036,7 @@ mod imp {
         // 在 hwnd 仍然有效时逆序注销 WTS / Power / CM / IP Helper 通知，最后销毁窗口与注销窗口类。
         teardown_all(
             hwnd,
+            clipboard_registered,
             wts_registered,
             display_notify,
             lid_notify,
@@ -983,6 +1056,7 @@ mod imp {
     #[allow(clippy::too_many_arguments)]
     fn teardown_all(
         hwnd: HWND,
+        clipboard_registered: bool,
         wts_registered: bool,
         display_notify: Option<HPOWERNOTIFY>,
         lid_notify: Option<HPOWERNOTIFY>,
@@ -1028,6 +1102,10 @@ mod imp {
         if wts_registered {
             // SAFETY: 注销 WTS 会话通知（窗口若已销毁则返回错误并安全忽略）。
             let _ = unsafe { WTSUnRegisterSessionNotification(hwnd) };
+        }
+        if clipboard_registered {
+            // 仅在窗口仍有效且曾注册成功时移除监听（正常与错误路径一致，先于 DestroyWindow）。
+            crate::win32::clipboard::imp::remove_listener(hwnd.0 as isize);
         }
         if destroy_hwnd {
             // SAFETY: 清空 `GWLP_USERDATA` 并销毁窗口。

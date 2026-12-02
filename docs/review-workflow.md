@@ -48,6 +48,25 @@ scripts/review.sh --scope since --base <sha> --note "<本轮要点>"
 
 > 每登记一种，写清：所有者指定日期、命令原文、实测平台、耗时基线、踩过的坑。**未登记的执行器第一次用时，按 § 0 的失败口径谨慎判断。**
 
+### Round 05 复审：`agy` CLI `claude-opus-5-5-high`（所有者 2026-12-03 指定）
+
+- 开发者为 Antigravity `Gemini 4 Neon`；本机未装 `codex`，所有者 2026-12-03 指定改用 Mac mini 上的 `/Users/clcik/.local/bin/agy` CLI 调度 `claude-opus-5-5-high` 承担独立只读审查（跨模型独立）。
+- 2026-12-03 Mac mini 实测冒烟通过（`agy 1.5.21`）：
+  - 注意 `--print` / `-p` 不能与 `--model` 错位，须写成 `-p "$(cat "$REVIEW_PROMPT")"` 紧跟提示词；`--mode plan` 在 `--disable-slash-commands` 下无效果且会打印 warning，只读约束由 `--sandbox` 与提示词禁止写/构建共同保障，并在审查前后比对 `git status --porcelain` 与 `git rev-parse HEAD` 验证零修改。
+
+```bash
+scripts/review.sh --scope branch --wait --exec '/Users/clcik/.local/bin/agy --model claude-opus-5-5-high --sandbox --disable-slash-commands --output-format text -p "$(cat "$REVIEW_PROMPT")"'
+```
+
+### Round 05：独立只读会话（所有者 2026-12-02 指定）
+
+- 开发为 Devin Fusion（gpt-6.2-sol xhigh + SWE 2.1）；本轮审查固定 gpt-6.2-sol xhigh。所有者裁定以每轮新开的独立只读会话保障本轮独立性，不复用实施会话，不改文件、不做 git 写操作、不跑构建或测试；不声明为不同模型。
+- Mac mini 的 Codex CLI 0.173.0 已冒烟验证：实际调度 `gpt-6.2-sol`，`reasoning effort: xhigh`、`sandbox: read-only`、`approval: never`。在隔离的审查源码副本中发起，先将 Windows 文本换行归一化，再比对审查前后的状态、diff 与未跟踪文件摘要。
+
+```bash
+scripts/review.sh --scope worktree --wait --exec 'codex exec -s read-only -m gpt-6.2-sol -c model_reasoning_effort=xhigh -c approval_policy=never -c web_search=disabled --skip-git-repo-check "$(cat "$REVIEW_PROMPT")"'
+```
+
 ### Antigravity 隔离审查子代理（所有者指定 2026-12-02，R3 起用）
 
 - 所有者指定 2026-12-02：R3 主控、开发与审查全部在 ROG（Windows）Antigravity 客户端内由 Gemini 完成，不使用 Claude、Codex 或 T3。实测 `invoke_subagent(..., Model: "pro")` 在当前客户端中实际调度 `gemini-4-hydrogen-tiered-xhigh`（与开发子代理 `gemini-4-neon-xhigh` 天然模型隔离，同属 Antigravity 内 Gemini 4 家族）。

@@ -25,7 +25,9 @@ use ws_proto::error_code::ErrorCode;
 use ws_proto::frame::{MAX_CONTROL_FRAME_LEN, decode_payload, encode_frame, parse_frame_header};
 use ws_proto::local::{
     LocalCancelBootstrapParams, LocalCancelBootstrapResult, LocalChannelForceParams,
-    LocalChannelForceResult, LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams,
+    LocalChannelForceResult, LocalClipboardCancelParams, LocalClipboardCancelResult,
+    LocalClipboardSettingsParams, LocalClipboardState, LocalClipboardStatusParams,
+    LocalClipboardStatusResult, LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams,
     LocalDisplayListResult, LocalDisplayReadVcpParams, LocalDisplaySetVcpParams,
     LocalDisplaySetVcpResult, LocalHello, LocalHostsBootstrapParams, LocalHostsBootstrapResult,
     LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams,
@@ -168,6 +170,42 @@ pub trait LocalService: SnapshotProvider {
         &self,
         params: LocalTrustRemoveParams,
     ) -> BoxFuture<'_, Result<LocalTrustRemoveResult, WireError>>;
+    /// `clipboard.status`（R5 实现，默认返回 `not_supported` 供旧 mock 复用）。
+    fn clipboard_status(
+        &self,
+        _params: LocalClipboardStatusParams,
+    ) -> BoxFuture<'_, Result<LocalClipboardStatusResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "clipboard.status not wired",
+            ))
+        })
+    }
+    /// `clipboard.settings`（R5 实现，默认返回 `not_supported`）。
+    fn clipboard_settings(
+        &self,
+        _params: LocalClipboardSettingsParams,
+    ) -> BoxFuture<'_, Result<LocalClipboardState, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "clipboard.settings not wired",
+            ))
+        })
+    }
+    /// `clipboard.cancel`（R5 实现，默认返回 `not_supported`）。
+    fn clipboard_cancel(
+        &self,
+        _params: LocalClipboardCancelParams,
+    ) -> BoxFuture<'_, Result<LocalClipboardCancelResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "clipboard.cancel not wired",
+            ))
+        })
+    }
 }
 
 fn wire_err(code: ErrorCode, msg: impl Into<String>) -> WireError {
@@ -300,13 +338,40 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
                 .and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
         },
-        // 02 § 4.1 明确约定：R4 / R5 / R6 方法及 daemon 专属方法在 R3 agent 侧返回 not_supported。
+        LocalMethod::ClipboardStatus => {
+            let parsed = match req.params.as_ref() {
+                Some(raw) => decode_raw::<LocalClipboardStatusParams>(raw).map_err(|e| {
+                    wire_err(ErrorCode::InvalidParams, format!("invalid params: {e}"))
+                }),
+                None => Ok(LocalClipboardStatusParams { host_id: None }),
+            };
+            match parsed {
+                Ok(p) => service
+                    .clipboard_status(p)
+                    .await
+                    .and_then(|r| encode_result(&r)),
+                Err(e) => Err(e),
+            }
+        }
+        LocalMethod::ClipboardSettings => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .clipboard_settings(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::ClipboardCancel => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .clipboard_cancel(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        // 02 § 4.1 明确约定：R4 / R6 方法及 daemon 专属方法在 R3 agent 侧返回 not_supported。
         LocalMethod::StreamPair
         | LocalMethod::StreamStart
         | LocalMethod::StreamStop
         | LocalMethod::ClipboardPull
-        | LocalMethod::ClipboardCancel
-        | LocalMethod::ClipboardSettings
         | LocalMethod::TrustPairOpen
         | LocalMethod::TrustAddClient => Err(wire_err(
             ErrorCode::NotSupported,
@@ -894,6 +959,7 @@ mod tests {
                     displays: encode_raw(&SnapshotDisplays { items: vec![] }).unwrap(),
                     transfers: encode_raw(&SnapshotTransfers { items: vec![] }).unwrap(),
                     health: encode_raw(&SnapshotHealth { items: vec![] }).unwrap(),
+                    clipboard: None,
                 }
             })
         }
@@ -1224,6 +1290,7 @@ mod tests {
                         displays: empty.clone(),
                         transfers: empty.clone(),
                         health: empty,
+                        clipboard: None,
                     }
                 })
             }

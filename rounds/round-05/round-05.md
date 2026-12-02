@@ -1,0 +1,72 @@
+# Round 05 — 阶段一：剪贴板后端先行
+
+> 状态：进行中　里程碑：M2（仅后端）　分支：`round-05-backend`　基线：`origin/main` = `92f2f94a62db8dea915b2828f7c219ef04b97031`（PR #4）
+
+## 角色
+
+- 开发者（主会话）：
+  - 2026-12-02：Devin Fusion，`gpt-6.2-sol (xhigh)` + `SWE 2.1`（所有者指定；完成首版全栈编码、门禁与首轮 13 项软件 high + 2 项 P2 整改，留未提交工作树）。
+  - **2026-12-03 交接**：Antigravity / `Gemini 4 Neon (High)`（所有者 2026-12-03 指定接手 `D:/variFlight_work/ws-r5-clip`，负责裁定落地、合并 `origin/main`（含 R4）、CI 验证与独立审查收口）。
+- 审查者：
+  - 首轮（2026-12-02）：Mac mini `codex` CLI `gpt-6.2-sol (xhigh)` 独立只读会话。
+  - **2026-12-03 起（第 2 轮及后续复审）**：Mac mini `/Users/clcik/.local/bin/agy` CLI，`--model claude-opus-5-5-high`（所有者 2026-12-03 指定，替代本机缺失的 `codex`；跨模型独立、严格只读、`--sandbox --disable-slash-commands`，不改文件、不做 git 写操作、不跑构建/测试）。
+
+## 目标与前置
+
+在 ROG 主控与 Mac mini 之间，用 `ws.exe` 验收双向 UTF-8 文本 / PNG 图片、隐私状态、设置和最近元数据，不依赖 UI。R3 已并入；E7 已通过，自签 `.app` + Aqua LaunchAgent，无需启用显式触发退路。阶段二 `ws-ui` 待 R4 合入后另做；D4 不做 Linux，D5 不用像素哈希，D6 文件留 R6。
+
+## 裁定门
+
+| 问题 | 推荐 | 备选 | 状态 |
+|---|---|---|---|
+| 后端先行及并行隔离 | **独立 worktree / target / Mac 测试服务** | 等 R4 合入 | 所有者 2026-12-02 已裁定 |
+| 默认与对端授权 | **默认关闭、仅指定已锚定 SPKI；不依赖自声明身份或信任库中的其他主机** | 开启时广播给所有已信任主机 | 按规范保守缺省推进 |
+| macOS 公开 `NSPasteboard` 写入并发语义（首轮设计层 high） | **接受公开 API 最佳努力自动写入（主线程临写前复核 `changeCount` + `clearContents`/`writeObjects`，不宣称原子、不用私有 API）** | 改显式触发或取消 Win→Mac 自动写 | **已裁定（2026-12-03，按推荐；已回写 `02` § 1.5）** |
+| R5 接手、合并 R4 `main` 与审查执行器 | **Antigravity (`Gemini 4 Neon`) 接手、先提交存档再合入最新 `origin/main`、改用 Mac mini `agy` `claude-opus-5-5-high` 独立只读审查、收口 0 high 后保持 Draft PR 待确认合并** | 维持旧基线或等 Devin 恢复 | **已裁定（2026-12-03，所有者指定）** |
+
+## 交付物
+
+- `docs/architecture/02-protocol-and-ffi-spec.md`：线协议、独立数据流、`hosts.toml` / `daemon.toml` 与 `ws-local` 契约先行。
+- `crates/ws-proto` / `crates/ws-core`：有界剪贴板元数据、尺寸门、mTLS 数据传输、BLAKE3 校验及三层防回环核心。
+- `crates/ws-agent` / `crates/ws-daemon`：Win32 隐藏顶层窗监听；Mac NSPasteboard 轮询；双向写入和敏感过滤；设置持久化及元数据快照 / 增量。
+- `crates/ws-cli`：查询 / 设置 / 最近条目。新增直接依赖：`blake3`（CC0-1.0 OR Apache-2.0，规则 1 已裁定，分片校验与近期写入去重）；`png`（MIT OR Apache-2.0，PNG 头检查、Windows DIB 转换及平台共用有界解码；受 `cargo deny` 门禁）。
+
+## 验收
+
+| 检查 | 判据 | 平台 |
+|---|---|---|
+| 协议与配置 | 默认关闭、Linux 拒绝、非法尺寸／错误票据／摘要／身份拒绝、旧快照可解码 | 自动化 |
+| 双向传输与防回环 | 文本、PNG 分别由两端复制，验证各一次接收；去掉来源标记的同格式重写仍不回环；敏感标记样本零传输 | Win / Mac 自动化 + 实机 |
+| CLI / IPC | 状态、开关持久化、最近元数据增量及重新订阅；无正文、票据、原始敏感格式；文件方法仍不支持 | ROG |
+| 权限 | 签名独立 `.app` 的 `privacy_status` 与 GUI 行为一致，不写 TCC | Mac mini |
+| 资源 | Windows 空闲 RSS ≤ 30 MB、macOS 空闲 RSS ≤ 80 MB、传输峰值 ≤ 80 MB；Win 不轮询，Mac 200/500 ms；在途正文与单片长度有界 | ROG / Mac mini |
+| 门禁 | `CARGO_TARGET_DIR='D:\target-r5' bash scripts/validate.sh`；三平台 CI；独立审查 0 high | ROG / GitHub |
+
+## 禁止
+
+不改 `client-odin/`、`design/`、`docs/ui-reference/`、`rounds/round-04/`、`stream.*`、`ROUNDS.md` 和其他 worktree；Windows Cargo 仅 `D:\target-r5`；Mac 仅隔离前缀、配置、测试 LaunchAgent 与 `17445`，不改动 `7443`，只用 `rcodesign` 签名。无提权、无防火墙／路由／网卡变动、无锁屏／睡眠／重启、不碰 Parsec / Armoury Crate；本地测试进程只按精确 PID 清理。只开 Draft PR，不合并、不转正式。
+
+## 代码审查
+
+- 所有者指定：独立只读 `gpt-6.2-sol (xhigh)`，按会话隔离，不冒称与 Fusion 的主模型不同。
+- 首轮全量：基线 `92f2f94a`，含未跟踪新文件；2026-12-02 在 Mac mini 的隔离源码副本以 `scripts/review.sh --scope worktree --wait --exec 'codex exec -s read-only -m gpt-6.2-sol -c model_reasoning_effort=xhigh -c approval_policy=never -c web_search=disabled --skip-git-repo-check "$(cat "$REVIEW_PROMPT")"'` 发起。执行器退出 `0`，审查前后源码、差异和工作树状态的摘要一致。记录标识 `20261202-095941-10926-review`；17 项（14 high / 3 P2 / 0 P3）。继续整改，未达到 0 high。
+- 首轮软件整改项（已采纳，待复审）：排队公告绑定到达时的 Windows 序号；控制连接失效后拒绝提交；撤销立即作废票据及在途许可；`hosts.put` 不回写旧剪贴板设置；Mac 类型过滤与同一 `NSPasteboardItem` 正文读取绑定；读票据前关闭自有内存转储；拒绝截断 `BI_BITFIELDS`；限制 Mac PNG 缓冲并减少 AppKit 整份拷贝；握手时收紧 QUIC 初始流量；Mac 新签发票据不因轮询滞后误作废；IPC 不发布删除前的旧状态；更换 SPKI 后不继承最近条目；修正 Linux lint。另采纳两项 P2（隐私 DWORD 仅接受 `1`、手写 FFI 补安全注释）。
+- 未关闭 high（设计层）→ **已裁定关闭（2026-12-03）**：macOS 公开 `NSPasteboard` API 不提供以 `changeCount` 为条件的原子替换且严禁私有 API。所有者于 2026-12-03 拍板接受公开 API 最佳努力自动写入（主线程临写前复核 `changeCount` + `clearContents`/`writeObjects`，不宣称原子性）；已回写 `docs/architecture/02-protocol-and-ffi-spec.md` § 1.5。
+- P2 实测：采纳，自动化实机证据与仍需到场的原生剪贴板、敏感条目和传输峰值检查分别记账。复审及最终结论待补。
+- 整改后初测：Windows workspace Clippy（`-D warnings`）和 `cargo test -p ws-agent -p ws-core --locked clipboard` 通过；新增 200 KiB 双向正文跨 64 KiB QUIC 窗口用例。Mac mini `cargo clippy -p ws-daemon --all-targets --locked -- -D warnings` 和 `cargo test -p ws-daemon --lib --locked clipboard` 通过（16 项）。这些结果不等于 Linux CI 或 0 high。
+
+## 本轮实测
+
+- 环境门：`git fetch origin main` → `git merge-base --is-ancestor 92f2f94a origin/main` → `git worktree add -b round-05-backend D:/variFlight_work/ws-r5-clip origin/main`；初始 worktree 清洁。ROG `cargo 1.98.1`、`cargo-deny 0.22.2`，GitHub 已登录。`ssh mac`：27.2.1（26B131）、arm64，`cargo`、`rcodesign` 及当前 Aqua 用户存在，未见 UDP 17445 监听；未触碰 7443。
+- Windows：`CARGO_TARGET_DIR='D:\target-r5' bash scripts/validate.sh` 完整门禁通过（fmt、clippy、测试、依赖与许可证、unsafe 位置、forbid 及画板索引；日志 `D:\target-r5\validate.log`）。为通过禁止 yanked 依赖的门禁，锁文件内传递依赖 `pin-project-lite` 从 0.2.18 更新到 0.2.19。
+- Mac mini：用独立源码与 target 运行 `cargo clippy -p ws-daemon --all-targets --locked -- -D warnings` 与 `cargo test -p ws-daemon --all-targets --locked clipboard`，均通过（13 项剪贴板用例）。覆盖了票据重放／过期／会话保留、SPKI + trust + 在线声明能力门禁、TIFF 边界及隐私状态映射；未读写现场通用剪贴板。
+- 双向合成 QUIC 正文传输、分片哈希／限长、坏流拒绝及 PNG/DIB 表示往返去重通过自动化。原生应用、生产形态的权限观察与实机资源测量与这些测试分别记账。
+- 实机冒烟（首审整改前版本）：Mac mini 使用 `rcodesign sign` / `rcodesign verify` 签名与校验临时 `.app`，在独立 HOME、配置、证书与 Aqua LaunchAgent 下监听 `127.0.0.1:17445` 和 `10.0.0.2:17445`；`wsc_dev ... info` 两条本机地址均建立 mTLS 并返回 `macOS 27.2.1 (26B131)`。`ps -o rss` 采样 62,800 → 64,240 KiB；没有开启实机同步，未测传输峰值。测试 LaunchAgent 与前缀已清理，`17445` 无监听，生产 `7443` 测前测后均为 PID 1257。
+- 实机冒烟（首审整改前版本）：ROG 以 `ws-agent --root <isolated> --pipe-suffix r5smoke1` 启动，`ws --pipe-suffix r5smoke1 --agent-exe <test-exe> clipboard` 的 `status`、`settings`、`recent`、`cancel` 均退出 `0`；默认关闭、开关切换成功、无最近条目且空闲 `cancelled=false`。`hosts list` 为 `Connecting`，不据此声称跨机连接成功。`WorkingSet64` 30 × 1 s 为 17,801,216–18,321,408 bytes，平均 17,939,660 bytes；不是带连接或传输峰值验收。只停止测试 PID 24500，随后无测试管道。
+
+## 现场批次
+
+- 使用合成样本，在 Win→Mac 与 Mac→Win 各复制文本和 RGB／带透明度图片；目标机原生应用粘贴目视确认，核对两端 `ws clipboard recent` 只新增一次接收、无回环，分别验证带来源标记与移除标记但正文表示不变时的去重。
+- 使用带敏感、瞬态、云剪贴板禁用标记的合成条目，核对对端无新增；确认 `privacy_status` 与 Mac 桌面授权行为一致。需所有者在场的项目只记录、不等待，不把未做项写成通过。
+- 先处理上述 macOS 写入裁定，再启用原生同步做现场验收；补测两端稳定 Active 时的空闲 RSS、双向近上限图片的 RSS 峰值、设置重启持久化与 IPC 重订阅。
+- 失败处理：同一验收项针对性整改两次仍未通过，记录 `BLOCKED.md`；保留 Draft 状态和未通过证据，继续不依赖该项的工作。

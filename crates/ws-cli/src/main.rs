@@ -32,6 +32,10 @@ commands:
   ws trust list
   ws trust remove <spki>
   ws pair open --ttl <sec>
+  ws clipboard status [host_id]
+  ws clipboard recent [host_id]
+  ws clipboard settings <host_id> [--enabled true|false] [--text true|false] [--image true|false]
+  ws clipboard cancel <host_id>
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +80,12 @@ enum Command {
     PairOpen {
         ttl_s: u32,
     },
+    ClipboardStatus {
+        host_id: Option<String>,
+        recent_only: bool,
+    },
+    ClipboardSettings(ws_proto::local::LocalClipboardSettingsParams),
+    ClipboardCancel(ws_proto::local::LocalClipboardCancelParams),
 }
 
 fn parse_cli(args: &[String]) -> Result<(GlobalOpts, Command), String> {
@@ -122,10 +132,99 @@ fn parse_cli(args: &[String]) -> Result<(GlobalOpts, Command), String> {
         "hosts" => parse_hosts(&rest[1..])?,
         "trust" => parse_trust(&rest[1..])?,
         "pair" => parse_pair(&rest[1..])?,
+        "clipboard" => parse_clipboard(&rest[1..])?,
         "-h" | "--help" => Command::Help,
         other => return Err(format!("unknown command '{other}'\n{USAGE}")),
     };
     Ok((globals, cmd))
+}
+
+fn valid_host_id(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('-')
+}
+
+fn parse_bool_flag(flag: &str, val: &str) -> Result<bool, String> {
+    match val {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!(
+            "invalid {flag} value '{other}' (expected true|false)"
+        )),
+    }
+}
+
+fn parse_clipboard(args: &[String]) -> Result<Command, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(format!("missing 'clipboard' subcommand\n{USAGE}"));
+    };
+    let rest = &args[1..];
+    match sub {
+        "status" | "recent" => {
+            let host_id = match rest {
+                [] => None,
+                [id] if valid_host_id(id) => Some(id.clone()),
+                _ => return Err(format!("usage: ws clipboard {sub} [host_id]\n{USAGE}")),
+            };
+            Ok(Command::ClipboardStatus {
+                host_id,
+                recent_only: sub == "recent",
+            })
+        }
+        "settings" => {
+            let Some(id) = rest.first().filter(|s| valid_host_id(s)) else {
+                return Err(format!(
+                    "usage: ws clipboard settings <host_id> [--enabled true|false] [--text true|false] [--image true|false]\n{USAGE}"
+                ));
+            };
+            let mut enabled = None;
+            let mut text = None;
+            let mut image = None;
+            let mut i = 1usize;
+            while i < rest.len() {
+                let flag = rest[i].as_str();
+                let (slot, name) = match flag {
+                    "--enabled" => (&mut enabled, "--enabled"),
+                    "--text" => (&mut text, "--text"),
+                    "--image" => (&mut image, "--image"),
+                    other => {
+                        return Err(format!(
+                            "unknown flag for clipboard settings: {other}\n{USAGE}"
+                        ));
+                    }
+                };
+                if slot.is_some() {
+                    return Err(format!("duplicate {name} flag\n{USAGE}"));
+                }
+                let val = rest
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{name} requires true|false\n{USAGE}"))?;
+                *slot = Some(parse_bool_flag(name, val)?);
+                i += 2;
+            }
+            if enabled.is_none() && text.is_none() && image.is_none() {
+                return Err(format!(
+                    "clipboard settings requires at least one of --enabled/--text/--image\n{USAGE}"
+                ));
+            }
+            Ok(Command::ClipboardSettings(
+                ws_proto::local::LocalClipboardSettingsParams {
+                    host_id: id.clone(),
+                    enabled,
+                    text,
+                    image,
+                },
+            ))
+        }
+        "cancel" => match rest {
+            [id] if valid_host_id(id) => Ok(Command::ClipboardCancel(
+                ws_proto::local::LocalClipboardCancelParams {
+                    host_id: id.clone(),
+                },
+            )),
+            _ => Err(format!("usage: ws clipboard cancel <host_id>\n{USAGE}")),
+        },
+        other => Err(format!("unknown 'clipboard' subcommand '{other}'\n{USAGE}")),
+    }
 }
 
 fn parse_hosts(args: &[String]) -> Result<Command, String> {
@@ -638,6 +737,46 @@ fn format_trust_list(res: &LocalTrustListResult) -> String {
     out
 }
 
+/// 一行式剪贴板状态 / 最近元数据输出；绝不打印正文、ticket 或完整 hash。
+#[cfg(any(windows, test))]
+fn format_clipboard_status(
+    res: &ws_proto::local::LocalClipboardStatusResult,
+    recent_only: bool,
+) -> String {
+    use ws_proto::wire::rpc::ClipboardKind;
+    let mut out = String::new();
+    for item in &res.items {
+        if !recent_only {
+            out.push_str(&format!(
+                "{} enabled={} text={} image={} supported={}\n",
+                item.host_id, item.enabled, item.text, item.image, item.supported
+            ));
+        }
+        for entry in &item.recent {
+            let kind = match entry.kind {
+                ClipboardKind::Text => "text",
+                ClipboardKind::Image => "image",
+                _ => "other",
+            };
+            let direction = match entry.direction {
+                ws_proto::local::ClipboardDirection::Incoming => "incoming",
+                ws_proto::local::ClipboardDirection::Outgoing => "outgoing",
+                _ => "unknown",
+            };
+            out.push_str(&format!(
+                "{} {} {} time={} bytes={} hash_prefix={}\n",
+                item.host_id,
+                kind,
+                direction,
+                entry.timestamp_ms,
+                entry.total_bytes,
+                entry.hash_prefix.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 mod win_client {
     use super::*;
@@ -649,7 +788,8 @@ mod win_client {
     use ws_proto::RawCbor;
     use ws_proto::error_code::ErrorCode;
     use ws_proto::local::{
-        ClientKind, LocalCancelBootstrapParams, LocalCancelBootstrapResult, LocalHello,
+        ClientKind, LocalCancelBootstrapParams, LocalCancelBootstrapResult,
+        LocalClipboardStatusParams, LocalClipboardStatusResult, LocalHello,
         LocalHostKeyConfirmation, LocalHostsBootstrapParams, LocalHostsCheckParams,
         LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult,
         LocalMessage, LocalMethod, LocalRequest, LocalResponse, LocalTrustRemoveParams,
@@ -1054,6 +1194,75 @@ mod win_client {
                     }
                 }
             }
+            Command::ClipboardStatus {
+                host_id,
+                recent_only,
+            } => {
+                let res = encode_params!(&LocalClipboardStatusParams {
+                    host_id: host_id.clone(),
+                })
+                .and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::ClipboardStatus,
+                        Some(raw),
+                        LocalClipboardStatusResult
+                    )
+                });
+                match res {
+                    Ok(res) => {
+                        print!("{}", format_clipboard_status(&res, recent_only));
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::ClipboardSettings(params) => {
+                let res = encode_params!(&params).and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::ClipboardSettings,
+                        Some(raw),
+                        ws_proto::local::LocalClipboardState
+                    )
+                });
+                match res {
+                    Ok(state) => {
+                        println!(
+                            "{} enabled={} text={} image={} supported={}",
+                            state.host_id, state.enabled, state.text, state.image, state.supported
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::ClipboardCancel(params) => {
+                let res = encode_params!(&params).and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::ClipboardCancel,
+                        Some(raw),
+                        ws_proto::local::LocalClipboardCancelResult
+                    )
+                });
+                match res {
+                    Ok(res) => {
+                        println!("cancelled={}", res.cancelled);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
             Command::PairOpen { ttl_s } => {
                 let _ = ttl_s;
                 match call_once(&mut client, LocalMethod::TrustPairOpen, None) {
@@ -1339,5 +1548,85 @@ mod tests {
             }],
         });
         assert!(trust.contains("0123456789abcdef (0123456789abcdef"));
+    }
+
+    #[test]
+    fn clipboard_parse_status_recent_cancel_positive() {
+        let (_, cmd) = parse_cli(&args(&["clipboard", "status"])).expect("status");
+        assert_eq!(
+            cmd,
+            Command::ClipboardStatus {
+                host_id: None,
+                recent_only: false
+            }
+        );
+        let (_, cmd) = parse_cli(&args(&["clipboard", "recent", "mac1"])).expect("recent");
+        assert_eq!(
+            cmd,
+            Command::ClipboardStatus {
+                host_id: Some("mac1".into()),
+                recent_only: true
+            }
+        );
+        let (_, cmd) = parse_cli(&args(&["clipboard", "cancel", "mac1"])).expect("cancel");
+        assert_eq!(
+            cmd,
+            Command::ClipboardCancel(ws_proto::local::LocalClipboardCancelParams {
+                host_id: "mac1".into()
+            })
+        );
+    }
+
+    #[test]
+    fn clipboard_parse_settings_positive() {
+        let (_, cmd) = parse_cli(&args(&[
+            "clipboard",
+            "settings",
+            "mac1",
+            "--enabled",
+            "true",
+            "--text",
+            "false",
+        ]))
+        .expect("settings");
+        assert_eq!(
+            cmd,
+            Command::ClipboardSettings(ws_proto::local::LocalClipboardSettingsParams {
+                host_id: "mac1".into(),
+                enabled: Some(true),
+                text: Some(false),
+                image: None,
+            })
+        );
+    }
+
+    #[test]
+    fn clipboard_parse_rejects_bad_input() {
+        for bad in [
+            &["clipboard"][..],
+            &["clipboard", "status", "-x"][..],
+            &["clipboard", "status", "a", "b"][..],
+            &["clipboard", "settings"][..],
+            &["clipboard", "settings", "-bad"][..],
+            &["clipboard", "settings", "mac1"][..],
+            &["clipboard", "settings", "mac1", "--enabled"][..],
+            &["clipboard", "settings", "mac1", "--enabled", "yes"][..],
+            &[
+                "clipboard",
+                "settings",
+                "mac1",
+                "--text",
+                "true",
+                "--text",
+                "false",
+            ][..],
+            &["clipboard", "settings", "mac1", "--bogus", "true"][..],
+            &["clipboard", "cancel"][..],
+            &["clipboard", "cancel", "-x"][..],
+            &["clipboard", "unknown"][..],
+        ] {
+            let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(parse_cli(&v).is_err(), "{bad:?} must be rejected");
+        }
     }
 }

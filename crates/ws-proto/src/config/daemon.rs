@@ -1,5 +1,6 @@
 //! `daemon.toml` Schema。
 
+use super::hosts::SpkiSha256;
 use super::{ConfigError, invalid, parse_and_validate};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -142,7 +143,10 @@ pub struct ClipboardConfig {
     /// 是否启用；默认关闭。
     #[serde(default = "default_false")]
     pub enabled: bool,
-    /// 是否自动拉取文件；默认关闭。
+    /// 指定唯一 Windows 对端；缺省不发布也不接受剪贴板。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_spki_sha256: Option<SpkiSha256>,
+    /// 是否自动拉取文件；R5 保留字段且必须为 false。
     #[serde(default = "default_false")]
     pub auto_fetch_files: bool,
     /// 自动拉取单项上限，最大 8 MiB。
@@ -157,6 +161,7 @@ impl Default for ClipboardConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            peer_spki_sha256: None,
             auto_fetch_files: false,
             auto_fetch_max_bytes: default_auto_fetch_max(),
             max_image_pixels: default_max_image_pixels(),
@@ -254,6 +259,18 @@ impl DaemonConfig {
             errors.push(invalid(
                 "display.virtual",
                 "width and height must be even when hidpi = true",
+            ));
+        }
+        if self.clipboard.auto_fetch_files {
+            errors.push(invalid(
+                "clipboard.auto_fetch_files",
+                "file clipboard is reserved for R6",
+            ));
+        }
+        if !(1..=crate::clipboard::MAX_IMAGE_PIXELS).contains(&self.clipboard.max_image_pixels) {
+            errors.push(invalid(
+                "clipboard.max_image_pixels",
+                "must be in 1..=100000000",
             ));
         }
         if self.clipboard.auto_fetch_max_bytes > 8_388_608 {

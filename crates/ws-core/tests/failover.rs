@@ -10,6 +10,7 @@ use ws_core::channel::{
 use ws_core::identity::Identity;
 use ws_core::server::{ServerConfig, serve};
 use ws_core::tls::TrustStore;
+use ws_proto::wire::Capability;
 use ws_proto::wire::rpc::{Delivery, RpcCall, SetVcpParams};
 
 fn loopback() -> SocketAddr {
@@ -2157,5 +2158,56 @@ async fn simulated_20x_tb_replug_consistent_and_zero_leak() {
 
     handle.shutdown().await;
     wait_until(|| f.server.stats().live_connections == 0).await;
+    f.server.shutdown().await;
+}
+
+async fn clipboard_fixture(capable: bool) -> Fixture {
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let cfg = ServerConfig {
+        listen: vec![loopback()],
+        identity: server_id.clone(),
+        trust: TrustStore::new([client_id.host_id()]),
+        capabilities: if capable {
+            vec![Capability::Clipboard]
+        } else {
+            vec![]
+        },
+        session: Default::default(),
+        limits: Default::default(),
+    };
+    let handler = Arc::new(TestHandler::default());
+    let server = serve(cfg, handler.clone()).await.unwrap();
+    let proxies = vec![UdpProxy::new(server.local_addrs()[0]).await];
+    Fixture {
+        server,
+        handler,
+        proxies,
+        env: Arc::new(ManualEnvironment::new()),
+        client_id,
+        server_id,
+    }
+}
+
+#[tokio::test]
+async fn clipboard_route_requires_server_capability_and_uses_data_bounds() {
+    let f = clipboard_fixture(true).await;
+    let (handle, _events) = channel(&f);
+    wait_active(&handle, 0).await;
+    let route = handle.clipboard_route().await.expect("clipboard route");
+    assert_eq!(route.options.addr, f.proxies[0].addr);
+    assert_eq!(route.options.stream_receive_window, Some(512 * 1024));
+    assert_eq!(route.options.receive_window, Some(1024 * 1024));
+    assert_eq!(route.options.max_concurrent_bidi_streams, Some(0));
+    assert_eq!(route.options.max_concurrent_uni_streams, Some(0));
+    assert_eq!(Some(route.session_id), handle.status().borrow().session_id);
+    handle.shutdown().await;
+    f.server.shutdown().await;
+
+    let f = clipboard_fixture(false).await;
+    let (handle, _events) = channel(&f);
+    wait_active(&handle, 0).await;
+    assert!(handle.clipboard_route().await.is_none());
+    handle.shutdown().await;
     f.server.shutdown().await;
 }

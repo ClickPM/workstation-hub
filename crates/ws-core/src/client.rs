@@ -25,6 +25,7 @@ use ws_proto::wire::presence::PresenceLease;
 use ws_proto::wire::rpc::{Delivery, Request, Response, RpcCall, RpcResult, WireError};
 
 /// 控制连接参数。
+#[derive(Clone)]
 pub struct ConnectOptions {
     /// 对端地址。
     pub addr: SocketAddr,
@@ -46,6 +47,14 @@ pub struct ConnectOptions {
     pub connect_timeout: Duration,
     /// QUIC 传输 idle 超时兜底。
     pub max_idle_timeout: Duration,
+    /// 可选单流接收窗口。
+    pub stream_receive_window: Option<u32>,
+    /// 可选连接接收窗口。
+    pub receive_window: Option<u32>,
+    /// 可选对端可发起双向流上限。
+    pub max_concurrent_bidi_streams: Option<u64>,
+    /// 可选对端可发起单向流上限。
+    pub max_concurrent_uni_streams: Option<u64>,
 }
 
 impl ConnectOptions {
@@ -65,6 +74,10 @@ impl ConnectOptions {
             keep_alive: Duration::from_secs(1),
             connect_timeout: Duration::from_secs(3),
             max_idle_timeout: Duration::from_millis(15_000),
+            stream_receive_window: None,
+            receive_window: None,
+            max_concurrent_bidi_streams: None,
+            max_concurrent_uni_streams: None,
         }
     }
 }
@@ -830,6 +843,20 @@ pub async fn connect_quic(
     tc.max_idle_timeout(Some(
         quinn::VarInt::from_u32(opts.max_idle_timeout.as_millis() as u32).into(),
     ));
+    if let Some(value) = opts.stream_receive_window {
+        tc.stream_receive_window(quinn::VarInt::from_u32(value));
+    }
+    if let Some(value) = opts.receive_window {
+        tc.receive_window(quinn::VarInt::from_u32(value));
+    }
+    if let Some(value) = opts.max_concurrent_bidi_streams {
+        tc.max_concurrent_bidi_streams(
+            quinn::VarInt::from_u64(value).unwrap_or(quinn::VarInt::MAX),
+        );
+    }
+    if let Some(value) = opts.max_concurrent_uni_streams {
+        tc.max_concurrent_uni_streams(quinn::VarInt::from_u64(value).unwrap_or(quinn::VarInt::MAX));
+    }
     cc.transport_config(Arc::new(tc));
 
     let bind_ip = opts.bind.unwrap_or(if opts.addr.is_ipv4() {

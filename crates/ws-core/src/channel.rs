@@ -24,7 +24,7 @@ use ws_proto::error_code::ErrorCode;
 use ws_proto::wire::Capability;
 use ws_proto::wire::event::{ControlStateSnapshot, Event};
 use ws_proto::wire::hello::Resume;
-use ws_proto::wire::ids::{RequestId, SessionId};
+use ws_proto::wire::ids::{InstanceId, RequestId, SessionId};
 use ws_proto::wire::rpc::{Delivery, Request, RpcCall, RpcResult};
 
 /// 端点描述。
@@ -234,6 +234,16 @@ pub struct ChannelConfig {
 pub enum ChannelEvent {
     /// 服务端事件。
     Event(Event),
+    /// 剪贴板 offer：在排序器内用来源连接的已认证 `server_hello`
+    /// 同步捕获 `(session, instance)` 路由证明，绝不异步采样路由（避免跨 actor 替换的错配）。
+    ClipboardOffer {
+        /// offer 元数据。
+        offer: ws_proto::wire::rpc::ClipOffer,
+        /// 来源控制会话 id。
+        session: SessionId,
+        /// 来源服务端实例 id。
+        instance: InstanceId,
+    },
     /// 全量快照。
     Snapshot(ControlStateSnapshot),
 }
@@ -353,6 +363,9 @@ impl ChannelStatus {
 }
 
 enum Command {
+    ClipboardRoute {
+        reply: oneshot::Sender<Option<ClipboardRoute>>,
+    },
     Call(CallJob),
     UpdateEndpoints {
         endpoints: Vec<EndpointSpec>,
@@ -458,6 +471,31 @@ struct SharedSession {
 
 type SharedSessionRef = Arc<StdMutex<SharedSession>>;
 
+/// 当前 Active 控制会话对应的剪贴板数据连接路由。
+pub struct ClipboardRoute {
+    /// 数据连接参数。
+    pub options: ConnectOptions,
+    /// 控制会话 id。
+    pub session_id: SessionId,
+    /// 服务端实例 id。
+    pub instance_id: InstanceId,
+    /// Active 控制连接本体：数据面传输期间必须保持存活，
+    /// 控制断开即失去授权上下文（ticket 绑定会话）。
+    control: quinn::Connection,
+}
+
+impl ClipboardRoute {
+    /// 控制连接仍然存活。
+    pub fn is_live(&self) -> bool {
+        self.control.close_reason().is_none()
+    }
+
+    /// 等待控制连接关闭。
+    pub async fn closed(&self) {
+        let _ = self.control.closed().await;
+    }
+}
+
 /// 信道句柄。
 #[derive(Clone)]
 pub struct ChannelHandle {
@@ -488,6 +526,13 @@ impl ChannelHandle {
             .map_err(|_| CallError::Closed)?;
         rx.await.map_err(|_| CallError::Closed)?
     }
+    /// 查询当前 Active 的剪贴板数据连接路由；无 Active 或对端未声明能力时为 `None`。
+    pub async fn clipboard_route(&self) -> Option<ClipboardRoute> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(Command::ClipboardRoute { reply }).await.ok()?;
+        rx.await.ok()?
+    }
+
     /// 状态订阅。
     pub fn status(&self) -> watch::Receiver<ChannelStatus> {
         self.status.clone()
@@ -687,6 +732,7 @@ fn spawn_lease_loop(
 /// 排序器输入消息。
 struct SeqMsg {
     session_id: SessionId,
+    instance_id: InstanceId,
     msg: Stream1Message,
 }
 
@@ -695,12 +741,21 @@ fn spawn_stream1_forwarder(
     session_id: SessionId,
     tx: mpsc::Sender<SeqMsg>,
 ) {
+    let instance_id = client.server_hello().instance_id;
     tokio::spawn(async move {
         let Some(mut rx) = client.take_stream1().await else {
             return;
         };
         while let Some(msg) = rx.recv().await {
-            if tx.send(SeqMsg { session_id, msg }).await.is_err() {
+            if tx
+                .send(SeqMsg {
+                    session_id,
+                    instance_id,
+                    msg,
+                })
+                .await
+                .is_err()
+            {
                 return;
             }
         }
@@ -725,7 +780,19 @@ async fn sequencer(
                         None
                     } else if e.seq == state.last_seq + 1 {
                         state.last_seq = e.seq;
-                        Some(ChannelEvent::Event(e))
+                        // ClipOffer 在排序器内直接用该消息的已认证会话/实例构造证明。
+                        if matches!(e.body, ws_proto::wire::event::EventBody::ClipOffer(_)) {
+                            let ws_proto::wire::event::EventBody::ClipOffer(offer) = e.body else {
+                                unreachable!("matched above")
+                            };
+                            Some(ChannelEvent::ClipboardOffer {
+                                offer,
+                                session: item.session_id,
+                                instance: item.instance_id,
+                            })
+                        } else {
+                            Some(ChannelEvent::Event(e))
+                        }
                     } else {
                         if e.seq > state.last_seq + 1 {
                             tracing::warn!(
@@ -853,6 +920,41 @@ impl Actor {
         self.forced_endpoint
             .as_deref()
             .is_some_and(|fid| self.endpoints.get(index).is_some_and(|e| e.id == fid))
+    }
+
+    fn clipboard_route(&self) -> Option<ClipboardRoute> {
+        let index = self.active?;
+        let slot = self.slots.get(index)?;
+        if slot.kind != SlotKind::Connected {
+            return None;
+        }
+        let client = slot.client.as_ref()?;
+        if client.connection().close_reason().is_some() {
+            return None;
+        }
+        let hello = client.server_hello();
+        // 注意：这里只看远端协商能力；本端 clipboard.enabled 由 Coordinator
+        // 在合格主机判定中独立执行（status.supported 语义 = 远端 advertised + 后端可用）。
+        if !hello.capabilities.contains(&Capability::Clipboard) {
+            return None;
+        }
+        let ep = self.endpoints.get(index)?;
+        let mut options = ConnectOptions::new(ep.addr, self.cfg.identity.clone(), self.cfg.peer);
+        options.bind = ep.bind;
+        options.capabilities = self.cfg.capabilities.clone();
+        options.keep_alive = self.cfg.params.keep_alive;
+        options.connect_timeout = self.cfg.params.connect_timeout;
+        options.max_idle_timeout = self.cfg.params.max_idle_timeout;
+        options.stream_receive_window = Some(512 * 1024);
+        options.receive_window = Some(1024 * 1024);
+        options.max_concurrent_bidi_streams = Some(0);
+        options.max_concurrent_uni_streams = Some(0);
+        Some(ClipboardRoute {
+            options,
+            session_id: hello.session_id,
+            instance_id: hello.instance_id,
+            control: client.connection().clone(),
+        })
     }
 
     fn conn_index(&self, conn_id: u64) -> Option<usize> {
@@ -1966,6 +2068,9 @@ pub fn spawn_channel(cfg: ChannelConfig) -> (ChannelHandle, mpsc::Receiver<Chann
             }
             tokio::select! {
                 cmd = cmd_rx.recv() => match cmd {
+                    Some(Command::ClipboardRoute { reply }) => {
+                        let _ = reply.send(actor.clipboard_route());
+                    }
                     Some(Command::Call(job)) => actor.on_call(job, Instant::now()),
                     Some(Command::UpdateEndpoints { endpoints, ack }) => {
                         actor.on_update_endpoints(endpoints, Instant::now());

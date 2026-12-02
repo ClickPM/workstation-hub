@@ -4,6 +4,7 @@
 #[macro_use]
 mod codec;
 
+pub mod clipboard;
 pub mod config;
 pub mod edid;
 pub mod error_code;

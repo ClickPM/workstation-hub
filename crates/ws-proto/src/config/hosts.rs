@@ -127,6 +127,34 @@ pub struct EndpointConfig {
     pub bind_local_ip: Option<std::net::IpAddr>,
 }
 
+/// 单台 macOS 主机的剪贴板同步选项。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HostClipboardConfig {
+    /// 是否启用同步；默认关闭。
+    pub enabled: bool,
+    /// 是否同步文本；默认开启。
+    pub text: bool,
+    /// 是否同步图片；默认开启。
+    pub image: bool,
+}
+
+impl Default for HostClipboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            text: true,
+            image: true,
+        }
+    }
+}
+
+impl HostClipboardConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// 一台远端主机。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -146,6 +174,9 @@ pub struct HostConfig {
     /// 端点列表。
     #[serde(default)]
     pub endpoints: Vec<EndpointConfig>,
+    /// 剪贴板同步选项。
+    #[serde(default, skip_serializing_if = "HostClipboardConfig::is_default")]
+    pub clipboard: HostClipboardConfig,
 }
 
 /// `hosts.toml` 顶层结构。
@@ -175,6 +206,12 @@ impl HostsFile {
             let hp = format!("hosts[{hi}]");
             if !host_ids.insert(host.id.as_str()) {
                 errors.push(invalid(format!("{hp}.id"), "duplicate host id"));
+            }
+            if host.clipboard.enabled && host.os != Os::Macos {
+                errors.push(invalid(
+                    format!("{hp}.clipboard.enabled"),
+                    "clipboard is macOS-only",
+                ));
             }
             if host.ssh_bootstrap_target.starts_with('-') {
                 errors.push(invalid(

@@ -165,14 +165,14 @@ pub fn linux_privacy_out(privacy: &LinuxPrivacy) -> LinuxPrivacyStatus {
 pub async fn privacy_status<H: SunshineHost>(s: &Sunshine<H>) -> HostPrivacyStatusResult {
     #[cfg(target_os = "macos")]
     {
-        let pasteboard = crate::platform::macos::privacy::pasteboard_access_behavior();
         let inner = match s.api_async().await {
             Ok(api) => crate::privacy::mac_privacy(&api).await,
             Err(e) => MacPrivacy {
                 sunshine_screen_recording: PermissionState::Unknown(e.to_string()),
                 sunshine_accessibility: PermissionState::Unknown(e.to_string()),
                 sunshine_system_audio: PermissionState::Unknown(e.to_string()),
-                pasteboard_access_behavior: pasteboard,
+                pasteboard_access_behavior:
+                    crate::platform::macos::privacy::pasteboard_access_behavior_main().await,
                 sunshine_permissions: Vec::new(),
             },
         };

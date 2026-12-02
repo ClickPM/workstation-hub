@@ -784,6 +784,7 @@ async fn trust_remove_clears_lease_and_restores_health() {
         remote_addr: "192.0.2.1:9999".parse().unwrap(),
         session_id: ws_proto::wire::ids::SessionId::from([9u8; 16]),
         connection_id: 999,
+        clipboard_capable: false,
     };
     ServiceHandler::on_lease(&*fx.service, &peer_b, Duration::from_millis(300));
     ServiceHandler::on_lease_expired(&*fx.service, &peer_b);
@@ -931,6 +932,7 @@ async fn revoked_peer_late_report_master_state_does_not_repopulate() {
         remote_addr: "192.0.2.1:9999".parse().unwrap(),
         session_id: ws_proto::wire::ids::SessionId::from([7u8; 16]),
         connection_id: 777,
+        clipboard_capable: false,
     };
     let _ = ServiceHandler::handle(
         &*fx.service,

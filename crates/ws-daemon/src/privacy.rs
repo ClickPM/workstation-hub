@@ -54,7 +54,7 @@ fn permission_for(items: &[SunshinePermission], id: &str) -> PermissionState {
 /// 从 Sunshine `/api/permissions` 构造状态；API 失败时三项均为 Unknown(reason)。
 #[cfg(target_os = "macos")]
 pub async fn mac_privacy(api: &crate::sunshine::api::SunshineApi) -> MacPrivacy {
-    let pasteboard = crate::platform::macos::privacy::pasteboard_access_behavior();
+    let pasteboard = crate::platform::macos::privacy::pasteboard_access_behavior_main().await;
     match api.permissions().await {
         Ok(items) => MacPrivacy {
             sunshine_screen_recording: permission_for(&items, "screen_recording"),

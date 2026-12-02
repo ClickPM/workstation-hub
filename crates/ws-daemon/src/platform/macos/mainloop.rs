@@ -83,6 +83,10 @@ pub async fn on_main<R: Send + 'static>(
     }
     let (tx, rx) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
+        // 调用方超时放弃后 rx 已 drop；此时执行平台闭包既无接收者也可能触碰过期状态，直接跳过。
+        if tx.is_closed() {
+            return;
+        }
         let result = catch_unwind(AssertUnwindSafe(|| {
             let mtm = MainThreadMarker::new().expect("dispatch main queue runs on the main thread");
             f(mtm)

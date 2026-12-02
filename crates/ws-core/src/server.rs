@@ -21,7 +21,7 @@ use ws_proto::wire::hello::{HelloReject, ResumeResult, ServerHello};
 use ws_proto::wire::ids::{InstanceId, RequestId, SessionId};
 use ws_proto::wire::message::ControlMessage;
 use ws_proto::wire::rpc::{
-    Request, Response, RpcCall, RpcMethod, RpcResult, SessionPingResult, WireError,
+    ClipOffer, Request, Response, RpcCall, RpcMethod, RpcResult, SessionPingResult, WireError,
 };
 
 /// 会话保留、重放与去重参数。
@@ -113,6 +113,8 @@ pub struct PeerInfo {
     pub session_id: SessionId,
     /// 连接 id。
     pub connection_id: u64,
+    /// 该控制连接在 Hello 中声明了剪贴板能力。
+    pub clipboard_capable: bool,
 }
 
 /// 业务处理器。
@@ -140,8 +142,10 @@ pub trait ServiceHandler: Send + Sync + 'static {
         _host_id: HostId,
         _remote_addr: SocketAddr,
         conn: quinn::Connection,
-    ) {
-        conn.close(0u32.into(), b"unsupported");
+    ) -> impl Future<Output = ()> + Send {
+        async move {
+            conn.close(0u32.into(), b"unsupported");
+        }
     }
 }
 
@@ -177,6 +181,7 @@ struct StatsInner {
 struct ConnEntry {
     tx: mpsc::Sender<ControlMessage>,
     conn: quinn::Connection,
+    clipboard_capable: bool,
 }
 
 struct Pending {
@@ -204,6 +209,7 @@ impl Pending {
 
 struct SessionState {
     host: HostId,
+    clipboard_capable: bool,
     seq: u64,
     ring: EventRing<Event>,
     conns: HashMap<u64, ConnEntry>,
@@ -216,9 +222,10 @@ struct SessionState {
 }
 
 impl SessionState {
-    fn new(host: HostId, cfg: &ServerConfig) -> Self {
+    fn new(host: HostId, cfg: &ServerConfig, clipboard_capable: bool) -> Self {
         Self {
             host,
+            clipboard_capable,
             seq: 0,
             ring: EventRing::new(cfg.session.replay_len, cfg.session.replay_age),
             conns: HashMap::new(),
@@ -238,6 +245,8 @@ struct Shared {
     // TLS 已完成但 Hello 尚未挂接的控制连接：conn_id → (host, conn)。
     // disconnect_peer 依赖它覆盖挂接前信任被撤销的窗口。
     pending_hello: StdMutex<HashMap<u64, (HostId, quinn::Connection)>>,
+    // 已认证的独立数据连接：conn_id → (host, conn)。
+    pending_data: StdMutex<HashMap<u64, (HostId, quinn::Connection)>>,
     stats: StatsInner,
     next_conn: AtomicU64,
     instance_id: InstanceId,
@@ -256,6 +265,22 @@ impl Drop for PendingHelloGuard {
             .pending_hello
             .lock()
             .expect("pending_hello")
+            .remove(&self.conn_id);
+    }
+}
+
+/// 退出时移除 pending_data 条目的守卫。
+struct PendingDataGuard {
+    shared: Arc<Shared>,
+    conn_id: u64,
+}
+
+impl Drop for PendingDataGuard {
+    fn drop(&mut self) {
+        self.shared
+            .pending_data
+            .lock()
+            .expect("pending_data")
             .remove(&self.conn_id);
     }
 }
@@ -310,6 +335,89 @@ impl ServerHandle {
         publish_inner(&self.shared, Some(*peer), body);
     }
 
+    /// 向当前在线且 Hello 声明剪贴板能力的指定 peer 控制连接发布 offer。
+    /// 同一会话内未声明该能力的连接不会收到该事件。
+    pub fn publish_clipboard_to(&self, peer: &HostId, body: ClipOffer) {
+        let now = Instant::now();
+        let mut sessions = self.shared.sessions.lock().expect("sessions");
+        if !self.shared.cfg.trust.contains(peer) {
+            return;
+        }
+        for sess in sessions.values_mut() {
+            if sess.host != *peer
+                || !sess
+                    .conns
+                    .values()
+                    .any(|c| c.clipboard_capable && c.conn.close_reason().is_none())
+            {
+                continue;
+            }
+            sess.seq += 1;
+            let event = Event {
+                seq: sess.seq,
+                body: EventBody::ClipOffer(body.clone()),
+            };
+            sess.ring.push(sess.seq, now, event.clone());
+            for conn in sess
+                .conns
+                .values()
+                .filter(|c| c.clipboard_capable && c.conn.close_reason().is_none())
+            {
+                if conn
+                    .tx
+                    .try_send(ControlMessage::Event(event.clone()))
+                    .is_err()
+                {
+                    conn.conn.close(0u32.into(), b"event queue full");
+                }
+            }
+        }
+    }
+
+    /// 指定 peer 的指定会话是否仍有在线且声明剪贴板能力的控制连接。
+    pub fn clipboard_session_connected(&self, peer: &HostId, session: SessionId) -> bool {
+        let sessions = self.shared.sessions.lock().expect("sessions");
+        self.shared.cfg.trust.contains(peer)
+            && sessions.get(&session).is_some_and(|sess| {
+                sess.host == *peer
+                    && sess
+                        .conns
+                        .values()
+                        .any(|c| c.clipboard_capable && c.conn.close_reason().is_none())
+            })
+    }
+
+    /// 指定 peer 的指定会话是否仍可恢复：在线，或在 retention 窗口内 detached；
+    /// 同时要求当前 trust 与剪贴板能力。用于应用层高水位裁剪，不误杀可恢复的会话。
+    pub fn clipboard_session_retained(&self, peer: &HostId, session: SessionId) -> bool {
+        let sessions = self.shared.sessions.lock().expect("sessions");
+        self.shared.cfg.trust.contains(peer)
+            && sessions.get(&session).is_some_and(|sess| {
+                sess.host == *peer
+                    && sess.clipboard_capable
+                    && (sess
+                        .conns
+                        .values()
+                        .any(|c| c.clipboard_capable && c.conn.close_reason().is_none())
+                        || sess
+                            .detached_at
+                            .is_some_and(|at| at.elapsed() <= self.shared.cfg.session.retention))
+            })
+    }
+
+    /// 指定 peer 是否仍有任意在线且声明剪贴板能力的控制连接。
+    pub fn clipboard_peer_connected(&self, peer: &HostId) -> bool {
+        let sessions = self.shared.sessions.lock().expect("sessions");
+        self.shared.cfg.trust.contains(peer)
+            && sessions.values().any(|sess| {
+                sess.host == *peer
+                    && sess
+                        .conns
+                        .values()
+                        .any(|c| c.clipboard_capable && c.conn.close_reason().is_none())
+            })
+    }
+
     /// peer 当前控制连接地址。
     pub fn peer_addrs(&self, peer: &HostId) -> Vec<SocketAddr> {
         self.shared
@@ -325,9 +433,10 @@ impl ServerHandle {
     /// 断开 peer 现有连接，含 TLS 已完成但 Hello 未到的挂接前连接。
     /// 撤销信任时先 `TrustStore::remove` 再调本方法。
     pub fn disconnect_peer(&self, peer: &HostId) {
-        // 锁序：sessions → pending_hello。
+        // 锁序：sessions → pending_hello → pending_data。
         let sessions = self.shared.sessions.lock().expect("sessions");
         let pending = self.shared.pending_hello.lock().expect("pending_hello");
+        let pending_data = self.shared.pending_data.lock().expect("pending_data");
         for conn in sessions
             .values()
             .filter(|s| s.host == *peer)
@@ -336,6 +445,9 @@ impl ServerHandle {
             conn.close(0u32.into(), b"peer disconnected");
         }
         for (_, conn) in pending.values().filter(|(h, _)| h == peer) {
+            conn.close(0u32.into(), b"peer disconnected");
+        }
+        for (_, conn) in pending_data.values().filter(|(h, _)| h == peer) {
             conn.close(0u32.into(), b"peer disconnected");
         }
     }
@@ -386,6 +498,15 @@ impl ServerHandle {
             for (_, entry) in sess.conns {
                 entry.conn.close(0u32.into(), b"shutdown");
             }
+        }
+        for (_, conn) in self
+            .shared
+            .pending_data
+            .lock()
+            .expect("pending_data")
+            .values()
+        {
+            conn.close(0u32.into(), b"shutdown");
         }
         let tasks: Vec<_> = self.tasks.lock().await.drain(..).collect();
         for task in &tasks {
@@ -595,10 +716,31 @@ async fn handle_connection<H: ServiceHandler>(
         .connections_accepted
         .fetch_add(1, Ordering::Relaxed);
     if alpn(&conn).as_deref() == Some(crate::ALPN_DATA) {
-        match peer_cert_host(&conn) {
-            Some(host) => handler.on_data_connection(host, conn.remote_address(), conn),
-            None => conn.close(0u32.into(), b"missing peer certificate"),
+        let Some(host) = peer_cert_host(&conn) else {
+            conn.close(0u32.into(), b"missing peer certificate");
+            return;
+        };
+        let conn_id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut pending = shared.pending_data.lock().expect("pending_data");
+            if pending.len() >= shared.cfg.limits.max_connections
+                || !shared.cfg.trust.contains(&host)
+            {
+                conn.close(0u32.into(), b"untrusted");
+                return;
+            }
+            pending.insert(conn_id, (host, conn.clone()));
         }
+        // 数据连接不需要 client 侧 uni；初始传输上限已约束 bi=1/uni=1/64KiB 窗口。
+        // 认证后不再抬高接收窗口：流式滑动窗口即可吞吐（见 serve 传输配置注释）。
+        conn.set_max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+        let _pending_guard = PendingDataGuard {
+            shared: shared.clone(),
+            conn_id,
+        };
+        handler
+            .on_data_connection(host, conn.remote_address(), conn)
+            .await;
         return;
     }
     let Some(host) = peer_cert_host(&conn) else {
@@ -691,6 +833,7 @@ async fn handle_connection<H: ServiceHandler>(
         return;
     }
 
+    let hello_capable = hello.capabilities.contains(&Capability::Clipboard);
     let (event_tx, event_rx) = mpsc::channel(shared.cfg.limits.event_queue_per_connection);
     let (snapshot_tx, snapshot_rx) = oneshot::channel();
     let now = Instant::now();
@@ -744,13 +887,21 @@ async fn handle_connection<H: ServiceHandler>(
                     return;
                 }
             }
-            sessions.insert(session_id, SessionState::new(host, &shared.cfg));
+            sessions.insert(
+                session_id,
+                SessionState::new(host, &shared.cfg, hello_capable),
+            );
         }
         sessions.entry(session_id).or_insert_with(|| {
             session_id = SessionId::from(rand::random::<[u8; 16]>());
-            SessionState::new(host, &shared.cfg)
+            SessionState::new(host, &shared.cfg, hello_capable)
         });
         let sess = sessions.get_mut(&session_id).expect("session");
+        if sess.clipboard_capable != hello_capable {
+            drop(sessions);
+            conn.close(0u32.into(), b"clipboard capability flip");
+            return;
+        }
         let inflight = sess.inflight.clone();
         if sess.conns.len() >= shared.cfg.limits.max_connections_per_session {
             drop(sessions);
@@ -774,6 +925,7 @@ async fn handle_connection<H: ServiceHandler>(
             ConnEntry {
                 tx: event_tx,
                 conn: conn.clone(),
+                clipboard_capable: hello_capable,
             },
         );
         // 已挂接：移出 pending_hello（锁序 sessions → pending_hello）。
@@ -821,6 +973,7 @@ async fn handle_connection<H: ServiceHandler>(
         remote_addr: conn.remote_address(),
         session_id,
         connection_id: conn_id,
+        clipboard_capable: hello_capable,
     };
     handler.on_connected(&peer);
     if snapshot_needed {
@@ -1268,6 +1421,14 @@ pub async fn serve<H: ServiceHandler>(
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(quinn::VarInt::from_u32(15_000).into()));
+    // 握手完成前即生效的资源界：控制面恰好需要 1 条 client bidi（RPC）+ 1 条 client uni
+    // （lease）；64KiB 滑动窗口既限制未认证连接的内存暴露，也足以流式吞吐任意大小的
+    // 应用消息（含 >64KiB 剪贴板正文）；send_window 512KiB 为单流发送侧上限。
+    transport.max_concurrent_bidi_streams(1u32.into());
+    transport.max_concurrent_uni_streams(1u32.into());
+    transport.receive_window((64 * 1024u32).into());
+    transport.stream_receive_window((64 * 1024u32).into());
+    transport.send_window(512 * 1024);
     server_cfg.transport_config(Arc::new(transport));
 
     let listen = cfg.listen.clone();
@@ -1275,6 +1436,7 @@ pub async fn serve<H: ServiceHandler>(
         cfg,
         sessions: StdMutex::new(HashMap::new()),
         pending_hello: StdMutex::new(HashMap::new()),
+        pending_data: StdMutex::new(HashMap::new()),
         stats: StatsInner::default(),
         next_conn: AtomicU64::new(1),
         instance_id: InstanceId::from(rand::random::<[u8; 16]>()),
@@ -1434,6 +1596,7 @@ mod tests {
             cfg,
             sessions: StdMutex::new(HashMap::new()),
             pending_hello: StdMutex::new(HashMap::new()),
+            pending_data: StdMutex::new(HashMap::new()),
             stats: StatsInner::default(),
             next_conn: AtomicU64::new(1),
             instance_id: InstanceId::from(rand::random::<[u8; 16]>()),
@@ -1445,13 +1608,14 @@ mod tests {
             .sessions
             .lock()
             .expect("sessions")
-            .insert(session_id, SessionState::new(host, &shared.cfg));
+            .insert(session_id, SessionState::new(host, &shared.cfg, false));
         let shared = Arc::new(shared);
         let peer = PeerInfo {
             host_id: host,
             remote_addr: "127.0.0.1:1".parse().unwrap(),
             session_id,
             connection_id: 1,
+            clipboard_capable: false,
         };
         let gate = Arc::new(Semaphore::new(0));
         let handler = Arc::new(GateHandler {

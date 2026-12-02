@@ -4,7 +4,7 @@ use crate::codec::{RawCbor, decode_single};
 use crate::wire::event::HealthStatus;
 use crate::wire::ids::{EdidHash, RequestId};
 use crate::wire::message::{EnvelopePayload, encode_envelope, scan_type};
-use crate::wire::rpc::{CaptureTarget, Delivery, WireError};
+use crate::wire::rpc::{CaptureTarget, ClipboardKind, Delivery, WireError};
 use minicbor::{Decode, Decoder, Encode, Encoder, decode, encode};
 
 /// 将任意 `ws-local` 载荷类型编码为 `RawCbor`。
@@ -66,6 +66,8 @@ wire_enum! {
         StreamStart = "stream.start",
         /// 停止串流。
         StreamStop = "stream.stop",
+        /// 查询剪贴板状态。
+        ClipboardStatus = "clipboard.status",
         /// 拉取剪贴板。
         ClipboardPull = "clipboard.pull",
         /// 取消剪贴板传输。
@@ -100,6 +102,8 @@ wire_enum! {
         Displays = "displays",
         /// 传输状态。
         Transfers = "transfers",
+        /// 剪贴板状态。
+        Clipboard = "clipboard",
         /// 健康状态。
         Health = "health",
     }
@@ -148,7 +152,10 @@ wire_struct! {
             /// health 节。
             health: RawCbor = "health",
         }
-        opt {}
+        opt {
+            /// clipboard 可选节；旧快照可省略。
+            clipboard: Option<RawCbor> = "clipboard",
+        }
     }
 }
 
@@ -1268,6 +1275,122 @@ wire_struct! {
         opt {}
     }
 }
+
+wire_enum! {
+    /// 剪贴板传输方向。
+    pub enum ClipboardDirection {
+        /// 远端写入本机。
+        Incoming = "incoming",
+        /// 本机写入远端。
+        Outgoing = "outgoing",
+    }
+}
+
+wire_struct! {
+    /// `clipboard.status` 参数。
+    pub struct LocalClipboardStatusParams {
+        req {}
+        opt {
+            /// 指定主机 id；省略查询全部。
+            host_id: Option<String> = "host_id",
+        }
+    }
+}
+
+wire_struct! {
+    /// `clipboard.settings` 参数。
+    pub struct LocalClipboardSettingsParams {
+        req {
+            /// 目标主机 id。
+            host_id: String = "host_id",
+        }
+        opt {
+            /// 同步总开关。
+            enabled: Option<bool> = "enabled",
+            /// 文本开关。
+            text: Option<bool> = "text",
+            /// 图片开关。
+            image: Option<bool> = "image",
+        }
+    }
+}
+
+wire_struct! {
+    /// `clipboard.cancel` 参数。
+    pub struct LocalClipboardCancelParams {
+        req {
+            /// 目标主机 id。
+            host_id: String = "host_id",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `clipboard.cancel` 结果。
+    pub struct LocalClipboardCancelResult {
+        req {
+            /// 是否取消了在途传输。
+            cancelled: bool = "cancelled",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// 最近成功剪贴板传输元数据。
+    pub struct LocalClipboardEntry {
+        req {
+            /// 内容类别。
+            kind: ClipboardKind = "kind",
+            /// 传输方向。
+            direction: ClipboardDirection = "direction",
+            /// 完成时间（Unix 毫秒）。
+            timestamp_ms: u64 = "timestamp_ms",
+            /// 正文总字节数。
+            total_bytes: u64 = "total_bytes",
+        }
+        opt {
+            /// 内容摘要前 8 位小写十六进制。
+            hash_prefix: Option<String> = "hash_prefix",
+        }
+    }
+}
+
+wire_struct! {
+    /// 单台主机的剪贴板本地状态。
+    pub struct LocalClipboardState {
+        req {
+            /// 主机 id。
+            host_id: String = "host_id",
+            /// 同步总开关。
+            enabled: bool = "enabled",
+            /// 文本开关。
+            text: bool = "text",
+            /// 图片开关。
+            image: bool = "image",
+            /// 对端是否支持剪贴板。
+            supported: bool = "supported",
+            /// 最近成功传输元数据，新到旧最多 8 条。
+            recent: Vec<LocalClipboardEntry> = "recent",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `state_snapshot.clipboard` 节与 `clipboard.status` 结果。
+    pub struct SnapshotClipboard {
+        req {
+            /// 剪贴板状态列表。
+            items: Vec<LocalClipboardState> = "items",
+        }
+        opt {}
+    }
+}
+
+/// `clipboard.status` 结果与快照节同形。
+pub type LocalClipboardStatusResult = SnapshotClipboard;
 
 // ---- state_snapshot 五节与 state_delta 载荷类型 ----
 
