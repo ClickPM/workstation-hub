@@ -1285,6 +1285,14 @@ mod daemon {
                 if res.removed
                     && let Some(id) = removed_host_id
                 {
+                    let _ = self
+                        .stream
+                        .stop(LocalStreamStopParams {
+                            host_id: id.clone(),
+                            end_remote_session: Some(false),
+                        })
+                        .await;
+                    self.host_meta.lock().expect("host_meta").remove(&id);
                     {
                         let mut guard = self.health.lock().expect("health");
                         guard.host_active.remove(&id);
@@ -4070,6 +4078,42 @@ hpd_on_switch_away = "kept"
             assert!(
                 saw_sunshine_stopped,
                 "ChannelStateChanged(active=false) must clear sunshine.running to false in delta"
+            );
+
+            // 5. [Review R2 P2 #4] trust_remove 必须停止对应主机的活跃串流并清理 host_meta。
+            vcp_value.store(0x1B, Ordering::Relaxed);
+            service
+                .stream_start(LocalStreamStartParams {
+                    host_id: "mac".into(),
+                    display_mode: Some(LocalStreamDisplayMode::Windowed),
+                    resolution: Some("1920x1080".into()),
+                    fps: Some(60),
+                    bitrate_kbps: None,
+                    absolute_mouse: None,
+                    monitor_id: None,
+                })
+                .await
+                .unwrap();
+            assert!(service.stream.is_streaming("mac").await);
+            assert!(service.host_meta.lock().unwrap().contains_key("mac"));
+            while read_msg_timeout(&mut client, Duration::from_millis(60))
+                .await
+                .is_some()
+            {}
+            let tr = service
+                .trust_remove(LocalTrustRemoveParams {
+                    spki_sha256: "33".repeat(32),
+                })
+                .await
+                .unwrap();
+            assert!(tr.removed);
+            assert!(
+                !service.stream.is_streaming("mac").await,
+                "trust_remove must stop active stream for the removed host"
+            );
+            assert!(
+                !service.host_meta.lock().unwrap().contains_key("mac"),
+                "trust_remove must clear host_meta for the removed host"
             );
 
             let _ = shutdown_tx.send(true);
