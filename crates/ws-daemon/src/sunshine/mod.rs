@@ -118,9 +118,10 @@ pub struct CredsOutcome {
     pub rotated: bool,
 }
 
-/// 托管重启判定：conf 有改动或运行中取值不符且本轮没有轮换凭据（轮换已自带重启）时重启。
-pub fn needs_restart(changed: bool, rotated: bool, live_ok: bool) -> bool {
-    !rotated && (changed || !live_ok)
+/// 托管重启判定：conf 有改动或已确认运行中取值不符，且本轮没有轮换凭据（轮换已自带重启）时重启。
+/// `live_enforced == None` 表示无法读取本次启动日志（无法确认），不得据此重启。
+pub fn needs_restart(changed: bool, rotated: bool, live_enforced: Option<bool>) -> bool {
+    !rotated && (changed || live_enforced == Some(false))
 }
 
 /// 三个强制键里取值与强制值不符（或缺失）的键名。
@@ -273,8 +274,12 @@ impl<H: SunshineHost> Sunshine<H> {
         self.verify_install()?;
         let outcome = self.enforce()?;
         let creds = self.ensure_admin_credentials().await?;
-        let live_ok = self.live_enforced().await.unwrap_or(false);
-        if needs_restart(!outcome.changed_keys.is_empty(), creds.rotated, live_ok) {
+        let live_enforced = self.live_enforced().await;
+        if needs_restart(
+            !outcome.changed_keys.is_empty(),
+            creds.rotated,
+            live_enforced,
+        ) {
             self.restart_and_wait().await?;
         }
         let cfg = self.api()?.get_config().await?;
@@ -381,14 +386,21 @@ mod tests {
     #[test]
     fn needs_restart_decision_table() {
         // conf 有改动且没有轮换凭据 → 重启。
-        assert!(needs_restart(true, false, true));
-        // 运行中取值不符且没有轮换 → 重启。
-        assert!(needs_restart(false, false, false));
+        assert!(needs_restart(true, false, Some(true)));
+        assert!(needs_restart(true, false, None));
+        // 已确认运行中取值不符且没有轮换 → 重启。
+        assert!(needs_restart(false, false, Some(false)));
         // 无改动、运行中取值正确 → 不重启。
-        assert!(!needs_restart(false, false, true));
+        assert!(!needs_restart(false, false, Some(true)));
+        // (review-2 #8) 无改动、读不到启动日志（无法确认）→ 不得重启。
+        assert!(
+            !needs_restart(false, false, None),
+            "unknown live_enforced must not trigger Sunshine restart"
+        );
         // 轮换凭据已自带重启 → 不再重启。
-        assert!(!needs_restart(true, true, true));
-        assert!(!needs_restart(false, true, false));
+        assert!(!needs_restart(true, true, Some(true)));
+        assert!(!needs_restart(false, true, Some(false)));
+        assert!(!needs_restart(false, true, None));
     }
 
     #[test]
@@ -416,5 +428,42 @@ mod tests {
             }
         };
         assert_eq!(enforced_mismatches(one_missing), vec![conf::ENFORCED[1].0]);
+    }
+
+    // (review-2 #8) 启动标记超出末尾 1 MiB 窗口时，live_enforced 返回 None 且不触发重启。
+    #[tokio::test]
+    async fn live_enforced_none_when_startup_marker_outside_window_does_not_restart() {
+        struct NoRestartHost;
+        impl SunshineHost for NoRestartHost {
+            fn verify_install(&self) -> Result<InstallInfo, install::InstallError> {
+                unimplemented!()
+            }
+            fn set_credentials(&self, _: &creds::AdminCredentials) -> Result<(), HostError> {
+                unimplemented!()
+            }
+            fn restart(&self) -> Result<(), HostError> {
+                panic!("must not restart when startup log is unreadable");
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let sc = tmp.path().join("sc");
+        let ss = tmp.path().join("ss");
+        std::fs::create_dir_all(&sc).unwrap();
+        std::fs::create_dir_all(&ss).unwrap();
+        let mut text = String::from(
+            "[a]: Info: Sunshine version: 2026.1128.53041\n\
+             [a]: Info: config: 'origin_web_ui_allowed' = pc\n\
+             [a]: Info: config: 'lan_encryption_mode' = 2\n\
+             [a]: Info: config: 'wan_encryption_mode' = 2\n\
+             [a]: Info: Starting main loop\n",
+        );
+        while text.len() < (log::LOG_READ_CAP as usize) + 8192 {
+            text.push_str("[a]: Info: streaming frame telemetry line padding padding padding\n");
+        }
+        std::fs::write(sc.join("sunshine.log"), text).unwrap();
+        let sunshine = Sunshine::new(SunshinePaths::with_dirs(sc, ss), Arc::new(NoRestartHost));
+        let live = sunshine.live_enforced().await;
+        assert_eq!(live, None);
+        assert!(!needs_restart(false, false, live));
     }
 }
