@@ -56,6 +56,24 @@ pub enum CaptureError {
     Unconfirmed(String),
 }
 
+/// 启动清理判定：当前 output_name 是本进程写入过、且对应虚拟屏已不在线时才清。
+pub fn stale_owned_output_name(
+    current: Option<&str>,
+    recorded: Option<&str>,
+    online: impl Fn(u32) -> bool,
+) -> bool {
+    let (Some(current), Some(recorded)) = (current, recorded) else {
+        return false;
+    };
+    if current != recorded {
+        return false;
+    }
+    let Ok(id) = current.parse::<u32>() else {
+        return false;
+    };
+    !online(id)
+}
+
 fn virtual_needs_restart_and_confirm(
     created: bool,
     changed: bool,
@@ -128,6 +146,7 @@ impl<H: SunshineHost> CaptureController<H> {
             let _ = mainloop::on_main(vdisplay::destroy).await;
             return Err(CaptureError::NotOnline);
         }
+        sunshine::conf::record_owned_output_name(&self.sunshine.paths, &id.to_string())?;
         let changed = sunshine::conf::set_output_name(&self.sunshine.paths, Some(&id.to_string()))?;
         let state = CaptureState {
             target: CaptureTarget::Virtual,
@@ -160,6 +179,7 @@ impl<H: SunshineHost> CaptureController<H> {
         }
         let main = CGMainDisplayID();
         let changed = sunshine::conf::set_output_name(&self.sunshine.paths, None)?;
+        sunshine::conf::clear_owned_output_name(&self.sunshine.paths)?;
         let state = CaptureState {
             target: CaptureTarget::Physical,
             display_id: None,
@@ -272,5 +292,22 @@ mod tests {
             false,
             ConfirmState::Confirmed(physical_state())
         ));
+    }
+
+    #[test]
+    fn stale_owned_output_name_decision_table() {
+        let offline = |_| false;
+        let online = |_| true;
+        // 用户自己选的值、没有记录 ⇒ 不动。
+        assert!(!stale_owned_output_name(Some("5"), None, offline));
+        // 本项目写入且已下线 ⇒ 清。
+        assert!(stale_owned_output_name(Some("7"), Some("7"), offline));
+        // 本项目写入但仍在线 ⇒ 不动。
+        assert!(!stale_owned_output_name(Some("7"), Some("7"), online));
+        // 记录与当前值不符 ⇒ 不动。
+        assert!(!stale_owned_output_name(Some("5"), Some("7"), offline));
+        // 没有当前值 ⇒ 不动。
+        assert!(!stale_owned_output_name(None, Some("7"), offline));
+        assert!(!stale_owned_output_name(None, None, offline));
     }
 }

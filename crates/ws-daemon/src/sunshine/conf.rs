@@ -410,6 +410,38 @@ pub fn set_output_name(paths: &SunshinePaths, value: Option<&str>) -> Result<boo
     Ok(true)
 }
 
+/// 记录本进程写入的 output_name 值（来源记录，0600 原子写）。
+pub fn record_owned_output_name(paths: &SunshinePaths, id: &str) -> Result<(), ConfError> {
+    let text = format!(
+        "# written by ws-daemon: output_name ownership record, safe to delete\noutput_name = \"{id}\"\n"
+    );
+    fsutil::atomic_write(paths.output_name_record.as_path(), text.as_bytes(), 0o600)?;
+    Ok(())
+}
+
+/// 读来源记录里的 output_name；没有记录为 None。
+pub fn owned_output_name(paths: &SunshinePaths) -> Result<Option<String>, ConfError> {
+    match fs::read_to_string(&paths.output_name_record) {
+        Ok(text) => Ok(text.lines().find_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("output_name")
+                .and_then(|rest| rest.trim_start().strip_prefix('='))
+                .map(|v| v.trim().trim_matches('"').to_owned())
+        })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ConfError::Io(e)),
+    }
+}
+
+/// 删除来源记录；不存在视为成功。
+pub fn clear_owned_output_name(paths: &SunshinePaths) -> Result<(), ConfError> {
+    match fs::remove_file(&paths.output_name_record) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ConfError::Io(e)),
+    }
+}
+
 pub fn read_output_name(paths: &SunshinePaths) -> Result<Option<String>, ConfError> {
     let (conf, _) = read_conf_or_empty(&paths.conf_file)?;
     Ok(conf.get("output_name").map(str::to_owned))
@@ -579,5 +611,27 @@ mod tests {
     #[test]
     fn parse_empty() {
         assert_eq!(SunshineConf::parse("").render(), "");
+    }
+
+    #[test]
+    fn output_name_record_roundtrip() {
+        let (_d, p) = paths();
+        std::fs::create_dir_all(&p.state_dir).unwrap();
+        assert_eq!(owned_output_name(&p).unwrap(), None);
+        record_owned_output_name(&p, "7").unwrap();
+        assert_eq!(owned_output_name(&p).unwrap().as_deref(), Some("7"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p.output_name_record)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        clear_owned_output_name(&p).unwrap();
+        assert_eq!(owned_output_name(&p).unwrap(), None);
+        clear_owned_output_name(&p).unwrap();
     }
 }

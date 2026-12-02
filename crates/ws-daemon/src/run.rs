@@ -128,16 +128,33 @@ async fn run_inner() -> i32 {
 
     #[cfg(target_os = "macos")]
     if managed {
-        // 上一进程的虚拟采集目标随 CGVirtualDisplay 死亡而失效；conf 里的残留 output_name 需要清回物理屏。
-        if let Ok(Some(_)) = crate::sunshine::conf::read_output_name(&sunshine.paths)
-            && let Some(cap) = &capture
-        {
-            match cap
-                .ensure(crate::capture::CaptureTarget::Physical, Default::default())
-                .await
-            {
-                Ok(_) => info!("cleared stale virtual capture target from previous process"),
-                Err(e) => warn!(error = %e, "failed to clear stale capture target"),
+        // 只清本项目写入、且对应虚拟屏已不在线的 output_name；用户自选的值不动（规则 9）。
+        let current = crate::sunshine::conf::read_output_name(&sunshine.paths)
+            .ok()
+            .flatten();
+        let recorded = crate::sunshine::conf::owned_output_name(&sunshine.paths)
+            .ok()
+            .flatten();
+        if crate::capture::stale_owned_output_name(
+            current.as_deref(),
+            recorded.as_deref(),
+            crate::platform::macos::vdisplay::display_is_online,
+        ) {
+            if let Some(cap) = &capture {
+                match cap
+                    .ensure(crate::capture::CaptureTarget::Physical, Default::default())
+                    .await
+                {
+                    Ok(_) => info!("cleared stale owned output_name from previous process"),
+                    Err(e) => warn!(error = %e, "failed to clear stale capture target"),
+                }
+            }
+        } else {
+            if current.is_some() {
+                info!("output_name not written by ws-daemon (or still online); left untouched");
+            }
+            if recorded.is_some() && recorded != current {
+                let _ = crate::sunshine::conf::clear_owned_output_name(&sunshine.paths);
             }
         }
     }

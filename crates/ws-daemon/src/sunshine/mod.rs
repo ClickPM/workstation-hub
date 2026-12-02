@@ -30,6 +30,7 @@ pub struct SunshinePaths {
     pub state_dir: PathBuf,
     pub cred_file: PathBuf,
     pub enforce_record: PathBuf,
+    pub output_name_record: PathBuf,
 }
 
 impl SunshinePaths {
@@ -47,6 +48,7 @@ impl SunshinePaths {
             conf_file: config_dir.join("sunshine.conf"),
             cred_file: state_dir.join("sunshine-admin.cred"),
             enforce_record: state_dir.join("sunshine-enforce-original.toml"),
+            output_name_record: state_dir.join("sunshine-output-name-owned.toml"),
             config_dir,
             state_dir,
         }
