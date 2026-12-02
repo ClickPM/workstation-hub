@@ -42,13 +42,23 @@ pub enum AtomicWriteError {
 
 /// 同目录临时文件 + fsync + rename 的原子写入，区分失败阶段。
 pub fn atomic_replace(path: &Path, bytes: &[u8], mode: u32) -> Result<(), AtomicWriteError> {
+    let tmp = temp_path_for(path);
+    atomic_replace_with_tmp(path, &tmp, bytes, mode)
+}
+
+fn atomic_replace_with_tmp(
+    path: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), AtomicWriteError> {
     let parent = path.parent().ok_or_else(|| {
         AtomicWriteError::NotReplaced(io::Error::new(
             io::ErrorKind::InvalidInput,
             "path has no parent",
         ))
     })?;
-    let tmp = temp_path_for(path);
+    let mut created = false;
     let replaced = (|| {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -56,15 +66,18 @@ pub fn atomic_replace(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Atomic
         opts.mode(mode);
         #[cfg(not(unix))]
         let _ = mode;
-        let mut f = opts.open(&tmp)?;
+        let mut f = opts.open(tmp)?;
+        created = true;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, path)?;
+        fs::rename(tmp, path)?;
         Ok::<(), io::Error>(())
     })();
     if let Err(e) = replaced {
-        let _ = fs::remove_file(&tmp);
+        if created {
+            let _ = fs::remove_file(tmp);
+        }
         return Err(AtomicWriteError::NotReplaced(e));
     }
     let durable = (|| {
@@ -109,5 +122,22 @@ mod tests {
         atomic_write(&p, b"b", 0o600).unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"b");
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    // (review-2 #7) create_new 因临时文件已存在而失败时，不得删除原本存在的文件。
+    #[test]
+    fn atomic_replace_preserves_preexisting_temp_file() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("target");
+        let tmp = d.path().join("target.tmp-existing");
+        fs::write(&tmp, b"preexisting").unwrap();
+        let err = atomic_replace_with_tmp(&target, &tmp, b"new", 0o600).unwrap_err();
+        assert!(
+            matches!(err, AtomicWriteError::NotReplaced(ref e) if e.kind() == io::ErrorKind::AlreadyExists),
+            "expected AlreadyExists, got {err:?}"
+        );
+        assert!(tmp.exists(), "pre-existing temp file must not be removed");
+        assert_eq!(fs::read(&tmp).unwrap(), b"preexisting");
+        assert!(!target.exists());
     }
 }
