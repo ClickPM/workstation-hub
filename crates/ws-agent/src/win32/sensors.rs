@@ -180,9 +180,10 @@ mod imp {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Power::{
-        DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, POWERBROADCAST_SETTING,
-        PowerRegisterSuspendResumeNotification, PowerUnregisterSuspendResumeNotification,
-        RegisterPowerSettingNotification, RegisterSuspendResumeNotification,
+        DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, GetPwrCapabilities, HPOWERNOTIFY,
+        POWERBROADCAST_SETTING, PowerRegisterSuspendResumeNotification,
+        PowerUnregisterSuspendResumeNotification, RegisterPowerSettingNotification,
+        RegisterSuspendResumeNotification, SYSTEM_POWER_CAPABILITIES,
         UnregisterPowerSettingNotification, UnregisterSuspendResumeNotification,
     };
     use windows::Win32::System::RemoteDesktop::{
@@ -213,6 +214,13 @@ mod imp {
 
     fn wide_null(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn system_has_lid_switch() -> bool {
+        let mut caps = SYSTEM_POWER_CAPABILITIES::default();
+        // SAFETY: `caps` 已零初始化，`GetPwrCapabilities` 只写入其指向的结构体。
+        let ok = unsafe { GetPwrCapabilities(&mut caps) };
+        ok && caps.LidPresent
     }
 
     struct CallbackContext {
@@ -1037,6 +1045,20 @@ mod imp {
 pub use imp::SensorHub;
 
 /// 非 Windows 平台占位实现。
+/// 查询本机硬件是否具备合盖开关（Win32 `GetPwrCapabilities().LidPresent`）。
+///
+/// 笔记本（如 ROG）返回 `true`，无盖台式机与 GitHub Actions `windows-2025` VM 返回 `false`。
+pub fn system_has_lid_switch() -> bool {
+    #[cfg(windows)]
+    {
+        imp::system_has_lid_switch()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(not(windows))]
 pub struct SensorHub;
 
@@ -1076,7 +1098,11 @@ mod tests {
             }
         }
 
-        println!("ROG sensors smoke events ({}): {events:?}", events.len());
+        let lid_present = system_has_lid_switch();
+        println!(
+            "ROG sensors smoke events ({}, lid_present={lid_present}): {events:?}",
+            events.len()
+        );
         // 注册即回调的显示器与合盖初始事件必须标为 initial = true。
         let saw_display_init = events
             .iter()
@@ -1113,7 +1139,12 @@ mod tests {
         });
 
         assert!(saw_display_init, "expected initial DisplayState callback");
-        assert!(saw_lid_init, "expected initial LidState callback");
+        if lid_present {
+            assert!(
+                saw_lid_init,
+                "LidPresent=true: expected initial LidState callback"
+            );
+        }
         assert!(
             !saw_non_init_power,
             "idle smoke must not fire non-initial power policy events: {events:?}"

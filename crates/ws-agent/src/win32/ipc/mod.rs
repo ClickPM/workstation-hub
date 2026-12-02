@@ -30,6 +30,47 @@ pub enum IpcError {
     UnsupportedPlatform,
 }
 
+/// 内核对象 DACL 中单条 ACE 的结构化摘要（规避 SDDL 将 `-500` RID 折叠为 `LA` 的别名差异）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaclAceInfo {
+    /// ACE 类型（`0` = `ACCESS_ALLOWED_ACE_TYPE`）。
+    pub ace_type: u8,
+    /// 访问掩码（命名管道 `GA` 经内核映射后为 `FILE_ALL_ACCESS = 0x001F_01FF`）。
+    pub mask: u32,
+    /// 受托人规范数字 SID（形如 `S-1-5-21-...`，永不折叠为 `LA` 等缩写）。
+    pub sid: String,
+}
+
+/// 校验命名管道回读的 DACL SDDL 是否严格仅包含当前用户 SID 的单条 `FA` 允许项。
+///
+/// Windows `ConvertSecurityDescriptorToStringSecurityDescriptorW` 会将本机内置管理员
+/// （RID `-500`，即 `S-1-5-21-<domain>-500`）缩写为 SDDL 别名 `LA`，而普通用户 SID
+/// （例如 ROG 上的 `-1006`）必须完整匹配原 SID，绝不接受 `LA` 放宽。
+pub fn sddl_matches_user_only_dacl(sddl: &str, user_sid: &str) -> bool {
+    if sddl == format!("D:(A;;FA;;;{user_sid})") {
+        return true;
+    }
+    is_local_builtin_admin_sid(user_sid) && sddl == "D:(A;;FA;;;LA)"
+}
+
+fn is_local_builtin_admin_sid(sid: &str) -> bool {
+    // 域/本机账户 SID 形态为 `S-1-5-21-<sub1>-<sub2>-<sub3>-<rid>`，内置管理员 RID 为 500。
+    let Some(rest) = sid.strip_prefix("S-1-5-21-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let mut count = 0usize;
+    let mut last = "";
+    for p in &mut parts {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+        last = p;
+    }
+    count == 4 && last == "500"
+}
+
 /// 标准化 Windows 路径用于忽略大小写与 `\\?\` 前缀的等值比对。
 pub fn normalize_windows_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
@@ -297,19 +338,113 @@ mod imp {
             SE_KERNEL_OBJECT,
         };
         use windows::Win32::Security::{
-            DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+            DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, PSECURITY_DESCRIPTOR, PSID,
+            SECURITY_ATTRIBUTES,
         };
         use windows::Win32::Storage::FileSystem::{
-            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+            FILE_ALL_ACCESS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+            PIPE_ACCESS_DUPLEX,
         };
         use windows::Win32::System::Pipes::{
             CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
             PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
         };
+        use windows::Win32::System::SystemServices::{
+            ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
+        };
+
+        /// 命名管道经内核 `CreateNamedPipeW` 映射后的完整权限掩码（`FILE_ALL_ACCESS`）。
+        pub const PIPE_FILE_ALL_ACCESS: u32 = FILE_ALL_ACCESS.0;
 
         /// 构造仅放行当前用户 SID 的 SDDL：`D:(A;;GA;;;<UserSid>)`。
         pub fn user_only_dacl_sddl(user_sid: &str) -> String {
             format!("D:(A;;GA;;;{user_sid})")
+        }
+
+        fn query_object_dacl_aces(handle: HANDLE) -> Result<Vec<DaclAceInfo>, IpcError> {
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            // SAFETY: `handle` 为有效内核对象句柄；`sd` 由 `LocalMemGuard` 释放，
+            // `dacl` 指向 `sd` 内部缓冲，在 `_sd_guard` 存活期间有效且不得单独释放。
+            let err = unsafe {
+                GetSecurityInfo(
+                    handle,
+                    SE_KERNEL_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(&mut dacl),
+                    None,
+                    Some(&mut sd),
+                )
+            };
+            if err.0 != 0 {
+                return Err(IpcError::Os(io::Error::from_raw_os_error(err.0 as i32)));
+            }
+            let _sd_guard = LocalMemGuard(HLOCAL(sd.0));
+            if dacl.is_null() {
+                return Err(IpcError::Win32(
+                    "pipe security descriptor has NULL DACL".into(),
+                ));
+            }
+
+            let mut info = ACL_SIZE_INFORMATION::default();
+            // SAFETY: `dacl` 为 `GetSecurityInfo` 返回的有效非空 `ACL` 指针，`info` 类型与 `AclSizeInformation` 匹配。
+            unsafe {
+                GetAclInformation(
+                    dacl,
+                    (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                    u32::try_from(std::mem::size_of::<ACL_SIZE_INFORMATION>())
+                        .expect("ACL_SIZE_INFORMATION size"),
+                    AclSizeInformation,
+                )
+            }
+            .map_err(|e| IpcError::Win32(format!("GetAclInformation failed: {e}")))?;
+
+            let mut out = Vec::with_capacity(info.AceCount as usize);
+            for idx in 0..info.AceCount {
+                let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                // SAFETY: `idx < info.AceCount`，`dacl` 在 `_sd_guard` 存活期间有效。
+                unsafe { GetAce(dacl, idx, &mut ace_ptr) }
+                    .map_err(|e| IpcError::Win32(format!("GetAce({idx}) failed: {e}")))?;
+                if ace_ptr.is_null() {
+                    return Err(IpcError::Win32(format!("GetAce({idx}) returned null")));
+                }
+                // SAFETY: `GetAce` 返回的每条 ACE 均以 `ACE_HEADER` 起始。
+                let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+                let ace_type = header.AceType;
+                if u32::from(ace_type) != ACCESS_ALLOWED_ACE_TYPE
+                    && u32::from(ace_type) != ACCESS_DENIED_ACE_TYPE
+                {
+                    return Err(IpcError::Win32(format!(
+                        "unexpected ACE type {ace_type} at index {idx}"
+                    )));
+                }
+                // SAFETY: `ACCESS_ALLOWED_ACE` 与 `ACCESS_DENIED_ACE` 内存布局完全一致
+                // （`Header`、`Mask`、`SidStart`），`&raw const (*ace).SidStart` 指向 ACE 内嵌 SID 起始地址。
+                let (mask, sid_ptr) = unsafe {
+                    let ace = ace_ptr as *const ACCESS_ALLOWED_ACE;
+                    let mask = (*ace).Mask;
+                    let sid_start = std::ptr::addr_of!((*ace).SidStart);
+                    (mask, PSID(sid_start.cast_mut().cast()))
+                };
+                let mut sid_pwstr = PWSTR::null();
+                // SAFETY: `sid_ptr` 指向 ACE 内的有效二进制 SID；输出字符串由 `LocalMemGuard` 释放。
+                unsafe { ConvertSidToStringSidW(sid_ptr, &mut sid_pwstr) }.map_err(|e| {
+                    IpcError::Win32(format!("ConvertSidToStringSidW(ACE {idx}) failed: {e}"))
+                })?;
+                let _sid_guard = LocalMemGuard(HLOCAL(sid_pwstr.0.cast()));
+                // SAFETY: `sid_pwstr` 为 Win32 分配的 NUL 结尾 UTF-16 字符串。
+                let sid = unsafe { sid_pwstr.to_string() }
+                    .map_err(|e| IpcError::Win32(format!("invalid UTF-16 ACE SID: {e}")))?;
+                out.push(DaclAceInfo {
+                    ace_type,
+                    mask,
+                    sid,
+                });
+            }
+            Ok(out)
         }
 
         fn query_object_dacl_sddl(handle: HANDLE) -> Result<String, IpcError> {
@@ -429,6 +564,11 @@ mod imp {
         pub fn pipe_dacl_sddl(server: &NamedPipeServer) -> Result<String, IpcError> {
             query_object_dacl_sddl(HANDLE(server.as_raw_handle()))
         }
+
+        /// 直接解析已有 `NamedPipeServer` 句柄的内核 DACL ACE 列表，返回每条 ACE 的规范数字 SID。
+        pub fn pipe_dacl_aces(server: &NamedPipeServer) -> Result<Vec<DaclAceInfo>, IpcError> {
+            query_object_dacl_aces(HANDLE(server.as_raw_handle()))
+        }
     }
 }
 
@@ -463,7 +603,9 @@ pub fn connect_verified(
 }
 
 #[cfg(all(windows, feature = "agent"))]
-pub use imp::server::{create_pipe_instance, pipe_dacl_sddl, user_only_dacl_sddl};
+pub use imp::server::{
+    PIPE_FILE_ALL_ACCESS, create_pipe_instance, pipe_dacl_aces, pipe_dacl_sddl, user_only_dacl_sddl,
+};
 
 #[cfg(test)]
 mod tests {
@@ -479,6 +621,36 @@ mod tests {
             normalize_windows_path(Path::new("d:/app/ws-agent.exe")),
             r"d:\app\ws-agent.exe"
         );
+    }
+
+    #[test]
+    fn sddl_user_only_handles_builtin_admin_la_alias_without_relaxing_normal_users() {
+        let regular_sid = "S-1-5-21-2652019415-315109242-3581226067-1006";
+        assert!(sddl_matches_user_only_dacl(
+            &format!("D:(A;;FA;;;{regular_sid})"),
+            regular_sid
+        ));
+        assert!(
+            !sddl_matches_user_only_dacl("D:(A;;FA;;;LA)", regular_sid),
+            "non-500 user SID must never accept LA alias"
+        );
+        assert!(!sddl_matches_user_only_dacl(
+            &format!("D:(A;;FA;;;{regular_sid})(A;;FR;;;WD)"),
+            regular_sid
+        ));
+
+        // CI runner（windows-2025）内置管理员 RID -500：Windows 将 SDDL 文本折叠为 LA。
+        let admin_sid = "S-1-5-21-123456789-987654321-1122334455-500";
+        assert!(sddl_matches_user_only_dacl("D:(A;;FA;;;LA)", admin_sid));
+        assert!(sddl_matches_user_only_dacl(
+            &format!("D:(A;;FA;;;{admin_sid})"),
+            admin_sid
+        ));
+        assert!(!sddl_matches_user_only_dacl(
+            "D:(A;;FA;;;LA)(A;;FR;;;WD)",
+            admin_sid
+        ));
+        assert!(!sddl_matches_user_only_dacl("D:(A;;FA;;;WD)", admin_sid));
     }
 
     #[cfg(all(windows, feature = "agent"))]
@@ -504,13 +676,23 @@ mod tests {
 
         let server = create_pipe_instance(&pipe_name, &sid, true).expect("first pipe instance");
         let sddl = pipe_dacl_sddl(&server).expect("read back pipe DACL SDDL");
-        println!("ROG named pipe DACL SDDL => {sddl}");
-        // CreateNamedPipeW 传入 `D:(A;;GA;;;<SID>)` 后，Windows 安全子系统会将文件/管道对象的
-        // 泛型权限 `GA` 映射为具体权限 `FA`（FILE_ALL_ACCESS），且不得出现任何其他 ACE。
+        let aces = pipe_dacl_aces(&server).expect("read back pipe DACL ACEs");
+        println!("ROG named pipe DACL SDDL => {sddl}, ACEs => {aces:?}");
+        // 直接核验内核 DACL 的每条 ACE：必须恰好 1 条 ACCESS_ALLOWED_ACE、权限为 FILE_ALL_ACCESS、
+        // 且受托人数字 SID 严格等于当前用户 SID（无论当前用户是普通用户 -1006 还是 CI 内置管理员 -500）。
         assert_eq!(
-            sddl,
-            format!("D:(A;;FA;;;{sid})"),
-            "pipe DACL must allow only current user SID (GA mapped to FA)"
+            aces,
+            vec![DaclAceInfo {
+                ace_type: 0,
+                mask: PIPE_FILE_ALL_ACCESS,
+                sid: sid.clone(),
+            }],
+            "pipe DACL must contain exactly one ACCESS_ALLOWED ACE for current user SID"
+        );
+        // 同时核验 SDDL 文本（普通用户严格比对完整 SID，内置管理员 -500 允许 Windows 缩写 LA）。
+        assert!(
+            sddl_matches_user_only_dacl(&sddl, &sid),
+            "pipe DACL SDDL must allow only current user SID (got {sddl}, user {sid})"
         );
 
         // 重复创建首实例必须被 FILE_FLAG_FIRST_PIPE_INSTANCE 以 ERROR_ACCESS_DENIED (5) 拒绝。
