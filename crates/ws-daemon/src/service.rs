@@ -751,7 +751,9 @@ impl<H: SunshineHost> DaemonService<H> {
         let outcome: Result<RpcResult, WireError> = match call {
             RpcCall::HostInfo(_) => {
                 let status = crate::rpc::sunshine::sunshine_status(&self.sunshine).await;
-                let out = crate::rpc::host::host_info(Some(status));
+                let out = crate::rpc::host::host_info_async(Some(status))
+                    .await
+                    .map_err(|_| wire_err(ErrorCode::Internal, "host info task join failed"))?;
                 Ok(RpcResult::HostInfo(out))
             }
             RpcCall::HostPrivacyStatus(_) => {

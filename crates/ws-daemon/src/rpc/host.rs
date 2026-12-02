@@ -68,13 +68,34 @@ fn os_version() -> Option<String> {
 
 /// host.info 处理器；sunshine 摘要由调用方先取（可能为 None）。
 pub fn host_info(sunshine: Option<SunshineStatus>) -> HostInfoResult {
+    host_info_from_probe(sunshine, os_version)
+}
+
+fn host_info_from_probe(
+    sunshine: Option<SunshineStatus>,
+    probe_os_version: impl FnOnce() -> Option<String>,
+) -> HostInfoResult {
     HostInfoResult {
         os: std::env::consts::OS.to_owned(),
-        os_version: os_version().unwrap_or_else(|| "unknown".to_owned()),
+        os_version: probe_os_version().unwrap_or_else(|| "unknown".to_owned()),
         arch: std::env::consts::ARCH.to_owned(),
         hostname: crate::platform::unix_hostname().unwrap_or_else(|| "unknown".to_owned()),
         sunshine,
     }
+}
+
+async fn host_info_with(
+    sunshine: Option<SunshineStatus>,
+    probe_os_version: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Result<HostInfoResult, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || host_info_from_probe(sunshine, probe_os_version)).await
+}
+
+/// host.info 异步处理器：把同步系统探针（sw_vers / /etc/os-release）移出 Tokio 工作线程。
+pub async fn host_info_async(
+    sunshine: Option<SunshineStatus>,
+) -> Result<HostInfoResult, tokio::task::JoinError> {
+    host_info_with(sunshine, os_version).await
 }
 
 #[cfg(target_os = "macos")]
@@ -159,19 +180,26 @@ pub async fn privacy_status<H: SunshineHost>(s: &Sunshine<H>) -> HostPrivacyStat
     {
         // Linux 字段全部来自平台探针，不依赖 Sunshine API。
         let _ = s;
-        let inner = LinuxPrivacy {
+        linux_privacy_with(|| LinuxPrivacy {
             i2c: crate::platform::linux::privacy::i2c_status(),
             gsd_power_user: crate::platform::linux::privacy::gsd_power_user(),
             gsd_power_gdm: crate::platform::linux::privacy::gsd_power_gdm(),
             gdm_autologin: crate::platform::linux::privacy::gdm_autologin(),
             sunshine_setcap: crate::platform::linux::privacy::sunshine_setcap(),
             sunshine_permissions: Vec::new(),
-        };
-        HostPrivacyStatusResult {
-            mac: None,
-            linux: Some(linux_privacy_out(&inner)),
-        }
+        })
+        .await
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_privacy_with(
+    probe: impl FnOnce() -> LinuxPrivacy + Send + 'static,
+) -> HostPrivacyStatusResult {
+    let linux = tokio::task::spawn_blocking(move || linux_privacy_out(&probe()))
+        .await
+        .ok();
+    HostPrivacyStatusResult { mac: None, linux }
 }
 
 #[cfg(test)]
@@ -286,5 +314,79 @@ mod tests {
         let out = linux_privacy_out(&no_access);
         assert_eq!(out.i2c_permission, Some(false));
         assert_eq!(out.sunshine_setcap, None);
+    }
+
+    // (review-2 #9) host.info 的同步系统探针必须在 blocking 线程而非 Tokio 工作线程上执行。
+    #[tokio::test]
+    async fn host_info_runs_probe_off_tokio_worker_thread() {
+        let worker_tid = std::thread::current().id();
+        let probe_tid = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let probe_tid2 = std::sync::Arc::clone(&probe_tid);
+        let out = host_info_with(None, move || {
+            *probe_tid2.lock().unwrap() = Some(std::thread::current().id());
+            Some("test-os".to_owned())
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.os_version, "test-os");
+        let ran_on = probe_tid.lock().unwrap().expect("probe must run");
+        assert_ne!(
+            ran_on, worker_tid,
+            "host.info probe must run on spawn_blocking, not the Tokio worker thread"
+        );
+    }
+
+    // (review-2 #9) Linux host.privacy_status 的同步探针必须在 blocking 线程上执行。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_privacy_status_runs_probe_off_tokio_worker_thread() {
+        use crate::platform::linux::privacy::{GdmAutologin, GsdPower, I2cStatus, SetcapStatus};
+        let worker_tid = std::thread::current().id();
+        let probe_tid = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let probe_tid2 = std::sync::Arc::clone(&probe_tid);
+        let out = linux_privacy_with(move || {
+            *probe_tid2.lock().unwrap() = Some(std::thread::current().id());
+            LinuxPrivacy {
+                i2c: I2cStatus {
+                    dev_nodes: Vec::new(),
+                    accessible: Vec::new(),
+                    group_exists: false,
+                    user_in_group_db: false,
+                    process_in_group: false,
+                },
+                gsd_power_user: GsdPower {
+                    ac: Some("nothing".to_owned()),
+                    battery: Some("nothing".to_owned()),
+                    source: "test".to_owned(),
+                    note: None,
+                },
+                gsd_power_gdm: GsdPower {
+                    ac: None,
+                    battery: None,
+                    source: "test".to_owned(),
+                    note: None,
+                },
+                gdm_autologin: GdmAutologin {
+                    enabled: false,
+                    user: None,
+                    is_current_user: false,
+                },
+                sunshine_setcap: SetcapStatus {
+                    present: false,
+                    permitted: Vec::new(),
+                    inheritable: Vec::new(),
+                    effective: false,
+                    has_cap_sys_admin: false,
+                },
+                sunshine_permissions: Vec::new(),
+            }
+        })
+        .await;
+        assert!(out.linux.is_some());
+        let ran_on = probe_tid.lock().unwrap().expect("probe must run");
+        assert_ne!(
+            ran_on, worker_tid,
+            "linux privacy probe must run on spawn_blocking, not the Tokio worker thread"
+        );
     }
 }
