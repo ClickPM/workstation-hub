@@ -177,23 +177,27 @@ impl<H: SunshineHost> Sunshine<H> {
     }
 
     pub async fn restart_and_wait_for(&self, timeout: Duration) -> Result<String, SunshineError> {
-        let conf = conf::SunshineConf::read(&self.paths.conf_file).unwrap_or_default();
-        let log_file = self.paths.log_file(&conf);
-        let before = std::fs::metadata(&log_file).ok().map(|m| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                (m.dev(), m.ino())
-            }
-            #[cfg(not(unix))]
-            {
-                (0, m.len())
-            }
-        });
+        let paths = self.paths.clone();
         let host = Arc::clone(&self.host);
-        tokio::task::spawn_blocking(move || host.restart())
-            .await
-            .map_err(|e| HostError::Process(e.to_string()))??;
+        let (log_file, before) = tokio::task::spawn_blocking(move || {
+            let conf = conf::SunshineConf::read(&paths.conf_file).unwrap_or_default();
+            let log_file = paths.log_file(&conf);
+            let before = std::fs::metadata(&log_file).ok().map(|m| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    (m.dev(), m.ino())
+                }
+                #[cfg(not(unix))]
+                {
+                    (0, m.len())
+                }
+            });
+            host.restart()?;
+            Ok::<_, SunshineError>((log_file, before))
+        })
+        .await
+        .map_err(|e| HostError::Process(e.to_string()))??;
         let started = tokio::time::Instant::now();
         loop {
             let log_file2 = log_file.clone();
@@ -229,24 +233,27 @@ impl<H: SunshineHost> Sunshine<H> {
         }
     }
 
-    /// 构造只连接 127.0.0.1:47990 的管理 API 客户端。
+    /// 构造只连接 127.0.0.1:47990 的管理 API 客户端（同步读盘，供 CLI/blocking 上下文用）。
     pub fn api(&self) -> Result<SunshineApi, SunshineError> {
-        let loaded = creds::load(&self.paths.cred_file)?;
-        let creds = match loaded {
-            CredsLoad::Ok(c) => c,
-            CredsLoad::Missing | CredsLoad::Insecure { .. } => {
-                return Err(SunshineError::CredentialsUnavailable);
-            }
-        };
-        let conf = SunshineConf::read(&self.paths.conf_file)?;
-        let cert = tls::load_pinned_cert(self.paths.cert_file(&conf))?;
-        Ok(SunshineApi::new(cert, &creds))
+        build_api(&self.paths)
+    }
+
+    /// 异步构造管理 API 客户端：把凭据、配置与固定证书的读盘移出 Tokio 工作线程。
+    pub async fn api_async(&self) -> Result<SunshineApi, SunshineError> {
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || build_api(&paths))
+            .await
+            .map_err(|e| HostError::Process(e.to_string()))?
     }
 
     /// 确保本地持有可用管理凭据；必要时轮换并通过重启让 Sunshine 加载。
     pub async fn ensure_admin_credentials(&self) -> Result<CredsOutcome, SunshineError> {
-        match creds::load(&self.paths.cred_file)? {
-            CredsLoad::Ok(_) => match self.api()?.get_config().await {
+        let cred_file = self.paths.cred_file.clone();
+        let loaded = tokio::task::spawn_blocking(move || creds::load(&cred_file))
+            .await
+            .map_err(|e| HostError::Process(e.to_string()))??;
+        match loaded {
+            CredsLoad::Ok(_) => match self.api_async().await?.get_config().await {
                 Ok(_) => return Ok(CredsOutcome { rotated: false }),
                 Err(ApiError::Unauthorized) => {}
                 Err(ApiError::Connect(_)) | Err(ApiError::Timeout) => {
@@ -258,21 +265,32 @@ impl<H: SunshineHost> Sunshine<H> {
         }
 
         let credentials = creds::AdminCredentials::generate()?;
-        creds::store(&self.paths.cred_file, &credentials)?;
+        let cred_file = self.paths.cred_file.clone();
+        let creds_for_store = credentials.clone();
+        tokio::task::spawn_blocking(move || creds::store(&cred_file, &creds_for_store))
+            .await
+            .map_err(|e| HostError::Process(e.to_string()))??;
         let host = Arc::clone(&self.host);
         let creds_for_host = credentials.clone();
         tokio::task::spawn_blocking(move || host.set_credentials(&creds_for_host))
             .await
             .map_err(|e| HostError::Process(e.to_string()))??;
         self.restart_and_wait().await?;
-        self.api()?.get_config().await?;
+        self.api_async().await?.get_config().await?;
         Ok(CredsOutcome { rotated: true })
     }
 
     /// 托管生效链：校验安装 → 强制配置 → 凭据 → 必要时重启 → API 与日志双路读回确认。
     pub async fn ensure_managed(&self) -> Result<(), SunshineError> {
-        self.verify_install()?;
-        let outcome = self.enforce()?;
+        let host = Arc::clone(&self.host);
+        let paths = self.paths.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let installed = host.verify_install()?;
+            install::check_version(&installed.version, &install::pinned()?)?;
+            Ok::<_, SunshineError>(conf::enforce(&paths)?)
+        })
+        .await
+        .map_err(|e| HostError::Process(e.to_string()))??;
         let creds = self.ensure_admin_credentials().await?;
         let live_enforced = self.live_enforced().await;
         if needs_restart(
@@ -282,7 +300,7 @@ impl<H: SunshineHost> Sunshine<H> {
         ) {
             self.restart_and_wait().await?;
         }
-        let cfg = self.api()?.get_config().await?;
+        let cfg = self.api_async().await?.get_config().await?;
         let mut mismatches =
             enforced_mismatches(|k| cfg.get(k).and_then(|v| v.as_str()).map(str::to_owned));
         let run = self.read_run().await;
@@ -311,12 +329,15 @@ impl<H: SunshineHost> Sunshine<H> {
 
     /// 有界读取当前一次启动日志，移出工作线程。
     pub(crate) async fn read_run(&self) -> Option<String> {
-        let conf = conf::SunshineConf::read(&self.paths.conf_file).unwrap_or_default();
-        let log_file = self.paths.log_file(&conf);
-        tokio::task::spawn_blocking(move || log::read_current_run(&log_file).ok().flatten())
-            .await
-            .ok()
-            .flatten()
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || {
+            let conf = conf::SunshineConf::read(&paths.conf_file).unwrap_or_default();
+            let log_file = paths.log_file(&conf);
+            log::read_current_run(&log_file).ok().flatten()
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// 尽力而为的 Sunshine 状态摘要，永不返回 Err。
@@ -333,11 +354,12 @@ impl<H: SunshineHost> Sunshine<H> {
             Ok(Err(e)) => Err(e.to_string()),
             Err(e) => Err(format!("install verification task failed: {e}")),
         };
-        let conf = SunshineConf::read(&self.paths.conf_file).unwrap_or_default();
-        let conf_enforced = conf::ENFORCED.iter().all(|(k, v)| conf.get(k) == Some(*v));
-        let output_name = conf.get("output_name").map(str::to_owned);
-        let log_file = self.paths.log_file(&conf);
-        let log_state = tokio::task::spawn_blocking(move || {
+        let paths = self.paths.clone();
+        let disk_state = tokio::task::spawn_blocking(move || {
+            let conf = SunshineConf::read(&paths.conf_file).unwrap_or_default();
+            let conf_enforced = conf::ENFORCED.iter().all(|(k, v)| conf.get(k) == Some(*v));
+            let output_name = conf.get("output_name").map(str::to_owned);
+            let log_file = paths.log_file(&conf);
             let run = log::read_current_run(&log_file).ok().flatten();
             let live_enforced = run.as_deref().map(|run| {
                 conf::ENFORCED
@@ -350,14 +372,29 @@ impl<H: SunshineHost> Sunshine<H> {
                 .map(log::capture_backend)
                 .unwrap_or(log::CaptureBackend::Unknown);
             let sessions = run.as_deref().map(log::active_sessions);
-            (live_enforced, encoders, capture_backend, sessions)
+            (
+                conf_enforced,
+                output_name,
+                live_enforced,
+                encoders,
+                capture_backend,
+                sessions,
+            )
         })
         .await
-        .unwrap_or((None, Vec::new(), log::CaptureBackend::Unknown, None));
-        let (live_enforced, encoders, capture_backend, sessions) = log_state;
+        .unwrap_or((
+            false,
+            None,
+            None,
+            Vec::new(),
+            log::CaptureBackend::Unknown,
+            None,
+        ));
+        let (conf_enforced, output_name, live_enforced, encoders, capture_backend, sessions) =
+            disk_state;
         let mut version = install.as_ref().ok().map(|i| i.version.clone());
         let mut api_ok = false;
-        if let Ok(api) = self.api()
+        if let Ok(api) = self.api_async().await
             && let Ok(cfg) = api.get_config().await
         {
             api_ok = true;
@@ -377,6 +414,19 @@ impl<H: SunshineHost> Sunshine<H> {
             capture_backend,
         }
     }
+}
+
+fn build_api(paths: &SunshinePaths) -> Result<SunshineApi, SunshineError> {
+    let loaded = creds::load(&paths.cred_file)?;
+    let creds = match loaded {
+        CredsLoad::Ok(c) => c,
+        CredsLoad::Missing | CredsLoad::Insecure { .. } => {
+            return Err(SunshineError::CredentialsUnavailable);
+        }
+    };
+    let conf = SunshineConf::read(&paths.conf_file)?;
+    let cert = tls::load_pinned_cert(paths.cert_file(&conf))?;
+    Ok(SunshineApi::new(cert, &creds))
 }
 
 #[cfg(test)]
@@ -465,5 +515,9 @@ mod tests {
         let live = sunshine.live_enforced().await;
         assert_eq!(live, None);
         assert!(!needs_restart(false, false, live));
+        assert!(matches!(
+            sunshine.api_async().await,
+            Err(SunshineError::CredentialsUnavailable)
+        ));
     }
 }

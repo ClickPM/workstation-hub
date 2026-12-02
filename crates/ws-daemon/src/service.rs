@@ -220,7 +220,7 @@ fn health_event(status: HealthStatus, message: &str) -> EventBody {
 
 /// trust.toml 管理：文件 + TLS TrustStore + 断连；所有写经一把 tokio Mutex 串行。
 pub struct TrustManager {
-    store: TokioMutex<crate::trust::TrustStore>,
+    store: Arc<TokioMutex<crate::trust::TrustStore>>,
     tls: ws_core::tls::TrustStore,
     handle: Arc<HandleSlot>,
     peer_states: Arc<PeerStates>,
@@ -233,7 +233,7 @@ impl TrustManager {
         handle: Arc<HandleSlot>,
     ) -> Self {
         Self {
-            store: TokioMutex::new(store),
+            store: Arc::new(TokioMutex::new(store)),
             tls,
             handle,
             peer_states: PeerStates::new(),
@@ -269,9 +269,22 @@ impl TrustManager {
         spki: &str,
         label: &str,
     ) -> Result<bool, crate::trust::TrustError> {
-        let mut store = self.store.lock().await;
+        let mut store = Arc::clone(&self.store).lock_owned().await;
+        let spki_owned = spki.to_owned();
+        let label_owned = label.to_owned();
+        // 磁盘原子写（含 fsync）移出 Tokio 工作线程。
+        let write_result = tokio::task::spawn_blocking(move || {
+            let res = store.add_client(&spki_owned, &label_owned);
+            (store, res)
+        })
+        .await
+        .map_err(|e| crate::trust::TrustError::Io {
+            path: std::path::PathBuf::from("trust.toml"),
+            source: std::io::Error::other(format!("trust add_client task join error: {e}")),
+        })?;
+        let (_store, res) = write_result;
         // NotDurable：rename 已生效，照常同步 TLS，再把持久化错误报给调用方（02 § 3.4）。
-        let outcome = match store.add_client(spki, label) {
+        let outcome = match res {
             Err(e @ crate::trust::TrustError::NotDurable { .. }) => Err(e),
             Err(e) => return Err(e),
             ok => ok,
@@ -287,9 +300,20 @@ impl TrustManager {
 
     /// 写文件在前，TLS 移除与断连在后。返回 removed。
     pub async fn remove(&self, spki: &str) -> Result<bool, crate::trust::TrustError> {
-        let mut store = self.store.lock().await;
+        let mut store = Arc::clone(&self.store).lock_owned().await;
+        let spki_owned = spki.to_owned();
+        let write_result = tokio::task::spawn_blocking(move || {
+            let res = store.remove(&spki_owned);
+            (store, res)
+        })
+        .await
+        .map_err(|e| crate::trust::TrustError::Io {
+            path: std::path::PathBuf::from("trust.toml"),
+            source: std::io::Error::other(format!("trust remove task join error: {e}")),
+        })?;
+        let (_store, res) = write_result;
         // NotDurable：条目已从生效的文件里移除，照常断连，再报告持久化错误。
-        let outcome = match store.remove(spki) {
+        let outcome = match res {
             Err(e @ crate::trust::TrustError::NotDurable { .. }) => Err(e),
             Err(e) => return Err(e),
             ok => ok,
@@ -496,7 +520,7 @@ impl<H: SunshineHost> DaemonService<H> {
         }
         let pin =
             Pin::new(params.pin.as_str()).map_err(|e| wire_err(ErrorCode::InvalidParams, e))?;
-        let api = self.sunshine.api().map_err(|e| {
+        let api = self.sunshine.api_async().await.map_err(|e| {
             wire_err(
                 ErrorCode::Internal,
                 format!("sunshine api unavailable: {e}"),
@@ -875,7 +899,7 @@ impl<H: SunshineHost> DaemonService<H> {
             RpcCall::SunshinePairBegin(params) => self.handle_pair_begin(peer, params).await,
             RpcCall::SunshinePairCancel(_) => Ok(self.handle_pair_cancel(peer)),
             RpcCall::SunshineEndSession(_) => {
-                let api = self.sunshine.api().map_err(|e| {
+                let api = self.sunshine.api_async().await.map_err(|e| {
                     wire_err(
                         ErrorCode::Internal,
                         format!("sunshine api unavailable: {e}"),
