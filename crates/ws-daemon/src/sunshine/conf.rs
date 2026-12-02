@@ -130,8 +130,9 @@ impl SunshineConf {
         Self { lines }
     }
 
-    pub fn read(path: &PathBuf) -> io::Result<Self> {
-        Ok(Self::parse(&fs::read_to_string(path)?))
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let target = resolve_conf_target(path)?;
+        Ok(Self::parse(&fs::read_to_string(target)?))
     }
 
     /// 第一个有效 key 的 Sunshine 语义值：去掉 `=` 后前导空白，不前 trim 尾部空白。
@@ -288,12 +289,66 @@ struct RollbackRecord {
     keys: BTreeMap<String, OriginalValue>,
 }
 
-fn read_conf_or_empty(path: &PathBuf) -> io::Result<(SunshineConf, bool)> {
-    match fs::read_to_string(path) {
+/// 解析 sunshine.conf 的最终写入目标：
+/// 非符号链接或尚不存在时原样返回；是符号链接时解析真实目标（含悬空链接），
+/// 使后续原子替换落在真实目标所在目录，不覆盖符号链接本身。
+fn resolve_conf_target(path: &Path) -> io::Result<PathBuf> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path.to_path_buf()),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    match fs::canonicalize(path) {
+        Ok(resolved) => Ok(resolved),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // 悬空符号链接：手工跟随最多 16 跳得到最终待创建目标路径。
+            let mut current = path.to_path_buf();
+            for _ in 0..16 {
+                let link = fs::read_link(&current)?;
+                let next = if link.is_relative() {
+                    current
+                        .parent()
+                        .map(|p| p.join(&link))
+                        .unwrap_or_else(|| link.clone())
+                } else {
+                    link
+                };
+                match fs::symlink_metadata(&next) {
+                    Ok(m) if m.file_type().is_symlink() => current = next,
+                    Ok(_) => return Ok(next),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(next),
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(io::Error::other(format!(
+                "too many levels of symbolic links: {}",
+                path.display()
+            )))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn read_conf_or_empty(path: &Path) -> io::Result<(SunshineConf, bool)> {
+    let target = resolve_conf_target(path)?;
+    match fs::read_to_string(&target) {
         Ok(s) => Ok((SunshineConf::parse(&s), false)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((SunshineConf::default(), true)),
         Err(e) => Err(e),
     }
+}
+
+fn write_conf_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
+    let target = resolve_conf_target(path)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mode = fsutil::file_mode(&target).unwrap_or(0o600) & 0o7777;
+    fsutil::atomic_write(&target, content, mode)?;
+    Ok(())
 }
 
 fn read_record(path: &PathBuf) -> Result<RollbackRecord, ConfError> {
@@ -350,14 +405,10 @@ pub fn enforce(paths: &SunshinePaths) -> Result<EnforceOutcome, ConfError> {
     }
     write_record(&paths.enforce_record, &record)?;
 
-    let mode = fsutil::file_mode(&paths.conf_file).unwrap_or(0o600) & 0o7777;
     for (key, value) in ENFORCED.iter().filter(|(k, _)| changed_keys.contains(k)) {
         conf.set(key, value);
     }
-    if let Some(parent) = paths.conf_file.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fsutil::atomic_write(&paths.conf_file, conf.render().as_bytes(), mode)?;
+    write_conf_atomic(&paths.conf_file, conf.render().as_bytes())?;
     Ok(EnforceOutcome {
         changed_keys,
         created_file,
@@ -402,8 +453,7 @@ pub fn rollback(paths: &SunshinePaths) -> Result<RollbackOutcome, ConfError> {
     }
     let after = conf.render();
     if before != after {
-        let mode = fsutil::file_mode(&paths.conf_file).unwrap_or(0o600) & 0o7777;
-        fsutil::atomic_write(&paths.conf_file, after.as_bytes(), mode)?;
+        write_conf_atomic(&paths.conf_file, after.as_bytes())?;
     }
     match fs::remove_file(&paths.enforce_record) {
         Ok(()) => {}
@@ -440,11 +490,7 @@ pub fn set_output_name(paths: &SunshinePaths, value: Option<&str>) -> Result<boo
     if before == after {
         return Ok(false);
     }
-    if let Some(parent) = paths.conf_file.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mode = fsutil::file_mode(&paths.conf_file).unwrap_or(0o600) & 0o7777;
-    fsutil::atomic_write(&paths.conf_file, after.as_bytes(), mode)?;
+    write_conf_atomic(&paths.conf_file, after.as_bytes())?;
     Ok(true)
 }
 
@@ -460,8 +506,7 @@ pub fn remove_owned_output_name(paths: &SunshinePaths, expected: &str) -> Result
     if before == after {
         return Ok(false);
     }
-    let mode = fsutil::file_mode(&paths.conf_file).unwrap_or(0o600) & 0o7777;
-    fsutil::atomic_write(&paths.conf_file, after.as_bytes(), mode)?;
+    write_conf_atomic(&paths.conf_file, after.as_bytes())?;
     Ok(true)
 }
 
@@ -781,5 +826,72 @@ mod tests {
             fs::read_to_string(&p.conf_file).unwrap(),
             "output_name = 5\n"
         );
+    }
+
+    // (PR review #2) sunshine.conf 为符号链接时，强制配置、采集切换、回滚均须在真实目标目录原子替换，
+    // 不得用普通文件覆盖符号链接本身。
+    #[cfg(unix)]
+    #[test]
+    fn symlink_conf_preserved_across_enforce_output_name_and_rollback() {
+        use std::os::unix::fs::symlink;
+
+        let (d, p) = paths();
+        let dotfiles = d.path().join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::create_dir_all(&p.config_dir).unwrap();
+        let real_conf = dotfiles.join("sunshine.conf");
+        let original = "lan_encryption_mode = 1\nwan_encryption_mode = 0\n";
+        fsutil::atomic_write(&real_conf, original.as_bytes(), 0o640).unwrap();
+        symlink(&real_conf, &p.conf_file).unwrap();
+
+        let assert_link_intact = |stage: &str| {
+            let meta = fs::symlink_metadata(&p.conf_file).unwrap();
+            assert!(
+                meta.file_type().is_symlink(),
+                "sunshine.conf must remain a symlink after {stage}"
+            );
+            assert_eq!(
+                fs::read_link(&p.conf_file).unwrap(),
+                real_conf,
+                "symlink target must remain unchanged after {stage}"
+            );
+        };
+
+        // 1. 强制配置
+        let enforced = enforce(&p).unwrap();
+        assert!(!enforced.changed_keys.is_empty());
+        assert_link_intact("enforce");
+        let after_enforce = fs::read_to_string(&real_conf).unwrap();
+        assert!(after_enforce.contains("lan_encryption_mode = 2"));
+
+        // 2. 采集切换（写入、删除与移除 owned output_name）
+        assert!(set_output_name(&p, Some("60")).unwrap());
+        assert_link_intact("set_output_name(Some)");
+        assert!(
+            fs::read_to_string(&real_conf)
+                .unwrap()
+                .contains("output_name = 60")
+        );
+        assert!(set_output_name(&p, None).unwrap());
+        assert_link_intact("set_output_name(None)");
+        assert!(
+            !fs::read_to_string(&real_conf)
+                .unwrap()
+                .contains("output_name")
+        );
+        assert!(set_output_name(&p, Some("60")).unwrap());
+        assert!(remove_owned_output_name(&p, "60").unwrap());
+        assert_link_intact("remove_owned_output_name");
+        assert!(
+            !fs::read_to_string(&real_conf)
+                .unwrap()
+                .contains("output_name")
+        );
+
+        // 3. 回滚
+        rollback(&p).unwrap();
+        assert_link_intact("rollback");
+        assert_eq!(fs::read_to_string(&real_conf).unwrap(), original);
+        assert_eq!(fsutil::file_mode(&real_conf).unwrap() & 0o777, 0o640);
     }
 }
