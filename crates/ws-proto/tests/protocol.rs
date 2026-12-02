@@ -1350,6 +1350,87 @@ fn request_envelope_rejects_duplicate_unknown_keys() {
     );
 }
 
+fn request_envelope_with_top_level_keys(host_info: bool, total_keys: usize) -> Vec<u8> {
+    assert!(total_keys >= 5, "standard request envelope has 5 keys");
+    let extra = total_keys - 5;
+    let mut buf = Vec::new();
+    let mut e = Encoder::new(&mut buf);
+    e.map(total_keys as u64).unwrap();
+    e.str("type").unwrap().str("request").unwrap();
+    e.str("request_id").unwrap().bytes(&[9u8; 16]).unwrap();
+    e.str("delivery").unwrap().str("at_least_once").unwrap();
+    let method = if host_info {
+        "host.info"
+    } else {
+        "display.set_vcp"
+    };
+    e.str("method").unwrap().str(method).unwrap();
+    e.str("params").unwrap();
+    e.map(0).unwrap();
+    for i in 0..extra {
+        let key = format!("k{i:02}");
+        e.str(&key).unwrap().u64(i as u64).unwrap();
+    }
+    buf
+}
+
+#[test]
+fn request_envelope_decode_rejects_more_than_32_top_level_keys() {
+    let over_valid = request_envelope_with_top_level_keys(true, 33);
+    let err = decode_payload::<ControlMessage>(&over_valid).unwrap_err();
+    assert!(
+        err.to_string().contains("32"),
+        "expected top-level key limit error, got: {err}"
+    );
+
+    // 仅含 map(1_000_000) 头部、无正文：直接调用 Request::decode 必须在读键 / 分配前即拒绝。
+    let huge_header = [0xba, 0x00, 0x0f, 0x42, 0x40];
+    let mut d = minicbor::Decoder::new(&huge_header);
+    let err = Request::decode(&mut d, &mut ()).unwrap_err();
+    assert!(
+        err.to_string().contains("32"),
+        "huge map header must fail on key count limit before reading body, got: {err}"
+    );
+}
+
+#[test]
+fn request_envelope_peek_head_rejects_more_than_32_top_level_keys() {
+    let over_valid = request_envelope_with_top_level_keys(true, 33);
+    assert!(
+        Request::peek_head(&over_valid).is_none(),
+        "peek_head must reject request envelope with 33 top-level keys"
+    );
+
+    // 即使 params 非法，信封超限也必须由 peek_head 拒绝（关闭连接，而非回 invalid_params）。
+    let over_bad_params = request_envelope_with_top_level_keys(false, 33);
+    assert!(
+        Request::peek_head(&over_bad_params).is_none(),
+        "peek_head must reject 33-key envelope even when params are invalid"
+    );
+}
+
+#[test]
+fn request_envelope_accepts_exactly_32_top_level_keys() {
+    assert_eq!(MAX_REQUEST_ENVELOPE_KEYS, 32);
+    let exact_valid =
+        request_envelope_with_top_level_keys(true, MAX_REQUEST_ENVELOPE_KEYS as usize);
+    let decoded =
+        decode_payload::<ControlMessage>(&exact_valid).expect("32 top-level keys must be accepted");
+    assert!(matches!(decoded, ControlMessage::Request(_)));
+    assert_eq!(
+        Request::peek_head(&exact_valid).map(|(_, m)| m),
+        Some(RpcMethod::HostInfo)
+    );
+
+    let exact_bad_params =
+        request_envelope_with_top_level_keys(false, MAX_REQUEST_ENVELOPE_KEYS as usize);
+    assert!(decode_payload::<ControlMessage>(&exact_bad_params).is_err());
+    assert_eq!(
+        Request::peek_head(&exact_bad_params).map(|(_, m)| m),
+        Some(RpcMethod::DisplaySetVcp)
+    );
+}
+
 #[test]
 fn response_encode_rejects_result_method_mismatch() {
     use ws_proto::frame::encode_frame;
