@@ -75,7 +75,9 @@ pub fn check_daemon_rules(cfg: &DaemonConfig) -> Result<(), DaemonConfigError> {
             ));
         }
     }
-    if crate::sunshine::api::validate_admin_url(&cfg.sunshine.admin_url).is_err() {
+    if cfg.sunshine.manage
+        && crate::sunshine::api::validate_admin_url(&cfg.sunshine.admin_url).is_err()
+    {
         return Err(unsupported(
             "sunshine.admin_url",
             "must be exactly https://127.0.0.1:47990 (optional trailing /)",
@@ -252,11 +254,14 @@ max_image_pixels = 100000000
     #[test]
     fn rejects_deviating_sunshine_values() {
         let base = "[network]\nlisten = [\"10.0.0.2:7443\"]\n\n[sunshine]\n";
-        // ::1 过了 ws-proto 的 loopback 检查，但 ws-daemon 只接受 127.0.0.1:47990 字面量。
-        let v6 = format!("{base}admin_url = \"https://[::1]:47990\"\n");
+        // manage = false 时不校验 admin_url（02 §3）。
+        let v6_unmanaged = format!("{base}manage = false\nadmin_url = \"https://[::1]:47990\"\n");
+        parse_daemon_config(&v6_unmanaged).expect("manage = false must skip admin_url check");
+        // manage = true 时 ws-proto 与 ws-daemon 都只接受固定端点 https://127.0.0.1:47990。
+        let v6_managed = format!("{base}manage = true\nadmin_url = \"https://[::1]:47990\"\n");
         assert!(matches!(
-            parse_daemon_config(&v6).unwrap_err(),
-            DaemonConfigError::Unsupported { .. }
+            parse_daemon_config(&v6_managed).unwrap_err(),
+            DaemonConfigError::Invalid(_)
         ));
         let team = format!("{base}expected_team_id = \"ABCDE12345\"\n");
         assert!(matches!(

@@ -1119,7 +1119,8 @@ fn request_peek_head_extracts_envelope() {
 }
 
 fn daemon_admin_url(url: &str) -> String {
-    daemon_with_listen("\"127.0.0.1:7443\"") + &format!("\n[sunshine]\nadmin_url = \"{url}\"\n")
+    daemon_with_listen("\"127.0.0.1:7443\"")
+        + &format!("\n[sunshine]\nmanage = true\nadmin_url = \"{url}\"\n")
 }
 
 #[test]
@@ -1130,26 +1131,31 @@ fn admin_url_rejects_userinfo_and_bad_host() {
         "https://127.0.0.1:",
         "https://127.0.0.1:abc",
         "https://[::1]x:1",
+        "https://[::1]:47990",
+        "https://127.0.0.1",
+        "https://127.0.0.1:47990/x",
     ] {
         assert!(
             DaemonConfig::from_toml_str(&daemon_admin_url(url)).is_err(),
-            "{url} must be rejected"
+            "{url} must be rejected when manage = true"
         );
     }
 }
 
 #[test]
-fn admin_url_accepts_loopback_forms() {
-    for url in [
-        "https://127.0.0.1:47990",
-        "https://[::1]:47990/x",
-        "https://127.0.0.1",
-    ] {
+fn admin_url_accepts_fixed_endpoint_and_skips_when_unmanaged() {
+    for url in ["https://127.0.0.1:47990", "https://127.0.0.1:47990/"] {
         assert!(
             DaemonConfig::from_toml_str(&daemon_admin_url(url)).is_ok(),
             "{url} must be accepted"
         );
     }
+    let unmanaged = daemon_with_listen("\"127.0.0.1:7443\"")
+        + "\n[sunshine]\nmanage = false\nadmin_url = \"https://[::1]:47990\"\n";
+    assert!(
+        DaemonConfig::from_toml_str(&unmanaged).is_ok(),
+        "manage = false must not validate admin_url"
+    );
 }
 
 #[test]
@@ -1276,9 +1282,9 @@ fn peek_head_rejects_invalid_envelope() {
 #[test]
 fn admin_url_rejects_bracketed_ipv4() {
     use ws_proto::config::daemon::DaemonConfig;
-    // 方括号内必须是 IPv6：括号 IPv4 拒绝（前置误收）。
+    // 仅接受固定端点 https://127.0.0.1:47990（末尾 / 可选）；括号 IPv4 与 IPv6 均拒绝。
     assert!(DaemonConfig::from_toml_str(&daemon_admin_url("https://[127.0.0.1]:47990")).is_err());
-    assert!(DaemonConfig::from_toml_str(&daemon_admin_url("https://[::1]:47990")).is_ok());
+    assert!(DaemonConfig::from_toml_str(&daemon_admin_url("https://[::1]:47990")).is_err());
     assert!(DaemonConfig::from_toml_str(&daemon_admin_url("https://127.0.0.1:47990")).is_ok());
 }
 
