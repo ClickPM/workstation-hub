@@ -1075,7 +1075,15 @@ impl BootstrapManager {
                 Some(conf) => {
                     let canonical =
                         validate_host_key_confirmation(conf, &resolved_host, resolved_port)?;
-                    append_known_hosts_atomic(&known_hosts, &canonical)?;
+                    let kh_path = known_hosts.clone();
+                    let canon = canonical.clone();
+                    tokio::task::spawn_blocking(move || {
+                        append_known_hosts_atomic(&kh_path, &canon)
+                    })
+                    .await
+                    .map_err(|e| {
+                        BootstrapError::Io(format!("known_hosts write join error: {e}"))
+                    })??;
                     steps.push(format!(
                         "step 1: host key confirmed and recorded ({})",
                         conf.sha256_fingerprint
@@ -1134,7 +1142,11 @@ impl BootstrapManager {
             BootstrapError::InvalidParams("artifact_path is required when dry_run is false".into())
         })?;
         let artifact_path = PathBuf::from(artifact_path_str);
-        if !artifact_path.is_file() {
+        let ap_check = artifact_path.clone();
+        let is_file = tokio::task::spawn_blocking(move || ap_check.is_file())
+            .await
+            .map_err(|e| BootstrapError::Io(format!("artifact check join error: {e}")))?;
+        if !is_file {
             return Err(BootstrapError::InvalidParams(format!(
                 "artifact file does not exist: {}",
                 artifact_path.display()
@@ -1148,7 +1160,12 @@ impl BootstrapManager {
             .ok_or_else(|| BootstrapError::InvalidParams("invalid artifact filename".into()))?;
         let expected_sha256 = match &opts.expected_sha256_override {
             Some(ov) => ov.clone(),
-            None => sha256_file_hex(&artifact_path)?,
+            None => {
+                let ap_hash = artifact_path.clone();
+                tokio::task::spawn_blocking(move || sha256_file_hex(&ap_hash))
+                    .await
+                    .map_err(|e| BootstrapError::Io(format!("sha256 task join error: {e}")))??
+            }
         };
 
         let staging_raw = run_ssh(
@@ -1232,8 +1249,13 @@ impl BootstrapManager {
     ) -> Result<LocalHostsBootstrapResult, BootstrapError> {
         // 写入规范 LF 行尾的临时 install.sh 并上传。
         let local_install_sh = std::env::temp_dir().join(format!("wsh-install-{bootstrap_id}.sh"));
-        std::fs::write(&local_install_sh, normalized_install_sh().as_bytes())
-            .map_err(|e| BootstrapError::Io(e.to_string()))?;
+        let write_path = local_install_sh.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::write(&write_path, normalized_install_sh().as_bytes())
+        })
+        .await
+        .map_err(|e| BootstrapError::Io(format!("install.sh write join error: {e}")))?
+        .map_err(|e| BootstrapError::Io(e.to_string()))?;
 
         let scp_artifact_res = run_scp(
             target,
@@ -1257,7 +1279,8 @@ impl BootstrapManager {
         } else {
             Ok(())
         };
-        let _ = std::fs::remove_file(&local_install_sh);
+        let rm_path = local_install_sh;
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&rm_path)).await;
         scp_artifact_res?;
         scp_script_res?;
         steps.push("step 3b: uploaded artifact and LF install.sh via scp --".into());
@@ -1650,7 +1673,11 @@ async fn check_known_hosts(
     timeout: Duration,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<bool, BootstrapError> {
-    if !known_hosts.exists() {
+    let kh_check = known_hosts.to_path_buf();
+    let exists = tokio::task::spawn_blocking(move || kh_check.exists())
+        .await
+        .map_err(|e| BootstrapError::Io(format!("known_hosts stat join error: {e}")))?;
+    if !exists {
         return Ok(false);
     }
     let mut cmd = build_command(ssh_keygen_bin());

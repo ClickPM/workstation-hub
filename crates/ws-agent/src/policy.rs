@@ -244,7 +244,10 @@ impl PolicyEngine {
 
     /// 重新加载并校验 `policies.toml`（`policy.reload`）；失败时保留原有规则不破坏运行态。
     pub async fn reload_from_disk(&self) -> Result<LocalPolicyReloadResult, PolicyError> {
-        let new_file = load_policies_file(&self.paths)?;
+        let paths = self.paths.clone();
+        let new_file = tokio::task::spawn_blocking(move || load_policies_file(&paths))
+            .await
+            .map_err(|e| PolicyError::Io(format!("policies.toml reload join error: {e}")))??;
         let count = u32::try_from(new_file.rules.len()).unwrap_or(u32::MAX);
         let mut st = self.state.lock().await;
         for (_, h) in st.pending_display_off.drain() {

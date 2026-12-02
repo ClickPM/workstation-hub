@@ -191,7 +191,10 @@ impl HostRegistry {
     /// 若 `hosts.toml` 尚不存在，初始化为空表；若存在但解析/校验失败，直接返回错误拒绝盲目覆盖。
     pub async fn load_and_start(cfg: RegistryConfig) -> Result<Self, RegistryError> {
         let path = cfg.paths.hosts_toml();
-        let (file, last_good_toml) = match std::fs::read_to_string(&path) {
+        let read_res = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+            .await
+            .map_err(|e| RegistryError::Storage(format!("hosts.toml read task join error: {e}")))?;
+        let (file, last_good_toml) = match read_res {
             Ok(raw) => {
                 let parsed = HostsFile::from_toml_str(&raw)
                     .map_err(|e| RegistryError::InvalidParams(e.to_string()))?;
@@ -332,7 +335,7 @@ impl HostRegistry {
             candidate.hosts.push(host.clone());
         }
         let serialized = validate_and_serialize(&candidate)?;
-        self.write_hosts_toml(&serialized)?;
+        self.write_hosts_toml(&serialized).await?;
         st.last_good_toml = serialized;
         self.reconcile_locked(&mut st, candidate).await;
         let summary = build_host_summary(
@@ -404,7 +407,7 @@ impl HostRegistry {
         *target = updated_host;
 
         let serialized = validate_and_serialize(&final_file)?;
-        self.write_hosts_toml(&serialized)?;
+        self.write_hosts_toml(&serialized).await?;
         st.last_good_toml = serialized;
         self.reconcile_locked(&mut st, final_file).await;
 
@@ -441,7 +444,7 @@ impl HostRegistry {
         candidate.hosts.retain(|h| h.id != params.id);
         // 若仍有其他主机的端点通过 `via_host` 引用该主机，Schema 校验将直接拒绝，避免产生悬空依赖。
         let serialized = validate_and_serialize(&candidate)?;
-        self.write_hosts_toml(&serialized)?;
+        self.write_hosts_toml(&serialized).await?;
         st.last_good_toml = serialized;
         self.reconcile_locked(&mut st, candidate).await;
         Ok(LocalHostsRemoveResult { removed: true })
@@ -512,7 +515,11 @@ impl HostRegistry {
     /// - 校验失败：保持当前所有在线 Host Actor 与内存状态不变，回滚磁盘 `hosts.toml` 并发出告警。
     pub async fn reload_from_disk(&self) -> ReloadOutcome {
         let path = self.cfg.paths.hosts_toml();
-        let raw = match std::fs::read_to_string(&path) {
+        let read_res = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+            .await
+            .map_err(|e| std::io::Error::other(format!("hosts.toml read join error: {e}")))
+            .and_then(|inner| inner);
+        let raw = match read_res {
             Ok(s) => s,
             Err(err) => {
                 let reason = format!("failed to read hosts.toml: {err}");
@@ -565,13 +572,17 @@ impl HostRegistry {
             .as_ref()
             .map(|sup| sup.begin("hosts.toml", Some(last_good.as_bytes().to_vec())));
         // 优先尝试用既有 `.bak` 回滚（若其本身有效），否则直接原子写回内存保存的最后有效快照。
-        if rollback_file(&path).unwrap_or(false)
-            && let Ok(restored_raw) = std::fs::read_to_string(&path)
-            && HostsFile::from_toml_str(&restored_raw).is_ok()
-        {
-            return true;
-        }
-        atomic_write_file(&path, last_good.as_bytes()).is_ok()
+        tokio::task::spawn_blocking(move || {
+            if rollback_file(&path).unwrap_or(false)
+                && let Ok(restored_raw) = std::fs::read_to_string(&path)
+                && HostsFile::from_toml_str(&restored_raw).is_ok()
+            {
+                return true;
+            }
+            atomic_write_file(&path, last_good.as_bytes()).is_ok()
+        })
+        .await
+        .unwrap_or(false)
     }
 
     fn notify_rollback(&self, reason: &str) {
@@ -583,15 +594,18 @@ impl HostRegistry {
         }
     }
 
-    fn write_hosts_toml(&self, serialized: &str) -> Result<(), RegistryError> {
+    async fn write_hosts_toml(&self, serialized: &str) -> Result<(), RegistryError> {
         let path = self.cfg.paths.hosts_toml();
-        let bytes = serialized.as_bytes();
+        let bytes = serialized.as_bytes().to_vec();
         let _guard = self
             .cfg
             .self_write_suppressor
             .as_ref()
-            .map(|sup| sup.begin("hosts.toml", Some(bytes.to_vec())));
-        atomic_write_file(&path, bytes).map_err(RegistryError::Storage)
+            .map(|sup| sup.begin("hosts.toml", Some(bytes.clone())));
+        tokio::task::spawn_blocking(move || atomic_write_file(&path, &bytes))
+            .await
+            .map_err(|e| RegistryError::Storage(format!("hosts.toml write join error: {e}")))?
+            .map_err(RegistryError::Storage)
     }
 
     async fn reconcile_locked(&self, st: &mut RegistryState, new_file: HostsFile) -> ReloadOutcome {

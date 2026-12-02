@@ -451,35 +451,40 @@ impl DisplayCoordinator {
 
         let mut out = Vec::new();
         let include_master = host_filter.is_none() || host_filter == Some(MASTER_HOST_ID);
-        if include_master && let Ok(local_displays) = self.local.enumerate() {
-            for d in local_displays {
-                let matched_mon = d
-                    .edid_hash
-                    .as_deref()
-                    .and_then(|eh| monitors.iter().find(|m| m.edid_hash.as_str() == eh));
-                let (owner_spki, confidence) = d
-                    .edid_hash
-                    .as_deref()
-                    .and_then(|eh| owners_by_edid.get(eh))
-                    .map(owner_fields)
-                    .unwrap_or((None, None));
-                let readback = matched_mon
-                    .and_then(|m| m.inputs.iter().find(|i| i.host_id == MASTER_HOST_ID))
-                    .map(|i| map_vcp_readback(i.vcp_readback))
-                    .unwrap_or(d.vcp_readback);
-                out.push(LocalDisplayState {
-                    host_id: MASTER_HOST_ID.to_owned(),
-                    hpd: true,
-                    ddc_capable: d.ddc_capable,
-                    is_virtual: false,
-                    monitor_id: matched_mon.map(|m| m.id.clone()),
-                    edid_hash: d.edid_hash.map(EdidHash::from),
-                    uuid: None,
-                    connector: Some(d.device_name),
-                    active_video_owner: owner_spki,
-                    owner_confidence: confidence,
-                    vcp_readback: Some(readback),
-                });
+        if include_master {
+            let local = self.local.clone();
+            if let Ok(Ok(local_displays)) =
+                tokio::task::spawn_blocking(move || local.enumerate()).await
+            {
+                for d in local_displays {
+                    let matched_mon = d
+                        .edid_hash
+                        .as_deref()
+                        .and_then(|eh| monitors.iter().find(|m| m.edid_hash.as_str() == eh));
+                    let (owner_spki, confidence) = d
+                        .edid_hash
+                        .as_deref()
+                        .and_then(|eh| owners_by_edid.get(eh))
+                        .map(owner_fields)
+                        .unwrap_or((None, None));
+                    let readback = matched_mon
+                        .and_then(|m| m.inputs.iter().find(|i| i.host_id == MASTER_HOST_ID))
+                        .map(|i| map_vcp_readback(i.vcp_readback))
+                        .unwrap_or(d.vcp_readback);
+                    out.push(LocalDisplayState {
+                        host_id: MASTER_HOST_ID.to_owned(),
+                        hpd: true,
+                        ddc_capable: d.ddc_capable,
+                        is_virtual: false,
+                        monitor_id: matched_mon.map(|m| m.id.clone()),
+                        edid_hash: d.edid_hash.map(EdidHash::from),
+                        uuid: None,
+                        connector: Some(d.device_name),
+                        active_video_owner: owner_spki,
+                        owner_confidence: confidence,
+                        vcp_readback: Some(readback),
+                    });
+                }
             }
         }
 
@@ -701,8 +706,13 @@ impl DisplayCoordinator {
 
         // 4. 向当前视频源主机发起写入（远端携带 64-hex SPKI `expected_owner` + `switch_cooldown_s`）。
         if writer_host_id == MASTER_HOST_ID {
-            self.local
-                .set_vcp(params.edid_hash.as_str(), params.code, params.value)
+            let local = self.local.clone();
+            let edid = params.edid_hash.as_str().to_owned();
+            let code = params.code;
+            let value = params.value;
+            tokio::task::spawn_blocking(move || local.set_vcp(&edid, code, value))
+                .await
+                .map_err(|e| DisplayError::Remote(format!("local DDC task join error: {e}")))?
                 .map_err(map_local_ddc_error)?;
         } else {
             self.remote
@@ -839,9 +849,11 @@ impl DisplayCoordinator {
         code: u8,
     ) -> Result<VcpValue, DisplayError> {
         if host_id == MASTER_HOST_ID {
-            let (value, max) = self
-                .local
-                .read_vcp(edid_hash, code)
+            let local = self.local.clone();
+            let edid = edid_hash.to_owned();
+            let (value, max) = tokio::task::spawn_blocking(move || local.read_vcp(&edid, code))
+                .await
+                .map_err(|e| DisplayError::Remote(format!("local DDC task join error: {e}")))?
                 .map_err(map_local_ddc_error)?;
             Ok(VcpValue { value, max })
         } else {
@@ -869,10 +881,15 @@ impl DisplayCoordinator {
         let mut hpd_present: Vec<&InputConfig> = Vec::new();
         for input in &monitor.inputs {
             let has_hpd = if input.host_id == MASTER_HOST_ID {
-                self.local.enumerate().ok().is_some_and(|list| {
-                    list.iter()
-                        .any(|d| d.edid_hash.as_deref() == Some(monitor.edid_hash.as_str()))
-                })
+                let local = self.local.clone();
+                tokio::task::spawn_blocking(move || local.enumerate())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some_and(|list| {
+                        list.iter()
+                            .any(|d| d.edid_hash.as_deref() == Some(monitor.edid_hash.as_str()))
+                    })
             } else {
                 self.remote
                     .list_displays(&input.host_id)
@@ -1241,5 +1258,71 @@ mod tests {
             !res.confirmed,
             "write success alone must NOT be reported as confirmed without active_only readback"
         );
+    }
+
+    #[test]
+    fn slow_blocking_local_ddc_does_not_starve_tokio_timer_on_single_worker() {
+        struct SlowBlockingLocalDdc;
+        impl LocalDdcBackend for SlowBlockingLocalDdc {
+            fn enumerate(&self) -> Result<Vec<Win32Display>, Win32DdcError> {
+                std::thread::sleep(Duration::from_millis(180));
+                Ok(vec![])
+            }
+            fn read_vcp(&self, _edid_hash: &str, _code: u8) -> Result<(u16, u16), Win32DdcError> {
+                std::thread::sleep(Duration::from_millis(180));
+                Ok((16, 22))
+            }
+            fn set_vcp(
+                &self,
+                _edid_hash: &str,
+                _code: u8,
+                _value: u16,
+            ) -> Result<(), Win32DdcError> {
+                std::thread::sleep(Duration::from_millis(180));
+                Ok(())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("single-worker runtime");
+        rt.block_on(async {
+            let coord = Arc::new(DisplayCoordinator::new(
+                DisplayCoordinatorConfig::new(
+                    MASTER_SPKI.into(),
+                    DisplaysFile { monitors: vec![] },
+                ),
+                Arc::new(SlowBlockingLocalDdc),
+                Arc::new(MockRemote::new(Err(DisplayError::NotSupported("x".into())))),
+            ));
+
+            let started = Instant::now();
+            let c2 = coord.clone();
+            let ddc_task = tokio::spawn(async move {
+                c2.read_vcp(LocalDisplayReadVcpParams {
+                    host_id: MASTER_HOST_ID.into(),
+                    edid_hash: EdidHash::from(TEST_EDID),
+                    code: VCP_INPUT_SELECT,
+                })
+                .await
+            });
+            // 让出执行权，使 ddc_task 立即开始执行本地 DDC 调用。
+            tokio::task::yield_now().await;
+
+            let timer_start = Instant::now();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let timer_elapsed = timer_start.elapsed();
+            let total_before_join = started.elapsed();
+
+            assert!(
+                timer_elapsed < Duration::from_millis(60)
+                    && total_before_join < Duration::from_millis(120),
+                "20ms Tokio timer starved by blocking DDC call (timer={timer_elapsed:?}, total={total_before_join:?})"
+            );
+
+            let vcp = ddc_task.await.expect("ddc join").expect("ddc ok");
+            assert_eq!(vcp.value, 16);
+        });
     }
 }

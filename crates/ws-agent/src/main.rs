@@ -800,10 +800,16 @@ mod daemon {
                         tracing::warn!(error = %err, "policies.toml hot reload rejected; keeping previous rules");
                     }
                 } else if lower == "displays.toml" {
-                    match std::fs::read_to_string(watch_paths.displays_toml())
-                        .ok()
-                        .and_then(|raw| DisplaysFile::from_toml_str(&raw).ok())
-                    {
+                    let disp_path = watch_paths.displays_toml();
+                    let loaded = tokio::task::spawn_blocking(move || {
+                        std::fs::read_to_string(disp_path)
+                            .ok()
+                            .and_then(|raw| DisplaysFile::from_toml_str(&raw).ok())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    match loaded {
                         Some(df) => {
                             watch_service.handle_displays_reloaded(df).await;
                         }
