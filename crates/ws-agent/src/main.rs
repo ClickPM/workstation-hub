@@ -220,6 +220,25 @@ mod daemon {
         None
     }
 
+    fn snapshot_has_displays_key(raw: &ws_proto::RawCbor) -> bool {
+        let mut d = minicbor::Decoder::new(raw.as_bytes());
+        let Some(len) = d.map().ok().flatten() else {
+            return false;
+        };
+        for _ in 0..len {
+            let Ok(key) = d.str() else {
+                return false;
+            };
+            if key == "displays" {
+                return true;
+            }
+            if d.skip().is_err() {
+                return false;
+            }
+        }
+        false
+    }
+
     struct AgentLocalService {
         registry: Arc<HostRegistry>,
         display: Arc<DisplayCoordinator>,
@@ -575,6 +594,7 @@ mod daemon {
                         EventBody::ClipOffer(_) | EventBody::Unknown { .. } => {}
                     },
                     ChannelEvent::Snapshot(snap) => {
+                        let mut ops = Vec::new();
                         if let Some((status, msg)) = parse_snapshot_health(&snap.state) {
                             self.health
                                 .lock()
@@ -583,9 +603,30 @@ mod daemon {
                                 .insert(host_id.clone(), (status, msg));
                             let entry = self.health_entry_for(&host_id);
                             if let Ok(raw) = encode_raw(&entry) {
-                                self.emit_topic_upsert(Topic::Health, host_id, Some(raw));
+                                ops.push(DeltaOp {
+                                    topic: Topic::Health,
+                                    op: DeltaOpKind::Upsert,
+                                    key: host_id.clone(),
+                                    value: Some(raw),
+                                });
                             }
                         }
+                        if snapshot_has_displays_key(&snap.state) {
+                            self.display.invalidate_host_cache(&host_id).await;
+                            if let Ok(listed) = self.display.list_displays(Some(&host_id)).await {
+                                for d in listed.displays {
+                                    if let Ok(raw) = encode_raw(&d) {
+                                        ops.push(DeltaOp {
+                                            topic: Topic::Displays,
+                                            op: DeltaOpKind::Upsert,
+                                            key: Self::display_delta_key(&d),
+                                            value: Some(raw),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        self.emit_ops(ops);
                     }
                 },
             }
@@ -2284,6 +2325,87 @@ hpd_on_switch_away = "kept"
             assert!(message_implies_lease_expired(Some(
                 "presence lease expired"
             )));
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn r3_3_snapshot_with_displays_key_emits_displays_delta() {
+            use ws_proto::wire::event::ControlStateSnapshot;
+            let (service, mut client, shutdown_tx, root) = build_test_service().await;
+
+            // 1. 构造仅含 "displays" 顶层键的 ControlStateSnapshot CBOR map：{"displays": []}。
+            let mut buf = Vec::new();
+            {
+                let mut enc = minicbor::Encoder::new(&mut buf);
+                enc.map(1).unwrap();
+                enc.str("displays").unwrap();
+                enc.array(0).unwrap();
+            }
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: ChannelEvent::Snapshot(ControlStateSnapshot {
+                        seq: 1,
+                        state: ws_proto::RawCbor::from_bytes(buf).unwrap(),
+                    }),
+                })
+                .await;
+
+            let disp_delta = match read_msg_timeout(&mut client, Duration::from_millis(300)).await {
+                Some(LocalMessage::StateDelta(delta)) => delta,
+                other => panic!(
+                    "Snapshot with \"displays\" key must emit Topic::Displays delta, got {other:?}"
+                ),
+            };
+            assert!(
+                disp_delta.ops.iter().any(|o| o.topic == Topic::Displays
+                    && o.op == DeltaOpKind::Upsert
+                    && o.key == format!("mac:{TEST_EDID}")),
+                "expected Topic::Displays Upsert for mac:{TEST_EDID}, got {:?}",
+                disp_delta.ops
+            );
+            assert!(
+                disp_delta.ops.iter().all(|o| o.topic == Topic::Displays),
+                "Snapshot without health key must not emit Health delta"
+            );
+
+            // 2. 同时包含 "displays" 与 "health" 时，两者均应补发增量。
+            let mut both_buf = Vec::new();
+            {
+                let mut enc = minicbor::Encoder::new(&mut both_buf);
+                enc.map(2).unwrap();
+                enc.str("displays").unwrap();
+                enc.array(0).unwrap();
+                enc.str("health").unwrap();
+                enc.map(1).unwrap();
+                enc.str("status").unwrap();
+                enc.str("healthy").unwrap();
+            }
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: ChannelEvent::Snapshot(ControlStateSnapshot {
+                        seq: 2,
+                        state: ws_proto::RawCbor::from_bytes(both_buf).unwrap(),
+                    }),
+                })
+                .await;
+            let mut both_ops = recv_delta(&mut client).await.ops;
+            while let Some(LocalMessage::StateDelta(extra)) =
+                read_msg_timeout(&mut client, Duration::from_millis(80)).await
+            {
+                both_ops.extend(extra.ops);
+            }
+            assert!(both_ops.iter().any(|o| o.topic == Topic::Health
+                && o.op == DeltaOpKind::Upsert
+                && o.key == "mac"));
+            assert!(both_ops.iter().any(|o| o.topic == Topic::Displays
+                && o.op == DeltaOpKind::Upsert
+                && o.key == format!("mac:{TEST_EDID}")));
 
             let _ = shutdown_tx.send(true);
             service.policy.shutdown().await;
