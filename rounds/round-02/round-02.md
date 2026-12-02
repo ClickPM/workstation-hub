@@ -151,19 +151,19 @@
 
 | # | 检查 | 命令 / 期望 | 平台 | 最终状态与依据 |
 |---|---|---|---|---|
-| 1 | 门禁 | `scripts/validate.sh` 全绿；CI 三平台全绿 | Mac、Arch、CI | **通过**（第十一批 `3397736` Mac 373 / Arch 360 完整 `validate.sh` 7 步全过，Windows 交叉检查通过；CI 三平台全绿） |
-| 2 | 只监听显式地址 | `listen` 含 `0.0.0.0` 时拒绝启动。正常启动后 `lsof -nP -iUDP:7443`（mac）和 `ss -ulpn`（linux）只显示配置的地址 | Mac、Arch | **通过**（第三批拒绝未指定地址；第五批、第十二批 `lsof` / `ss` 均只绑定显式地址） |
-| 3 | 身份与信任 | `identity show` 输出 SPKI 哈希，私钥 `0600`；`trust add-client` 后该客户端可以连接，`trust remove` 后被拒；经远端 QUIC 调信任操作被拒 | Mac、Arch | **通过**（第三批、第六批、第七批、第八批双向实测；远端 `trust.*` 回 `unknown_method`，`trust remove` 立即断连并防迟到状态写回） |
+| 1 | 门禁 | `scripts/validate.sh` 全绿；CI 三平台全绿 | Mac、Arch、CI | **通过**（第十三批 `1aeaf55` Mac 379 / Arch 366 完整 `validate.sh` 7 步全过，4 个代码提交双机逐提交 fmt + clippy 全过，Windows 交叉检查通过；CI 待 push 后复核） |
+| 2 | 只监听显式地址 | `listen` 含 `0.0.0.0` 时拒绝启动。正常启动后 `lsof -nP -iUDP:7443`（mac）和 `ss -ulpn`（linux）只显示配置的地址 | Mac、Arch | **通过**（第三批拒绝未指定地址；第五批、第十二批、第十三批 `lsof` / `ss` 均只绑定显式地址） |
+| 3 | 身份与信任 | `identity show` 输出 SPKI 哈希，私钥 `0600`；`trust add-client` 后该客户端可以连接，`trust remove` 后被拒；经远端 QUIC 调信任操作被拒 | Mac、Arch | **通过**（第三批、第六批、第七批、第八批双向实测 + 第十三批 Mac 实测 `trust remove` 同步取消在途配对；远端 `trust.*` 回 `unknown_method`） |
 | 4 | 跨机 RPC | Arch 上的测试客户端 → Mac 上的 daemon，以及 Mac → Arch：`host.info`、`host.network_interfaces`（Mac 列出 `bridge0` 成员）、`display.list`、`sunshine.status` 都返回正确内容；未信任的密钥连不上 | Mac ↔ Arch | **通过**（第三批、第六批、第七批四地址全覆盖 + 第十二批已安装服务双向四地址冒烟） |
 | 5 | Mac DDC | `display.list` 列出 XMI27A1（`edid_hash`、`ddc_capable`）；`read_vcp 0x60` 返回值或按 `unreliable` 标注；`set_vcp` 的 CAS 不匹配被拒、冷却期内被拒、同一 `request_id` 只执行一次 | Mac | **前半通过；非当前源 `0x60` 读回待现场**（第三批：列表 / 读 VCP / 同值写 / CAS / `request_id` 去重通过，冷却由 `tests/dispatch.rs::write_then_cooldown` 覆盖；切源读回见「现场批次 #1」） |
-| 6 | 采集目标 | `ensure_capture_target virtual`：虚拟屏被创建且不是主显示器，`output_name` 已写入，Sunshine 已重启，日志确认选中该编号；再切回 `physical`：虚拟屏移除，`output_name` 清空。两个方向重复调用都幂等，并都发出 `event.display_changed` | Mac | **功能通过；（可选）画面目视确认待现场**（第三批、第六批、第七批、第九批、第十批 + 第十二批在 Mac 已安装服务上完整跑通 `virtual ×2 → physical ×2`；画面目视见「现场批次 #2」） |
-| 7 | Sunshine 托管 | 强制项生效且重复执行无副作用；凭据文件 `0600`，`rg` 检查日志里没有凭据或 PIN；`sunshine.status` 返回版本、会话数、编码器、采集后端 | Mac、Arch | **通过**（第三批、第七批 F1/F1b、第八批 F8、第九批、第十二批；两台凭据 `0600`，日志/证据凭据与 PIN 脱敏命中 0） |
-| 8 | 配对 | 用 moonlight-qt 客户端发起配对，覆盖：正常、PIN 错误、超时、两个待配对会话时拒绝、取消。异常路径都会 `DELETE /api/pin`，`GET /api/pin` 里不留孤儿会话。另有单测在模拟 API 上覆盖同样分支 | Mac（单测三端） | **通过**（第三批、第六批、第七批 F2、第八批含 8b 末尾休眠窗口命中 `cleanup_count=1`、第九批；双待配对拒绝与清理截止由 `sunshine/pairing.rs` 单测覆盖） |
+| 6 | 采集目标 | `ensure_capture_target virtual`：虚拟屏被创建且不是主显示器，`output_name` 已写入，Sunshine 已重启，日志确认选中该编号；再切回 `physical`：虚拟屏移除，`output_name` 清空。两个方向重复调用都幂等，并都发出 `event.display_changed` | Mac | **功能通过；（可选）画面目视确认待现场**（第三批、第六批、第七批、第九批、第十批、第十二批已安装服务 `virtual ×2 → physical ×2` + 第十三批 Mac 实测接管 `output_name = 3` → 虚拟屏 → 物理屏清键 → `rollback` 恢复原值；画面目视见「现场批次 #2」） |
+| 7 | Sunshine 托管 | 强制项生效且重复执行无副作用；凭据文件 `0600`，`rg` 检查日志里没有凭据或 PIN；`sunshine.status` 返回版本、会话数、编码器、采集后端 | Mac、Arch | **通过**（第三批、第七批 F1/F1b、第八批 F8、第九批、第十二批、第十三批补齐符号链接安全写入、未运行不启动、原 `output_name` 回滚；两台凭据 `0600`，日志/证据凭据与 PIN 脱敏命中 0） |
+| 8 | 配对 | 用 moonlight-qt 客户端发起配对，覆盖：正常、PIN 错误、超时、两个待配对会话时拒绝、取消。异常路径都会 `DELETE /api/pin`，`GET /api/pin` 里不留孤儿会话。另有单测在模拟 API 上覆盖同样分支 | Mac（单测三端） | **通过**（第三批、第六批、第七批 F2、第八批含 8b 末尾休眠窗口命中 `cleanup_count=1`、第九批 + 第十三批 Mac 实测发现阶段 `trust remove` 取消配对 `cleanup_count=1`、`GET /api/pin` = 0；双待配对拒绝与清理截止由 `sunshine/pairing.rs` 单测覆盖） |
 | 9 | 电源与租约 | `allow_remote_display_sleep = false` 时 `display_sleep` 被拒；为 `true` 时熄屏，`display_wake` 能唤醒。租约 15 s 过期后发出 `event.health_changed` | Mac；Arch 只跑电源调用路径 | **通过**（第三批、第六批追加、第七批 F3/F4、第八批、第九批覆盖租约与 `allow_remote_display_sleep = false`；第十二批补齐 Mac 真机 `allow_remote_display_sleep = true` 熄屏 → 唤醒实测） |
 | 10 | 重连重放 | 控制连接断开后带 `last_event_seq` 重连：先补发缺失事件，超出重放环时得到 `snapshot_required` | Mac ↔ Arch | **通过**（第三批、第六批双向实测 `Replayed` 与 126 s 后 `SnapshotRequired`） |
 | 11 | Arch 自检 | `host.privacy_status` 的 i2c、`gsd-power`、GDM 自动登录、`setcap` 四项与 `getcap` / `gsettings` / GDM 配置的实际值一致；`display.list` 在当前拓扑下正常返回（Arch 未接外接显示器时为空列表，不报错） | Arch | **通过**（第一批 C-03、第二批、第六批、第八批、第九批） |
-| 12 | 规则 2 自查 | `rg '/api/apps/close' crates/` 只命中 `end_session`；`rg -i 'lock' crates/ws-daemon` 里没有锁屏实现 | — | **通过**（第一批至第十批反复核对，`/api/apps/close` 仅命中 `crates/ws-daemon/src/sunshine/session.rs:7`，无锁屏实现） |
-| 13 | 服务形态 | Mac：`rcodesign` 签名的 `WorkStationDaemon.app` 作为 Aqua LaunchAgent 运行，`launchctl print gui/$UID/dev.workstationhub.daemon` 显示运行中。Arch：`systemctl --user status ws-daemon` 为 active | Mac、Arch | **通过**（第五批首次安装 + 第十二批用最终代码 `0c5a9a9` 重装升级，两台均正常运行且保留旧版本便于回滚） |
+| 12 | 规则 2 自查 | `rg '/api/apps/close' crates/` 只命中 `end_session`；`rg -i 'lock' crates/ws-daemon` 里没有锁屏实现 | — | **通过**（第一批至第十三批反复核对，`/api/apps/close` 仅命中 `crates/ws-daemon/src/sunshine/session.rs:7`，无锁屏实现） |
+| 13 | 服务形态 | Mac：`rcodesign` 签名的 `WorkStationDaemon.app` 作为 Aqua LaunchAgent 运行，`launchctl print gui/$UID/dev.workstationhub.daemon` 显示运行中。Arch：`systemctl --user status ws-daemon` 为 active | Mac、Arch | **通过**（第五批首次安装 + 第十二批 `0c5a9a9` + 第十三批用 `1aeaf55` 重装升级，两台均正常运行且保留上一版便于回滚） |
 | 14 | 资源预算（规则 12） | 带一条控制连接空闲 10 min 后 RSS ≤ 30 MB（macOS ≤ 80 MB，见裁定门 #6）（`ps -o rss`），两台都测；空闲时没有高频轮询（用 `sample` 或 `perf top` 抽查） | Mac、Arch | **通过**（第四批 625 s 空闲实测：Arch VmRSS 10,416 KB ≤ 30 MB、0 上下文切换；Mac `ps rss` 63,008 KB ≤ 80 MB、physical footprint 8,577 KB，`sample` 无忙轮询；按裁定门 #6 判通过） |
 
 ## 禁止
@@ -1761,13 +1761,72 @@ systemctl --user daemon-reload && systemctl --user enable --now ws-daemon
   - 锁屏状态：测前无人值守桌面即处于锁屏（`IOConsoleLocked = true`、`CGSSessionScreenIsLocked = true`），测后保持不变，未阻塞后续命令，未新增现场项。
 - 收尾：临时 daemon 已停止、`/tmp/ws-r2b12/fake-home` 已删；Mac 已安装服务已 `launchctl bootstrap` 恢复运行（pid `61240`，`state = running`），锁已释放，脱敏检查凭据命中 0。
 
+### 2026-12-01 · 第十三批：PR 自动审查整改
+
+范围：只修「代码审查 → PR 自动审查」采纳的第 1、2、3、4 条（2 high + 2 P2）；第 5、6 条不采纳，未动；不做同类自查。起点 `f9e6dfb`，未 push。证据：Mac `/tmp/ws-r2b13/`，Arch `~/ws-r2b13/`。
+
+**提交**（按条目单独提交）
+
+| 提交 | 条目 | 内容 |
+|---|---|---|
+| `102a9ff` | #4 | `service.rs`：`trust remove` 同步取消该 `host_id` 的在途配对（复用 `pair_cancel` 路径 + `reserve` 后信任复核竞态护栏） |
+| `62c8e3a` | #3 | `sunshine/mod.rs`、`platform/{macos,linux}/sunshine.rs`：生成/写入管理凭据前先检查 Sunshine 运行态，未运行返回 `SunshineUnavailable` |
+| `614cba0` | #2 | `sunshine/conf.rs`：读写入口先解析 `sunshine.conf` 符号链接，在真实目标目录原子替换并保留符号链接 |
+| `1aeaf55` | #1 | `sunshine/conf.rs`、`capture.rs`：首次接管 `output_name` 前原子保存原值（存在或不存在）进来源记录，物理模式仍不写该键，回滚恢复原值并保留用户后续编辑 |
+
+- **逐提交门禁**：4 个代码提交（`102a9ff`..`1aeaf55`）均在 Mac 与 Arch 分别单独通过 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --locked -- -D warnings`（Arch 通过 `git archive` + `tar -xm` 逐个解包检查，4/4 rc 0）。
+
+**逐条：改法 / 测试 / 修复前是否失败**
+- **#4（high）`trust remove` 取消在途配对**（`102a9ff`，`crates/ws-daemon/src/service.rs`）：`TrustManager` 新增 `pairing: StdMutex<Option<Arc<PairingCoordinator>>>` 及 `attach_pairing`，`DaemonService::new` 将 `PairingCoordinator` 包装为 `Arc` 并绑定到 `TrustManager`；`TrustManager::remove` 移除 TLS 信任后立即调用 `pairing.pair_cancel(&id)`（复用 3 s 有界清理与清理未确认提示）；`handle_pair_begin_with_api` 在 `reserve` 后立即复核 `self.trust.is_trusted(&peer.host_id)`，防 `remove` 先于 `reserve` 的竞态窗口。
+  - 测试：`service::tests::trust_remove_cancels_inflight_pairing_during_discovery`（A 进入发现阶段后 `trust.remove` → 断言返回 `ErrorCode::PairCancelled`、未调 `submit_pin`、`cancel_pairing` 删除挂起会话 1 次）。
+  - 修复前：失败（撤销 A 后配对仍提交 PIN 并返回 `Ok(SunshinePairBegin(PairBeginResult))`）。
+- **#3（P2）写入管理凭据前检查 Sunshine 运行态**（`62c8e3a`，`crates/ws-daemon/src/sunshine/mod.rs`、`crates/ws-daemon/src/platform/{macos,linux}/sunshine.rs`）：`SunshineHost` 新增 `is_running(&self) -> bool`（默认 `true` 供纯单测假宿主复用）；`MacSunshineHost` 实现为 `!self.running_processes().is_empty()`，`LinuxSunshineHost` 实现为带 `PROBE_COMMAND_TIMEOUT` 上界的 `systemctl --user is-active --quiet <unit>`；`ensure_admin_credentials` 在生成凭据与落盘前经 `spawn_blocking` 检查，未运行时直接返回 `SunshineError::SunshineUnavailable`。
+  - 测试：`sunshine::tests::ensure_admin_credentials_returns_unavailable_without_starting_stopped_sunshine`（缺凭据且 `is_running() == false` → 断言返回 `SunshineUnavailable`、未写 `cred_file`、`set_credentials` 与 `restart` 调用均为 0）。
+  - 修复前：失败（写入了 `cred_file` 并调用 `set_credentials`，返回 `Host(Command("must not be called"))`）。
+- **#2（P2）`sunshine.conf` 符号链接保护**（`614cba0`，`crates/ws-daemon/src/sunshine/conf.rs`）：新增 `resolve_conf_target`（普通文件/不存在原样返回；符号链接优先 `canonicalize`，悬空链接最多 16 跳 `read_link` 解析）与统一 `write_conf_atomic`（在真实目标目录保留原权限原子替换）；`SunshineConf::read`、`read_conf_or_empty`、`enforce`、`rollback`、`set_output_name`、`remove_owned_output_name` 全部切到该路径。
+  - 测试：`sunshine::conf::tests::symlink_conf_preserved_across_enforce_output_name_and_rollback`（跨目录符号链接依次执行 `enforce` → `set_output_name(Some/None)` → `remove_owned_output_name` → `rollback`，断言全程保留符号链接、目标内容逐字节恢复且保留 `0640` 权限）。
+  - 修复前：失败（`enforce` 后 `sunshine.conf must remain a symlink after enforce`）。
+- **#1（high）首次接管 `output_name` 前保存原值并在回滚恢复**（`1aeaf55`，`crates/ws-daemon/src/sunshine/conf.rs`、`crates/ws-daemon/src/capture.rs`）：`sunshine-output-name-owned.toml` 升级为结构化 `OutputNameRecord { output_name: Option<String>, original: Option<OriginalValue> }`；`record_owned_output_name` 首次接管前原子捕获原有 `output_name` 行（或 `present = false`），二次接管不覆盖 `original`；`capture.rs::ensure_physical` 在清键前调 `snapshot_original_output_name_if_present` 覆盖直接切物理屏的路径；物理模式仍执行 `set_output_name(None)` 不写该键，`clear_owned_output_name` 若 `original.present == true` 则保留 `original` 仅置 `output_name = None`，否则删文件；`rollback` 校验当前 `output_name == output_rec.output_name`（用户接管后手改的值予以保留并报冲突），未改则按 `original` 恢复原行或删键，最后清掉记录文件。
+  - 测试：`output_name_rollback_restores_original_value_after_virtual_and_physical`、`output_name_rollback_keeps_absent_when_originally_absent`、`output_name_rollback_keeps_user_edit_after_takeover`。
+  - 修复前：3/3 全部失败（原值 `5` 回滚 `restored: []`；原本无值直接回滚 `restored: []`；用户编辑冲突 `conflicts: []`）。
+
+**门禁（`1aeaf55`）**
+- 两台机器均持 `~/.ws-dev-test.lock` 跑完整 `scripts/validate.sh`，7 步全过：
+  - Mac：379 个测试（`ws-daemon` 183 + 16；`/tmp/ws-r2b13/Z-mac-validate.txt`）。
+  - Arch：366 个测试（`ws-daemon` 171 + 15；`~/ws-r2b13/Z-arch-validate.txt`），差额为 macOS 专有测试。
+- Windows 交叉检查：`cargo check -p ws-daemon --target x86_64-pc-windows-msvc --locked` 通过。
+- 规则 2 自查：`grep -rn "/api/apps/close" crates/` 仍仅命中 `crates/ws-daemon/src/sunshine/session.rs:7`。
+
+**Mac 真机实测（HEAD `1aeaf55` release 构建；持 `~/.ws-dev-7443.lock`；证据 `/tmp/ws-r2b13/daemon*.log`）**
+1. **#1 `output_name` 原值保留与回滚**：
+   - 备份 `sunshine.conf`（sha256 `09ce4e90…`）并手动追加 `output_name = 3` → 启动测试 daemon（pid `75181`，启动日志 `output_name not written by ws-daemon (or still online); left untouched`，未误删用户原值）；
+   - `capture:virtual` → `{ target: Virtual, display_id: "63" }`（1694 ms），`sunshine.conf` 写入 `output_name = 63`，`sunshine-output-name-owned.toml` 写入 `output_name = "63"` 与 `[original] present = true / value = "3" / line = "output_name = 3"`；
+   - `capture:physical` → `{ target: Physical, display_id: "3" }`（1662 ms），`sunshine.conf` 不含 `output_name` 键（物理模式不写该键），来源记录已清掉 `output_name` 字段并保留 `[original]`；
+   - `target/release/examples/wsd_dev sunshine rollback` → `rollback: ok restored=1 conflicts=0`，`sunshine.conf` 恢复 `output_name = 3`，来源记录已删除；
+   - 测后按字节还原 `sunshine.conf`，sha256 回到 `09ce4e90…`。
+2. **#4 `trust remove` 取消发现阶段在途配对**：
+   - 测前 `wsd_dev sunshine pending` 为 `count: 0`、`clients: 1 (ROG)`；Arch 测试客户端 `ka1` 向 Mac `192.168.100.169:7443` 发起 `pair-begin:arch-r2b13:15` 进入发现阶段，同时在 Arch 启动 `moonlight pair 192.168.100.169 --pin <PIN>`；
+   - 在发现阶段窗口（连接后 +511 ms，`GET /api/pin` 刚出现 `count: 1`）从 Mac 本机执行 `ws-daemon trust remove <ka1>`：
+     - daemon 日志依次输出 `trust remove spki=60a5207c` → `peer disconnected` → `pairing discovery cleanup branch="cancelled" cleanup_count=1` → `rpc method=sunshine.pair_begin peer=60a5207c connection_id=1 outcome=PairCancelled elapsed_ms=555`（全程未调用 `submit_pin`）；
+     - 测后 `wsd_dev sunshine pending` 为 `count: 0`（无孤儿会话），`wsd_dev sunshine clients` 仍仅剩 `ROG`，日志 PIN 检索命中 0，Arch `Moonlight.conf` 已还原（sha256 `2288784b…`）。
+
+**重装两台已安装服务（`1aeaf55` release）**
+- **Mac**（持 `~/.ws-dev-7443.lock`，原自签 P12 经 `extras/macos-bundle/sign.sh` 签名并 `codesign --verify --strict --verbose=2` 通过：`Identifier=dev.workstationhub.daemon`、`flags=0x10000(runtime)`、`certificate leaf = H"75b58a98…"`、`CDHash=603927cb…`）：
+  - 旧版 `0c5a9a9`（sha256 `828616e5…`）移至 `~/Applications/WorkStationDaemon.app.bak` 留作回滚；新版未签名构建产物 sha256 `006321be684f4eb71c510d49695e7b30420a7e082d68c67625fcbe3041e2b36f`，签名安装版 sha256 `2644eb03858e2afc50de4d89c005154b0977e8c21eae8ec37a8d26e6998f0dd2`。
+  - `launchctl print gui/$UID/dev.workstationhub.daemon` 为 `state = running`（pid `76673`，`runs = 1`，`last exit code = (never exited)`）；`lsof -nP -iUDP:7443` 仅监听 `10.0.0.2:7443`、`192.168.100.169:7443`；`ws.sock` 为 `srw-------`；日志输出 `sunshine managed: enforce confirmed live`，凭据检索命中 0。
+- **Arch**（持 `~/.ws-dev-7443.lock`）：
+  - 装入 `~/.local/lib/workstation-hub/0.1.0-1aeaf55/ws-daemon`（目录 `0700`、二进制 `0755`），`current` 原子切换指向 `0.1.0-1aeaf55`，旧目录 `0.1.0-0c5a9a9`（sha256 `96f195b9…`）与 `0.1.0-ded78db` 保留。
+  - 二进制 sha256：`2684e7a52581ce91c62b50fabd3c1f7f1ce0453719bc09c5175a6b487ba5b060`（与构建产物一致）。
+  - `systemctl --user show ws-daemon` 为 `ActiveState=active` / `SubState=running`（Main PID `1168468`，`NRestarts=0`）；`ss -ulpn` 仅监听 `10.0.0.3:7443`、`192.168.100.130:7443`；`$XDG_RUNTIME_DIR/workstation-hub/ws.sock` 为 `srw-------`；journal 输出 `sunshine managed: enforce confirmed live`，凭据检索命中 0。
+- **收尾核对**：两台 `trust list` 为空；全部基线文件 sha256 与测前逐字节一致（Mac `sunshine.conf` `09ce4e90…` / `daemon.toml` `c6254618…` / `trust.toml` `1b08ab0c…`；Arch `sunshine.conf` `131fab4c…` / `daemon.toml` `27954916…` / `trust.toml` `1b08ab0c…` / `Moonlight.conf` `2288784b…`）；无残留来源记录 / 强制回滚记录 / 虚拟屏；所有锁已释放；双机日志与证据脱敏命中均为 0。
+
 **留在机器上的东西及卸载 / 回滚命令**
 - **Mac（Mac mini M4）**：
-  - 已安装服务（保留运行，`0c5a9a9`，pid `61240`）：`~/Applications/WorkStationDaemon.app`（备份旧版 `~/Applications/WorkStationDaemon.app.bak`，对应 `ded78db`）、`~/Library/LaunchAgents/dev.workstationhub.daemon.plist`、`~/Library/Logs/WorkstationHub/ws-daemon.log`。
+  - 已安装服务（保留运行，`1aeaf55`，pid `76673`）：`~/Applications/WorkStationDaemon.app`（备份旧版 `~/Applications/WorkStationDaemon.app.bak`，对应 `0c5a9a9`）、`~/Library/LaunchAgents/dev.workstationhub.daemon.plist`、`~/Library/Logs/WorkstationHub/ws-daemon.log`。
   - 状态目录（`~/Library/Application Support/WorkstationHub/`，`0700`）：`daemon.toml`、`identity.pem`（`0600`）、`sunshine-admin.cred`（`0600`，保留不要删）、`trust.toml`（空）、`trust.toml.lock`、`ws.sock`（运行时 `srw-------`）。同目录旧仓库 `mac-lock-*` 未动。
   - 签名材料（仓库外）：`~/.config/workstation-hub-dev/signing/`（`0600`）。
-  - 测试客户端密钥与证据目录：`~/.cache/ws-dev/r2b8/`、`/tmp/ws-r2b{8..12}/`（随时可 `rm -rf`）。
-  - 回滚到上一版（`ded78db`）：
+  - 测试客户端密钥与证据目录：`~/.cache/ws-dev/r2b8/`、`/tmp/ws-r2b{8..13}/`（随时可 `rm -rf`）。
+  - 回滚到上一版（`0c5a9a9`）：
     ```sh
     launchctl bootout gui/$UID/dev.workstationhub.daemon
     mv ~/Applications/WorkStationDaemon.app ~/Applications/WorkStationDaemon.app.failed
@@ -1781,12 +1840,12 @@ systemctl --user daemon-reload && systemctl --user enable --now ws-daemon
     rm -rf ~/Applications/WorkStationDaemon.app ~/Applications/WorkStationDaemon.app.bak ~/Library/Logs/WorkstationHub
     ```
 - **Arch（Arch Linux 130）**：
-  - 已安装服务（保留运行，`0c5a9a9`，Main PID `1131592`）：`~/.local/lib/workstation-hub/{0.1.0-0c5a9a9,0.1.0-ded78db,current -> 0.1.0-0c5a9a9}`、`~/.config/systemd/user/ws-daemon.service`。
+  - 已安装服务（保留运行，`1aeaf55`，Main PID `1168468`）：`~/.local/lib/workstation-hub/{0.1.0-1aeaf55,0.1.0-0c5a9a9,0.1.0-ded78db,current -> 0.1.0-1aeaf55}`、`~/.config/systemd/user/ws-daemon.service`。
   - 状态目录（`~/.config/workstation-hub/`，`0700`）：`daemon.toml`、`identity.pem`（`0600`）、`sunshine-admin.cred`（`0600`，保留不要删）、`trust.toml`（空）、`trust.toml.lock`；运行期 socket `$XDG_RUNTIME_DIR/workstation-hub/ws.sock`（`srw-------`）。
-  - 源码同步与证据目录：`~/ws-dev/round-02/`、`~/.cache/ws-dev/r2b8/`、`~/ws-r2b{8..12}/`（随时可 `rm -rf`）。
-  - 回滚到上一版（`ded78db`，先设 `XDG_RUNTIME_DIR` 与 `DBUS_SESSION_BUS_ADDRESS`）：
+  - 源码同步与证据目录：`~/ws-dev/`、`~/.cache/ws-dev/r2b8/`、`~/ws-r2b{8..13}/`（随时可 `rm -rf`）。
+  - 回滚到上一版（`0c5a9a9`，先设 `XDG_RUNTIME_DIR` 与 `DBUS_SESSION_BUS_ADDRESS`）：
     ```sh
-    ln -s 0.1.0-ded78db ~/.local/lib/workstation-hub/current.new
+    ln -s 0.1.0-0c5a9a9 ~/.local/lib/workstation-hub/current.new
     mv -T ~/.local/lib/workstation-hub/current.new ~/.local/lib/workstation-hub/current
     systemctl --user restart ws-daemon
     ```
