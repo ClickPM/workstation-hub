@@ -33,13 +33,31 @@ fn unique_counter() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// 同目录临时文件 + fsync + rename 的原子写入；临时文件使用 O_EXCL 与指定 mode。
-pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+/// 原子写入失败阶段：rename 前（未生效）与 rename 后目录 fsync（已生效但未持久化）。
+#[derive(Debug)]
+pub enum AtomicWriteError {
+    NotReplaced(io::Error),
+    NotDurable(io::Error),
+}
+
+impl AtomicWriteError {
+    pub fn source(&self) -> &io::Error {
+        match self {
+            AtomicWriteError::NotReplaced(e) | AtomicWriteError::NotDurable(e) => e,
+        }
+    }
+}
+
+/// 同目录临时文件 + fsync + rename 的原子写入，区分失败阶段。
+pub fn atomic_replace(path: &Path, bytes: &[u8], mode: u32) -> Result<(), AtomicWriteError> {
+    let parent = path.parent().ok_or_else(|| {
+        AtomicWriteError::NotReplaced(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path has no parent",
+        ))
+    })?;
     let tmp = temp_path_for(path);
-    let result = (|| {
+    let replaced = (|| {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -51,14 +69,27 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
         f.sync_all()?;
         drop(f);
         fs::rename(&tmp, path)?;
-        let dir = fs::File::open(parent)?;
-        dir.sync_all()?;
-        Ok(())
+        Ok::<(), io::Error>(())
     })();
-    if result.is_err() {
+    if let Err(e) = replaced {
         let _ = fs::remove_file(&tmp);
+        return Err(AtomicWriteError::NotReplaced(e));
     }
-    result
+    let durable = (|| {
+        let dir = fs::File::open(parent)?;
+        dir.sync_all()
+    })();
+    if let Err(e) = durable {
+        return Err(AtomicWriteError::NotDurable(e));
+    }
+    Ok(())
+}
+
+/// 同目录临时文件 + fsync + rename 的原子写入；临时文件使用 O_EXCL 与指定 mode。
+pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    atomic_replace(path, bytes, mode).map_err(|e| match e {
+        AtomicWriteError::NotReplaced(e) | AtomicWriteError::NotDurable(e) => e,
+    })
 }
 
 /// 文件 unix mode。

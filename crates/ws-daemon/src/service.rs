@@ -187,20 +187,38 @@ impl TrustManager {
         label: &str,
     ) -> Result<bool, crate::trust::TrustError> {
         let mut store = self.store.lock().await;
-        let created = store.add_client(spki, label)?;
         let normalized = crate::trust::normalize_spki(spki);
+        let existed_before = store
+            .list()
+            .iter()
+            .any(|c| c.spki_sha256.to_string() == normalized);
+        let result = store.add_client(spki, label);
+        let applied =
+            result.is_ok() || matches!(result, Err(crate::trust::TrustError::NotDurable { .. }));
+        if !applied {
+            return Err(result.expect_err("not applied implies err"));
+        }
+        let created = !existed_before;
         if let Ok(id) = normalized.parse::<HostId>() {
             self.tls.insert(id);
         }
         let short: String = normalized.chars().take(8).collect();
         info!(spki = %short, created, "trust add/update");
-        Ok(created)
+        match result {
+            Ok(_) => Ok(created),
+            Err(e) => Err(e),
+        }
     }
 
     /// 写文件在前，TLS 移除与断连在后。返回 removed。
     pub async fn remove(&self, spki: &str) -> Result<bool, crate::trust::TrustError> {
         let mut store = self.store.lock().await;
-        let removed = store.remove(spki)?;
+        let result = store.remove(spki);
+        let removed = match &result {
+            Ok(r) => *r,
+            Err(crate::trust::TrustError::NotDurable { .. }) => true,
+            Err(_) => return Err(result.expect_err("err")),
+        };
         if removed {
             let normalized = crate::trust::normalize_spki(spki);
             if let Ok(id) = normalized.parse::<HostId>() {
@@ -218,7 +236,10 @@ impl TrustManager {
             let short: String = normalized.chars().take(8).collect();
             info!(spki = %short, "trust remove");
         }
-        Ok(removed)
+        match result {
+            Ok(_) => Ok(removed),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -988,5 +1009,46 @@ mod tests {
         assert_eq!(code, ErrorCode::PairBusy);
         let (code, _) = pair_error_mapping(&PairError::Cancelled);
         assert_eq!(code, ErrorCode::PairCancelled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn not_durable_trust_write_keeps_memory_and_tls_in_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("trustdir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trust.toml");
+        let store = crate::trust::TrustStore::load(&path).unwrap();
+        let tls = ws_core::tls::TrustStore::new(vec![]);
+        let handle_slot = HandleSlot::new();
+        let mgr = TrustManager::new(store, tls, handle_slot);
+        let spki = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        // chmod 0o300（w+x 无 r）：tmp 创建与 rename 成功，目录 fsync 打开失败。
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result = mgr.add_client(spki, "t").await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err(), "dir fsync must fail under 0o300");
+        // 替换已生效：内存与 TLS 照常同步。
+        let id: HostId = spki.parse().unwrap();
+        assert!(
+            mgr.is_trusted(&id),
+            "tls trust must be updated on NotDurable"
+        );
+        assert!(
+            mgr.list()
+                .await
+                .iter()
+                .any(|c| c.spki_sha256.to_string() == spki),
+            "memory list must be updated on NotDurable"
+        );
+        // 磁盘内容与内存一致（rename 已成功）。
+        let reloaded = crate::trust::TrustStore::load(&path).unwrap();
+        assert!(
+            reloaded
+                .list()
+                .iter()
+                .any(|c| c.spki_sha256.to_string() == spki)
+        );
     }
 }

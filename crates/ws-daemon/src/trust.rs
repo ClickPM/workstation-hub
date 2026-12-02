@@ -10,6 +10,7 @@ use ws_core::HostId;
 #[derive(Debug)]
 pub enum TrustError {
     Io { path: PathBuf, source: io::Error },
+    NotDurable { path: PathBuf, source: io::Error },
     Parse { path: PathBuf, message: String },
     Invalid { path: PathBuf, reason: String },
 }
@@ -18,6 +19,11 @@ impl fmt::Display for TrustError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TrustError::Io { path, source } => write!(f, "trust file {}: {source}", path.display()),
+            TrustError::NotDurable { path, source } => write!(
+                f,
+                "trust file {}: replaced but not durable (persistence error): {source}",
+                path.display()
+            ),
             TrustError::Parse { path, message } => {
                 write!(f, "trust file {}: parse error: {message}", path.display())
             }
@@ -187,9 +193,18 @@ impl TrustStore {
                 });
                 true
             };
-        self.write_file(&file)?;
-        self.file = file;
-        Ok(created)
+        match self.write_file(&file) {
+            Ok(()) => {
+                self.file = file;
+                Ok(created)
+            }
+            Err(e @ TrustError::NotDurable { .. }) => {
+                // rename 已生效：内存按新内容同步，同时报告持久化错误。
+                self.file = file;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn remove(&mut self, spki: &str) -> Result<bool, TrustError> {
@@ -203,9 +218,17 @@ impl TrustStore {
         if file.clients.len() == before {
             return Ok(false);
         }
-        self.write_file(&file)?;
-        self.file = file;
-        Ok(true)
+        match self.write_file(&file) {
+            Ok(()) => {
+                self.file = file;
+                Ok(true)
+            }
+            Err(e @ TrustError::NotDurable { .. }) => {
+                self.file = file;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn write_file(&self, file: &TrustFile) -> Result<(), TrustError> {
@@ -213,11 +236,15 @@ impl TrustStore {
             path: self.path.clone(),
             message: e.to_string(),
         })?;
-        crate::fsutil::atomic_write(&self.path, text.as_bytes(), 0o600).map_err(|e| {
-            TrustError::Io {
+        crate::fsutil::atomic_replace(&self.path, text.as_bytes(), 0o600).map_err(|e| match e {
+            crate::fsutil::AtomicWriteError::NotReplaced(source) => TrustError::Io {
                 path: self.path.clone(),
-                source: e,
-            }
+                source,
+            },
+            crate::fsutil::AtomicWriteError::NotDurable(source) => TrustError::NotDurable {
+                path: self.path.clone(),
+                source,
+            },
         })
     }
 }
