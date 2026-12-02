@@ -483,15 +483,17 @@ fn rollback_with_hook(
         }
         outcome.restored.push(key.clone());
     }
+    let mut output_name_conflict = false;
     if let Some(ref output_rec) = output_record
         && let Some(ref original) = output_rec.original
     {
         // 当前值须等于本进程最后落盘的状态（虚拟屏 ID 或物理模式清键后的 None）；
-        // 接管后用户手工改过的值予以保留并报冲突。
+        // 接管后用户手工改过的值或部分写入未落盘状态均判为冲突，保留配置与原值记录。
         let still_owned = conf.get("output_name") == output_rec.output_name.as_deref();
         if !still_owned {
             warn_key_conflict("output_name");
             outcome.conflicts.push("output_name".to_owned());
+            output_name_conflict = true;
         } else if original.present {
             if original.line.is_empty() {
                 conf.set("output_name", &original.value);
@@ -508,8 +510,13 @@ fn rollback_with_hook(
         before_write();
         write_target_atomic(&target, after.as_bytes())?;
     }
-    for record_path in [&paths.enforce_record, &paths.output_name_record] {
-        match fs::remove_file(record_path) {
+    match fs::remove_file(&paths.enforce_record) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if !output_name_conflict {
+        match fs::remove_file(&paths.output_name_record) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -1183,7 +1190,7 @@ mod tests {
         assert_eq!(read_output_name(&p).unwrap().as_deref(), Some("9"));
         assert_eq!(out.conflicts, vec!["output_name".to_owned()]);
         assert!(!out.restored.iter().any(|k| k == "output_name"));
-        assert!(!p.output_name_record.exists());
+        assert!(p.output_name_record.exists());
     }
 
     // (review-7 #2) 读完目标 A 之后、写入之前把符号链接改指 B，
@@ -1313,5 +1320,37 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&target_a).unwrap(), a_orig);
         }
+    }
+
+    // (review-7 #4) 切回物理屏时若配置已清键但来源记录尚未更新（记录仍是 62、原值是 5），
+    // 回滚判为冲突时必须保留原值记录，不得删除。
+    #[test]
+    fn output_name_rollback_keeps_record_on_conflict_after_partial_physical_switch() {
+        let (_d, p) = paths();
+        fs::create_dir_all(&p.config_dir).unwrap();
+        fs::create_dir_all(&p.state_dir).unwrap();
+        fsutil::atomic_write(&p.conf_file, b"a = 1\noutput_name = 5   # side\n", 0o600).unwrap();
+
+        // 切虚拟屏 62：记录里 output_name = 62、original = 5。
+        assert!(apply_virtual_output_name(&p, "62").unwrap());
+        // 模拟切回物理屏时配置已清键、进程在更新来源记录前退出。
+        assert!(set_output_name(&p, None).unwrap());
+        assert_eq!(read_output_name(&p).unwrap(), None);
+        assert_eq!(owned_output_name(&p).unwrap().as_deref(), Some("62"));
+
+        let out = rollback(&p).unwrap();
+        assert_eq!(out.conflicts, vec!["output_name".to_owned()]);
+        assert!(!out.restored.iter().any(|k| k == "output_name"));
+        assert!(
+            p.output_name_record.exists(),
+            "output_name rollback record must be preserved on conflict"
+        );
+        let kept = read_output_name_record(&p.output_name_record)
+            .unwrap()
+            .expect("record must remain readable");
+        let orig = kept.original.expect("original value must remain in record");
+        assert!(orig.present);
+        assert_eq!(orig.value, "5   ");
+        assert_eq!(orig.line, "output_name = 5   # side");
     }
 }
