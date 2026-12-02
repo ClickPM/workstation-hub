@@ -4,7 +4,7 @@
 
 **本文只留未关闭条目。** 已处理的连同结论压成一行移到 [`BACKLOG-CLOSED.md`](BACKLOG-CLOSED.md)；
 实现与画板不一致的地方收在 [`design/DIVERGENCE.md`](../design/DIVERGENCE.md)，本文不重备一份（AGENTS.md 规则 3）。
-当前 **22 条未关闭项**。
+当前 **24 条未关闭项**。
 
 ## 怎么读这份表
 
@@ -21,8 +21,8 @@
 | **P2 功能缺口** | 1 | 该有没有的能力。**全部需所有者裁定**，界面类还要先补画板（规则 3）。 |
 | **P3 设计稿欠账** | — | 不用：实现与画板的偏离记 `design/DIVERGENCE.md`。 |
 | **P4 平台与分发** | 4 | 安装、签名、打包、三平台构建链、现场清单。 |
-| **P5 内部工程与验收** | 14 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
-| | **22** | |
+| **P5 内部工程与验收** | 16 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
+| | **24** | |
 
 **新增条目**：挑一档追在该档末尾，照同样的三行格式写；不新开档位，一条只进一档。
 **只收本项目自己的问题**：出在上游（Sunshine、moonlight-qt、Dear ImGui、OS）的不进本表；实现因此与画板对不上的，记 `design/DIVERGENCE.md`。
@@ -64,7 +64,7 @@
   - **产品**：无感。R3 开始在 Windows 上开发 `ws-agent` 时，按 AGENTS.md 本地门禁跑 `--all-targets` 会先撞上这里。
   - **技术**：`crates/ws-core/tests/unit.rs` 第 101、116、125 行的三个身份测试直接调用只在 Unix 上编译的 `Identity::load_or_create`，没加 `#[cfg(unix)]`。CI 的 Windows job 只跑 `cargo build --workspace`，所以没暴露。最小修法是给这三个测试加 `#[cfg(unix)]`，并在 CI 的 Windows job 补一步 `--all-targets` 的 check。R1 起就存在，审查第 3 轮整改时开发者发现。（R1，2026-12-01）
 
-## P5 · 内部工程与验收（14）
+## P5 · 内部工程与验收（16）
 
 - **标题**：Sunshine 长时间压测
   - **产品**：长时间 4K60 串流是否稳定（掉帧、编码器异常、内存）还没有数据。
@@ -108,3 +108,9 @@
 - **标题**：采集屏确认靠解析 Sunshine 日志推断，属于启发式
   - **产品**：极少数日志时序下（例如同一块屏失败后正在重试），daemon 报告的「当前采集屏」可能与实际不符，或者做一次不必要的确认重启。
   - **技术**：`ws-daemon` 的 `confirm_selected_display` 读 `Configuring selected display (N)`、设备枚举和 `Video setup failed.` 等日志行，推断 Sunshine 当前选中的屏幕。R2 审查第 1 至 5 轮连续报出这一处的边界情况。根治需要可信来源，例如 Sunshine 管理 API 直接返回当前采集的显示器，或者另找办法读到 Sunshine 的运行状态。R2 审查第 5 轮记录。（R2，2026-12-01）
+- **标题**：撤销 ws 信任时，要不要连带取消该主控端在 Sunshine 里的配对（待所有者裁定）
+  - **产品**：撤销某台主控端的信任后，它此前（或者正好在撤销那一刻）配好的 Moonlight 客户端仍然留在 Sunshine 里，还能继续串流。
+  - **技术**：`trust remove` 只断开 ws 连接，并取消 PIN 发出之前的在途配对（R2 PR 自动审查 #4）。PIN 已经送达 Sunshine 之后、或配对早已完成的客户端，需要调用 `POST /api/clients/unpair` 才能删掉；这要求先记下每台主控端配了哪些客户端，属于设计问题。R2 审查第 7 轮第 1 条。（R2，2026-12-01）
+- **标题**：凭据轮换在「检查 Sunshine 在运行」和「重启」之间存在竞态
+  - **产品**：极少见：daemon 正在轮换凭据时，用户恰好停掉了 Sunshine，Sunshine 会被重新拉起来。
+  - **技术**：运行状态探针之后，还要写凭据、等 `--creds` 退出；Linux 的 `systemctl restart` 和 macOS 的 `open` 都会启动已停止的实例。最小修法：改用只对运行中实例生效的重启方式（Linux 用 `try-restart`；macOS 找不到进程就不执行 `open`）。R2 审查第 7 轮第 5 条，与 P1「Sunshine 晚于 daemon 启动」同属一个方向。（R2，2026-12-01）
