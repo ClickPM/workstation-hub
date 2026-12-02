@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package ws_ui
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import win32 "core:sys/windows"
+import im "wsui_deps:imgui"
+import imwin32 "wsui_deps:imgui/backends/win32"
+import imdx11 "wsui_deps:imgui/backends/dx11"
+import ui "./ui"
+
+foreign import user32 "system:User32.lib"
+@(default_calling_convention = "system")
+foreign user32 {
+    MsgWaitForMultipleObjectsEx :: proc(nCount: win32.DWORD, pHandles: ^win32.HANDLE, milliseconds, wakeMask, flags: win32.DWORD) -> win32.DWORD ---
+}
+MWMO_INPUTAVAILABLE :: 0x0004
+
+App :: struct {
+    hwnd: win32.HWND,
+    imgui: ^im.Context,
+    renderer: Renderer,
+    win32_ready, dx11_ready: bool,
+    tray_added, hidden, minimized, stop: bool,
+    taskbar_created: win32.UINT,
+    scale: f32,
+    resize_pending: bool,
+    dirty_frames: int,
+    base_style: im.Style,
+    presented: u64,
+    exit_code: int,
+    mock: ui.Mock,
+    appearance: ui.Appearance,
+    strong_font, mono_font: ^im.Font,
+    recovery_pending_present: bool,
+    frame_ready: bool,
+    test_window: bool,
+}
+app: App
+
+Window_Action :: enum { Minimize, Maximize_Toggle, Close }
+
+request_window_action :: proc(action: Window_Action) {
+    if app.hwnd == nil {
+        return
+    }
+    command: win32.WPARAM
+    switch action {
+    case .Minimize:
+        command = win32.WPARAM(win32.SC_MINIMIZE)
+    case .Maximize_Toggle:
+        if win32.IsZoomed(app.hwnd) != win32.FALSE {
+            command = win32.WPARAM(win32.SC_RESTORE)
+        } else {
+            command = win32.WPARAM(win32.SC_MAXIMIZE)
+        }
+    case .Close:
+        command = win32.WPARAM(win32.SC_CLOSE)
+    }
+    win32.PostMessageW(app.hwnd, win32.WM_SYSCOMMAND, command, 0)
+}
+
+mark_dirty :: proc(frames := 2) {
+    app.dirty_frames = max(app.dirty_frames, frames)
+}
+
+draw_board :: proc() {
+    ui.draw(ui.mock_snapshot(app.mock), ui.Board_View{app.appearance, app.scale, win32.IsZoomed(app.hwnd) != win32.FALSE, app.strong_font, app.mono_font}, handle_ui_intent)
+}
+
+handle_ui_intent :: proc(intent: ui.Intent) {
+    #partial switch intent.kind {
+    case .Minimize: request_window_action(.Minimize)
+    case .Maximize_Toggle: request_window_action(.Maximize_Toggle)
+    case .Close: request_window_action(.Close)
+    case .Toggle_Theme:
+        app.appearance = .Light if app.appearance == .Dark else .Dark
+    case: ui.mock_apply(&app.mock, intent)
+    }
+    mark_dirty()
+}
+
+debug_log :: proc(operation, text: string) {
+    line := fmt.tprintf("ws-ui %s: %s\n", operation, text)
+    wide := win32.utf8_to_wstring(line)
+    if wide != nil {
+        win32.OutputDebugStringW(wide)
+    }
+}
+
+die :: proc(operation: string, hr: win32.HRESULT) {
+    app.stop = true
+    app.exit_code = 1
+    debug_log(operation, fmt.tprintf("hr=0x%08x", u32(hr)))
+}
+
+renderer_backends_shutdown :: proc() {
+    if app.dx11_ready {
+        imdx11.Shutdown()
+        app.dx11_ready = false
+    }
+    if app.win32_ready {
+        imwin32.Shutdown()
+        app.win32_ready = false
+    }
+}
+
+renderer_bootstrap :: proc() -> win32.HRESULT {
+    hr := renderer_open(&app.renderer, app.hwnd)
+    if hr < 0 {
+        return hr
+    }
+    if !imwin32.Init(cast(rawptr)app.hwnd) {
+        renderer_close(&app.renderer)
+        return win32.HRESULT(-2147467259)
+    }
+    app.win32_ready = true
+    if !imdx11.Init(app.renderer.device, app.renderer.device_context) {
+        imwin32.Shutdown()
+        app.win32_ready = false
+        renderer_close(&app.renderer)
+        return win32.HRESULT(-2147467259)
+    }
+    app.dx11_ready = true
+    app.frame_ready = false
+    return 0
+}
+
+recover_renderer :: proc() -> bool {
+    if app.recovery_pending_present {
+        debug_log("renderer recovery", "previous recovery has not presented successfully")
+        return false
+    }
+    renderer_backends_shutdown()
+    renderer_close(&app.renderer)
+    hr := renderer_bootstrap()
+    if hr < 0 {
+        debug_log("renderer recovery bootstrap", fmt.tprintf("hr=0x%08x", u32(hr)))
+        return false
+    }
+    app.recovery_pending_present = true
+    mark_dirty()
+    return true
+}
+
+render_frame :: proc() -> win32.HRESULT {
+    ui.apply_imgui_colors(im.GetStyle(), app.appearance)
+    imdx11.NewFrame()
+    imwin32.NewFrame()
+    im.NewFrame()
+    draw_board()
+    diagnostics_draw_ime()
+    im.Render()
+    return renderer_present(&app.renderer, ui.clear_color(app.appearance))
+}
+
+drain_messages :: proc() {
+    msg: win32.MSG
+    input_messages := 0
+    for win32.PeekMessageW(&msg, nil, 0, 0, win32.PM_REMOVE) != win32.FALSE {
+        if msg.message == win32.WM_QUIT {
+            app.stop = true
+            app.exit_code = int(msg.wParam)
+            break
+        }
+        if window_is_input_message(msg.message) {
+            input_messages += 1
+        }
+        win32.TranslateMessage(&msg)
+        win32.DispatchMessageW(&msg)
+        if app.stop {
+            break
+        }
+    }
+    if input_messages > 0 {
+        mark_dirty(min(input_messages + 1, 16))
+    }
+}
+
+window_visible_for_render :: proc() -> bool {
+    return app.hwnd != nil && !app.hidden && !app.minimized && win32.IsWindowVisible(app.hwnd) != win32.FALSE
+}
+
+handle_queued_resize :: proc() {
+    if !app.resize_pending || !window_visible_for_render() {
+        return
+    }
+    width, height := window_client_size(app.hwnd)
+    if width == 0 || height == 0 {
+        app.resize_pending = false
+        return
+    }
+    hr := renderer_resize(&app.renderer, width, height)
+    app.resize_pending = false
+    if hr < 0 {
+        if renderer_is_device_loss(hr, &app.renderer) {
+            if !recover_renderer() {
+                die("renderer resize recovery", hr)
+            }
+        } else {
+            die("renderer resize", hr)
+        }
+    } else {
+        mark_dirty()
+    }
+}
+
+run_loop_iteration :: proc() -> bool {
+    defer free_all(context.temp_allocator)
+    drain_messages()
+    if app.stop do return false
+    handle_queued_resize()
+    if app.stop do return false
+    can_draw := window_visible_for_render() && app.dirty_frames > 0 && app.win32_ready && app.dx11_ready && app.renderer.target != nil && app.renderer.latency != nil
+    if can_draw && app.frame_ready {
+        if diagnostics_should_inject() {
+            if !recover_renderer() { die("controlled recovery", win32.HRESULT(-2147467259)); return false }
+            return true
+        }
+        app.frame_ready = false
+        hr := render_frame()
+        if hr == 0 {
+            app.presented += 1
+            app.dirty_frames -= 1
+            app.recovery_pending_present = false
+            diagnostics_after_present()
+        } else if hr > 0 {
+            app.dirty_frames -= 1
+        } else if renderer_is_device_loss(hr, &app.renderer) {
+            if !recover_renderer() {
+                die("renderer recovery", hr)
+                return false
+            }
+        } else {
+            die("renderer present", hr)
+            return false
+        }
+        return !app.stop
+    }
+
+    handles: [1]win32.HANDLE
+    handle_count: win32.DWORD
+    if can_draw {
+        handles[0] = app.renderer.latency
+        handle_count = 1
+    }
+    wait_result := MsgWaitForMultipleObjectsEx(handle_count, &handles[0], win32.INFINITE, win32.QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+    input_result := win32.WAIT_OBJECT_0 + handle_count
+    if wait_result == win32.WAIT_FAILED {
+        die("message wait", win32.HRESULT(-2147467259))
+        return false
+    }
+    if wait_result == input_result do return true
+    if handle_count == 1 && wait_result == win32.WAIT_OBJECT_0 {
+        app.frame_ready = true
+        return true
+    }
+    die("message wait result", win32.HRESULT(-2147467259))
+    return false
+}
+
+run_loop :: proc() {
+    for !app.stop {
+        if !run_loop_iteration() {
+            break
+        }
+    }
+}
+
+ensure_per_monitor_v2 :: proc() -> bool {
+    if win32.SetProcessDpiAwarenessContext(win32.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == win32.FALSE &&
+       win32.GetThreadDpiAwarenessContext() != win32.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 {
+        debug_log("dpi", "per-monitor-v2 awareness unavailable")
+        return false
+    }
+    return true
+}
+
+load_fonts :: proc() -> bool {
+    io := im.GetIO()
+    windir := os.get_env("WINDIR", context.temp_allocator)
+    if len(windir) == 0 {
+        windir = "C:\\Windows"
+    }
+    path := fmt.tprintf("%s\\Fonts\\msyh.ttc", windir)
+    path_c, err := strings.clone_to_cstring(path, context.temp_allocator)
+    if err == nil {
+        font := im.FontAtlas_AddFontFromFileTTF(io.Fonts, path_c, ui.Body_Font_Size, nil, nil)
+        if font != nil {
+            probe.font = "msyh"
+            return true
+        }
+    }
+    if im.FontAtlas_AddFontDefault(io.Fonts, nil) == nil {
+        return false
+    }
+    probe.font = "fallback"
+    debug_log("font", "msyh unavailable; using default font")
+    return true
+}
+
+load_optional_fonts :: proc() {
+    io := im.GetIO()
+    windir := os.get_env("WINDIR", context.temp_allocator)
+    if len(windir) == 0 do windir = "C:\\Windows"
+    bold := fmt.tprintf("%s\\Fonts\\msyhbd.ttc", windir)
+    if bc, e := strings.clone_to_cstring(bold, context.temp_allocator); e == nil do app.strong_font = im.FontAtlas_AddFontFromFileTTF(io.Fonts, bc, ui.Body_Font_Size, nil, nil)
+    mono := fmt.tprintf("%s\\Fonts\\consola.ttf", windir)
+    if mc, e := strings.clone_to_cstring(mono, context.temp_allocator); e == nil do app.mono_font = im.FontAtlas_AddFontFromFileTTF(io.Fonts, mc, ui.Small_Font_Size, nil, nil)
+}
+
+main :: proc() {
+    os.exit(run_app())
+}
+
+run_app :: proc() -> int {
+    app.scale = 1
+    app.exit_code = 0
+    if !diagnostics_init() {
+        return 2
+    }
+    defer diagnostics_shutdown()
+
+    im.CHECKVERSION()
+    app.imgui = im.CreateContext(nil)
+    if app.imgui == nil {
+        return 1
+    }
+    defer im.DestroyContext(app.imgui)
+
+    io := im.GetIO()
+    io.IniFilename = nil
+    io.LogFilename = nil
+    io.ConfigFlags += {.NavEnableKeyboard}
+    if !load_fonts() {
+        return 1
+    }
+    load_optional_fonts()
+    app.base_style = im.GetStyle()^
+    app.base_style.FontSizeBase = ui.Body_Font_Size
+
+    app.taskbar_created = win32.RegisterWindowMessageW(win32.utf8_to_wstring("TaskbarCreated"))
+    offline := false
+    for a in os.args {
+        if a == "--mock-offline" do offline = true
+        if a == "--dark" do app.appearance = .Dark
+    }
+    app.mock = ui.mock_new(offline)
+    app.test_window = probe.kind == .Recovery || probe.kind == .Tray || probe.kind == .Crash
+    if !ensure_per_monitor_v2() {
+        return 1
+    }
+    if !window_create(app.test_window) {
+        return 1
+    }
+    if probe.kind == .None {
+        _ = window_add_tray()
+    }
+
+    hr := renderer_bootstrap()
+    if hr < 0 {
+        die("renderer bootstrap", hr)
+    } else {
+        mark_dirty()
+        run_loop()
+    }
+
+    renderer_backends_shutdown()
+    renderer_close(&app.renderer)
+    if app.hwnd != nil {
+        window_remove_tray()
+        win32.DestroyWindow(app.hwnd)
+        app.hwnd = nil
+    }
+    return app.exit_code
+}
