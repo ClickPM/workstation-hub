@@ -580,6 +580,74 @@ mod tests {
         assert_eq!(host.restarts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    // (review-4 #3) E2 日志样式：先试副屏 11、随后成功切回主屏 3 时，首次物理屏确认必须
+    // 直接确认 3 且不重启；若最近一次选择发生捕获失败则走 Unknown 路径不重启；
+    // 只有最近一次选择仍指向其他屏（7）时才重启。
+    #[tokio::test]
+    async fn verify_or_restart_uses_latest_selection_and_skips_restart_on_e2_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sc = tmp.path().join("sc");
+        let ss = tmp.path().join("ss");
+        std::fs::create_dir_all(&sc).unwrap();
+        std::fs::create_dir_all(&ss).unwrap();
+        let log_path = sc.join("sunshine.log");
+        let e2_log = "[2026-12-01 00:47:10.000]: Info: Sunshine version: 2026.1128.53041 commit: abc\n\
+            [2026-12-01 00:47:10.001]: Info: Currently available display devices:\n\
+            [\n  {\n    \"display_name\": \"3\"\n  }\n]\n\
+            [2026-12-01 00:47:10.002]: Info: Starting main loop\n\
+            [2026-12-01 00:47:16.100]: Info: Configuring selected display (11) to stream\n\
+            [2026-12-01 00:47:17.100]: Info: Configuring selected display (11) to stream\n\
+            [2026-12-01 00:47:23.753]: Info: Configuring selected display (3) to stream\n\
+            [2026-12-01 00:47:23.800]: Info: SCCapture stream configured: 3840x2160 @ 60 fps\n";
+        std::fs::write(&log_path, e2_log).unwrap();
+
+        let host = Arc::new(RestartingHost {
+            log_path: log_path.clone(),
+            after_restart_id: 3,
+            restarts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let sunshine = Arc::new(crate::sunshine::Sunshine::new(
+            crate::sunshine::SunshinePaths::with_dirs(sc, ss),
+            Arc::clone(&host),
+        ));
+        let ctl = CaptureController::new(sunshine);
+
+        // 1. 先选 11、随后成功切回 3 ⇒ 不重启，直接确认为 3。
+        ctl.confirm_physical_selection(PhysicalConfirmAction::VerifyOrRestart, 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            host.restarts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "E2 fallback to physical 3 must confirm without restarting Sunshine"
+        );
+
+        // 2. 最近一次选 3 但随后捕获失败（无法确认）⇒ 走 Unknown 路径，不重启。
+        std::fs::write(
+            &log_path,
+            format!("{e2_log}[2026-12-01 00:48:00.000]: Error: Video setup failed.\n"),
+        )
+        .unwrap();
+        let (err, next_state) = ctl
+            .confirm_physical_selection(PhysicalConfirmAction::VerifyOrRestart, 3)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CaptureError::Unconfirmed(_)));
+        assert_eq!(next_state, ConfirmState::Unknown);
+        assert_eq!(host.restarts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3. 最近一次选择明确指向副屏 7 ⇒ 触发重启并确认 3。
+        std::fs::write(
+            &log_path,
+            format!("{e2_log}[2026-12-01 00:49:00.000]: Info: Configuring selected display (7) to stream\n"),
+        )
+        .unwrap();
+        ctl.confirm_physical_selection(PhysicalConfirmAction::VerifyOrRestart, 3)
+            .await
+            .unwrap();
+        assert_eq!(host.restarts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     struct DummyHost;
     impl crate::sunshine::SunshineHost for DummyHost {
         fn verify_install(

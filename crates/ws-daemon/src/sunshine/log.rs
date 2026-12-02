@@ -177,9 +177,10 @@ pub fn active_sessions(run: &str) -> u32 {
     current.saturating_sub(disconnects)
 }
 
-/// `Currently available display devices:` 后 JSON 数组中的 display_name 列表。
+/// `Currently available display devices:` 后 JSON 数组中的 display_name 列表（取最后一次枚举）。
 pub fn available_display_names(run: &str) -> Vec<String> {
     let mut lines = run.lines();
+    let mut latest = Vec::new();
     while let Some(line) = lines.next() {
         if !line.contains("Currently available display devices:") {
             continue;
@@ -201,12 +202,12 @@ pub fn available_display_names(run: &str) -> Vec<String> {
             }
         }
         if !started {
-            return Vec::new();
+            continue;
         }
         let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&json) else {
-            return Vec::new();
+            continue;
         };
-        return items
+        latest = items
             .iter()
             .filter_map(|item| {
                 item.get("display_name")
@@ -215,20 +216,36 @@ pub fn available_display_names(run: &str) -> Vec<String> {
             })
             .collect();
     }
-    Vec::new()
+    latest
+}
+
+fn parse_selected_display_line(line: &str) -> Option<u32> {
+    const NEEDLE: &str = "Configuring selected display (";
+    let pos = line.find(NEEDLE)?;
+    let rest = &line[pos + NEEDLE.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 /// 所有 `Configuring selected display (N) to stream` 选择。
 pub fn selected_displays(run: &str) -> Vec<u32> {
-    const NEEDLE: &str = "Configuring selected display (";
     run.lines()
-        .filter_map(|line| {
-            let pos = line.find(NEEDLE)?;
-            let rest = &line[pos + NEEDLE.len()..];
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            digits.parse().ok()
-        })
+        .filter_map(parse_selected_display_line)
         .collect()
+}
+
+/// 最近一次 `Configuring selected display (N) to stream` 选择及其之后的日志切片。
+fn last_selected_display(run: &str) -> Option<(u32, &str)> {
+    let mut offset = 0usize;
+    let mut latest = None;
+    for chunk in run.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        offset += chunk.len();
+        if let Some(id) = parse_selected_display_line(line) {
+            latest = Some((id, &run[offset..]));
+        }
+    }
+    latest
 }
 
 fn has_capture_failure(run: &str) -> bool {
@@ -237,17 +254,16 @@ fn has_capture_failure(run: &str) -> bool {
         || run.contains("is not a valid macOS capture display id")
 }
 
-/// 确认指定 display id 已被选择、已枚举且捕获没有失败。
+/// 按最近一次有效选择确认指定 display id：已枚举且该次选择之后无捕获失败。
 pub fn confirm_selected_display(run: &str, id: u32) -> Result<(), ConfirmError> {
     if !startup_complete(run) {
         return Err(ConfirmError::NotStarted);
     }
-    let selected = selected_displays(run);
-    if selected.is_empty() {
+    let Some((last_id, after_last)) = last_selected_display(run) else {
         return Err(ConfirmError::NoSelection);
-    }
-    if let Some(other) = selected.iter().copied().find(|selected| *selected != id) {
-        return Err(ConfirmError::OtherSelected(other));
+    };
+    if last_id != id {
+        return Err(ConfirmError::OtherSelected(last_id));
     }
     if !available_display_names(run)
         .iter()
@@ -255,7 +271,7 @@ pub fn confirm_selected_display(run: &str, id: u32) -> Result<(), ConfirmError> 
     {
         return Err(ConfirmError::NotEnumerated);
     }
-    if has_capture_failure(run) {
+    if has_capture_failure(after_last) {
         return Err(ConfirmError::CaptureFailed);
     }
     Ok(())
@@ -319,6 +335,40 @@ mod tests {
         let invalid = format!("{RUN}[x]: Error: 3 is not a valid macOS capture display id\n");
         assert_eq!(
             confirm_selected_display(&invalid, 3),
+            Err(ConfirmError::CaptureFailed)
+        );
+    }
+
+    // (review-4 #3) 物理屏确认只按最近一次有效选择判断（E2 样式：先试 11、随后成功切回 3）。
+    #[test]
+    fn confirm_selected_display_uses_latest_selection() {
+        let e2_fallback = "[2026-12-01 00:47:10.000]: Info: Sunshine version: 2026.1128.53041 commit: abc\n\
+            [2026-12-01 00:47:10.001]: Info: Currently available display devices:\n\
+            [\n  {\n    \"display_name\": \"3\"\n  }\n]\n\
+            [2026-12-01 00:47:10.002]: Info: Starting main loop\n\
+            [2026-12-01 00:47:16.100]: Info: Configuring selected display (11) to stream\n\
+            [2026-12-01 00:47:17.100]: Info: Configuring selected display (11) to stream\n\
+            [2026-12-01 00:47:23.753]: Info: Configuring selected display (3) to stream\n\
+            [2026-12-01 00:47:23.800]: Info: SCCapture stream configured: 3840x2160 @ 60 fps\n";
+        assert_eq!(
+            confirm_selected_display(e2_fallback, 3),
+            Ok(()),
+            "latest selection is physical display 3 and must confirm without restart"
+        );
+
+        let moved_to_other = format!(
+            "{e2_fallback}[2026-12-01 00:48:00.000]: Info: Configuring selected display (7) to stream\n"
+        );
+        assert_eq!(
+            confirm_selected_display(&moved_to_other, 3),
+            Err(ConfirmError::OtherSelected(7))
+        );
+
+        let latest_failed = format!(
+            "{e2_fallback}[2026-12-01 00:48:05.000]: Error: SCCapture setup failed, trying AVFoundation...\n"
+        );
+        assert_eq!(
+            confirm_selected_display(&latest_failed, 3),
             Err(ConfirmError::CaptureFailed)
         );
     }
