@@ -331,6 +331,7 @@ struct SubscriberQueueState {
     topics: HashSet<Topic>,
     queue: VecDeque<StateDelta>,
     resync_pending: bool,
+    paused: bool,
     closed: bool,
 }
 
@@ -361,7 +362,7 @@ impl StateBroadcaster {
         }
     }
 
-    /// 注册一个新订阅者，返回其唯一 ID、队列状态与唤醒通知句柄。
+    /// 注册一个新订阅者（初始为暂停推送态，待首份基线快照下发完成后再恢复推送）。
     fn register(
         &self,
         topics: HashSet<Topic>,
@@ -371,6 +372,7 @@ impl StateBroadcaster {
             topics,
             queue: VecDeque::with_capacity(16),
             resync_pending: false,
+            paused: true,
             closed: false,
         }));
         let notify = Arc::new(Notify::new());
@@ -384,12 +386,22 @@ impl StateBroadcaster {
         (id, state, notify)
     }
 
-    /// 更新已有订阅者的主题集合。
+    /// 更新已有订阅者的主题集合并暂停推送，待新基线快照发出后再恢复。
     fn update_topics(&self, id: u64, topics: HashSet<Topic>) {
         if let Some(entry) = self.subscribers.lock().expect("subscribers").get(&id) {
             let mut q = entry.state.lock().expect("subscriber queue");
             q.topics = topics;
+            q.resync_pending = false;
+            q.paused = true;
             q.queue.clear();
+        }
+    }
+
+    /// 恢复订阅者增量推送并唤醒推送任务。
+    fn resume(&self, id: u64) {
+        if let Some(entry) = self.subscribers.lock().expect("subscribers").get(&id) {
+            entry.state.lock().expect("subscriber queue").paused = false;
+            entry.notify.notify_one();
         }
     }
 
@@ -530,6 +542,7 @@ pub async fn serve_connection<S, H>(
 
     let mut sub_id: Option<u64> = None;
     let mut push_task: Option<tokio::task::JoinHandle<()>> = None;
+    let baseline_seq = Arc::new(AtomicU64::new(0));
 
     // 2. 请求循环（空闲等待首字节不超时，允许 UI 订阅长连接；读体与写出均带严格超时）。
     loop {
@@ -590,8 +603,19 @@ pub async fn serve_connection<S, H>(
             {
                 break;
             }
-            // 先下发最新全量基线 StateSnapshot。
+            // 先于 snapshot() 注册或更新广播器，捕获快照生成期间产生的全部增量。
+            let newly_registered = if let Some(existing_id) = sub_id {
+                broadcaster.update_topics(existing_id, topics_set);
+                None
+            } else {
+                let (id, q_state, notify) = broadcaster.register(topics_set);
+                sub_id = Some(id);
+                Some((id, q_state, notify))
+            };
+
+            // 拉取基线 StateSnapshot 并记录其 seq，供推送任务过滤 <= baseline_seq 的重复增量。
             let snap = service.snapshot().await;
+            baseline_seq.store(snap.seq, Ordering::Release);
             if write_local_frame(
                 &writer,
                 &LocalMessage::StateSnapshot(snap),
@@ -603,13 +627,10 @@ pub async fn serve_connection<S, H>(
                 break;
             }
 
-            if let Some(existing_id) = sub_id {
-                broadcaster.update_topics(existing_id, topics_set);
-            } else {
-                let (id, q_state, notify) = broadcaster.register(topics_set);
-                sub_id = Some(id);
+            if let Some((id, q_state, notify)) = newly_registered {
                 let w_clone = writer.clone();
                 let svc_clone = service.clone();
+                let baseline_clone = baseline_seq.clone();
                 let write_timeout = cfg.write_timeout;
                 let mut shut_rx = shutdown.clone();
                 push_task = Some(tokio::spawn(async move {
@@ -618,12 +639,22 @@ pub async fn serve_connection<S, H>(
                             let mut q = q_state.lock().expect("subscriber queue");
                             if q.closed {
                                 Some(NextPush::Closed)
+                            } else if q.paused {
+                                None
                             } else if q.resync_pending {
                                 q.resync_pending = false;
                                 q.queue.clear();
                                 Some(NextPush::Resync)
                             } else {
-                                q.queue.pop_front().map(NextPush::Delta)
+                                let base = baseline_clone.load(Ordering::Acquire);
+                                let mut picked = None;
+                                while let Some(delta) = q.queue.pop_front() {
+                                    if delta.seq > base {
+                                        picked = Some(NextPush::Delta(delta));
+                                        break;
+                                    }
+                                }
+                                picked
                             }
                         };
                         match next {
@@ -640,6 +671,7 @@ pub async fn serve_connection<S, H>(
                                     break;
                                 }
                                 let fresh = svc_clone.snapshot().await;
+                                baseline_clone.store(fresh.seq, Ordering::Release);
                                 if write_local_frame(
                                     &w_clone,
                                     &LocalMessage::StateSnapshot(fresh),
@@ -672,6 +704,9 @@ pub async fn serve_connection<S, H>(
                         }
                     }
                 }));
+                broadcaster.resume(id);
+            } else if let Some(existing_id) = sub_id {
+                broadcaster.resume(existing_id);
             }
             continue;
         }
@@ -1150,6 +1185,189 @@ mod tests {
             resync_snapshot_seq,
             Some(301),
             "fresh StateSnapshot after ResyncRequired must reflect latest seq"
+        );
+
+        let _ = shut_tx.send(true);
+        drop(client);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn subscribe_registers_before_snapshot_and_deduplicates_by_seq() {
+        struct RaceSnapshotService {
+            inner: FakeLocalService,
+            bc: StateBroadcaster,
+        }
+
+        impl SnapshotProvider for RaceSnapshotService {
+            fn snapshot(&self) -> BoxFuture<'_, StateSnapshot> {
+                let bc = self.bc.clone();
+                Box::pin(async move {
+                    // 模拟在 snapshot() 期间并发产生已包含增量（seq=10）与新增量（seq=11）。
+                    for seq in [10u64, 11u64] {
+                        bc.broadcast_delta(StateDelta {
+                            seq,
+                            ops: vec![DeltaOp {
+                                topic: Topic::Channels,
+                                op: DeltaOpKind::Upsert,
+                                key: format!("host-{seq}"),
+                                value: Some(RawCbor::from_bytes(vec![0xf6]).unwrap()),
+                            }],
+                        });
+                    }
+                    tokio::task::yield_now().await;
+                    let empty = RawCbor::from_bytes(vec![0xa0]).unwrap();
+                    StateSnapshot {
+                        seq: 10,
+                        hosts: empty.clone(),
+                        channels: empty.clone(),
+                        displays: empty.clone(),
+                        transfers: empty.clone(),
+                        health: empty,
+                    }
+                })
+            }
+        }
+
+        impl LocalService for RaceSnapshotService {
+            fn hosts_list(&self) -> BoxFuture<'_, Result<LocalHostsListResult, WireError>> {
+                self.inner.hosts_list()
+            }
+            fn hosts_put(
+                &self,
+                p: LocalHostsPutParams,
+            ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
+                self.inner.hosts_put(p)
+            }
+            fn hosts_remove(
+                &self,
+                p: LocalHostsRemoveParams,
+            ) -> BoxFuture<'_, Result<LocalHostsRemoveResult, WireError>> {
+                self.inner.hosts_remove(p)
+            }
+            fn hosts_check(
+                &self,
+                p: LocalHostsCheckParams,
+            ) -> BoxFuture<'_, Result<LocalHostsCheckResult, WireError>> {
+                self.inner.hosts_check(p)
+            }
+            fn hosts_bootstrap(
+                &self,
+                p: LocalHostsBootstrapParams,
+            ) -> BoxFuture<'_, Result<LocalHostsBootstrapResult, WireError>> {
+                self.inner.hosts_bootstrap(p)
+            }
+            fn hosts_cancel_bootstrap(
+                &self,
+                p: LocalCancelBootstrapParams,
+            ) -> BoxFuture<'_, Result<LocalCancelBootstrapResult, WireError>> {
+                self.inner.hosts_cancel_bootstrap(p)
+            }
+            fn channel_force(
+                &self,
+                p: LocalChannelForceParams,
+            ) -> BoxFuture<'_, Result<LocalChannelForceResult, WireError>> {
+                self.inner.channel_force(p)
+            }
+            fn display_list(
+                &self,
+                p: LocalDisplayListParams,
+            ) -> BoxFuture<'_, Result<LocalDisplayListResult, WireError>> {
+                self.inner.display_list(p)
+            }
+            fn display_read_vcp(
+                &self,
+                p: LocalDisplayReadVcpParams,
+            ) -> BoxFuture<'_, Result<VcpValue, WireError>> {
+                self.inner.display_read_vcp(p)
+            }
+            fn display_set_vcp(
+                &self,
+                p: LocalDisplaySetVcpParams,
+            ) -> BoxFuture<'_, Result<LocalDisplaySetVcpResult, WireError>> {
+                self.inner.display_set_vcp(p)
+            }
+            fn display_ensure_capture_target(
+                &self,
+                p: LocalDisplayEnsureCaptureTargetParams,
+            ) -> BoxFuture<'_, Result<EnsureCaptureTargetResult, WireError>> {
+                self.inner.display_ensure_capture_target(p)
+            }
+            fn policy_list(&self) -> BoxFuture<'_, Result<LocalPolicyListResult, WireError>> {
+                self.inner.policy_list()
+            }
+            fn policy_reload(&self) -> BoxFuture<'_, Result<LocalPolicyReloadResult, WireError>> {
+                self.inner.policy_reload()
+            }
+            fn trust_list(&self) -> BoxFuture<'_, Result<LocalTrustListResult, WireError>> {
+                self.inner.trust_list()
+            }
+            fn trust_remove(
+                &self,
+                p: LocalTrustRemoveParams,
+            ) -> BoxFuture<'_, Result<LocalTrustRemoveResult, WireError>> {
+                self.inner.trust_remove(p)
+            }
+        }
+
+        let bc = StateBroadcaster::new();
+        let svc = Arc::new(RaceSnapshotService {
+            inner: FakeLocalService::new(),
+            bc: bc.clone(),
+        });
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv_task = tokio::spawn(serve_connection(
+            server,
+            svc,
+            bc,
+            LocalIpcConfig::default(),
+            shut_rx,
+        ));
+
+        send_msg(
+            &mut client,
+            &LocalMessage::LocalHello(LocalHello {
+                api_revision: API_REVISION,
+                client_kind: ClientKind::Ui,
+                pid: std::process::id(),
+            }),
+        )
+        .await;
+        send_msg(
+            &mut client,
+            &LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from([21u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::StateSubscribe,
+                params: Some(
+                    encode_raw(&Subscribe {
+                        topics: vec![Topic::Channels],
+                    })
+                    .unwrap(),
+                ),
+            }),
+        )
+        .await;
+
+        assert!(matches!(
+            recv_msg(&mut client).await,
+            LocalMessage::Response(_)
+        ));
+        let LocalMessage::StateSnapshot(snap) = recv_msg(&mut client).await else {
+            panic!("expected StateSnapshot(10) before deltas");
+        };
+        assert_eq!(snap.seq, 10);
+
+        let next = tokio::time::timeout(Duration::from_millis(400), recv_msg(&mut client))
+            .await
+            .expect("concurrent Delta(11) emitted during snapshot() must not be lost");
+        let LocalMessage::StateDelta(delta) = next else {
+            panic!("expected StateDelta(11), got {next:?}");
+        };
+        assert_eq!(
+            delta.seq, 11,
+            "Delta(10) <= baseline_seq must be deduplicated, leaving only Delta(11)"
         );
 
         let _ = shut_tx.send(true);
