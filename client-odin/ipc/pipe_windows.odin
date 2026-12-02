@@ -374,6 +374,7 @@ pipe_client_write_frame :: proc(p: ^Pipe_Client, frame: []u8) -> bool {
 			wait := win32.WaitForSingleObject(p.write_event, 2000)
 			if wait != win32.WAIT_OBJECT_0 {
 				_ = win32.CancelIoEx(p.pipe, &ov)
+				_ = win32.GetOverlappedResult(p.pipe, &ov, &written, win32.TRUE)
 				return false
 			}
 			if win32.GetOverlappedResult(p.pipe, &ov, &written, win32.FALSE) == win32.FALSE {
@@ -525,14 +526,19 @@ pipe_client_ingest_bytes :: proc(
 			return false
 		}
 		consumed += total
+		if !pipe_client_is_connected(p) || consumed > len(p.recv_buf) {
+			return false
+		}
 	}
 
 	if consumed > 0 {
-		remaining := len(p.recv_buf) - consumed
-		if remaining > 0 {
+		if consumed >= len(p.recv_buf) {
+			clear(&p.recv_buf)
+		} else {
+			remaining := len(p.recv_buf) - consumed
 			copy(p.recv_buf[:remaining], p.recv_buf[consumed:])
+			resize(&p.recv_buf, remaining)
 		}
-		resize(&p.recv_buf, remaining)
 	}
 	return true
 }

@@ -30,11 +30,14 @@ Live_Client :: struct {
 	stream_mode_user_set: bool,
 	pending_pair:         Pending_Pair,
 	dirty:                bool,
+	test_send_fn:         proc(ctx: rawptr, frame: []u8) -> bool,
+	test_send_ctx:        rawptr,
 }
 
 live_local_entries := [?]ui.Nav{.Display}
 live_mac_entries := [?]ui.Nav{.Overview, .Display, .Stream, .Clipboard}
 live_linux_entries := [?]ui.Nav{.Overview, .Display, .Stream}
+live_linux_no_display_entries := [?]ui.Nav{.Overview, .Stream}
 
 live_client_init :: proc(c: ^Live_Client, pipe_suffix: string = "", agent_exe: string = "") -> bool {
 	c^ = {}
@@ -562,6 +565,12 @@ live_send_frame :: proc(c: ^Live_Client, frame: []u8, ok: bool) {
 	if !ok || !c.connected {
 		return
 	}
+	if c.test_send_fn != nil {
+		if !c.test_send_fn(c.test_send_ctx, frame) {
+			live_client_handle_disconnect(c)
+		}
+		return
+	}
 	if !pipe_client_write_frame(&c.pipe, frame) {
 		live_client_handle_disconnect(c)
 	}
@@ -669,31 +678,8 @@ live_client_handle_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 		live_send_frame(c, frame, ok)
 	case .Resync_Input:
 		if !c.connected do return
-		disp := find_configured_display(c)
-		if disp != nil && len(disp.edid_hash) > 0 && len(disp.inputs) > 0 {
-			// Pick currently selected input (or first input) and trigger force_resync.
-			sel_idx := 0
-			for inp, idx in disp.inputs {
-				if inp.selected {
-					sel_idx = idx
-					break
-				}
-			}
-			inp := disp.inputs[sel_idx]
-			frame, ok := encode_display_set_vcp_frame(
-				gen_request_id(),
-				disp.edid_hash,
-				inp.vcp_code,
-				inp.vcp_value,
-				"",
-				true,
-				context.temp_allocator,
-			)
-			live_send_frame(c, frame, ok)
-		} else {
-			frame, ok := encode_display_list_frame(gen_request_id(), "", context.temp_allocator)
-			live_send_frame(c, frame, ok)
-		}
+		frame, ok := encode_display_list_frame(gen_request_id(), "", context.temp_allocator)
+		live_send_frame(c, frame, ok)
 	case .Play:
 		if !c.connected do return
 		h := find_selected_remote_host(c)
@@ -709,6 +695,9 @@ live_client_handle_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 			if h.has_sunshine && h.sunshine.paired {
 				live_send_stream_start(c, h.id, mode)
 			} else {
+				if c.pending_pair.active {
+					return
+				}
 				req_id := gen_request_id()
 				delete(c.pending_pair.host_id)
 				c.pending_pair = Pending_Pair{
@@ -763,10 +752,17 @@ strip_port :: proc(addr: string) -> string {
 }
 
 @(private)
-format_endpoint_pill :: proc(ep: Endpoint_Summary, fallback_rtt: u32, has_fallback_rtt: bool) -> ui.Endpoint_View {
+format_endpoint_pill :: proc(ep: Endpoint_Summary, fallback_rtt: u32, has_fallback_rtt: bool, authoritative_rtt := false) -> ui.Endpoint_View {
 	host_ip := strip_port(ep.addr)
-	has_rtt := ep.has_rtt_ms || has_fallback_rtt
-	rtt := ep.rtt_ms if ep.has_rtt_ms else fallback_rtt
+	has_rtt: bool
+	rtt: u32
+	if authoritative_rtt {
+		has_rtt = has_fallback_rtt
+		rtt = fallback_rtt
+	} else {
+		has_rtt = ep.has_rtt_ms || has_fallback_rtt
+		rtt = ep.rtt_ms if ep.has_rtt_ms else fallback_rtt
+	}
 	text: string
 	if has_rtt {
 		text = fmt.tprintf("%s · %d ms", host_ip, rtt)
@@ -778,6 +774,18 @@ format_endpoint_pill :: proc(ep: Endpoint_Summary, fallback_rtt: u32, has_fallba
 		address_rtt = temp_cstr(text),
 		link        = map_link_kind(lk),
 	}
+}
+
+@(private)
+host_has_display_input :: proc(c: ^Live_Client, host_id: string) -> bool {
+	for d in c.displays {
+		for inp in d.inputs {
+			if inp.host_id == host_id {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 @(private)
@@ -844,14 +852,15 @@ live_client_snapshot :: proc(c: ^Live_Client) -> ui.Ui_State {
 		ch := find_channel_for_host(c, h.id)
 		eff_state := ch.state if ch != nil else h.state
 		has_tb := false
-		if ch != nil && ch.has_active_kind && ch.active_kind == .Usb4_Tb {
-			has_tb = true
-		}
-		for ep in h.endpoints {
-			k := ep.runtime_kind if ep.has_runtime_kind else ep.kind_hint
-			if k == .Usb4_Tb {
-				has_tb = true
-				break
+		if ch != nil && ch.has_active_kind {
+			has_tb = ch.active_kind == .Usb4_Tb
+		} else {
+			for ep in h.endpoints {
+				k := ep.runtime_kind if ep.has_runtime_kind else ep.kind_hint
+				if k == .Usb4_Tb {
+					has_tb = true
+					break
+				}
 			}
 		}
 		os_label := h.os_version
@@ -864,7 +873,14 @@ live_client_snapshot :: proc(c: ^Live_Client) -> ui.Ui_State {
 			}
 		}
 		glyph := ui.Host_Id.Mac if h.os == .Macos else ui.Host_Id.Arch
-		entries := live_mac_entries[:] if h.os == .Macos else live_linux_entries[:]
+		entries: []ui.Nav
+		if h.os == .Macos {
+			entries = live_mac_entries[:]
+		} else if h.os == .Linux && !host_has_display_input(c, h.id) {
+			entries = live_linux_no_display_entries[:]
+		} else {
+			entries = live_linux_entries[:]
+		}
 		hosts[i + 1] = ui.Host_View{
 			id          = glyph,
 			name        = temp_cstr(h.label if len(h.label) > 0 else h.id),
@@ -922,27 +938,27 @@ live_client_snapshot :: proc(c: ^Live_Client) -> ui.Ui_State {
 	if sel_idx > 0 {
 		h := &c.hosts[sel_idx - 1]
 		ch := find_channel_for_host(c, h.id)
-		active_id := ch.active_endpoint_id if (ch != nil && len(ch.active_endpoint_id) > 0) else h.active_endpoint_id
-		standby_id := ch.standby_endpoint_id if (ch != nil && len(ch.standby_endpoint_id) > 0) else h.standby_endpoint_id
-		has_rtt := (ch != nil && ch.has_rtt_ms) || h.has_rtt_ms
-		rtt_val := ch.rtt_ms if (ch != nil && ch.has_rtt_ms) else h.rtt_ms
+		active_id := ch.active_endpoint_id if ch != nil else h.active_endpoint_id
+		standby_id := ch.standby_endpoint_id if ch != nil else h.standby_endpoint_id
+		has_rtt := ch.has_rtt_ms if ch != nil else h.has_rtt_ms
+		rtt_val := ch.rtt_ms if ch != nil else h.rtt_ms
 
 		active_found := false
 		standby_found := false
 		for ep in h.endpoints {
-			if !active_found && ((len(active_id) > 0 && ep.id == active_id) || (len(active_id) == 0 && ep.has_role && ep.role == .Active)) {
-				s.active = format_endpoint_pill(ep, rtt_val, has_rtt)
+			if !active_found && ((len(active_id) > 0 && ep.id == active_id) || (ch == nil && len(active_id) == 0 && ep.has_role && ep.role == .Active)) {
+				s.active = format_endpoint_pill(ep, rtt_val, has_rtt, ch != nil)
 				active_found = true
-			} else if !standby_found && ((len(standby_id) > 0 && ep.id == standby_id) || (len(standby_id) == 0 && ep.has_role && ep.role == .Standby)) {
-				s.standby = format_endpoint_pill(ep, 0, false)
+			} else if !standby_found && ((len(standby_id) > 0 && ep.id == standby_id) || (ch == nil && len(standby_id) == 0 && ep.has_role && ep.role == .Standby)) {
+				s.standby = format_endpoint_pill(ep, 0, false, ch != nil)
 				standby_found = true
 			}
 		}
-		if !active_found && len(h.endpoints) > 0 {
-			s.active = format_endpoint_pill(h.endpoints[0], rtt_val, has_rtt)
+		if ch == nil && !active_found && len(h.endpoints) > 0 {
+			s.active = format_endpoint_pill(h.endpoints[0], rtt_val, has_rtt, false)
 			active_found = true
 			if !standby_found && len(h.endpoints) > 1 {
-				s.standby = format_endpoint_pill(h.endpoints[1], 0, false)
+				s.standby = format_endpoint_pill(h.endpoints[1], 0, false, false)
 				standby_found = true
 			}
 		}

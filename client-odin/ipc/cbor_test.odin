@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package ipc
 
+import "core:strings"
 import "core:testing"
+import win32 "core:sys/windows"
+import ui "../ui"
 
 @(test)
 test_frame_header_bounds :: proc(t: ^testing.T) {
@@ -196,4 +199,359 @@ test_windows_pipe_init_and_path_normalize :: proc(t: ^testing.T) {
 	n1 := normalize_windows_path("\\\\?\\D:/App/WS-Agent.exe", context.temp_allocator)
 	n2 := normalize_windows_path("d:\\app\\ws-agent.exe", context.temp_allocator)
 	testing.expect_value(t, n1, n2)
+}
+
+@(private)
+extract_request_method :: proc(frame: []u8) -> (string, bool) {
+	if len(frame) <= 4 {
+		return "", false
+	}
+	r := cbor_reader_init(frame[4:])
+	n, mok := cbor_read_map_len(&r)
+	if !mok do return "", false
+	for _ in 0 ..< n {
+		k, kok := cbor_read_text(&r)
+		if !kok do return "", false
+		if k == "method" {
+			return cbor_read_text(&r)
+		}
+		if !cbor_skip_item(&r) do return "", false
+	}
+	return "", false
+}
+
+@(test)
+test_ingest_bytes_handles_reentrant_disconnect_without_underflow :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	// Build two valid CBOR frames concatenated into one read chunk.
+	w := cbor_writer_init(context.temp_allocator)
+	cbor_write_map(&w, 1)
+	cbor_write_text(&w, "type")
+	cbor_write_text(&w, "resync_required")
+	f1, ok1 := frame_encode(w.buf[:], context.temp_allocator)
+	testing.expect(t, ok1, "encode frame")
+
+	chunk := make([dynamic]u8, 0, len(f1) * 2, context.temp_allocator)
+	append(&chunk, ..f1)
+	append(&chunk, ..f1)
+
+	p: Pipe_Client
+	p.pipe = win32.HANDLE(uintptr(1)) // non-INVALID sentinel (never closed in test)
+	p.recv_buf = make([dynamic]u8, 0, 128)
+	defer delete(p.recv_buf)
+
+	Ctx :: struct {
+		p:     ^Pipe_Client,
+		calls: int,
+	}
+	ctx := Ctx{p = &p}
+
+	on_frame :: proc(raw: rawptr, payload: []u8) -> bool {
+		c := (^Ctx)(raw)
+		c.calls += 1
+		// Simulate re-entrant pipe_client_disconnect clearing recv_buf & invalidating handle.
+		c.p.pipe = win32.INVALID_HANDLE_VALUE
+		clear(&c.p.recv_buf)
+		return true
+	}
+
+	ok := pipe_client_ingest_bytes(&p, chunk[:], on_frame, &ctx)
+	testing.expect(t, !ok, "re-entrant disconnect during on_frame must abort ingestion cleanly")
+	testing.expect_value(t, ctx.calls, 1)
+	testing.expect_value(t, len(p.recv_buf), 0)
+}
+
+@(test)
+test_resync_input_always_sends_display_list :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	c: Live_Client
+	c.initialized = true
+	c.connected = true
+	c.local_name = clone_str("LOCAL")
+	defer {
+		live_client_clear_state(&c)
+		delete(c.hosts)
+		delete(c.channels)
+		delete(c.displays)
+		delete(c.health)
+		delete(c.selected_host_id)
+		delete(c.local_name)
+	}
+
+	// Populate a configured display with selected input; Resync_Input must NOT send display.set_vcp.
+	inp1 := Display_Input{
+		host_id    = clone_str("master-windows"),
+		port_label = clone_str("USB-C"),
+		vcp_code   = 0x60,
+		vcp_value  = 16,
+		selected   = true,
+	}
+	inp2 := Display_Input{
+		host_id    = clone_str("mac-mini"),
+		port_label = clone_str("HDMI-1"),
+		vcp_code   = 0x60,
+		vcp_value  = 17,
+		selected   = false,
+	}
+	d := Display_State{
+		key        = clone_str("master-windows:xmi27a1-66a124b6238499cd"),
+		host_id    = clone_str("master-windows"),
+		hpd        = true,
+		ddc_capable = true,
+		monitor_id = clone_str("main-4k"),
+		edid_hash  = clone_str("xmi27a1-66a124b6238499cd"),
+		label      = clone_str("工位主屏 4K"),
+	}
+	append(&d.inputs, inp1, inp2)
+	append(&c.displays, d)
+
+	Sent :: struct {
+		methods: [dynamic]string,
+	}
+	sent := Sent{methods = make([dynamic]string, 0, 4, context.temp_allocator)}
+	c.test_send_ctx = &sent
+	c.test_send_fn = proc(raw: rawptr, frame: []u8) -> bool {
+		s := (^Sent)(raw)
+		if m, ok := extract_request_method(frame); ok {
+			append(&s.methods, strings.clone(m, context.temp_allocator))
+		}
+		return true
+	}
+
+	live_client_handle_intent(&c, ui.Intent{kind = .Resync_Input})
+	testing.expect_value(t, len(sent.methods), 1)
+	if len(sent.methods) == 1 {
+		testing.expect_value(t, sent.methods[0], "display.list")
+	}
+}
+
+@(test)
+test_channel_snapshot_clears_stale_host_endpoints_and_rtt :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	c: Live_Client
+	c.initialized = true
+	c.connected = true
+	c.local_name = clone_str("LOCAL")
+	c.selected_host_id = clone_str("mac-mini")
+	c.selected_nav = .Overview
+	defer {
+		live_client_clear_state(&c)
+		delete(c.hosts)
+		delete(c.channels)
+		delete(c.displays)
+		delete(c.health)
+		delete(c.selected_host_id)
+		delete(c.local_name)
+	}
+
+	h := Host_Summary{
+		id                  = clone_str("mac-mini"),
+		label               = clone_str("Mac mini M4"),
+		os                  = .Macos,
+		enabled             = true,
+		state               = .Active,
+		active_endpoint_id  = clone_str("tb"),
+		standby_endpoint_id = clone_str("lan"),
+		has_rtt_ms          = true,
+		rtt_ms              = 1,
+	}
+	append(
+		&h.endpoints,
+		Endpoint_Summary{
+			id         = clone_str("tb"),
+			priority   = 1,
+			addr       = clone_str("10.0.0.2:7443"),
+			kind_hint  = .Usb4_Tb,
+			has_role   = true,
+			role       = .Active,
+			has_rtt_ms = true,
+			rtt_ms     = 1,
+		},
+		Endpoint_Summary{
+			id         = clone_str("lan"),
+			priority   = 2,
+			addr       = clone_str("192.168.100.169:7443"),
+			kind_hint  = .Wired,
+			has_role   = true,
+			role       = .Standby,
+			has_rtt_ms = true,
+			rtt_ms     = 3,
+		},
+	)
+	append(&c.hosts, h)
+
+	// Case 1: ch != nil with empty active/standby and no RTT must clear stale host endpoints.
+	append(
+		&c.channels,
+		Channel_Snapshot{
+			host_id = clone_str("mac-mini"),
+			state   = .Disconnected,
+		},
+	)
+	snap1 := live_client_snapshot(&c)
+	testing.expect_value(t, string(snap1.active.address_rtt), "")
+	testing.expect_value(t, string(snap1.standby.address_rtt), "")
+
+	// Case 2: ch != nil with active="lan", empty standby, no RTT must show bare LAN IP and empty standby.
+	delete(c.channels[0].active_endpoint_id)
+	c.channels[0].state = .Active
+	c.channels[0].active_endpoint_id = clone_str("lan")
+	snap2 := live_client_snapshot(&c)
+	testing.expect_value(t, string(snap2.active.address_rtt), "192.168.100.169")
+	testing.expect_value(t, string(snap2.standby.address_rtt), "")
+}
+
+@(test)
+test_has_tb_respects_channel_active_kind_and_double_play_guard :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	c: Live_Client
+	c.initialized = true
+	c.connected = true
+	c.local_name = clone_str("LOCAL")
+	c.selected_host_id = clone_str("mac-mini")
+	c.selected_nav = .Overview
+	defer {
+		live_client_clear_state(&c)
+		delete(c.hosts)
+		delete(c.channels)
+		delete(c.displays)
+		delete(c.health)
+		delete(c.selected_host_id)
+		delete(c.local_name)
+	}
+
+	h := Host_Summary{
+		id           = clone_str("mac-mini"),
+		label        = clone_str("Mac mini M4"),
+		os           = .Macos,
+		enabled      = true,
+		state        = .Active,
+		has_sunshine = true,
+		sunshine     = Sunshine_Summary{running = true, paired = false},
+		has_stream   = true,
+		stream       = Stream_Summary{state = .Idle},
+	}
+	append(
+		&h.endpoints,
+		Endpoint_Summary{
+			id        = clone_str("tb"),
+			priority  = 1,
+			addr      = clone_str("10.0.0.2:7443"),
+			kind_hint = .Usb4_Tb,
+		},
+		Endpoint_Summary{
+			id        = clone_str("lan"),
+			priority  = 2,
+			addr      = clone_str("192.168.100.169:7443"),
+			kind_hint = .Wired,
+		},
+	)
+	append(&c.hosts, h)
+	append(
+		&c.channels,
+		Channel_Snapshot{
+			host_id         = clone_str("mac-mini"),
+			state           = .Active,
+			has_active_kind = true,
+			active_kind     = .Wired,
+		},
+	)
+
+	// When ch.has_active_kind is Wired, sidebar bolt must be false despite TB endpoint configured.
+	snap_wired := live_client_snapshot(&c)
+	testing.expect_value(t, snap_wired.hosts[1].thunderbolt, false)
+
+	// When ch.active_kind switches to Usb4_Tb, sidebar bolt must become true.
+	c.channels[0].active_kind = .Usb4_Tb
+	snap_tb := live_client_snapshot(&c)
+	testing.expect_value(t, snap_tb.hosts[1].thunderbolt, true)
+
+	// Double-Play guard: second Play while pending_pair.active must not send a second stream.pair.
+	Sent :: struct {
+		methods: [dynamic]string,
+	}
+	sent := Sent{methods = make([dynamic]string, 0, 4, context.temp_allocator)}
+	c.test_send_ctx = &sent
+	c.test_send_fn = proc(raw: rawptr, frame: []u8) -> bool {
+		s := (^Sent)(raw)
+		if m, ok := extract_request_method(frame); ok {
+			append(&s.methods, strings.clone(m, context.temp_allocator))
+		}
+		return true
+	}
+
+	live_client_handle_intent(&c, ui.Intent{kind = .Play})
+	testing.expect(t, c.pending_pair.active, "first Play must set pending_pair.active")
+	live_client_handle_intent(&c, ui.Intent{kind = .Play})
+	testing.expect_value(t, len(sent.methods), 1)
+	if len(sent.methods) == 1 {
+		testing.expect_value(t, sent.methods[0], "stream.pair")
+	}
+}
+
+@(test)
+test_linux_entries_omit_display_without_matching_input :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	c: Live_Client
+	c.initialized = true
+	c.connected = true
+	c.local_name = clone_str("LOCAL")
+	defer {
+		live_client_clear_state(&c)
+		delete(c.hosts)
+		delete(c.channels)
+		delete(c.displays)
+		delete(c.health)
+		delete(c.selected_host_id)
+		delete(c.local_name)
+	}
+
+	append(
+		&c.hosts,
+		Host_Summary{
+			id      = clone_str("arch-130"),
+			label   = clone_str("Arch Linux 130"),
+			os      = .Linux,
+			enabled = true,
+			state   = .Active,
+		},
+	)
+
+	// No display input for arch-130 -> entries must be {.Overview, .Stream} (no .Display).
+	snap_no_disp := live_client_snapshot(&c)
+	testing.expect_value(t, len(snap_no_disp.hosts[1].entries), 2)
+	if len(snap_no_disp.hosts[1].entries) == 2 {
+		testing.expect_value(t, snap_no_disp.hosts[1].entries[0], ui.Nav.Overview)
+		testing.expect_value(t, snap_no_disp.hosts[1].entries[1], ui.Nav.Stream)
+	}
+
+	// Add a display input belonging to arch-130 -> entries must include .Display.
+	d := Display_State{
+		key       = clone_str("master-windows:xmi27a1"),
+		host_id   = clone_str("master-windows"),
+		edid_hash = clone_str("xmi27a1"),
+	}
+	append(
+		&d.inputs,
+		Display_Input{
+			host_id    = clone_str("arch-130"),
+			port_label = clone_str("DP-1"),
+			vcp_code   = 0x60,
+			vcp_value  = 15,
+		},
+	)
+	append(&c.displays, d)
+
+	snap_with_disp := live_client_snapshot(&c)
+	testing.expect_value(t, len(snap_with_disp.hosts[1].entries), 3)
+	if len(snap_with_disp.hosts[1].entries) == 3 {
+		testing.expect_value(t, snap_with_disp.hosts[1].entries[0], ui.Nav.Overview)
+		testing.expect_value(t, snap_with_disp.hosts[1].entries[1], ui.Nav.Display)
+		testing.expect_value(t, snap_with_disp.hosts[1].entries[2], ui.Nav.Stream)
+	}
 }
