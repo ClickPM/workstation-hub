@@ -224,6 +224,7 @@ pub struct TrustManager {
     tls: ws_core::tls::TrustStore,
     handle: Arc<HandleSlot>,
     peer_states: Arc<PeerStates>,
+    pairing: StdMutex<Option<Arc<PairingCoordinator>>>,
 }
 
 impl TrustManager {
@@ -237,7 +238,13 @@ impl TrustManager {
             tls,
             handle,
             peer_states: PeerStates::new(),
+            pairing: StdMutex::new(None),
         }
+    }
+
+    /// 绑定配对协调器：trust remove 成功时同步取消该 host_id 的在途配对。
+    pub(crate) fn attach_pairing(&self, pairing: Arc<PairingCoordinator>) {
+        *self.pairing.lock().expect("pairing slot poisoned") = Some(pairing);
     }
 
     pub fn tls(&self) -> ws_core::tls::TrustStore {
@@ -322,6 +329,9 @@ impl TrustManager {
             let normalized = crate::trust::normalize_spki(spki);
             if let Ok(id) = normalized.parse::<HostId>() {
                 self.tls.remove(&id);
+                if let Some(pairing) = self.pairing.lock().expect("pairing slot poisoned").clone() {
+                    pairing.pair_cancel(&id);
+                }
                 if let Some(handle) = self.handle.get() {
                     handle.disconnect_peer(&id);
                 }
@@ -344,7 +354,7 @@ pub struct DaemonService<H: SunshineHost> {
     pub own_host: HostId,
     pub handle: Arc<HandleSlot>,
     pub trust: Arc<TrustManager>,
-    pub pairing: PairingCoordinator,
+    pub pairing: Arc<PairingCoordinator>,
     display_cache: StdMutex<Option<Vec<DisplayInfo>>>,
     refresh_lock: TokioMutex<()>,
     peer_states: Arc<PeerStates>,
@@ -364,6 +374,8 @@ impl<H: SunshineHost> DaemonService<H> {
         pairing: PairingCoordinator,
     ) -> Self {
         let peer_states = trust.peer_states();
+        let pairing = Arc::new(pairing);
+        trust.attach_pairing(Arc::clone(&pairing));
         Self {
             displays,
             power,
@@ -549,6 +561,11 @@ impl<H: SunshineHost> DaemonService<H> {
                 let (code, message) = pair_error_mapping(&failure.error);
                 wire_err(code, message)
             })?;
+        // 竞态护栏：若 trust remove 发生在 reserve 之前，槽位刚登记时对端已失去信任，
+        // 立即标为取消并复用统一取消路径（含 3 s 有界清理与清理未确认提示）。
+        if !self.trust.is_trusted(&peer.host_id) {
+            self.pairing.pair_cancel(&peer.host_id);
+        }
         const CLEANUP_UNCONFIRMED_MSG: &str = "pending sessions may remain unconfirmed";
         let api = match init_api().await {
             Ok(api) => api,
@@ -1516,7 +1533,7 @@ mod tests {
             Arc::new(DummyHost),
         ));
         let store = crate::trust::TrustStore::load(&tmp.path().join("trust.toml")).unwrap();
-        let tls = ws_core::tls::TrustStore::new(vec![]);
+        let tls = ws_core::tls::TrustStore::new(vec![host()]);
         let slot = HandleSlot::new();
         let tm = Arc::new(TrustManager::new(store, tls, slot.clone()));
         let cfg = crate::config::parse_daemon_config("[network]\nlisten = [\"127.0.0.1:7443\"]\n")
@@ -1631,6 +1648,177 @@ mod tests {
                 .contains("pending sessions may remain unconfirmed"),
             "must report unconfirmed cleanup when API init fails after cancel, got: {}",
             err2.message
+        );
+    }
+
+    // (PR review #4) 撤销信任必须同步取消该 host_id 的在途配对：
+    // A 发起 pair_begin 进入发现阶段后被 trust remove，必须返回 PairCancelled、不提交 PIN，并清理挂起会话。
+    #[tokio::test]
+    async fn trust_remove_cancels_inflight_pairing_during_discovery() {
+        use crate::sunshine::api::ApiError;
+        use crate::sunshine::pairing::{PairingId, PendingPairing, PinApi};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct DummyHost;
+        impl SunshineHost for DummyHost {
+            fn verify_install(
+                &self,
+            ) -> Result<crate::sunshine::install::InstallInfo, crate::sunshine::install::InstallError>
+            {
+                unimplemented!()
+            }
+            fn set_credentials(
+                &self,
+                _: &crate::sunshine::creds::AdminCredentials,
+            ) -> Result<(), crate::sunshine::HostError> {
+                unimplemented!()
+            }
+            fn restart(&self) -> Result<(), crate::sunshine::HostError> {
+                unimplemented!()
+            }
+        }
+        struct DummyDdc;
+        impl crate::display::DdcBackend for DummyDdc {
+            fn list(&self) -> Result<Vec<crate::display::DisplayInfo>, crate::display::DdcError> {
+                Ok(Vec::new())
+            }
+            fn read_vcp(
+                &self,
+                _: &str,
+                _: u8,
+            ) -> Result<crate::display::VcpValue, crate::display::DdcError> {
+                unimplemented!()
+            }
+            fn write_vcp(&self, _: &str, _: u8, _: u16) -> Result<(), crate::display::DdcError> {
+                unimplemented!()
+            }
+        }
+        struct DummyPower;
+        impl PowerControl for DummyPower {
+            fn display_sleep(
+                &self,
+            ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn display_wake(
+                &self,
+            ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        #[derive(Clone)]
+        struct DiscoveryPinApi {
+            polls: Arc<AtomicUsize>,
+            in_discovery: Arc<tokio::sync::Notify>,
+            submitted: Arc<AtomicBool>,
+            deleted: Arc<AtomicUsize>,
+        }
+        impl PinApi for DiscoveryPinApi {
+            async fn pending_pairings(&self) -> Result<Vec<PendingPairing>, ApiError> {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    self.in_discovery.notify_one();
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![PendingPairing {
+                        id: "22222222222222222222222222222222".parse().unwrap(),
+                        name: "moonlight".to_owned(),
+                        address: "127.0.0.1".to_owned(),
+                    }])
+                }
+            }
+            async fn submit_pin(
+                &self,
+                _: &PairingId,
+                _: &Pin,
+                _: &str,
+                _: tokio::time::Instant,
+            ) -> Result<bool, ApiError> {
+                self.submitted.store(true, Ordering::SeqCst);
+                Ok(true)
+            }
+            async fn cancel_pairing(&self, _: &PairingId) -> Result<bool, ApiError> {
+                self.deleted.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sunshine = Arc::new(Sunshine::new(
+            crate::sunshine::SunshinePaths::with_dirs(tmp.path().join("sc"), tmp.path().join("ss")),
+            Arc::new(DummyHost),
+        ));
+        let peer_a = host();
+        let peer_a_spki = peer_a.to_string();
+        let store = crate::trust::TrustStore::load(&tmp.path().join("trust.toml")).unwrap();
+        let tls = ws_core::tls::TrustStore::new(vec![]);
+        let slot = HandleSlot::new();
+        let tm = Arc::new(TrustManager::new(store, tls, slot.clone()));
+        tm.add_client(&peer_a_spki, "client-a").await.unwrap();
+        let cfg = crate::config::parse_daemon_config("[network]\nlisten = [\"127.0.0.1:7443\"]\n")
+            .unwrap();
+        let svc = Arc::new(DaemonService::new(
+            Arc::new(DisplayService::new(Arc::new(DummyDdc), host().to_string())),
+            Arc::new(DummyPower),
+            sunshine,
+            #[cfg(target_os = "macos")]
+            None,
+            cfg,
+            host(),
+            slot,
+            tm,
+            PairingCoordinator::new(Duration::from_secs(1)),
+        ));
+        let peer = PeerInfo {
+            host_id: peer_a,
+            remote_addr: "127.0.0.1:9999".parse().unwrap(),
+            session_id: SessionId::from([2u8; 16]),
+            connection_id: 2,
+        };
+        let in_discovery = Arc::new(tokio::sync::Notify::new());
+        let api = DiscoveryPinApi {
+            polls: Arc::new(AtomicUsize::new(0)),
+            in_discovery: Arc::clone(&in_discovery),
+            submitted: Arc::new(AtomicBool::new(false)),
+            deleted: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let svc_task = Arc::clone(&svc);
+        let peer_task = peer.clone();
+        let api_task = api.clone();
+        let task = tokio::spawn(async move {
+            svc_task
+                .handle_pair_begin_with_api(
+                    &peer_task,
+                    rpc::PairBeginParams {
+                        pin: rpc::PairPin::new("1234"),
+                        client_name: "wsc".to_owned(),
+                        timeout_s: 10,
+                    },
+                    move || async move { Ok::<_, &'static str>(api_task) },
+                )
+                .await
+        });
+
+        in_discovery.notified().await;
+        // 发现阶段中撤销 A：必须立即取消在途配对，绝不提交 PIN。
+        assert!(svc.trust.remove(&peer_a_spki).await.unwrap());
+
+        let err = task
+            .await
+            .unwrap()
+            .expect_err("pairing for revoked host must fail with pair_cancelled");
+        assert_eq!(err.code, ErrorCode::PairCancelled);
+        assert!(
+            !api.submitted.load(Ordering::SeqCst),
+            "revoked host pairing must never submit PIN"
+        );
+        assert_eq!(
+            api.deleted.load(Ordering::SeqCst),
+            1,
+            "pending session must be cleaned up when trust remove cancels pairing"
         );
     }
 }
