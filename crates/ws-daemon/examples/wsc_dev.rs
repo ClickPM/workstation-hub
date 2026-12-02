@@ -282,8 +282,12 @@ async fn main() {
         .map(|b| format!("{b:02x}"))
         .collect();
     println!(
-        "connected revision={} min_revision={} resume={:?} session={}",
-        hello.api_revision, hello.api_min_revision, hello.resume_result, session_hex
+        "connected revision={} min_revision={} resume={:?} session={} capabilities={:?}",
+        hello.api_revision,
+        hello.api_min_revision,
+        hello.resume_result,
+        session_hex,
+        hello.capabilities
     );
     // 后台持续打印 Stream 1。
     let client = Arc::new(client);
