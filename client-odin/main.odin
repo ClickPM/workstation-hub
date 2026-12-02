@@ -257,10 +257,11 @@ run_loop_iteration :: proc() -> bool {
         return !app.stop
     }
 
-    handles: [2]win32.HANDLE
+    handles: [3]win32.HANDLE
     handle_count: win32.DWORD
     latency_idx := -1
     ipc_idx := -1
+    diag_idx := -1
     ipc_is_read := false
     if can_draw {
         latency_idx = int(handle_count)
@@ -272,6 +273,13 @@ run_loop_iteration :: proc() -> bool {
             ipc_idx = int(handle_count)
             ipc_is_read = is_read
             handles[handle_count] = h
+            handle_count += 1
+        }
+    }
+    when DIAGNOSTICS {
+        if probe.kind == .Capture && probe.wait_snapshot && !app.use_mock && probe.wait_timer != nil {
+            diag_idx = int(handle_count)
+            handles[handle_count] = probe.wait_timer
             handle_count += 1
         }
     }
@@ -300,6 +308,14 @@ run_loop_iteration :: proc() -> bool {
             }
         }
         return true
+    }
+    when DIAGNOSTICS {
+        if diag_idx >= 0 && wait_result == win32.WAIT_OBJECT_0 + win32.DWORD(diag_idx) {
+            app.exit_code = 1
+            app.stop = true
+            win32.PostQuitMessage(1)
+            return false
+        }
     }
     die("message wait result", win32.HRESULT(-2147467259))
     return false

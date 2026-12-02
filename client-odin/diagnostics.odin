@@ -32,6 +32,8 @@ Probe_State :: struct {
     ime_buf: [256]u8,
     capture_path: string,
     capture_done: bool,
+    wait_snapshot: bool,
+    wait_timer: win32.HANDLE,
     mock_nav_set: bool,
     mock_nav: ui.Nav,
 }
@@ -133,6 +135,8 @@ diagnostics_parse :: proc() -> bool {
                 i += 1
                 probe.kind = .Capture
                 probe.capture_path = args[i]
+            case "--wait-snapshot":
+                probe.wait_snapshot = true
             case "--mock-nav":
                 if i + 1 >= len(args) {
                     return false
@@ -182,11 +186,31 @@ diagnostics_init :: proc() -> bool {
     if !diagnostics_parse() {
         return false
     }
+    when DIAGNOSTICS {
+        if probe.kind == .Capture && probe.wait_snapshot {
+            probe.wait_timer = win32.CreateWaitableTimerW(nil, win32.TRUE, nil)
+            if probe.wait_timer == nil {
+                return false
+            }
+            due := win32.LARGE_INTEGER(-5000 * 10000) // 5 second safety timeout
+            if win32.SetWaitableTimerEx(probe.wait_timer, &due, 0, nil, nil, nil, 0) == win32.FALSE {
+                win32.CloseHandle(probe.wait_timer)
+                probe.wait_timer = nil
+                return false
+            }
+        }
+    }
     diagnostics_install_filter()
     return true
 }
 
 diagnostics_shutdown :: proc() {
+    when DIAGNOSTICS {
+        if probe.wait_timer != nil {
+            win32.CloseHandle(probe.wait_timer)
+            probe.wait_timer = nil
+        }
+    }
     if probe.file != nil {
         _ = os.flush(probe.file)
         _ = os.close(probe.file)
@@ -220,9 +244,19 @@ diagnostics_event_ready :: proc() {
     }
 }
 
+diagnostics_snapshot_ready :: proc() -> bool {
+    return app.live.connected && (app.live.seq > 0 || len(app.live.health) > 0 || len(app.live.hosts) > 0)
+}
+
 diagnostics_should_capture :: proc() -> bool {
     when DIAGNOSTICS {
-        return probe.kind == .Capture && !probe.capture_done && len(probe.capture_path) > 0 && app.presented >= 1
+        if probe.kind != .Capture || probe.capture_done || len(probe.capture_path) == 0 {
+            return false
+        }
+        if probe.wait_snapshot && !app.use_mock {
+            return diagnostics_snapshot_ready() && app.presented >= 1
+        }
+        return app.presented >= 1
     }
     return false
 }
