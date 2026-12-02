@@ -1,6 +1,6 @@
 # Round 05 — 阶段一：剪贴板后端先行
 
-> 状态：进行中　里程碑：M2（仅后端）　分支：`round-05-backend`　基线：`origin/main` = `92f2f94a62db8dea915b2828f7c219ef04b97031`（PR #4）
+> 状态：阶段一后端无人验证与独立审查 0 findings 收口（2026-12-03，待现场验收与合并）　里程碑：M2（仅后端）　分支：`round-05-backend`　基线：`origin/main` = `0ab4fc4`（合入 R4 PR #5 后）　PR：[#6](https://github.com/ClickPM/workstation-hub/pull/6)
 
 ## 角色
 
@@ -70,6 +70,7 @@
   4. `[P3]` `crates/ws-core/tests/clipboard_transport.rs:202-203`、`crates/ws-agent/src/clipboard/tests.rs:1` 两处注释与实现不符 → **采纳** → 更新为「64 KiB 单流窗口（serve 侧 stream_receive_window）」与真实协调器测试说明。
 - **第 4 轮**（`f256c12..560e4c8`，`--scope since --base f256c12`，Mac mini 隔离副本 `/tmp/ws-r5-review-r4/repo`，`agy --model claude-opus-5-5-high --sandbox --disable-slash-commands`，记录 `20261202-152717-81760-review.out.md`，退出码 `0`，审查前后 `HEAD` 均为 `560e4c8`、`git status --porcelain` 均为空）：**`findings: 1（high 0 / P2 0 / P3 1）`**
   1. `[P3]` `crates/ws-agent/src/clipboard/tests.rs:439` 超大 DIB 用例里 `assert_ne!(port.sequence(), 0)` 对固定 `100` 的 mock 恒为真，且三条「不得 pull」用例缺正向对照证明夹具在条件齐备时确实会触发 `pulls == 1` → **采纳** → 删掉恒为真的 `assert_ne!` 并新增 `clipboard_valid_offer_reaches_server_pull_once`（同夹具下条件齐备调用 `process_inbound` 断言 `pulls == 1`）。
+- **第 5 轮**（`560e4c8..195dff8`，`--scope since --base 560e4c8`，Mac mini 隔离副本 `/tmp/ws-r5-review-r5/repo`，`agy --model claude-opus-5-5-high --sandbox --disable-slash-commands`，记录 `20261202-153124-83065-review.out.md`，退出码 `0`，审查前后 `HEAD` 均为 `195dff8`、`git status --porcelain` 均为空）：**`findings: 0`**（无修改文件、无构建执行；全轮收口 0 high / 0 P2 / 0 P3）。
 
 ## 本轮实测
 
@@ -90,5 +91,5 @@
 
 - 使用合成样本，在 Win→Mac 与 Mac→Win 各复制文本和 RGB／带透明度图片；目标机原生应用粘贴目视确认，核对两端 `ws clipboard recent` 只新增一次接收、无回环，分别验证带来源标记与移除标记但正文表示不变时的去重。
 - 使用带敏感、瞬态、云剪贴板禁用标记的合成条目，核对对端无新增；确认 `privacy_status` 与 Mac 桌面授权行为一致。需所有者在场的项目只记录、不等待，不把未做项写成通过。
-- 先处理上述 macOS 写入裁定，再启用原生同步做现场验收；补测两端稳定 Active 时的空闲 RSS、双向近上限图片的 RSS 峰值、设置重启持久化与 IPC 重订阅。
+- macOS 写入裁定已由所有者于 2026-12-03 拍板接受公开 API 最佳努力自动写入并写入 `02` § 1.5；待到场后启用原生同步，补测两端稳定 Active 时的空闲 RSS、双向近上限图片的 RSS 峰值、设置重启持久化与 IPC 重订阅。
 - 失败处理：同一验收项针对性整改两次仍未通过，记录 `BLOCKED.md`；保留 Draft 状态和未通过证据，继续不依赖该项的工作。
