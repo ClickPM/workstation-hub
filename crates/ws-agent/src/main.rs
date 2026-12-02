@@ -327,16 +327,18 @@ mod daemon {
             let Some(ref host_id) = res.host_id else {
                 return;
             };
-            let mut ops = Vec::new();
+            let mut ops = Vec::with_capacity(3);
             let snap = self.registry.hosts_snapshot().await;
-            if let Some(host) = snap.items.into_iter().find(|h| h.id == *host_id) {
+            let host_present = if let Some(host) = snap.items.into_iter().find(|h| h.id == *host_id)
+            {
                 let is_active = host.enabled && host.state == LocalChannelState::Active;
-                self.health
-                    .lock()
-                    .expect("health")
-                    .host_active
-                    .entry(host.id.clone())
-                    .or_insert(is_active);
+                {
+                    let mut guard = self.health.lock().expect("health");
+                    guard.host_active.insert(host.id.clone(), is_active);
+                    if !is_active {
+                        guard.remote_health.remove(&host.id);
+                    }
+                }
                 if let Ok(raw) = encode_raw(&host) {
                     ops.push(DeltaOp {
                         topic: Topic::Hosts,
@@ -345,7 +347,10 @@ mod daemon {
                         value: Some(raw),
                     });
                 }
-            }
+                true
+            } else {
+                false
+            };
             let ch_snap = self.registry.channel_snapshots().await;
             if let Some(ch) = ch_snap.items.into_iter().find(|c| c.host_id == *host_id)
                 && let Ok(raw) = encode_raw(&ch)
@@ -356,6 +361,17 @@ mod daemon {
                     key: ch.host_id,
                     value: Some(raw),
                 });
+            }
+            if host_present {
+                let health_entry = self.health_entry_for(host_id);
+                if let Ok(raw) = encode_raw(&health_entry) {
+                    ops.push(DeltaOp {
+                        topic: Topic::Health,
+                        op: DeltaOpKind::Upsert,
+                        key: host_id.clone(),
+                        value: Some(raw),
+                    });
+                }
             }
             self.emit_ops(ops);
         }
@@ -1562,12 +1578,12 @@ hpd_on_switch_away = "kept"
                 "DryRunOk must not emit any StateDelta"
             );
 
-            // 2. Completed 必须携带可解码的 LocalHostSummary 与 LocalChannelSnapshot。
+            // 2. Completed 必须携带可解码的 LocalHostSummary、LocalChannelSnapshot 与 LocalHealthEntry。
             let mut done_res = dry_res;
             done_res.status = LocalBootstrapStatus::Completed;
             service.emit_bootstrap_delta(&done_res).await;
             let delta = recv_delta(&mut client).await;
-            assert_eq!(delta.ops.len(), 2);
+            assert_eq!(delta.ops.len(), 3);
             assert_eq!(delta.ops[0].topic, Topic::Hosts);
             assert_eq!(delta.ops[0].op, DeltaOpKind::Upsert);
             assert_eq!(delta.ops[0].key, "mac");
@@ -1582,6 +1598,15 @@ hpd_on_switch_away = "kept"
                 decode_raw(delta.ops[1].value.as_ref().expect("channel payload"))
                     .expect("decode LocalChannelSnapshot");
             assert_eq!(ch.host_id, "mac");
+            assert_eq!(delta.ops[2].topic, Topic::Health);
+            assert_eq!(delta.ops[2].op, DeltaOpKind::Upsert);
+            assert_eq!(delta.ops[2].key, "mac");
+            let health: LocalHealthEntry =
+                decode_raw(delta.ops[2].value.as_ref().expect("health payload"))
+                    .expect("decode LocalHealthEntry");
+            assert_eq!(health.id, "mac");
+            assert_eq!(health.status, HealthStatus::Degraded);
+            assert_eq!(health.lease, Some(LocalLeaseState::None));
 
             // 3. hosts.toml 重载 Applied 必须携带 LocalHostSummary + Channels + Health。
             service
@@ -2406,6 +2431,86 @@ hpd_on_switch_away = "kept"
             assert!(both_ops.iter().any(|o| o.topic == Topic::Displays
                 && o.op == DeltaOpKind::Upsert
                 && o.key == format!("mac:{TEST_EDID}")));
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn r4_1_rebootstrap_active_host_resets_health_and_emits_health_delta() {
+            let (service, mut client, shutdown_tx, root) = build_test_service().await;
+
+            // 1. 预置已有在线主机的 Healthy / Active 与远端健康文案。
+            {
+                let mut guard = service.health.lock().expect("health");
+                guard.host_active.insert("mac".into(), true);
+                guard.remote_health.insert(
+                    "mac".into(),
+                    (HealthStatus::Healthy, Some("presence lease renewed".into())),
+                );
+            }
+
+            // 2. 注册表中 "mac" 尚未 Active，此时重引导 Completed 必须重置 HealthTracker、清空旧 remote_health 并发射 Topic::Health Upsert。
+            let completed_mac = LocalHostsBootstrapResult {
+                status: LocalBootstrapStatus::Completed,
+                bootstrap_id: Some("bs-rebootstrap".into()),
+                host: None,
+                port: None,
+                key_type: None,
+                sha256_fingerprint: None,
+                known_hosts_line: None,
+                host_id: Some("mac".into()),
+                pinned_spki_sha256: None,
+                os: None,
+                suggested_endpoints: None,
+                suggested_listen: None,
+                checks: None,
+                onsite_checklist: None,
+                steps: None,
+            };
+            service.emit_bootstrap_delta(&completed_mac).await;
+            let delta = recv_delta(&mut client).await;
+            let health_op = delta
+                .ops
+                .iter()
+                .find(|o| o.topic == Topic::Health && o.op == DeltaOpKind::Upsert && o.key == "mac")
+                .expect("Completed re-bootstrap must emit Topic::Health Upsert for mac");
+            let entry: LocalHealthEntry =
+                decode_raw(health_op.value.as_ref().expect("health payload"))
+                    .expect("decode LocalHealthEntry");
+            assert_eq!(entry.status, HealthStatus::Degraded);
+            assert_eq!(entry.message, None);
+            assert_eq!(entry.lease, Some(LocalLeaseState::None));
+
+            let snap = service.snapshot().await;
+            let snap_health: SnapshotHealth = decode_raw(&snap.health).unwrap();
+            let mac_snap = snap_health
+                .items
+                .iter()
+                .find(|e| e.id == "mac")
+                .expect("StateSnapshot.health must contain mac after re-bootstrap");
+            assert_eq!(mac_snap.status, HealthStatus::Degraded);
+            assert_eq!(mac_snap.message, None);
+            assert_eq!(mac_snap.lease, Some(LocalLeaseState::None));
+
+            // 3. 对未知 host_id（不在 hosts_snapshot 中）调用 emit_bootstrap_delta 不得发射幽灵 StateDelta。
+            let mut completed_unknown = completed_mac;
+            completed_unknown.host_id = Some("ghost-host".into());
+            service.emit_bootstrap_delta(&completed_unknown).await;
+            assert!(
+                read_msg_timeout(&mut client, Duration::from_millis(120))
+                    .await
+                    .is_none(),
+                "Completed for unknown host_id must not emit ghost StateDelta"
+            );
+            let snap2 = service.snapshot().await;
+            let snap2_health: SnapshotHealth = decode_raw(&snap2.health).unwrap();
+            assert!(
+                snap2_health.items.iter().all(|e| e.id != "ghost-host"),
+                "unknown host_id must not pollute StateSnapshot.health"
+            );
 
             let _ = shutdown_tx.send(true);
             service.policy.shutdown().await;
