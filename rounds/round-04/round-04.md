@@ -7,7 +7,7 @@
 - 阶段一（画板阶段初版，`03ea48a` 之前）：Devin Fusion / GPT 6.2 Sol（开发者）与 Devin Fusion 独立只读审查角色 / SWE 2.1（审查者）。
 - **交接变更（所有者 2026-12-02 指定，立即生效，沿用 R3 模式）**：
   - 主控：Antigravity 主会话（统筹、核实、更新任务卡与台账、推送与管理 PR #5；不写产品代码）。
-  - 开发者：Antigravity 隔离开发子 agent（Swarm worker `dev-ui` / `dev-rust` / `Gemini 4 Neon (High)`，在 `D:/variFlight_work/ws-r4` 编码、构建、实测、提交）。
+  - 开发者：Antigravity 隔离开发子 agent（Swarm worker `dev-ui` / `dev-rust` / `Gemini 4 Neon (High)`，在 `D:/variFlight_work/ws-r4` 编码、构建、实测、提交；其中 `dev-ui` 在 2026-12-03 00:20 触发系统瞬时 `NOT_FOUND (code 404)` 终止，随后新建同模型隔离 worker `dev-ui-2` 接续完成现场前实时联调）。
   - 审查者：Antigravity 隔离只读审查子 agent（每次审查新开独立只读 `invoke_subagent`，`EnableWriteTools: false`，显式指定独立于开发者的模型 `pro`；不改文件、不做 git 写操作、不跑构建/测试；前两轮 `--scope branch`，第 3 轮起 `--scope since --base <上次已审SHA>`，收敛至 0 high）。
 - **并行开发隔离（R5 剪贴板后端同步推进中）**：本轮严格限定在 `D:/variFlight_work/ws-r4`，统一设置 `CARGO_TARGET_DIR=D:\target-r4`，不触碰 `workstation-hub` / `ws-r3` / `ws-r5-clip`、不触碰 `clipboard.*` 代码、不按进程名误杀、优先只读或隔离端口（如 `17444`）联调 Mac / Arch，非必要不动 `7443` 生产服务（若需更新须先拿 `~/.ws-dev-7443.lock` 按五步法留 `.bak` 回滚）。
 
@@ -122,3 +122,30 @@
   - `--smoke-crash` + CDB（仅用归档私有 PDB）：`CRASH_EXIT=-532523181`（`0xE0425753`），转储 `ws-ui-31616-0.dmp`（`243604 B`），`CDB_EXIT=0` 解析出 `ws_ui!ImGui_ImplDX11_RenderDrawData` 与 `ws_ui::diagnostics_event_ready` 调用栈。
   - `--smoke-tray`：`TRAY_EXIT=1`、`tray-error reason=notify-icon`（隔离桌面 `WinSta0\exebox-*` 无 Explorer `Shell_TrayWnd`，如实记录；`window.odin` 托盘逻辑与 `b35ee7f` 在交互桌面实测 `60.019s / 0 帧 / 0.0s CPU` 完全一致，已将交互桌面托盘复测并入「现场批次」）。
   - 程序化 D3D11 后台缓冲截屏（`2520×1575` 浅色概览、深色概览、浅色显示器页）已目视核对：侧边栏 `Mac mini M4` 子项完整显示、标题栏随页切换为 `Mac mini M4 · 显示器`、信道胶囊图标与文本间距清晰无重叠。
+
+### 2026-12-03 · 阶段二开发与跨机无人联调（ROG ↔ Mac / Arch）
+
+- **阶段二核心提交**：
+  - `9d60ac6f`：`feat(r4): specify and implement ws-local stream and R4 state contracts in ws-proto`（先改 `02-protocol-and-ffi-spec.md` § 4.1 再改 `ws-proto/src/local.rs`，遵守规则 4）。
+  - `8469c56e`：`feat(r4): wire ws-ui to ws-local named pipe IPC and streaming intents`（新增 `client-odin/ipc/`，接入重叠管道、规则 7 服务端映像校验、`MsgWaitForMultipleObjectsEx` 事件驱动与 R4 意图）。
+  - `fc52378e`：`feat(r4): implement streaming orchestration, ws-local R4 handlers, and ws stream CLI`（新增 `crates/ws-agent/src/{stream.rs,win32/window.rs}`、wiring 至 `local_ipc.rs`/`main.rs` 与 `ws-cli` `ws stream pair|start|stop`）。
+  - `a480d12b`：`test(r4): add diagnostics --wait-snapshot flag for live IPC capture`（仅在 `when DIAGNOSTICS` 下增加 `--wait-snapshot` 抓图等待）。
+  - `7138a2de`：`fix(r4): detect paired Moonlight.ini flush and close lingering pair GUI by PID`（实机联调发现 `Moonlight.exe pair` 6.2.0 在 PIN 接受并落盘 `Moonlight.ini` 后仍保留 Qt GUI，改由检测落盘后按精确 PID 终止并补回归单测）。
+  - `a87192eb`：`fix(r4): short-circuit non-Active hosts in active_channel_handle to avoid 10s snapshot hang`（实机 `ws-ui` ↔ `ws-agent` 联调发现离线主机导致 `state_snapshot` 阻塞 10s/主机，新增 `active_channel_handle` 短路非 `Active` 主机并补回归单测，使端到端首帧快照降至 `318 ms`）。
+- **阶段二 UI 边界核查**：`git diff 97212f81e9954eb33edf98a845273191c2a07b37..HEAD -- client-odin/ui` 仅改动 `board.odin` / `mock_state.odin` / `state.odin` 的数据绑定与动态视图字段（`theme.odin` 零改动，无新增 R5/R6 控件与布局改动）。
+- **E4 待解决项结论（规则 7 + 规则 9，零路由修改）**：实测 `moonlight-qt 6.2.0` 启动时检查当前工作目录 `portable.dat` 并读写 `<CWD>\Moonlight Game Streaming Project\Moonlight.ini`；即使 `mdns=false` 且命令行传参，`ComputerManager` 仍优先读取 `[hosts] N\localaddress`（其次 `manualaddress` / CLI）。`ws-agent` 在自身数据目录下为每台主机维护独立便携工作目录（`portable.dat` + 单主机 `Moonlight.ini`，`mdns=false`，每次启动/切流前原子重写 `1\localaddress = 1\manualaddress = <target_ip>`，客户端私钥与已配对 `srvcert` 经用户级 DPAPI `moonlight.state.dpapi` 持久化），100% 确定性钉定端点而不修改 OS 路由表或用户原 Moonlight 配置。
+- **门禁与构建（`CARGO_TARGET_DIR=D:\target-r4`）**：
+  - `bash -o igncr scripts/validate.sh`：**7/7 通过**（`fmt` / `clippy -D warnings` / `cargo test --workspace --locked` **255 passed, 0 failed** [ws-agent lib 54 + bin 9, ws-cli 4, ws-core 112, ws-proto 76] / `cargo deny check` ok / `unsafe` 位置门 / `forbid(unsafe_code)` 门 / 画板索引一致性）。
+  - `odin test client-odin/ipc`：**4/4 通过**（0 内存泄漏）；`client-odin/build.ps1` 与 `-Diagnostics` 均 0 警告/0 错误，`CRT_CHECK=STATIC`（`LIBCMT`，无动态 CRT/网络/硬件 DLL），`--smoke-recovery` 10/10 通过（`handles=1055` 恒定），`--smoke-crash` + CDB 私密 PDB 还原通过。
+- **跨机 17 步无人联调（`ws-agent --root D:\target-r4\e2e-r4 --pipe-suffix r4-e2e` ↔ 隔离 `mac:17444` & `130:17444`，共享 `7443` 生产守护进程未触碰）**：
+  - `ws hosts list` / `ws hosts check`：`mac-mini-m4`（`tb 0ms / lan 0ms`）与 `arch-130`（`tb 1ms / lan 0ms`）均 `Active`、`active=tb standby=lan egress=Usb4Tb/以太网 4`。
+  - `ws stream pair arch-130 --timeout 20`（实机 Sunshine `10.0.0.3`）：`1684 ms` 配对成功并落盘 DPAPI；错误路径 `ws stream pair mac-mini-m4 --timeout 5` 返回预期 `sunshine api unavailable` 且零 PIN/`pairing_id` 日志泄漏。
+  - `ws stream start arch-130 --mode windowed --resolution 1920x1080 --fps 60`：成功启动（`endpoint=tb addr=10.0.0.3 pid=29484`），校验便携 `Moonlight.ini` 为 `mdns=false`、`1\localaddress=10.0.0.3`、`1\manualaddress=10.0.0.3`。
+  - `ws hosts remove arch-130`（未带 `--confirm-streaming`）：返回 `invalid_params` 保护拒删。
+  - 切流 `/resume`（`ws hosts put` 强制 `tb -> lan`）：日志确认 `performing /resume failover without end_session`，旧 PID `29484` 按精确 PID 退出，`Moonlight.ini` 原子切换为 `192.168.100.130`，全程未调 `/api/apps/close`；`ws stream stop arch-130`（`remote_ended=false`）与 `--end-remote`（`remote_ended=true`）均通过。
+  - 60 s 在线空闲资源测量（`ws-agent.exe` PID `29308`）：`t=0s` WS `18.90 MB` / Private `4.28 MB` → `t=60s` WS `18.86 MB` / Private `4.16 MB`（CPU 增量 `0.188s`，远低于规则 12 `≤ 30 MB` 上限）。
+- **`ws-ui.exe` ↔ `ws-agent.exe` 实时管道联调（`--pipe-suffix r4-ui-e2e`，ROG）**：
+  - 规则 7 负向校验（`--agent-exe cmd.exe`）：拒绝连接并超时退出（`exit_code=1`，未生成 BMP）。
+  - 实时 `state_snapshot` 端到端抓图（`--wait-snapshot --capture-bmp`）：`exit_code=0`，端到端耗时 **`318 ms`**；`2520×1575` D3D11 后台缓冲截屏目视确认状态栏绿点（`ws-agent` 在线、无未运行占位）、本机 `CKROG14AIR` 与实时出口状态（TB/Wi-Fi 亮、有线暗）、主机树 `Mac mini M4`/`Arch Linux 130`、显示器 `工位主屏 4K` 输入列表与串流信息全部实时渲染。
+  - 实时连接态内存观测（5 s）：`ws-ui.exe` Private `85.38 MB` / WorkingSet `92.82 MB`；`ws-agent.exe` Private `3.96 MB` / WorkingSet `17.75 MB`。
+  - 清理核验：三机均已按精确 PID 停进程、删除临时目录与临时测试配对客户端（`130` 保留所有者原 `ROG` 1 项），三机零 `.ws-dev-*.lock` 与残留进程。
