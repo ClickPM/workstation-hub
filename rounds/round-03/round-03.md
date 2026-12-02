@@ -10,7 +10,7 @@
 - 开发者：Antigravity 开发子 agent（Swarm worker `dev`）/ `Gemini 4 Neon (XHigh)`（所有者指定 2026-12-02）：在 `D:\variFlight_work\ws-r3` 按任务书编码、跑门禁与实测、提交（不推送）。
 - 审查者：Antigravity 只读审查子 agent（每次审查新开独立 `invoke_subagent`，`EnableWriteTools: false`）/ `Gemini 4 Neon (XHigh)`（所有者指定 2026-12-02）。
 - **独立性说明**：本轮开发、审查均为 Gemini 4 Neon，以子 agent 隔离保证独立性，所有者 2026-12-02 指定；已登记到 [`docs/review-workflow.md`](../../docs/review-workflow.md) § 2。每次审查新开只读子代理，不进入共享 swarm 看板，看不到开发子 agent 的对话与回报，审查前后核对 `git status --porcelain`。
-- **额度受限记录**：若出现 `rate limit` / `quota` / `usage limit` / `429` / `credits`，或原样重试一次仍报同错，在此记录时间与证据并立即停下等所有者指示。
+- **额度受限 / 异常记录**：2026-12-02 17:09:56，worker `dev`（`ed1ca695`）在交付物 C 已提交（`0703435`）、Mac 与 Arch 远程验证执行完毕之际被系统报 `NOT_FOUND (code 404): Requested entity was not found` 中止（非 quota 报错，当时剩余额度 96%）；主控核实提交完整与三机无锁残留后，将在第三批另行新建隔离开发子 agent 接续。
 
 ## 目标
 
@@ -78,7 +78,9 @@
 
 **新增直接依赖**
 - 规则 1 清单内已裁定：`windows`（`=0.62.2`，仅 `cfg(windows)`）、`tokio`、`quinn`、`rustls`、`minicbor`、`serde`、`toml`、`sha2`、`thiserror`、`tracing`、`rand`。
-- 若需清单外新增直接依赖（如 `serde_json` / `notify` / `winreg` 等），实现批次回报时须在本段补齐理由与许可证，并保证 `cargo deny check` 通过。
+- 清单外新增直接依赖：
+  - `windows-core = "=0.62.2"`（`MIT OR Apache-2.0`，仅 `crates/ws-agent` `[target.'cfg(windows)'.dependencies]`）：`windows =0.62.2` 的配套核心 crate，用于在 `win32/sensors.rs` 通过 `#[windows_core::implement(INetworkListManagerEvents)]` 实现 COM 网络列表事件接收器；已通过 `cargo deny check`。
+- 后续批次若再需清单外直接依赖（如 `serde_json` / `notify` 等），实现批次回报时须在本段补齐理由与许可证，并保证 `cargo deny check` 通过。
 
 ## 验收
 
@@ -127,7 +129,25 @@
   - `6c74811`（3 文件：`crates/ws-core/tests/unit.rs`、`crates/ws-daemon/src/fsutil.rs`、`crates/ws-daemon/examples/wsc_dev.rs`）— 修复 BACKLOG P4：`ws-core` 仅 Unix 身份测试加 `#[cfg(unix)]`，同时补齐 Windows `--all-targets` 实测暴露的 `ws-daemon` `fsutil.rs` 测试模块与 `examples/wsc_dev.rs` 平台门控。
   - `77b90ae`（1 文件：`.github/workflows/ci.yml`）— Windows job 补齐 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`。
   - `95c36d7`（3 文件：`docs/architecture/02-protocol-and-ffi-spec.md`、`crates/ws-proto/src/wire/rpc.rs`、`crates/ws-proto/tests/protocol.rs`）— 按规则 4 先改 `02 § 1.5` 限制 `request` 信封顶层键数上限为 `32`（防 16 核并发解码超 80 MB），再增 `MAX_REQUEST_ENVELOPE_KEYS = 32` 与 3 个边界测试（修复前 33 键解码与 `peek_head` 均失败，修复后 `4 passed; 0 failed`）。
-- **主控复核门禁（ROG）**：`"C:\Program Files\Git\bin\bash.exe" scripts/validate.sh` 全部 7 步通过（`cargo fmt --check` / `cargo clippy --all-targets` / `cargo test` 176 passed / `cargo deny check` ok / `unsafe` 位置门 / `forbid(unsafe_code)` 门 / 画板索引一致性）。三机零 `.ws-dev-*.lock` 残留。
+- **主控复核门禁（ROG）**：`"C:\Program Files\Git\bin\bash.exe" scripts/validate.sh` 全部 7 步通过（`cargo fmt --check` / `cargo clippy --all-targets` / `cargo test` 176 passed / `cargo deny check` ok / `unsafe` 位置门 / `forbid(unsafe_code)` 门 / 画板索引一致性）。GitHub Actions PR #4（`46840819264`）三平台全绿（`macos` 1m10s、`windows` 3m42s、`linux` 2m44s）。三机零 `.ws-dev-*.lock` 残留。
+
+### 2026-12-02 · 第二批：交付物 B（跨端 `edid_hash` / `ws-local` / `net list`）+ 交付物 C（`ws-agent` Win32 平台层）
+
+- **提交**（主控核实后推送，基线 `afcabc9`）：
+  - `3d1d1d3`（6 文件：`docs/architecture/02-protocol-and-ffi-spec.md`、`crates/ws-proto/Cargo.toml`、`crates/ws-proto/src/{lib,edid}.rs`、`crates/ws-daemon/src/display.rs`、`Cargo.lock`）— B1：按裁定门 #3 先改 `02 § 3.2` 定义跨端 `edid_hash`（优先 `0xFF` ASCII 序列号，回退 `EDID[12..16]`），收进 `ws_proto::edid` 共用，实测 ROG USB‑C 与 Mac HDMI 对 `XMI27A1` 均产出 `xmi27a1-66a124b6238499cd`。
+  - `d2d2813`（3 文件：`docs/architecture/02-protocol-and-ffi-spec.md`、`crates/ws-proto/src/local.rs`、`crates/ws-proto/tests/protocol.rs`）— B2：先改 `02 § 4.1` 补全 R3 `ws-local` 方法、`hosts.bootstrap` 两段式主机密钥确认与五节 `state_snapshot` 契约，并补齐 `ws-proto::local` 类型与往返单测。
+  - `750f34e`（2 文件：`crates/ws-daemon/src/cli.rs`、`crates/ws-daemon/src/main.rs`）— B3：新增 `ws-daemon net list --json`（`04 § 1.1` 第 6 步）。
+  - `0703435`（11 文件：`Cargo.lock`、`crates/ws-agent/{Cargo.toml,src/lib.rs}`、`crates/ws-agent/src/win32/{mod,atomic,crash,ddc,dpapi,egress,sensors}.rs`、`crates/ws-agent/src/win32/ipc/mod.rs`）— C：实现 `ws-agent` `default = ["agent"]` feature 分层与 7 个 Win32 平台模块（注：过程中主控介入 `taskkill` 结束卡在管道测试 FIFO 死锁的测试进程 PID `32876` 并指明 `ipc/mod.rs` 顺序修复）。
+- **三端复核实测**：
+  - **ROG**：`"C:\Program Files\Git\bin\bash.exe" scripts/validate.sh` 7 步全过（`ws-agent` 16 + `ws-core` 108 + `ws-proto` 81 = 205 passed, 0 failed；`cargo deny check` ok）；`cargo clippy -p ws-agent --no-default-features --all-targets --locked -- -D warnings` 通过。实测关键输出：
+    - `XMI27A1`：`edid_hash = xmi27a1-66a124b6238499cd`（与 Mac 一致），`read_vcp(0x60) => Ok((16, 22))`。
+    - `egress`：`10.0.0.2:7443 (bind 10.0.0.1)` → `以太网 4`（`Usb4Tb`, LUID `1689399783849984`）；`1.1.1.1:443` → `WLAN`（`Wifi`）；未持有的 `bind_local_ip` → `NotReachableFromHere`。
+    - `ipc`：`ROG named pipe DACL SDDL => D:(A;;FA;;;S-1-5-21-2838313908-2378861538-419715443-1006)`；重复首实例被 `ERROR_ACCESS_DENIED (5)` 拒绝；错误期望 exe 路径被拒；`ws-local` 帧往返通过。
+    - `sensors`：隐藏顶层窗口非 `HWND_MESSAGE`；2 s 冒烟捕获 6 条初始回调（含 `DisplayState { state: 1, initial: true }`、`LidState { open: true, initial: true }`、`NetworkChanged ×4 initial`），正常关闭无挂起。
+    - `dpapi` / `atomic` / `crash`：用户范围 DPAPI 密文无明文、并发/损坏用例通过；原子写 `.bak`/共享冲突重试/回滚无残留通过。
+  - **Mac（`~/ws-dev/r3-b2` 隔离验证后已删）**：`scripts/validate.sh` 7 步全过、`ws-agent --no-default-features` clippy 通过、`ws-daemon net list --json` 正常输出 `bridge0`/`en0..en7` JSON；`7443` 在运服务未碰。
+  - **Arch（`~/ws-dev/r3-b2` 隔离验证后已删）**：`scripts/validate.sh` 7 步全过、`ws-agent --no-default-features` clippy 通过、`ws-daemon net list --json` 正常输出 `enp0s20f0u1`/`wlp3s0` 等接口 JSON；`7443` 在运服务未碰。
+  - **锁残留核对**：ROG、Mac、Arch 三机 `ls -d ~/.ws-dev-*.lock` 均无匹配。
 
 ## 现场批次（待所有者就绪）
 
