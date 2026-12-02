@@ -109,11 +109,18 @@
 
 ## 代码审查
 
-- 审查器与模型：Antigravity 隔离只读审查子 agent（`invoke_subagent`，`EnableWriteTools: false`）/ `Gemini 4 Neon (XHigh)`（所有者指定 2026-12-02；每次审查新开，不复用，不进共享看板）
+- 审查器与模型：Antigravity 隔离只读审查子 agent（`invoke_subagent`，`EnableWriteTools: false`、`Model: "pro"` 实际运行 `gemini-4-hydrogen-tiered-xhigh`，与 `@dev` 的 `gemini-4-neon-xhigh` 天然模型隔离且每次新开，不进共享看板）
 - 发起方式：`"C:\Program Files\Git\bin\bash.exe" scripts/review.sh`（不带 `--exec`，只生成 `.review/runs/<时间戳>-review.prompt.md` + 同名 `.diff`，再交只读子代理输出保存为同名 `.out.md`）
 - 审查范围与基准提交：前两轮 `--scope branch`（`main...HEAD`）；第 3 轮起 `--scope since --base <上一轮已审提交>`
 - 收敛与防循环规则：只把丢数据、漏凭据、越信任边界、打断串流、挂起、泄漏判为 high；毫秒级竞态、并发用户同时操作、纯编程错误防御一律降级或记 BACKLOG；同一逻辑连续第三次被报或判定矛盾按防循环记 BACKLOG 并在下轮 `--note` 写明「勿重复报」；累计 6 轮未收口则停下交所有者裁定。
-- 第 N 轮 findings：（待首轮代码审查后回填）
+- **第 1 轮**（`408567c...ea196dc`，`--scope branch`，`.review/runs/20261202-192358-781-review.out.md`，961 s，审查前后 `git status --porcelain` 均为空）：**`findings: 7（high 3 / P2 3 / P3 1）`**
+  1. `[high]` `extras/install.sh:486-507` Linux 同版本升级回滚时 `if [ -f "$prev_file" ]` 命中后跳过 `$ver_bak` 恢复 → **采纳** → 改为先独立恢复 `$ver_bak`（或仅在无 `$prev_file` 时清理新装并 `try-restart`），补 Linux 隔离回归测试先失败后通过。
+  2. `[high]` `crates/ws-agent/src/policy.rs:115-116` `LivePolicyExecutor::ddc_switch` 传 `force_resync = false`，命中永不失效的 `cached_owners` 会假成功空转 → **采纳** → 改为传 `true`，补模拟 OSD 切走后再触发策略的回归测试先失败后通过。
+  3. `[high]` `crates/ws-agent/src/main.rs:290-292,314,354,650-668,686-695,721-754` `state_delta` 多数 `Upsert` 缺载荷、未按 `<host_id>:<edid_hash_or_connector>` 构 key 且 `bootstrap --dry-run` 误推增量 → **采纳** → 按 `02 § 4.1` 填充结构体载荷与 `Displays` key 并门控 `LocalBootstrapStatus::Completed`，补单元测试先失败后通过。
+  4. `[P2]` `extras/install.sh:134-141` `awk` 降级解析用 GNU 三参 `match(raw, /.../, m)` 在 BSD `awk` / `mawk` 报错 → **采纳** → 改写为 POSIX `match` + `substr`，在 Mac BSD `awk` 与 Arch `awk` 上先失败后通过。
+  5. `[P2]` `crates/ws-agent/src/{main.rs,registry.rs,policy.rs,bootstrap.rs,display.rs}` 在 `worker_threads(2)` 上直接同步执行文件 I/O、`atomic` 重试休眠、`sha256_file_hex` 与 Win32 DDC 调用 → **采纳** → 用现有 `tokio::task::spawn_blocking` 包裹同步路径，补并发计时器不饿死单测先失败后通过。
+  6. `[P2]` `crates/ws-agent/src/main.rs:615-627` `sensor_task` 串行 `.await` 远端策略 RPC 可能延迟后续 `NetworkChanged` / 亮屏取消 → **审查边界（非阻断机制项），记 `rounds/BACKLOG.md`（P1）** → 本轮不新增队列机制，第 2 轮 `--note` 提示勿重复报。
+  7. `[P3]` `crates/ws-agent/src/win32/sensors.rs:240-264` `should_emit_net` 为前缘 100ms 限流而非后缘防抖 → **审查边界（非阻断机制项），记 `rounds/BACKLOG.md`（P5）** → 本轮不新增定时器机制，第 2 轮 `--note` 提示勿重复报。
 
 ## 失败处理
 
