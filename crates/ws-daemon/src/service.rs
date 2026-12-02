@@ -41,13 +41,24 @@ impl PowerControl for MacPower {
         &self,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async {
-            crate::platform::macos::power::display_sleep().map_err(|e| e.to_string())
+            // 平台调用会阻塞（pmset 子进程 / 唤醒断言保持 2 s），不能占用运行时线程。
+            tokio::task::spawn_blocking(|| {
+                crate::platform::macos::power::display_sleep().map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("display_sleep task join error: {e}")))
         })
     }
     fn display_wake(
         &self,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
-        Box::pin(async { crate::platform::macos::power::display_wake().map_err(|e| e.to_string()) })
+        Box::pin(async {
+            tokio::task::spawn_blocking(|| {
+                crate::platform::macos::power::display_wake().map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("display_wake task join error: {e}")))
+        })
     }
 }
 

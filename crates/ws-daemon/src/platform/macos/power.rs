@@ -31,7 +31,7 @@ unsafe extern "C" {
         user_active_type: u32,
         assertion_id: *mut u32,
     ) -> i32;
-    fn IOPMAssertionRelease(assertion_id: u32);
+    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
 }
 
 #[derive(Debug, Error)]
@@ -42,6 +42,8 @@ pub enum PowerError {
     WakeAssertion(i32),
     #[error("failed to create CFString")]
     CFString,
+    #[error("IOPMAssertionRelease failed: {0}")]
+    ReleaseAssertion(i32),
 }
 
 /// 立即让显示器睡眠；本 handoff 不调用它（现场批次的最后实测项）。
@@ -78,7 +80,10 @@ pub fn display_wake() -> Result<(), PowerError> {
     }
     std::thread::sleep(Duration::from_secs(2));
     // SAFETY: assertion 来自上方成功调用，且只在这里 release 一次。
-    unsafe { IOPMAssertionRelease(assertion) };
+    let rc = unsafe { IOPMAssertionRelease(assertion) };
+    if rc != 0 {
+        return Err(PowerError::ReleaseAssertion(rc));
+    }
     Ok(())
 }
 
