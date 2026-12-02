@@ -9,7 +9,7 @@ import ui "./ui"
 
 DIAGNOSTICS :: #config(WS_UI_DIAGNOSTICS, false)
 
-Probe_Kind :: enum { None, Recovery, Tray, Crash, Ime }
+Probe_Kind :: enum { None, Recovery, Tray, Crash, Ime, Capture }
 PROBE_CONTROL :: win32.WM_APP + 0x58
 
 foreign import wsui_kernel32 "system:Kernel32.lib"
@@ -24,11 +24,16 @@ Probe_State :: struct {
     dir: string,
     file: ^os.File,
     ready_reported: bool,
+    occluded: bool,
     recovery_count: int,
     inject_now: bool,
     waiting_after_inject: bool,
     font: string,
     ime_buf: [256]u8,
+    capture_path: string,
+    capture_done: bool,
+    mock_nav_set: bool,
+    mock_nav: ui.Nav,
 }
 probe: Probe_State
 
@@ -121,6 +126,31 @@ diagnostics_parse :: proc() -> bool {
                 if probe.kind == .None {
                     probe.kind = .Ime
                 }
+            case "--capture-bmp":
+                if i + 1 >= len(args) {
+                    return false
+                }
+                i += 1
+                probe.kind = .Capture
+                probe.capture_path = args[i]
+            case "--mock-nav":
+                if i + 1 >= len(args) {
+                    return false
+                }
+                i += 1
+                switch args[i] {
+                case "overview":
+                    probe.mock_nav = .Overview
+                    probe.mock_nav_set = true
+                case "display":
+                    probe.mock_nav = .Display
+                    probe.mock_nav_set = true
+                case "stream":
+                    probe.mock_nav = .Stream
+                    probe.mock_nav_set = true
+                case:
+                    return false
+                }
             case "--probe-dir":
                 if i + 1 >= len(args) {
                     return false
@@ -129,6 +159,9 @@ diagnostics_parse :: proc() -> bool {
                 probe.dir = args[i]
             case:
             }
+        }
+        if probe.kind == .Capture && len(probe.capture_path) == 0 {
+            return false
         }
         if probe.kind == .Recovery || probe.kind == .Tray || probe.kind == .Crash {
             if len(probe.dir) == 0 || !os.is_directory(probe.dir) {
@@ -174,13 +207,24 @@ diagnostics_event_ready :: proc() {
     if len(font) == 0 {
         font = "fallback"
     }
-    probe_line(fmt.tprintf("ready hwnd=%d frames=%d font=%s", u64(uintptr(app.hwnd)), app.presented, font))
+    if probe.occluded {
+        probe_line(fmt.tprintf("ready hwnd=%d frames=%d font=%s occluded=true", u64(uintptr(app.hwnd)), app.presented, font))
+    } else {
+        probe_line(fmt.tprintf("ready hwnd=%d frames=%d font=%s", u64(uintptr(app.hwnd)), app.presented, font))
+    }
     when DIAGNOSTICS {
         if probe.kind == .Crash {
             SetErrorMode(SEM_NOGPFAULTERRORBOX)
             win32.RaiseException(CRASH_EXCEPTION_CODE, 0, 0, nil)
         }
     }
+}
+
+diagnostics_should_capture :: proc() -> bool {
+    when DIAGNOSTICS {
+        return probe.kind == .Capture && !probe.capture_done && len(probe.capture_path) > 0 && app.presented >= 1
+    }
+    return false
 }
 
 diagnostics_should_inject :: proc() -> bool {
@@ -197,6 +241,11 @@ diagnostics_should_inject :: proc() -> bool {
 diagnostics_after_present :: proc() {
     diagnostics_event_ready()
     when DIAGNOSTICS {
+        if probe.kind == .Capture && probe.capture_done {
+            app.stop = true
+            win32.PostQuitMessage(i32(app.exit_code))
+            return
+        }
         if probe.kind == .Recovery && probe.recovery_count == 0 && !probe.inject_now && !probe.waiting_after_inject && app.presented >= 2 {
             probe.inject_now = true
             mark_dirty()

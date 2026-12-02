@@ -172,7 +172,20 @@ renderer_present :: proc(r: ^Renderer, clear_color: [4]f32) -> win32.HRESULT {
     color := clear_color
     r.device_context->ClearRenderTargetView(target, &color)
     imdx11.RenderDrawData(im.GetDrawData())
+    when DIAGNOSTICS {
+        if diagnostics_should_capture() {
+            ok := renderer_capture_bmp(r, probe.capture_path)
+            probe.capture_done = true
+            if !ok {
+                app.exit_code = 1
+            }
+        }
+    }
     return r.swap->Present(1, {})
+}
+
+renderer_is_occluded :: proc(hr: win32.HRESULT) -> bool {
+    return hr == dxgi.STATUS_OCCLUDED
 }
 
 renderer_is_device_loss :: proc(hr: win32.HRESULT, r: ^Renderer) -> bool {
@@ -184,4 +197,127 @@ renderer_is_device_loss :: proc(hr: win32.HRESULT, r: ^Renderer) -> bool {
         return reason < 0
     }
     return false
+}
+
+when DIAGNOSTICS {
+bmp_put_le16 :: proc(buf: []u8, off: int, v: u16) {
+    buf[off] = u8(v & 0xff)
+    buf[off + 1] = u8((v >> 8) & 0xff)
+}
+
+bmp_put_le32 :: proc(buf: []u8, off: int, v: u32) {
+    buf[off] = u8(v & 0xff)
+    buf[off + 1] = u8((v >> 8) & 0xff)
+    buf[off + 2] = u8((v >> 16) & 0xff)
+    buf[off + 3] = u8((v >> 24) & 0xff)
+}
+
+bmp_write_all :: proc(handle: win32.HANDLE, data: []u8) -> bool {
+    off := 0
+    for off < len(data) {
+        written: win32.DWORD
+        chunk := win32.DWORD(min(len(data) - off, 1 << 20))
+        if win32.WriteFile(handle, &data[off], chunk, &written, nil) == win32.FALSE || written == 0 {
+            return false
+        }
+        off += int(written)
+    }
+    return true
+}
+
+renderer_capture_bmp :: proc(r: ^Renderer, path: string) -> bool {
+    if r == nil || r.device == nil || r.device_context == nil || r.swap == nil || len(path) == 0 {
+        return false
+    }
+    backbuffer_raw: rawptr
+    if r.swap->GetBuffer(0, d3d11.ITexture2D_UUID, &backbuffer_raw) < 0 {
+        return false
+    }
+    backbuffer := (^d3d11.ITexture2D)(backbuffer_raw)
+    defer backbuffer->Release()
+
+    desc: d3d11.TEXTURE2D_DESC
+    backbuffer->GetDesc(&desc)
+    if desc.Width == 0 || desc.Height == 0 {
+        return false
+    }
+
+    staging_desc := desc
+    staging_desc.MipLevels = 1
+    staging_desc.ArraySize = 1
+    staging_desc.SampleDesc = {Count = 1, Quality = 0}
+    staging_desc.Usage = .STAGING
+    staging_desc.BindFlags = {}
+    staging_desc.CPUAccessFlags = {.READ}
+    staging_desc.MiscFlags = {}
+
+    staging: ^d3d11.ITexture2D
+    if r.device->CreateTexture2D(&staging_desc, nil, &staging) < 0 {
+        return false
+    }
+    defer staging->Release()
+
+    r.device_context->CopyResource((^d3d11.IResource)(staging), (^d3d11.IResource)(backbuffer))
+
+    mapped: d3d11.MAPPED_SUBRESOURCE
+    if r.device_context->Map((^d3d11.IResource)(staging), 0, .READ, {}, &mapped) < 0 {
+        return false
+    }
+    defer r.device_context->Unmap((^d3d11.IResource)(staging), 0)
+
+    w := int(desc.Width)
+    h := int(desc.Height)
+    row_bytes := w * 4
+    if int(mapped.RowPitch) < row_bytes {
+        return false
+    }
+    image_bytes := u64(row_bytes) * u64(h)
+    if image_bytes + 54 > u64(max(u32)) {
+        return false
+    }
+
+    wide := win32.utf8_to_wstring(path)
+    if wide == nil {
+        return false
+    }
+    file := win32.CreateFileW(wide, win32.GENERIC_WRITE, 0, nil, win32.CREATE_ALWAYS, win32.FILE_ATTRIBUTE_NORMAL, nil)
+    if file == win32.INVALID_HANDLE_VALUE {
+        return false
+    }
+    defer win32.CloseHandle(file)
+
+    header: [54]u8
+    header[0] = 'B'
+    header[1] = 'M'
+    bmp_put_le32(header[:], 2, u32(54 + image_bytes))
+    bmp_put_le32(header[:], 10, 54)
+    bmp_put_le32(header[:], 14, 40)
+    bmp_put_le32(header[:], 18, u32(w))
+    bmp_put_le32(header[:], 22, u32(h))
+    bmp_put_le16(header[:], 26, 1)
+    bmp_put_le16(header[:], 28, 32)
+    bmp_put_le32(header[:], 30, 0)
+    bmp_put_le32(header[:], 34, u32(image_bytes))
+    if !bmp_write_all(file, header[:]) {
+        return false
+    }
+
+    row_buf := make([]u8, row_bytes, context.temp_allocator)
+    base := ([^]u8)(mapped.pData)
+    pitch := int(mapped.RowPitch)
+    for y := h - 1; y >= 0; y -= 1 {
+        src := base[y * pitch:]
+        for x := 0; x < w; x += 1 {
+            off := x * 4
+            row_buf[off + 0] = src[off + 2]
+            row_buf[off + 1] = src[off + 1]
+            row_buf[off + 2] = src[off + 0]
+            row_buf[off + 3] = 255
+        }
+        if !bmp_write_all(file, row_buf) {
+            return false
+        }
+    }
+    return true
+}
 }

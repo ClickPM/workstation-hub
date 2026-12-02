@@ -19,9 +19,9 @@ mock_new :: proc(offline: bool) -> Mock {
     }
 }
 
-mac_entries :: []Nav{.Overview, .Display, .Stream, .Clipboard}
-arch_entries :: []Nav{.Stream, .Checklist}
-local_entries :: []Nav{.Display}
+mac_entries := [?]Nav{.Overview, .Display, .Stream, .Clipboard}
+arch_entries := [?]Nav{.Stream, .Checklist}
+local_entries := [?]Nav{.Display}
 
 mock_snapshot :: proc(m: Mock) -> Ui_State {
     s: Ui_State
@@ -35,7 +35,7 @@ mock_snapshot :: proc(m: Mock) -> Ui_State {
         os = "Windows 11",
         online = false,
         thunderbolt = false,
-        entries = local_entries,
+        entries = local_entries[:],
     }
     s.hosts[1] = {
         id = .Mac,
@@ -43,7 +43,7 @@ mock_snapshot :: proc(m: Mock) -> Ui_State {
         os = "macOS 27.2.1",
         online = true,
         thunderbolt = true,
-        entries = mac_entries,
+        entries = mac_entries[:],
     }
     s.hosts[2] = {
         id = .Arch,
@@ -51,7 +51,7 @@ mock_snapshot :: proc(m: Mock) -> Ui_State {
         os = "Arch Linux",
         online = true,
         thunderbolt = true,
-        entries = arch_entries,
+        entries = arch_entries[:],
         pending = "2",
     }
 

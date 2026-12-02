@@ -239,7 +239,11 @@ draw_caption :: proc(l: Board_Layout, r: Rect, work_x: f32) {
     tx := x + sc(l, Caption_Label_Inset)
     text_at(l, {tx, cy - sc(l, Caption_Text_Y)}, l.colors.text, h.name, Small_Font_Size)
     mw := measure(nil, Small_Font_Size, h.name).x
-    text_at(l, {tx + mw + sc(l, Display_Row_Gap), cy - sc(l, Caption_Text_Y)}, l.colors.text, "· 概览", Small_Font_Size)
+    sep_x := tx + mw + sc(l, Display_Row_Gap)
+    sep_y := cy - sc(l, Caption_Text_Y)
+    text_at(l, {sep_x, sep_y}, l.colors.text, "· ", Small_Font_Size)
+    sep_w := measure(nil, Small_Font_Size, "· ").x
+    text_at(l, {sep_x + sep_w, sep_y}, l.colors.text, navname(l.state.nav), Small_Font_Size)
 
     right := r.max.x
     split_x := right - sc(l, Caption_Reserved_Right)
@@ -312,12 +316,18 @@ card_icon_action :: proc(l: Board_Layout, id: int, r: Rect, icon: Icon, tip: cst
     im.PopID()
 }
 
-pill_text :: proc(l: Board_Layout, r: Rect, bg, fg: u32, text: cstring, mono: bool = false) {
-    d := im.GetWindowDrawList()
-    fill(d, r, bg, (r.max.y - r.min.y) * 0.5)
-    f := l.view.mono_font if mono else nil
+channel_pill_content :: proc(l: Board_Layout, d: ^im.DrawList, r: Rect, w: f32, fg: u32, text: cstring, icon: Icon) {
+    f := l.view.mono_font
     m := measure(f, Small_Font_Size, text)
-    text_clip(l, r, {center_x(r) - m.x * 0.5, center_y(r) - m.y * 0.5}, fg, text, Small_Font_Size, f)
+    ty := center_y(r) - m.y * 0.5
+    if w >= sc(l, Channel_Pill_Text_X) {
+        draw_icon(l, d, {r.min.x + sc(l, Channel_Pill_Icon_X + Channel_Pill_Icon_Size * 0.5), center_y(r)}, sc(l, Channel_Pill_Icon_Size), fg, icon)
+        text_x := r.min.x + sc(l, Channel_Pill_Text_X)
+        clip_max_x := max(text_x, r.max.x - sc(l, Channel_Pill_Icon_X))
+        text_clip(l, Rect{{text_x, r.min.y}, {clip_max_x, r.max.y}}, {text_x, ty}, fg, text, Small_Font_Size, f)
+    } else {
+        text_clip(l, r, {center_x(r) - m.x * 0.5, ty}, fg, text, Small_Font_Size, f)
+    }
 }
 
 dashed :: proc(d: ^im.DrawList, x0, x1, y: f32, c: u32, dash, gap, thick: f32) {
@@ -372,10 +382,8 @@ channel_body :: proc(l: Board_Layout, r: Rect) {
     max_active := max(0, lx1 - lx0)
     aw := min(atw + sc(l, Channel_Pill_Pad_X), max_active)
     ar := rect(center_x(r) - aw * 0.5, cy - sc(l, Channel_Pill_H * 0.5), aw, sc(l, Channel_Pill_H))
-    pill_text(l, ar, l.colors.accent, l.colors.on_accent, active_text, true)
-    if aw >= sc(l, Channel_Pill_Text_X) {
-        draw_icon(l, d, {ar.min.x + sc(l, Channel_Pill_Icon_X + Channel_Pill_Icon_Size * 0.5), center_y(ar)}, sc(l, Channel_Pill_Icon_Size), l.colors.on_accent, link_icon(l.state.active.link))
-    }
+    fill(d, ar, l.colors.accent, (ar.max.y - ar.min.y) * 0.5)
+    channel_pill_content(l, d, ar, aw, l.colors.on_accent, active_text, link_icon(l.state.active.link))
 
     sy := cy + sc(l, Channel_Standby_Gap_Y)
     dashed(d, lx0, lx1, sy, l.colors.track, sc(l, Channel_Dash), sc(l, Channel_Dash_Gap), sc(l, Channel_Standby_Stroke))
@@ -385,10 +393,7 @@ channel_body :: proc(l: Board_Layout, r: Rect) {
     sr := rect(center_x(r) - sw * 0.5, sy - sc(l, Channel_Standby_H * 0.5), sw, sc(l, Channel_Standby_H))
     fill(d, sr, l.colors.card, sc(l, Channel_Standby_Radius))
     stroke(d, sr, l.colors.line, sc(l, Channel_Standby_Radius), sc(l, Hairline))
-    pill_text(l, sr, alpha(l.colors.card, Transparent_Alpha), l.colors.muted, standby_text, true)
-    if sw >= sc(l, Channel_Pill_Text_X) {
-        draw_icon(l, d, {sr.min.x + sc(l, Channel_Pill_Icon_X + Channel_Pill_Icon_Size * 0.5), center_y(sr)}, sc(l, Channel_Pill_Icon_Size), l.colors.muted, link_icon(l.state.standby.link))
-    }
+    channel_pill_content(l, d, sr, sw, l.colors.muted, standby_text, link_icon(l.state.standby.link))
 }
 
 channel_card :: proc(l: Board_Layout, r: Rect) {

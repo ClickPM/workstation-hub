@@ -220,7 +220,14 @@ run_loop_iteration :: proc() -> bool {
         }
         app.frame_ready = false
         hr := render_frame()
-        if hr == 0 {
+        accepted := hr == 0
+        when DIAGNOSTICS {
+            if !accepted && probe.kind != .None && renderer_is_occluded(hr) {
+                probe.occluded = true
+                accepted = true
+            }
+        }
+        if accepted {
             app.presented += 1
             app.dirty_frames -= 1
             app.recovery_pending_present = false
@@ -347,7 +354,12 @@ run_app :: proc() -> int {
         if a == "--dark" do app.appearance = .Dark
     }
     app.mock = ui.mock_new(offline)
-    app.test_window = probe.kind == .Recovery || probe.kind == .Tray || probe.kind == .Crash
+    when DIAGNOSTICS {
+        if probe.mock_nav_set {
+            app.mock.nav = probe.mock_nav
+        }
+    }
+    app.test_window = probe.kind == .Recovery || probe.kind == .Tray || probe.kind == .Crash || probe.kind == .Capture
     if !ensure_per_monitor_v2() {
         return 1
     }
