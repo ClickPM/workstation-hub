@@ -565,15 +565,20 @@ impl<H: SunshineHost> DaemonService<H> {
         match self.pairing.run_reserved(&mut slot, &api, &req).await {
             Ok(_) => Ok(RpcResult::SunshinePairBegin(rpc::PairBeginResult {})),
             Err(failure) => {
+                use crate::sunshine::api::ApiError;
                 use crate::sunshine::pairing::Cleanup;
-                let cleanup_failed = matches!(failure.cleanup, Cleanup::Failed(_));
-                if cleanup_failed {
-                    warn!("sunshine pairing cleanup DELETE failed");
-                }
-                let suffix = if cleanup_failed {
-                    "; cleanup DELETE failed"
-                } else {
-                    ""
+                let suffix = match &failure.cleanup {
+                    Cleanup::Failed(ApiError::Timeout) => {
+                        warn!(
+                            "sunshine pairing cleanup timed out; pending sessions may remain unconfirmed"
+                        );
+                        "; cleanup timed out; pending sessions may remain unconfirmed"
+                    }
+                    Cleanup::Failed(_) => {
+                        warn!("sunshine pairing cleanup DELETE failed");
+                        "; cleanup DELETE failed"
+                    }
+                    _ => "",
                 };
                 let (code, message) = pair_error_mapping(&failure.error);
                 Err(wire_err(code, format!("{message}{suffix}")))

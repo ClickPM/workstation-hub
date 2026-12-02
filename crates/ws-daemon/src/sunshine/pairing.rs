@@ -428,7 +428,8 @@ impl PairingCoordinator {
                     }
                 }
                 n => {
-                    let cleanup = delete_all(api, &matches).await;
+                    let cleanup =
+                        delete_all(api, &matches, Instant::now() + CLEANUP_DISCOVERY_TIMEOUT).await;
                     return Err(failure(PairError::Ambiguous { count: n }, cleanup));
                 }
             }
@@ -489,11 +490,10 @@ fn failure(error: PairError, cleanup: Cleanup) -> PairFailure {
 
 const CLEANUP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// discovery 阶段的清理：重新列出 pending，按 req.peers 过滤后全部 DELETE。
+/// discovery 阶段的清理：补查 pending 与所有 DELETE 共享同一个总截止时间（CLEANUP_DISCOVERY_TIMEOUT）。
 async fn discovery_cleanup<A: PinApi>(api: &A, req: &PairRequest, branch: &str) -> Cleanup {
-    let cleanup = match tokio::time::timeout(CLEANUP_DISCOVERY_TIMEOUT, api.pending_pairings())
-        .await
-    {
+    let cleanup_deadline = Instant::now() + CLEANUP_DISCOVERY_TIMEOUT;
+    let cleanup = match tokio::time::timeout_at(cleanup_deadline, api.pending_pairings()).await {
         Ok(Ok(list)) => {
             let matches: Vec<_> = list
                 .iter()
@@ -506,17 +506,29 @@ async fn discovery_cleanup<A: PinApi>(api: &A, req: &PairRequest, branch: &str) 
             if matches.is_empty() {
                 Cleanup::NotNeeded
             } else {
-                delete_all(api, &matches).await
+                delete_all(api, &matches, cleanup_deadline).await
             }
         }
         Ok(Err(e)) => Cleanup::Failed(e),
         Err(_) => Cleanup::Failed(ApiError::Timeout),
     };
-    let count = match &cleanup {
-        Cleanup::Deleted(n) => *n,
-        _ => 0,
-    };
-    tracing::info!(branch, cleanup_count = count, "pairing discovery cleanup");
+    match &cleanup {
+        Cleanup::Failed(ApiError::Timeout) => {
+            tracing::warn!(
+                branch,
+                "pairing discovery cleanup timed out; pending sessions may remain unconfirmed"
+            );
+        }
+        Cleanup::Deleted(count) => {
+            tracing::info!(branch, cleanup_count = *count, "pairing discovery cleanup");
+        }
+        Cleanup::NotNeeded => {
+            tracing::info!(branch, cleanup_count = 0usize, "pairing discovery cleanup");
+        }
+        Cleanup::Failed(e) => {
+            tracing::warn!(branch, error = %e, "pairing discovery cleanup failed");
+        }
+    }
     cleanup
 }
 
@@ -535,20 +547,39 @@ async fn delete_one<A: PinApi>(api: &A, id: &PairingId) -> Cleanup {
     }
 }
 
-async fn delete_all<A: PinApi>(api: &A, matches: &[PendingPairing]) -> Cleanup {
+async fn delete_all<A: PinApi>(api: &A, matches: &[PendingPairing], deadline: Instant) -> Cleanup {
     let mut deleted = 0usize;
     let mut first_error = None;
-    for item in matches {
-        match api.cancel_pairing(&item.id).await {
-            Ok(true) => deleted += 1,
-            Ok(false) => {
+    for (idx, item) in matches.iter().enumerate() {
+        if Instant::now() >= deadline {
+            let unconfirmed = matches.len() - idx;
+            tracing::warn!(
+                deleted,
+                unconfirmed,
+                "sunshine pairing cleanup deadline exceeded; sessions left unconfirmed"
+            );
+            return Cleanup::Failed(ApiError::Timeout);
+        }
+        match tokio::time::timeout_at(deadline, api.cancel_pairing(&item.id)).await {
+            Ok(Ok(true)) => deleted += 1,
+            Ok(Ok(false)) => {
                 tracing::warn!(pairing_tag = %item.id.tag(), "sunshine ambiguous cleanup DELETE returned false")
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!(pairing_tag = %item.id.tag(), error = %e, "sunshine ambiguous cleanup DELETE failed");
                 if first_error.is_none() {
                     first_error = Some(e);
                 }
+            }
+            Err(_) => {
+                let unconfirmed = matches.len() - idx;
+                tracing::warn!(
+                    pairing_tag = %item.id.tag(),
+                    deleted,
+                    unconfirmed,
+                    "sunshine pairing cleanup DELETE timed out; sessions left unconfirmed"
+                );
+                return Cleanup::Failed(ApiError::Timeout);
             }
         }
     }
@@ -586,6 +617,7 @@ mod tests {
         submit_result: StdMutex<VecDeque<Result<bool, ApiError>>>,
         submit_delay: StdMutex<Option<Duration>>,
         pending_delay: StdMutex<Option<Duration>>,
+        delete_delay: StdMutex<Option<Duration>>,
         delete_fails: StdMutex<bool>,
     }
 
@@ -631,6 +663,10 @@ mod tests {
 
         async fn cancel_pairing(&self, id: &PairingId) -> Result<bool, ApiError> {
             self.calls.lock().unwrap().push("delete");
+            let delay = *self.delete_delay.lock().unwrap();
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
             if *self.delete_fails.lock().unwrap() {
                 return Err(ApiError::Status(500));
             }
@@ -1153,5 +1189,35 @@ mod tests {
             err.cleanup
         );
         assert!(!peer_left(&api));
+    }
+
+    // (review-3 #6) 发现阶段清理：补查 GET 与全部 DELETE 必须共享同一个总截止时间（3 s），
+    // 预算耗尽时立即结束并报告超时/未确认清理，不得逐个串行等满。
+    #[tokio::test(start_paused = true)]
+    async fn discovery_cleanup_shares_single_deadline_across_get_and_deletes() {
+        let api = MockPinApi::default();
+        for n in 1..=4 {
+            api.add(&id(n), "192.0.2.10");
+        }
+        *api.pending_delay.lock().unwrap() = Some(Duration::from_secs(1));
+        *api.delete_delay.lock().unwrap() = Some(Duration::from_millis(1_500));
+
+        let start = Instant::now();
+        let cleanup = discovery_cleanup(&api, &req(), "test").await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed <= CLEANUP_DISCOVERY_TIMEOUT + Duration::from_millis(50),
+            "discovery_cleanup must respect shared 3s budget, took {elapsed:?}"
+        );
+        assert!(
+            matches!(cleanup, Cleanup::Failed(ApiError::Timeout)),
+            "exhausted cleanup budget must report Timeout (unconfirmed sessions), got {cleanup:?}"
+        );
+        // 1s GET + 1.5s 第 1 次 DELETE = 2.5s，第 2 次 DELETE 会在 3.0s 截止处被截断，至少 3 条未删。
+        assert!(
+            api.pending.lock().unwrap().len() >= 3,
+            "remaining sessions should stay unconfirmed after deadline"
+        );
     }
 }
