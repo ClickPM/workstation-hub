@@ -98,16 +98,16 @@ mod daemon {
     use ws_proto::config::displays::DisplaysFile;
     use ws_proto::error_code::ErrorCode;
     use ws_proto::local::{
-        DeltaOp, DeltaOpKind, LocalCancelBootstrapParams, LocalCancelBootstrapResult,
-        LocalChannelForceParams, LocalChannelForceResult, LocalDisplayEnsureCaptureTargetParams,
-        LocalDisplayListParams, LocalDisplayListResult, LocalDisplayReadVcpParams,
-        LocalDisplaySetVcpParams, LocalDisplaySetVcpResult, LocalHealthEntry,
-        LocalHostsBootstrapParams, LocalHostsBootstrapResult, LocalHostsCheckParams,
-        LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult,
-        LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLeaseState, LocalPolicyListResult,
-        LocalPolicyReloadResult, LocalTrustListResult, LocalTrustRemoveParams,
-        LocalTrustRemoveResult, SnapshotHealth, SnapshotTransfers, StateDelta, StateSnapshot,
-        Topic, encode_raw,
+        DeltaOp, DeltaOpKind, LocalBootstrapStatus, LocalCancelBootstrapParams,
+        LocalCancelBootstrapResult, LocalChannelForceParams, LocalChannelForceResult,
+        LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams, LocalDisplayListResult,
+        LocalDisplayReadVcpParams, LocalDisplaySetVcpParams, LocalDisplaySetVcpResult,
+        LocalDisplayState, LocalHealthEntry, LocalHostsBootstrapParams, LocalHostsBootstrapResult,
+        LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams,
+        LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLeaseState,
+        LocalPolicyListResult, LocalPolicyReloadResult, LocalTrustListResult,
+        LocalTrustRemoveParams, LocalTrustRemoveResult, SnapshotHealth, SnapshotTransfers,
+        StateDelta, StateSnapshot, Topic, encode_raw,
     };
     use ws_proto::wire::Capability;
     use ws_proto::wire::event::HealthStatus;
@@ -164,6 +164,152 @@ mod daemon {
                     value: None,
                 }],
             });
+        }
+
+        fn display_delta_key(d: &LocalDisplayState) -> String {
+            let suffix = d
+                .edid_hash
+                .as_ref()
+                .map(|e| e.as_str())
+                .or(d.connector.as_deref())
+                .unwrap_or("unknown");
+            format!("{}:{suffix}", d.host_id)
+        }
+
+        fn emit_ops(&self, ops: Vec<DeltaOp>) {
+            if ops.is_empty() {
+                return;
+            }
+            let seq = self.next_seq();
+            self.broadcaster.broadcast_delta(StateDelta { seq, ops });
+        }
+
+        fn health_entry_for(&self, id: &str) -> LocalHealthEntry {
+            self.build_health_snapshot()
+                .items
+                .into_iter()
+                .find(|e| e.id == id)
+                .unwrap_or_else(|| LocalHealthEntry {
+                    id: id.to_owned(),
+                    status: HealthStatus::Degraded,
+                    message: None,
+                    lease: Some(LocalLeaseState::None),
+                })
+        }
+
+        async fn emit_channel_upsert(&self, host_id: &str) {
+            let snap = self.registry.channel_snapshots().await;
+            if let Some(ch) = snap.items.into_iter().find(|c| c.host_id == host_id)
+                && let Ok(raw) = encode_raw(&ch)
+            {
+                self.emit_topic_upsert(Topic::Channels, ch.host_id, Some(raw));
+            }
+        }
+
+        async fn emit_bootstrap_delta(&self, res: &LocalHostsBootstrapResult) {
+            if res.status != LocalBootstrapStatus::Completed {
+                return;
+            }
+            let Some(ref host_id) = res.host_id else {
+                return;
+            };
+            let snap = self.registry.hosts_snapshot().await;
+            if let Some(host) = snap.items.into_iter().find(|h| h.id == *host_id)
+                && let Ok(raw) = encode_raw(&host)
+            {
+                self.emit_topic_upsert(Topic::Hosts, host.id, Some(raw));
+            }
+        }
+
+        async fn handle_hosts_reload_outcome(&self, outcome: ReloadOutcome) {
+            match outcome {
+                ReloadOutcome::Applied {
+                    added,
+                    updated,
+                    removed,
+                    ..
+                } => {
+                    self.health.lock().expect("health").agent_alert = None;
+                    let hosts_by_id: HashMap<String, _> = self
+                        .registry
+                        .hosts_snapshot()
+                        .await
+                        .items
+                        .into_iter()
+                        .map(|h| (h.id.clone(), h))
+                        .collect();
+                    let mut ops = Vec::new();
+                    for id in added.into_iter().chain(updated) {
+                        if let Some(host) = hosts_by_id.get(&id)
+                            && let Ok(raw) = encode_raw(host)
+                        {
+                            ops.push(DeltaOp {
+                                topic: Topic::Hosts,
+                                op: DeltaOpKind::Upsert,
+                                key: id,
+                                value: Some(raw),
+                            });
+                        }
+                    }
+                    for id in removed {
+                        ops.push(DeltaOp {
+                            topic: Topic::Hosts,
+                            op: DeltaOpKind::Remove,
+                            key: id,
+                            value: None,
+                        });
+                    }
+                    self.emit_ops(ops);
+                }
+                ReloadOutcome::RolledBack { reason, .. } => {
+                    tracing::warn!(reason = %reason, "hosts.toml hot reload rolled back");
+                }
+            }
+        }
+
+        async fn handle_displays_reloaded(&self, df: DisplaysFile) {
+            self.display.update_config(df).await;
+            if let Ok(listed) = self.display.list_displays(None).await {
+                let mut ops = Vec::with_capacity(listed.displays.len());
+                for d in listed.displays {
+                    if let Ok(raw) = encode_raw(&d) {
+                        ops.push(DeltaOp {
+                            topic: Topic::Displays,
+                            op: DeltaOpKind::Upsert,
+                            key: Self::display_delta_key(&d),
+                            value: Some(raw),
+                        });
+                    }
+                }
+                self.emit_ops(ops);
+            }
+        }
+
+        async fn handle_registry_notification(&self, note: RegistryNotification) {
+            match note {
+                RegistryNotification::ChannelStateChanged { host_id, active } => {
+                    self.health
+                        .lock()
+                        .expect("health")
+                        .host_active
+                        .insert(host_id.clone(), active);
+                    self.emit_channel_upsert(&host_id).await;
+                }
+                RegistryNotification::ConfigRollbackAlert { file_name, reason } => {
+                    self.health.lock().expect("health").agent_alert =
+                        Some(format!("{file_name}: {reason}"));
+                    let entry = self.health_entry_for("agent");
+                    if let Ok(raw) = encode_raw(&entry) {
+                        self.emit_topic_upsert(Topic::Health, "agent".into(), Some(raw));
+                    }
+                }
+                RegistryNotification::RemoteEvent { host_id, .. } => {
+                    let entry = self.health_entry_for(&host_id);
+                    if let Ok(raw) = encode_raw(&entry) {
+                        self.emit_topic_upsert(Topic::Health, host_id, Some(raw));
+                    }
+                }
+            }
         }
 
         fn build_health_snapshot(&self) -> SnapshotHealth {
@@ -287,9 +433,7 @@ mod daemon {
                     .bootstrap(params)
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
-                if let Some(ref host_id) = res.host_id {
-                    self.emit_topic_upsert(Topic::Hosts, host_id.clone(), None);
-                }
+                self.emit_bootstrap_delta(&res).await;
                 Ok(res)
             })
         }
@@ -311,7 +455,7 @@ mod daemon {
                     .force_channel(&params.host_id, params.endpoint_id)
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
-                self.emit_topic_upsert(Topic::Channels, res.host_id.clone(), None);
+                self.emit_channel_upsert(&res.host_id).await;
                 Ok(res)
             })
         }
@@ -351,7 +495,22 @@ mod daemon {
                     .set_vcp(params)
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
-                self.emit_topic_upsert(Topic::Displays, edid, None);
+                if let Ok(listed) = self.display.list_displays(None).await {
+                    let mut ops = Vec::new();
+                    for d in listed.displays {
+                        if d.edid_hash.as_ref().map(|e| e.as_str()) == Some(edid.as_str())
+                            && let Ok(raw) = encode_raw(&d)
+                        {
+                            ops.push(DeltaOp {
+                                topic: Topic::Displays,
+                                op: DeltaOpKind::Upsert,
+                                key: Self::display_delta_key(&d),
+                                value: Some(raw),
+                            });
+                        }
+                    }
+                    self.emit_ops(ops);
+                }
                 Ok(res)
             })
         }
@@ -627,51 +786,15 @@ mod daemon {
         });
 
         // 配置文件热监视任务（零轮询 ReadDirectoryChangesW 事件驱动）。
-        let watch_registry = registry.clone();
+        let watch_service = service.clone();
         let watch_policy = policy.clone();
-        let watch_display = display.clone();
         let watch_paths = paths.clone();
-        let watch_bc = broadcaster.clone();
-        let watch_seq = seq.clone();
-        let watch_health = health.clone();
         let watch_task = tokio::spawn(async move {
             while let Some(ev) = watch_rx.recv().await {
                 let lower = ev.file_name.to_ascii_lowercase();
                 if lower == "hosts.toml" {
-                    match watch_registry.reload_from_disk().await {
-                        ReloadOutcome::Applied {
-                            added,
-                            updated,
-                            removed,
-                            ..
-                        } => {
-                            watch_health.lock().expect("health").agent_alert = None;
-                            let next_seq = watch_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                            let mut ops = Vec::new();
-                            for id in added.into_iter().chain(updated) {
-                                ops.push(DeltaOp {
-                                    topic: Topic::Hosts,
-                                    op: DeltaOpKind::Upsert,
-                                    key: id,
-                                    value: None,
-                                });
-                            }
-                            for id in removed {
-                                ops.push(DeltaOp {
-                                    topic: Topic::Hosts,
-                                    op: DeltaOpKind::Remove,
-                                    key: id,
-                                    value: None,
-                                });
-                            }
-                            if !ops.is_empty() {
-                                watch_bc.broadcast_delta(StateDelta { seq: next_seq, ops });
-                            }
-                        }
-                        ReloadOutcome::RolledBack { reason, .. } => {
-                            tracing::warn!(reason = %reason, "hosts.toml hot reload rolled back");
-                        }
-                    }
+                    let outcome = watch_service.registry.reload_from_disk().await;
+                    watch_service.handle_hosts_reload_outcome(outcome).await;
                 } else if lower == "policies.toml" {
                     if let Err(err) = watch_policy.reload_from_disk().await {
                         tracing::warn!(error = %err, "policies.toml hot reload rejected; keeping previous rules");
@@ -682,17 +805,7 @@ mod daemon {
                         .and_then(|raw| DisplaysFile::from_toml_str(&raw).ok())
                     {
                         Some(df) => {
-                            watch_display.update_config(df).await;
-                            let next_seq = watch_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                            watch_bc.broadcast_delta(StateDelta {
-                                seq: next_seq,
-                                ops: vec![DeltaOp {
-                                    topic: Topic::Displays,
-                                    op: DeltaOpKind::Upsert,
-                                    key: "displays".into(),
-                                    value: None,
-                                }],
-                            });
+                            watch_service.handle_displays_reloaded(df).await;
                         }
                         None => {
                             tracing::warn!(
@@ -705,54 +818,10 @@ mod daemon {
         });
 
         // 注册表状态/告警通知桥接任务。
-        let bridge_bc = broadcaster.clone();
-        let bridge_seq = seq.clone();
-        let bridge_health = health.clone();
+        let bridge_service = service.clone();
         let bridge_task = tokio::spawn(async move {
             while let Some(note) = reg_notify_rx.recv().await {
-                let next_seq = bridge_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                match note {
-                    RegistryNotification::ChannelStateChanged { host_id, active } => {
-                        bridge_health
-                            .lock()
-                            .expect("health")
-                            .host_active
-                            .insert(host_id.clone(), active);
-                        bridge_bc.broadcast_delta(StateDelta {
-                            seq: next_seq,
-                            ops: vec![DeltaOp {
-                                topic: Topic::Channels,
-                                op: DeltaOpKind::Upsert,
-                                key: host_id,
-                                value: None,
-                            }],
-                        });
-                    }
-                    RegistryNotification::ConfigRollbackAlert { file_name, reason } => {
-                        bridge_health.lock().expect("health").agent_alert =
-                            Some(format!("{file_name}: {reason}"));
-                        bridge_bc.broadcast_delta(StateDelta {
-                            seq: next_seq,
-                            ops: vec![DeltaOp {
-                                topic: Topic::Health,
-                                op: DeltaOpKind::Upsert,
-                                key: "agent".into(),
-                                value: None,
-                            }],
-                        });
-                    }
-                    RegistryNotification::RemoteEvent { host_id, .. } => {
-                        bridge_bc.broadcast_delta(StateDelta {
-                            seq: next_seq,
-                            ops: vec![DeltaOp {
-                                topic: Topic::Health,
-                                op: DeltaOpKind::Upsert,
-                                key: host_id,
-                                value: None,
-                            }],
-                        });
-                    }
-                }
+                bridge_service.handle_registry_notification(note).await;
             }
         });
 
@@ -773,6 +842,512 @@ mod daemon {
         policy.shutdown().await;
         registry.shutdown().await;
         0
+    }
+
+    #[cfg(test)]
+    mod delta_tests {
+        use super::*;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::watch;
+        use ws_agent::display::{
+            DisplayError, LocalDdcBackend, MASTER_HOST_ID, RemoteDisplayBackend,
+        };
+        use ws_agent::local_ipc::serve_connection;
+        use ws_agent::win32::ddc::{Win32DdcError, Win32Display};
+        use ws_core::channel::{ChannelEvent, ManualEnvironment};
+        use ws_core::identity::Identity;
+        use ws_proto::config::hosts::{EndpointConfig, HostConfig, LinkKind, Os};
+        use ws_proto::frame::{
+            MAX_CONTROL_FRAME_LEN, decode_payload, encode_frame, parse_frame_header,
+        };
+        use ws_proto::local::{
+            ClientKind, LocalBootstrapStatus, LocalChannelSnapshot, LocalDisplayState, LocalHello,
+            LocalHostSummary, LocalMessage, LocalMethod, LocalRequest, LocalVcpReadback, Subscribe,
+            decode_raw,
+        };
+        use ws_proto::version::API_REVISION;
+        use ws_proto::wire::event::{Event, EventBody, HealthChanged};
+        use ws_proto::wire::ids::{EdidHash, RequestId};
+        use ws_proto::wire::rpc::{CaptureTarget, Delivery, DisplayInfo, SetVcpParams, VcpValue};
+
+        const TEST_EDID: &str = "xmi27a1-66a124b6238499cd";
+        const TEST_CONNECTOR_ONLY: &str = r"\\.\DISPLAY2";
+
+        struct StaticLocalDdc;
+        impl LocalDdcBackend for StaticLocalDdc {
+            fn enumerate(&self) -> Result<Vec<Win32Display>, Win32DdcError> {
+                Ok(vec![
+                    Win32Display {
+                        device_name: r"\\.\DISPLAY1".into(),
+                        device_id: "MONITOR\\XMI27A1".into(),
+                        friendly_name: Some("XMI27A1".into()),
+                        edid_hash: Some(TEST_EDID.into()),
+                        ddc_capable: true,
+                        vcp_readback: LocalVcpReadback::ActiveOnly,
+                    },
+                    Win32Display {
+                        device_name: TEST_CONNECTOR_ONLY.into(),
+                        device_id: "MONITOR\\GENERIC".into(),
+                        friendly_name: Some("Generic".into()),
+                        edid_hash: None,
+                        ddc_capable: false,
+                        vcp_readback: LocalVcpReadback::Unreliable,
+                    },
+                ])
+            }
+            fn read_vcp(&self, _edid_hash: &str, _code: u8) -> Result<(u16, u16), Win32DdcError> {
+                Ok((0x1B, 0xFF))
+            }
+            fn set_vcp(
+                &self,
+                _edid_hash: &str,
+                _code: u8,
+                _value: u16,
+            ) -> Result<(), Win32DdcError> {
+                Ok(())
+            }
+        }
+
+        struct EmptyRemoteDisplay;
+        impl RemoteDisplayBackend for EmptyRemoteDisplay {
+            fn known_hosts(&self) -> ws_agent::display::BoxFuture<'_, Vec<String>> {
+                Box::pin(async { Vec::new() })
+            }
+            fn host_spki(
+                &self,
+                _host_id: &str,
+            ) -> ws_agent::display::BoxFuture<'_, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn list_displays(
+                &self,
+                _host_id: &str,
+            ) -> ws_agent::display::BoxFuture<'_, Result<Vec<DisplayInfo>, DisplayError>>
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn read_vcp(
+                &self,
+                _host_id: &str,
+                _edid_hash: &str,
+                _code: u8,
+            ) -> ws_agent::display::BoxFuture<'_, Result<VcpValue, DisplayError>> {
+                Box::pin(async { Err(DisplayError::NotSupported("unused".into())) })
+            }
+            fn set_vcp(
+                &self,
+                _host_id: &str,
+                _params: SetVcpParams,
+            ) -> ws_agent::display::BoxFuture<'_, Result<(), DisplayError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn ensure_capture_target(
+                &self,
+                _host_id: &str,
+                _target: CaptureTarget,
+            ) -> ws_agent::display::BoxFuture<'_, Result<EnsureCaptureTargetResult, DisplayError>>
+            {
+                Box::pin(async { Err(DisplayError::NotSupported("unused".into())) })
+            }
+        }
+
+        async fn read_msg_timeout(
+            client: &mut tokio::io::DuplexStream,
+            wait: Duration,
+        ) -> Option<LocalMessage> {
+            let mut hdr = [0u8; 4];
+            tokio::time::timeout(wait, client.read_exact(&mut hdr))
+                .await
+                .ok()?
+                .ok()?;
+            let len = parse_frame_header(hdr, MAX_CONTROL_FRAME_LEN).ok()?;
+            let mut body = vec![0u8; len];
+            tokio::time::timeout(wait, client.read_exact(&mut body))
+                .await
+                .ok()?
+                .ok()?;
+            decode_payload::<LocalMessage>(&body).ok()
+        }
+
+        async fn recv_delta(client: &mut tokio::io::DuplexStream) -> StateDelta {
+            match read_msg_timeout(client, Duration::from_secs(2))
+                .await
+                .expect("expected StateDelta frame")
+            {
+                LocalMessage::StateDelta(delta) => delta,
+                other => panic!("expected StateDelta, got {other:?}"),
+            }
+        }
+
+        async fn build_test_service() -> (
+            Arc<AgentLocalService>,
+            tokio::io::DuplexStream,
+            watch::Sender<bool>,
+            std::path::PathBuf,
+        ) {
+            let root = std::env::temp_dir().join(format!(
+                "wsh-main-delta-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let paths = AgentPaths::from_root(&root);
+            paths.ensure_dirs().unwrap();
+            let identity = Identity::generate().unwrap();
+            let env = Arc::new(ManualEnvironment::new());
+            let registry = Arc::new(
+                HostRegistry::load_and_start(RegistryConfig {
+                    paths: paths.clone(),
+                    identity: identity.clone(),
+                    env: env.clone(),
+                    channel_params: ChannelParams::default(),
+                    capabilities: vec![Capability::Ddc],
+                    check_options: CheckOptions::default(),
+                    self_write_suppressor: None,
+                    notifications: None,
+                })
+                .await
+                .unwrap(),
+            );
+            registry
+                .upsert_trusted_host(HostConfig {
+                    id: "mac".into(),
+                    label: "Mac".into(),
+                    os: Os::Macos,
+                    enabled: true,
+                    pinned_spki_sha256: "33".repeat(32).parse().unwrap(),
+                    ssh_bootstrap_target: "mac".into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "lan".into(),
+                        priority: 10,
+                        addr: "127.0.0.1:19991".parse().unwrap(),
+                        kind_hint: LinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                })
+                .await
+                .unwrap();
+
+            let displays_toml = format!(
+                r#"
+[[monitors]]
+id = "main-4k"
+label = "XMI27A1"
+mode = "shared_multi_input"
+edid_hash = "{TEST_EDID}"
+switch_cooldown_s = 0
+
+[[monitors.inputs]]
+host_id = "{MASTER_HOST_ID}"
+port_label = "USB-C"
+vcp_code = 0x60
+vcp_value = 0x1B
+vcp_readback = "active_only"
+hpd_on_switch_away = "kept"
+"#
+            );
+            let df = DisplaysFile::from_toml_str(&displays_toml).unwrap();
+            let display = Arc::new(DisplayCoordinator::new(
+                DisplayCoordinatorConfig::new(identity.host_id().to_string(), df),
+                Arc::new(StaticLocalDdc),
+                Arc::new(EmptyRemoteDisplay),
+            ));
+            let policy = Arc::new(
+                PolicyEngine::load(
+                    paths.clone(),
+                    Arc::new(LivePolicyExecutor::new(registry.clone(), display.clone())),
+                )
+                .unwrap(),
+            );
+            let bootstrap = Arc::new(BootstrapManager::new(
+                identity,
+                registry.clone(),
+                env,
+                BootstrapOptions::default(),
+            ));
+            let broadcaster = StateBroadcaster::new();
+            let service = Arc::new(AgentLocalService {
+                registry,
+                display,
+                policy,
+                bootstrap,
+                broadcaster: broadcaster.clone(),
+                seq: Arc::new(AtomicU64::new(1)),
+                health: Arc::new(StdMutex::new(HealthTracker {
+                    agent_alert: None,
+                    host_active: HashMap::new(),
+                })),
+            });
+
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            tokio::spawn(serve_connection(
+                server,
+                service.clone(),
+                broadcaster,
+                LocalIpcConfig::default(),
+                shutdown_rx,
+            ));
+
+            // 握手并订阅全部 4 个主题。
+            let hello = encode_frame(&LocalMessage::LocalHello(LocalHello {
+                api_revision: API_REVISION,
+                client_kind: ClientKind::Ui,
+                pid: std::process::id(),
+            }))
+            .unwrap();
+            client.write_all(&hello).await.unwrap();
+            let sub_req = encode_frame(&LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from([7u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::StateSubscribe,
+                params: Some(
+                    encode_raw(&Subscribe {
+                        topics: vec![
+                            Topic::Hosts,
+                            Topic::Channels,
+                            Topic::Displays,
+                            Topic::Health,
+                        ],
+                    })
+                    .unwrap(),
+                ),
+            }))
+            .unwrap();
+            client.write_all(&sub_req).await.unwrap();
+            // 消耗初始 Response + StateSnapshot。
+            let first = read_msg_timeout(&mut client, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(matches!(first, LocalMessage::Response(_)));
+            let snap = read_msg_timeout(&mut client, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(matches!(snap, LocalMessage::StateSnapshot(_)));
+
+            (service, client, shutdown_tx, root)
+        }
+
+        #[tokio::test]
+        async fn bootstrap_dry_run_emits_no_delta_and_completed_carries_host_summary() {
+            let (service, mut client, shutdown_tx, root) = build_test_service().await;
+
+            // 1. DryRunOk 绝不能发增量。
+            let dry_res = LocalHostsBootstrapResult {
+                status: LocalBootstrapStatus::DryRunOk,
+                bootstrap_id: Some("bs-dry".into()),
+                host: None,
+                port: None,
+                key_type: None,
+                sha256_fingerprint: None,
+                known_hosts_line: None,
+                host_id: Some("mac".into()),
+                pinned_spki_sha256: None,
+                os: None,
+                suggested_endpoints: None,
+                suggested_listen: None,
+                checks: None,
+                onsite_checklist: None,
+                steps: None,
+            };
+            service.emit_bootstrap_delta(&dry_res).await;
+            assert!(
+                read_msg_timeout(&mut client, Duration::from_millis(120))
+                    .await
+                    .is_none(),
+                "DryRunOk must not emit any StateDelta"
+            );
+
+            // 2. Completed 必须携带可解码的 LocalHostSummary。
+            let mut done_res = dry_res;
+            done_res.status = LocalBootstrapStatus::Completed;
+            service.emit_bootstrap_delta(&done_res).await;
+            let delta = recv_delta(&mut client).await;
+            assert_eq!(delta.ops.len(), 1);
+            assert_eq!(delta.ops[0].topic, Topic::Hosts);
+            assert_eq!(delta.ops[0].op, DeltaOpKind::Upsert);
+            assert_eq!(delta.ops[0].key, "mac");
+            let raw = delta.ops[0]
+                .value
+                .as_ref()
+                .expect("Completed Hosts Upsert must carry LocalHostSummary value");
+            let host: LocalHostSummary = decode_raw(raw).expect("decode LocalHostSummary");
+            assert_eq!(host.id, "mac");
+
+            // 3. hosts.toml 重载 Applied 必须携带 LocalHostSummary。
+            service
+                .handle_hosts_reload_outcome(ReloadOutcome::Applied {
+                    added: vec!["mac".into()],
+                    updated: vec![],
+                    removed: vec![],
+                    unchanged: vec![],
+                })
+                .await;
+            let reload_delta = recv_delta(&mut client).await;
+            assert_eq!(reload_delta.ops.len(), 1);
+            let raw = reload_delta.ops[0]
+                .value
+                .as_ref()
+                .expect("hosts reload Upsert must carry LocalHostSummary");
+            let reloaded_host: LocalHostSummary =
+                decode_raw(raw).expect("decode reloaded LocalHostSummary");
+            assert_eq!(reloaded_host.id, "mac");
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn channel_display_and_health_upserts_carry_typed_values_and_spec_keys() {
+            let (service, mut client, shutdown_tx, root) = build_test_service().await;
+
+            // 1. channel_force 携带 LocalChannelSnapshot。
+            service
+                .channel_force(LocalChannelForceParams {
+                    host_id: "mac".into(),
+                    endpoint_id: Some("lan".into()),
+                })
+                .await
+                .unwrap();
+            let ch_delta = recv_delta(&mut client).await;
+            assert_eq!(ch_delta.ops.len(), 1);
+            assert_eq!(ch_delta.ops[0].topic, Topic::Channels);
+            assert_eq!(ch_delta.ops[0].key, "mac");
+            let ch_snap: LocalChannelSnapshot = decode_raw(
+                ch_delta.ops[0]
+                    .value
+                    .as_ref()
+                    .expect("channel_force Upsert must carry LocalChannelSnapshot"),
+            )
+            .expect("decode LocalChannelSnapshot");
+            assert_eq!(ch_snap.host_id, "mac");
+
+            // 2. ChannelStateChanged 携带 LocalChannelSnapshot。
+            service
+                .handle_registry_notification(RegistryNotification::ChannelStateChanged {
+                    host_id: "mac".into(),
+                    active: true,
+                })
+                .await;
+            let ch_note_delta = recv_delta(&mut client).await;
+            assert_eq!(ch_note_delta.ops[0].topic, Topic::Channels);
+            let ch_snap2: LocalChannelSnapshot = decode_raw(
+                ch_note_delta.ops[0]
+                    .value
+                    .as_ref()
+                    .expect("ChannelStateChanged Upsert must carry LocalChannelSnapshot"),
+            )
+            .expect("decode ChannelStateChanged LocalChannelSnapshot");
+            assert_eq!(ch_snap2.host_id, "mac");
+
+            // 3. display_set_vcp 携带 LocalDisplayState 且 key 为 <host_id>:<edid_hash_or_connector>。
+            service
+                .display_set_vcp(LocalDisplaySetVcpParams {
+                    host_id: Some(MASTER_HOST_ID.into()),
+                    edid_hash: EdidHash::from(TEST_EDID),
+                    code: 0x10,
+                    value: 50,
+                    force_resync: Some(false),
+                    switch_cooldown_s: Some(0),
+                })
+                .await
+                .unwrap();
+            let disp_delta = recv_delta(&mut client).await;
+            assert_eq!(disp_delta.ops.len(), 1);
+            assert_eq!(disp_delta.ops[0].topic, Topic::Displays);
+            assert_eq!(
+                disp_delta.ops[0].key,
+                format!("{MASTER_HOST_ID}:{TEST_EDID}")
+            );
+            let disp_state: LocalDisplayState = decode_raw(
+                disp_delta.ops[0]
+                    .value
+                    .as_ref()
+                    .expect("display_set_vcp Upsert must carry LocalDisplayState"),
+            )
+            .expect("decode LocalDisplayState");
+            assert_eq!(disp_state.host_id, MASTER_HOST_ID);
+            assert_eq!(
+                disp_state.edid_hash.as_ref().map(EdidHash::as_str),
+                Some(TEST_EDID)
+            );
+
+            // 4. displays.toml 重载携带每块屏的 LocalDisplayState，并覆盖 edid_hash 与 connector 回退键。
+            service
+                .handle_displays_reloaded(DisplaysFile {
+                    monitors: Vec::new(),
+                })
+                .await;
+            let reload_disp = recv_delta(&mut client).await;
+            assert_eq!(reload_disp.ops.len(), 2);
+            let keys: Vec<String> = reload_disp.ops.iter().map(|o| o.key.clone()).collect();
+            assert!(keys.contains(&format!("{MASTER_HOST_ID}:{TEST_EDID}")));
+            assert!(keys.contains(&format!("{MASTER_HOST_ID}:{TEST_CONNECTOR_ONLY}")));
+            for op in &reload_disp.ops {
+                assert_eq!(op.topic, Topic::Displays);
+                let st: LocalDisplayState = decode_raw(
+                    op.value
+                        .as_ref()
+                        .expect("displays reload Upsert must carry LocalDisplayState"),
+                )
+                .expect("decode reloaded LocalDisplayState");
+                assert_eq!(st.host_id, MASTER_HOST_ID);
+            }
+
+            // 5. ConfigRollbackAlert 携带 "agent" 的 LocalHealthEntry。
+            service
+                .handle_registry_notification(RegistryNotification::ConfigRollbackAlert {
+                    file_name: "hosts.toml".into(),
+                    reason: "bad syntax".into(),
+                })
+                .await;
+            let alert_delta = recv_delta(&mut client).await;
+            assert_eq!(alert_delta.ops[0].topic, Topic::Health);
+            assert_eq!(alert_delta.ops[0].key, "agent");
+            let agent_health: LocalHealthEntry = decode_raw(
+                alert_delta.ops[0]
+                    .value
+                    .as_ref()
+                    .expect("ConfigRollbackAlert Upsert must carry LocalHealthEntry"),
+            )
+            .expect("decode agent LocalHealthEntry");
+            assert_eq!(agent_health.id, "agent");
+            assert_eq!(agent_health.status, HealthStatus::Degraded);
+
+            // 6. RemoteEvent 携带对应 host_id 的 LocalHealthEntry。
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: ChannelEvent::Event(Event {
+                        seq: 1,
+                        body: EventBody::HealthChanged(HealthChanged {
+                            status: HealthStatus::Healthy,
+                            message: None,
+                        }),
+                    }),
+                })
+                .await;
+            let ev_delta = recv_delta(&mut client).await;
+            assert_eq!(ev_delta.ops[0].topic, Topic::Health);
+            assert_eq!(ev_delta.ops[0].key, "mac");
+            let host_health: LocalHealthEntry = decode_raw(
+                ev_delta.ops[0]
+                    .value
+                    .as_ref()
+                    .expect("RemoteEvent Upsert must carry LocalHealthEntry"),
+            )
+            .expect("decode host LocalHealthEntry");
+            assert_eq!(host_health.id, "mac");
+            assert_eq!(host_health.status, HealthStatus::Healthy);
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
 
