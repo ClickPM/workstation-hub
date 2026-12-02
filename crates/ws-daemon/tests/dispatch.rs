@@ -903,3 +903,58 @@ async fn displays_omitted_until_first_successful_enumeration() {
     }
     assert!(saw_display_changed, "display_changed must follow recovery");
 }
+
+// (review-2 #2) trust remove 后迟到的 report_master_state 不得写回主控状态。
+#[tokio::test]
+async fn revoked_peer_late_report_master_state_does_not_repopulate() {
+    use ws_core::server::ServiceHandler;
+    let fx = fixture(Duration::ZERO, false).await;
+    let client = new_client().await;
+    trust(&fx, &client).await;
+    let conn = connect(&fx, &client).await;
+    conn.call(
+        RpcCall::PolicyReportMasterState(ReportMasterStateParams {
+            state: MasterState::Sleeping,
+        }),
+        Delivery::AtLeastOnce,
+    )
+    .await
+    .unwrap();
+    fx.trust_manager
+        .remove(&client.host_id.to_string())
+        .await
+        .unwrap();
+
+    // 模拟撤销后迟到的已派发 RPC。
+    let peer = ws_core::server::PeerInfo {
+        host_id: client.host_id,
+        remote_addr: "192.0.2.1:9999".parse().unwrap(),
+        session_id: ws_proto::wire::ids::SessionId::from([7u8; 16]),
+        connection_id: 777,
+    };
+    let _ = ServiceHandler::handle(
+        &*fx.service,
+        &peer,
+        RpcCall::PolicyReportMasterState(ReportMasterStateParams {
+            state: MasterState::Sleeping,
+        }),
+    )
+    .await;
+
+    // 重新信任并连接：未再次上报前，首份快照不得出现旧的 master_state。
+    trust(&fx, &client).await;
+    let conn2 = connect(&fx, &client).await;
+    let mut rx = conn2.take_stream1().await.expect("stream1");
+    let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let Stream1Message::Snapshot(snap) = first else {
+        panic!("expected snapshot");
+    };
+    let keys = snapshot_keys(&snap.state);
+    assert!(
+        !keys.iter().any(|k| k == "master_state"),
+        "revoked peer's late report_master_state must not survive re-trust, got keys {keys:?}"
+    );
+}

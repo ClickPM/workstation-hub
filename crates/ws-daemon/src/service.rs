@@ -181,6 +181,21 @@ impl PeerStates {
         }
     }
 
+    /// 记录主控状态：与 forget 共用 master_states 锁，锁内复核信任（防撤销后迟到 RPC 写回）。
+    pub fn set_master_state(
+        &self,
+        host: HostId,
+        state: rpc::MasterState,
+        trusted: impl FnOnce(&HostId) -> bool,
+    ) -> bool {
+        let mut states = self.master_states.lock().expect("master states poisoned");
+        if !trusted(&host) {
+            return false;
+        }
+        states.insert(host, state);
+        true
+    }
+
     /// 移除该 host 的租约与主控状态，在租约锁内计算并发布健康翻转。
     pub fn forget(&self, host: &HostId, publish: impl FnOnce(EventBody)) {
         let mut leases = self.leases.lock().expect("leases poisoned");
@@ -846,11 +861,12 @@ impl<H: SunshineHost> DaemonService<H> {
                 if params.state == rpc::MasterState::Unknown {
                     return Err(wire_err(ErrorCode::InvalidParams, "unknown master state"));
                 }
-                self.peer_states
-                    .master_states
-                    .lock()
-                    .expect("master states poisoned")
-                    .insert(peer.host_id, params.state);
+                if !self
+                    .peer_states
+                    .set_master_state(peer.host_id, params.state, |h| self.trust.is_trusted(h))
+                {
+                    return Err(wire_err(ErrorCode::PinnedKeyMismatch, "peer trust revoked"));
+                }
                 Ok(RpcResult::PolicyReportMasterState(
                     rpc::ReportMasterStateResult {},
                 ))
@@ -1214,5 +1230,28 @@ mod tests {
             err.message
         );
         assert!(super::end_session_outcome(true).is_ok());
+    }
+
+    // (review-2 #2) set_master_state 在 master_states 锁内复核信任，撤销后不写入。
+    #[test]
+    fn set_master_state_rechecks_trust_under_lock() {
+        let states = PeerStates::new();
+        let h = host();
+        let probe = states.clone();
+        assert!(
+            !states.set_master_state(h, rpc::MasterState::Sleeping, |_| {
+                assert!(
+                    probe.master_states.try_lock().is_err(),
+                    "trust check must run while master_states lock is held"
+                );
+                false
+            })
+        );
+        assert!(!states.master_states.lock().unwrap().contains_key(&h));
+        assert!(states.set_master_state(h, rpc::MasterState::Awake, |_| true));
+        assert_eq!(
+            states.master_states.lock().unwrap().get(&h),
+            Some(&rpc::MasterState::Awake)
+        );
     }
 }
