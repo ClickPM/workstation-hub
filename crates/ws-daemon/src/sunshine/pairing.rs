@@ -291,20 +291,38 @@ impl PairingCoordinator {
     ) -> Result<PairSuccess, PairFailure> {
         let start = Instant::now();
         let deadline = start + req.timeout;
+        let mut last_pending_count = 0usize;
         let matched = loop {
+            if Instant::now() >= deadline {
+                // 只在 zero-match 轮询后到达这里；GET 本身受 deadline 约束。
+                return Err(failure(
+                    PairError::NoMatchingSession {
+                        other_pending: last_pending_count,
+                    },
+                    Cleanup::NotNeeded,
+                ));
+            }
             let pending_result = tokio::select! {
                 biased;
                 changed = cancel_rx.changed() => {
                     if changed.is_ok() && *cancel_rx.borrow() {
-                        return Err(failure(PairError::Cancelled, Cleanup::NotNeeded));
+                        let cleanup = discovery_cleanup(api, req, "cancelled").await;
+                        return Err(failure(PairError::Cancelled, cleanup));
                     }
                     continue;
                 }
-                result = api.pending_pairings() => result,
+                result = tokio::time::timeout_at(deadline, api.pending_pairings()) => result,
             };
             let pending = match pending_result {
-                Ok(p) => p,
-                Err(e) => return Err(failure(PairError::Api(e), Cleanup::NotNeeded)),
+                Ok(Ok(p)) => {
+                    last_pending_count = p.len();
+                    p
+                }
+                Ok(Err(e)) => return Err(failure(PairError::Api(e), Cleanup::NotNeeded)),
+                Err(_) => {
+                    let cleanup = discovery_cleanup(api, req, "deadline during discovery").await;
+                    return Err(failure(PairError::Timeout, cleanup));
+                }
             };
             let matches: Vec<_> = pending
                 .iter()
@@ -315,7 +333,13 @@ impl PairingCoordinator {
                 .cloned()
                 .collect();
             match matches.len() {
-                1 => break matches[0].clone(),
+                1 => {
+                    if Instant::now() >= deadline {
+                        let cleanup = delete_one(api, &matches[0].id).await;
+                        return Err(failure(PairError::Timeout, cleanup));
+                    }
+                    break matches[0].clone();
+                }
                 0 => {
                     let now = Instant::now();
                     if now >= deadline {
@@ -326,11 +350,13 @@ impl PairingCoordinator {
                             Cleanup::NotNeeded,
                         ));
                     }
+                    let wake = std::cmp::min(now + self.poll_interval, deadline);
                     tokio::select! {
-                        _ = tokio::time::sleep_until(now + self.poll_interval) => {}
+                        _ = tokio::time::sleep_until(wake) => {}
                         changed = cancel_rx.changed() => {
                             if changed.is_ok() && *cancel_rx.borrow() {
-                                return Err(failure(PairError::Cancelled, Cleanup::NotNeeded));
+                                let cleanup = discovery_cleanup(api, req, "cancelled").await;
+                                return Err(failure(PairError::Cancelled, cleanup));
                             }
                         }
                     }
@@ -388,6 +414,39 @@ enum SubmitOutcome {
 
 fn failure(error: PairError, cleanup: Cleanup) -> PairFailure {
     PairFailure { error, cleanup }
+}
+
+const CLEANUP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// discovery 阶段的清理：重新列出 pending，按 req.peers 过滤后全部 DELETE。
+async fn discovery_cleanup<A: PinApi>(api: &A, req: &PairRequest, branch: &str) -> Cleanup {
+    let cleanup = match tokio::time::timeout(CLEANUP_DISCOVERY_TIMEOUT, api.pending_pairings())
+        .await
+    {
+        Ok(Ok(list)) => {
+            let matches: Vec<_> = list
+                .iter()
+                .filter(|p| {
+                    parse_session_ip(&p.address)
+                        .is_some_and(|ip| req.peers.iter().any(|peer| normalize_ip(*peer) == ip))
+                })
+                .cloned()
+                .collect();
+            if matches.is_empty() {
+                Cleanup::NotNeeded
+            } else {
+                delete_all(api, &matches).await
+            }
+        }
+        Ok(Err(e)) => Cleanup::Failed(e),
+        Err(_) => Cleanup::Failed(ApiError::Timeout),
+    };
+    let count = match &cleanup {
+        Cleanup::Deleted(n) => *n,
+        _ => 0,
+    };
+    tracing::info!(branch, cleanup_count = count, "pairing discovery cleanup");
+    cleanup
 }
 
 async fn delete_one<A: PinApi>(api: &A, id: &PairingId) -> Cleanup {
@@ -788,7 +847,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_during_slow_pending_list_returns_promptly() {
         let api = Arc::new(MockPinApi::default());
-        *api.pending_delay.lock().unwrap() = Some(Duration::from_millis(500));
+        *api.pending_delay.lock().unwrap() = Some(Duration::from_millis(200));
         let c = Arc::new(coordinator());
         let c2 = Arc::clone(&c);
         let api2 = Arc::clone(&api);
@@ -801,9 +860,15 @@ mod tests {
         let err = task.await.unwrap().unwrap_err();
         assert!(matches!(err.error, PairError::Cancelled));
         assert!(matches!(err.cleanup, Cleanup::NotNeeded));
+        // 取消的开销只是一次受约束的补列（延迟 200ms + 余量），而不是等到 pairing 超时。
+        let elapsed = start.elapsed();
         assert!(
-            start.elapsed() < Duration::from_millis(400),
-            "cancel waited for the pending list call"
+            elapsed < Duration::from_millis(400),
+            "cancel blocked beyond one bounded re-list: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancel waited for the pairing timeout"
         );
     }
 
@@ -885,5 +950,58 @@ mod tests {
         r.peers = vec!["192.0.2.10".parse().unwrap(), "192.0.2.99".parse().unwrap()];
         let result = c.pair_begin(owner_a(), &api, r).await;
         assert!(result.is_ok());
+    }
+
+    // (#10) discovery 阶段的 GET 必须在整体 deadline 内截止；
+    // 超时后做 discovery 清理（删除匹配会话），不得再 POST。
+    #[tokio::test(start_paused = true)]
+    async fn discovery_get_past_deadline_times_out_and_cleans_up() {
+        let api = MockPinApi::default();
+        api.add(&id(1), "192.0.2.10");
+        *api.pending_delay.lock().unwrap() = Some(Duration::from_millis(1500));
+        let mut r = req();
+        r.timeout = Duration::from_secs(1);
+        let err = coordinator()
+            .pair_begin(owner_a(), &api, r)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.error, PairError::Timeout),
+            "discovery GET past deadline must be Timeout, got {:?}",
+            err.error
+        );
+        let calls = api.calls.lock().unwrap();
+        assert!(
+            !calls.contains(&"submit"),
+            "no POST after discovery timeout"
+        );
+        assert!(calls.contains(&"delete"), "discovery cleanup must delete");
+        assert!(!peer_left(&api));
+    }
+
+    // (#11) discovery 阶段取消：已发现的匹配会话要被清理。
+    #[tokio::test(start_paused = true)]
+    async fn discovery_cancel_cleans_up_matching_session() {
+        let api = Arc::new(MockPinApi::default());
+        api.add(&id(1), "192.0.2.10");
+        *api.pending_delay.lock().unwrap() = Some(Duration::from_secs(1));
+        let c = Arc::new(coordinator());
+        let c2 = c.clone();
+        let api2 = api.clone();
+        let task = tokio::spawn(async move { c2.pair_begin(owner_a(), &*api2, req()).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(c.pair_cancel(&owner_a()));
+        let err = task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err.error, PairError::Cancelled),
+            "got {:?}",
+            err.error
+        );
+        assert!(
+            matches!(err.cleanup, Cleanup::Deleted(1)),
+            "cancel during discovery must delete the matching session, got {:?}",
+            err.cleanup
+        );
+        assert!(api.calls.lock().unwrap().contains(&"delete"));
     }
 }
