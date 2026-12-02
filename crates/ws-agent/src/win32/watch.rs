@@ -8,7 +8,7 @@
 //! 4. 关闭时先 `SetEvent(stop_event)`，在工作线程内 `CancelIoEx` + `GetOverlappedResult(..., true)`
 //!    确保内核彻底释放缓冲区引用后再退出并 join，无悬挂指针或线程泄漏。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -226,17 +226,18 @@ pub fn parse_notify_buffer(buf: &[u8]) -> Vec<String> {
     names
 }
 
-fn is_temp_or_backup(lower_name: &str) -> bool {
-    lower_name.contains(".tmp.")
-        || lower_name.contains(".rollback.")
-        || lower_name.ends_with(".bak")
-}
-
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use std::collections::HashSet;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+
+    fn is_temp_or_backup(lower_name: &str) -> bool {
+        lower_name.contains(".tmp.")
+            || lower_name.contains(".rollback.")
+            || lower_name.ends_with(".bak")
+    }
     use std::thread::JoinHandle;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE, INVALID_HANDLE_VALUE,
