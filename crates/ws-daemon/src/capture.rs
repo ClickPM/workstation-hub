@@ -195,8 +195,7 @@ impl<H: SunshineHost> CaptureController<H> {
         let paths = self.sunshine.paths.clone();
         let id_str = id.to_string();
         let changed = tokio::task::spawn_blocking(move || {
-            sunshine::conf::record_owned_output_name(&paths, &id_str)?;
-            sunshine::conf::set_output_name(&paths, Some(&id_str))
+            sunshine::conf::apply_virtual_output_name(&paths, &id_str)
         })
         .await
         .map_err(|e| {
@@ -300,20 +299,16 @@ impl<H: SunshineHost> CaptureController<H> {
         }
         let main = CGMainDisplayID();
         let paths = self.sunshine.paths.clone();
-        let changed = tokio::task::spawn_blocking(move || {
-            sunshine::conf::snapshot_original_output_name_if_present(&paths)?;
-            let changed = sunshine::conf::set_output_name(&paths, None)?;
-            sunshine::conf::clear_owned_output_name(&paths)?;
-            Ok::<_, sunshine::conf::ConfError>(changed)
-        })
-        .await
-        .map_err(|e| {
-            (
-                CaptureError::Conf(sunshine::conf::ConfError::Io(std::io::Error::other(e))),
-                ConfirmState::Dirty,
-            )
-        })?
-        .map_err(|e| (CaptureError::from(e), ConfirmState::Dirty))?;
+        let changed =
+            tokio::task::spawn_blocking(move || sunshine::conf::apply_physical_output_name(&paths))
+                .await
+                .map_err(|e| {
+                    (
+                        CaptureError::Conf(sunshine::conf::ConfError::Io(std::io::Error::other(e))),
+                        ConfirmState::Dirty,
+                    )
+                })?
+                .map_err(|e| (CaptureError::from(e), ConfirmState::Dirty))?;
         let state = CaptureState {
             target: CaptureTarget::Physical,
             display_id: main,

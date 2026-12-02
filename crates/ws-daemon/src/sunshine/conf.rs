@@ -343,22 +343,25 @@ fn resolve_conf_target(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn read_conf_or_empty(path: &Path) -> io::Result<(SunshineConf, bool)> {
-    let target = resolve_conf_target(path)?;
-    match fs::read_to_string(&target) {
+fn read_target_or_empty(target: &Path) -> io::Result<(SunshineConf, bool)> {
+    match fs::read_to_string(target) {
         Ok(s) => Ok((SunshineConf::parse(&s), false)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((SunshineConf::default(), true)),
         Err(e) => Err(e),
     }
 }
 
-fn write_conf_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
+fn read_conf_or_empty(path: &Path) -> io::Result<(SunshineConf, bool)> {
     let target = resolve_conf_target(path)?;
+    read_target_or_empty(&target)
+}
+
+fn write_target_atomic(target: &Path, content: &[u8]) -> io::Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mode = fsutil::file_mode(&target).unwrap_or(0o600) & 0o7777;
-    fsutil::atomic_write(&target, content, mode)?;
+    let mode = fsutil::file_mode(target).unwrap_or(0o600) & 0o7777;
+    fsutil::atomic_write(target, content, mode)?;
     Ok(())
 }
 
@@ -384,7 +387,15 @@ fn write_record(path: &Path, record: &RollbackRecord) -> Result<(), ConfError> {
 
 /// 强制三项安全键；完全满足时什么都不写，只改写值不同的键行。
 pub fn enforce(paths: &SunshinePaths) -> Result<EnforceOutcome, ConfError> {
-    let (mut conf, created_file) = read_conf_or_empty(&paths.conf_file)?;
+    enforce_with_hook(paths, || {})
+}
+
+fn enforce_with_hook(
+    paths: &SunshinePaths,
+    before_write: impl FnOnce(),
+) -> Result<EnforceOutcome, ConfError> {
+    let target = resolve_conf_target(&paths.conf_file)?;
+    let (mut conf, created_file) = read_target_or_empty(&target)?;
     let changed_keys: Vec<&'static str> = ENFORCED
         .iter()
         .filter_map(|(k, v)| (conf.get(k) != Some(*v)).then_some(*k))
@@ -419,7 +430,8 @@ pub fn enforce(paths: &SunshinePaths) -> Result<EnforceOutcome, ConfError> {
     for (key, value) in ENFORCED.iter().filter(|(k, _)| changed_keys.contains(k)) {
         conf.set(key, value);
     }
-    write_conf_atomic(&paths.conf_file, conf.render().as_bytes())?;
+    before_write();
+    write_target_atomic(&target, conf.render().as_bytes())?;
     Ok(EnforceOutcome {
         changed_keys,
         created_file,
@@ -435,13 +447,21 @@ pub struct RollbackOutcome {
 
 /// 按首次强制 / 首次接管 `output_name` 时保存的原值回滚；无记录是 no-op。
 pub fn rollback(paths: &SunshinePaths) -> Result<RollbackOutcome, ConfError> {
+    rollback_with_hook(paths, || {})
+}
+
+fn rollback_with_hook(
+    paths: &SunshinePaths,
+    before_write: impl FnOnce(),
+) -> Result<RollbackOutcome, ConfError> {
     let record = read_record(&paths.enforce_record)?;
     let output_record = read_output_name_record(&paths.output_name_record)?;
     let mut outcome = RollbackOutcome::default();
     if record.keys.is_empty() && !paths.enforce_record.exists() && output_record.is_none() {
         return Ok(outcome);
     }
-    let (mut conf, _) = read_conf_or_empty(&paths.conf_file)?;
+    let target = resolve_conf_target(&paths.conf_file)?;
+    let (mut conf, _) = read_target_or_empty(&target)?;
     let before = conf.render();
     for (key, original) in &record.keys {
         // 只有当前值仍等于本进程写入的强制值时才恢复；用户改过的保留并报冲突。
@@ -485,7 +505,8 @@ pub fn rollback(paths: &SunshinePaths) -> Result<RollbackOutcome, ConfError> {
     }
     let after = conf.render();
     if before != after {
-        write_conf_atomic(&paths.conf_file, after.as_bytes())?;
+        before_write();
+        write_target_atomic(&target, after.as_bytes())?;
     }
     for record_path in [&paths.enforce_record, &paths.output_name_record] {
         match fs::remove_file(record_path) {
@@ -506,12 +527,21 @@ fn warn_key_conflict(key: &str) {
 
 /// 设置 output_name（只接受十进制数字）；None 表示删除全部出现。
 pub fn set_output_name(paths: &SunshinePaths, value: Option<&str>) -> Result<bool, ConfError> {
+    set_output_name_with_hook(paths, value, || {})
+}
+
+fn set_output_name_with_hook(
+    paths: &SunshinePaths,
+    value: Option<&str>,
+    before_write: impl FnOnce(),
+) -> Result<bool, ConfError> {
     if let Some(v) = value
         && (v.is_empty() || !v.chars().all(|c| c.is_ascii_digit()))
     {
         return Err(ConfError::InvalidOutputName);
     }
-    let (mut conf, created) = read_conf_or_empty(&paths.conf_file)?;
+    let target = resolve_conf_target(&paths.conf_file)?;
+    let (mut conf, created) = read_target_or_empty(&target)?;
     if created && value.is_none() {
         return Ok(false);
     }
@@ -524,13 +554,95 @@ pub fn set_output_name(paths: &SunshinePaths, value: Option<&str>) -> Result<boo
     if before == after {
         return Ok(false);
     }
-    write_conf_atomic(&paths.conf_file, after.as_bytes())?;
+    before_write();
+    write_target_atomic(&target, after.as_bytes())?;
     Ok(true)
+}
+
+/// 虚拟屏切换写入：单次解析目标路径，用同一份读出内容保存首次原值并原子替换 `output_name`。
+pub fn apply_virtual_output_name(paths: &SunshinePaths, id: &str) -> Result<bool, ConfError> {
+    apply_virtual_output_name_with_hook(paths, id, || {})
+}
+
+fn apply_virtual_output_name_with_hook(
+    paths: &SunshinePaths,
+    id: &str,
+    before_write: impl FnOnce(),
+) -> Result<bool, ConfError> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(ConfError::InvalidOutputName);
+    }
+    let target = resolve_conf_target(&paths.conf_file)?;
+    let (mut conf, _) = read_target_or_empty(&target)?;
+    let mut record = read_output_name_record(&paths.output_name_record)?.unwrap_or_default();
+    if record.original.is_none() {
+        record.original = Some(capture_original_output_name(&conf));
+    }
+    record.output_name = Some(id.to_owned());
+    write_output_name_record(&paths.output_name_record, &record)?;
+
+    let before = conf.render();
+    conf.set("output_name", id);
+    let after = conf.render();
+    if before == after {
+        return Ok(false);
+    }
+    before_write();
+    write_target_atomic(&target, after.as_bytes())?;
+    Ok(true)
+}
+
+/// 物理屏切换清键：单次解析目标路径，先保存首次原值（若原本有该键），
+/// 原子清键后更新来源记录。
+pub fn apply_physical_output_name(paths: &SunshinePaths) -> Result<bool, ConfError> {
+    apply_physical_output_name_with_hook(paths, || {})
+}
+
+fn apply_physical_output_name_with_hook(
+    paths: &SunshinePaths,
+    before_write: impl FnOnce(),
+) -> Result<bool, ConfError> {
+    let target = resolve_conf_target(&paths.conf_file)?;
+    let (mut conf, created) = read_target_or_empty(&target)?;
+    let existing = read_output_name_record(&paths.output_name_record)?;
+    if !existing.as_ref().is_some_and(|rec| rec.original.is_some()) {
+        let original = capture_original_output_name(&conf);
+        if original.present {
+            let mut record = existing.unwrap_or_default();
+            record.original = Some(original);
+            write_output_name_record(&paths.output_name_record, &record)?;
+        }
+    }
+    let changed = if created {
+        false
+    } else {
+        let before = conf.render();
+        conf.remove("output_name");
+        let after = conf.render();
+        if before == after {
+            false
+        } else {
+            before_write();
+            write_target_atomic(&target, after.as_bytes())?;
+            true
+        }
+    };
+    clear_owned_output_name(paths)?;
+    Ok(changed)
 }
 
 /// 只删除第一个有效且值等于 `expected` 的 `output_name` 行，保留其余同名行。
 pub fn remove_owned_output_name(paths: &SunshinePaths, expected: &str) -> Result<bool, ConfError> {
-    let (mut conf, created) = read_conf_or_empty(&paths.conf_file)?;
+    remove_owned_output_name_with_hook(paths, expected, || {})
+}
+
+fn remove_owned_output_name_with_hook(
+    paths: &SunshinePaths,
+    expected: &str,
+    before_write: impl FnOnce(),
+) -> Result<bool, ConfError> {
+    let target = resolve_conf_target(&paths.conf_file)?;
+    let (mut conf, created) = read_target_or_empty(&target)?;
     if created || conf.get("output_name") != Some(expected) {
         return Ok(false);
     }
@@ -540,7 +652,8 @@ pub fn remove_owned_output_name(paths: &SunshinePaths, expected: &str) -> Result
     if before == after {
         return Ok(false);
     }
-    write_conf_atomic(&paths.conf_file, after.as_bytes())?;
+    before_write();
+    write_target_atomic(&target, after.as_bytes())?;
     Ok(true)
 }
 
@@ -1071,5 +1184,134 @@ mod tests {
         assert_eq!(out.conflicts, vec!["output_name".to_owned()]);
         assert!(!out.restored.iter().any(|k| k == "output_name"));
         assert!(!p.output_name_record.exists());
+    }
+
+    // (review-7 #2) 读完目标 A 之后、写入之前把符号链接改指 B，
+    // enforce / 采集切换 / rollback 均须把内容写回同一次解析出的 A，不得覆盖新目标 B。
+    #[cfg(unix)]
+    #[test]
+    fn symlink_retarget_between_read_and_write_does_not_overwrite_new_target() {
+        use std::os::unix::fs::symlink;
+
+        let retarget = |link: &Path, new_target: &Path| {
+            fs::remove_file(link).unwrap();
+            symlink(new_target, link).unwrap();
+        };
+
+        // 1. enforce
+        {
+            let (d, p) = paths();
+            fs::create_dir_all(&p.config_dir).unwrap();
+            let target_a = d.path().join("a.conf");
+            let target_b = d.path().join("b.conf");
+            let b_orig = "custom_b = keep\n";
+            fsutil::atomic_write(&target_a, b"lan_encryption_mode = 1\n", 0o600).unwrap();
+            fsutil::atomic_write(&target_b, b_orig.as_bytes(), 0o600).unwrap();
+            symlink(&target_a, &p.conf_file).unwrap();
+
+            enforce_with_hook(&p, || retarget(&p.conf_file, &target_b)).unwrap();
+            assert_eq!(
+                fs::read_to_string(&target_b).unwrap(),
+                b_orig,
+                "enforce must not overwrite retargeted symlink destination B"
+            );
+            assert!(
+                fs::read_to_string(&target_a)
+                    .unwrap()
+                    .contains("lan_encryption_mode = 2"),
+                "enforce must write back to originally resolved target A"
+            );
+        }
+
+        // 2. 采集切换（set_output_name 与 remove_owned_output_name）
+        {
+            let (d, p) = paths();
+            fs::create_dir_all(&p.config_dir).unwrap();
+            let target_a = d.path().join("a.conf");
+            let target_b = d.path().join("b.conf");
+            let b_orig = "custom_b = keep\n";
+            fsutil::atomic_write(&target_a, b"a = 1\n", 0o600).unwrap();
+            fsutil::atomic_write(&target_b, b_orig.as_bytes(), 0o600).unwrap();
+            symlink(&target_a, &p.conf_file).unwrap();
+
+            assert!(
+                set_output_name_with_hook(&p, Some("60"), || retarget(&p.conf_file, &target_b))
+                    .unwrap()
+            );
+            assert_eq!(
+                fs::read_to_string(&target_b).unwrap(),
+                b_orig,
+                "set_output_name must not overwrite retargeted destination B"
+            );
+            assert!(
+                fs::read_to_string(&target_a)
+                    .unwrap()
+                    .contains("output_name = 60")
+            );
+
+            retarget(&p.conf_file, &target_a);
+            assert!(
+                remove_owned_output_name_with_hook(&p, "60", || retarget(&p.conf_file, &target_b))
+                    .unwrap()
+            );
+            assert_eq!(
+                fs::read_to_string(&target_b).unwrap(),
+                b_orig,
+                "remove_owned_output_name must not overwrite retargeted destination B"
+            );
+            assert!(
+                !fs::read_to_string(&target_a)
+                    .unwrap()
+                    .contains("output_name")
+            );
+
+            // apply_virtual_output_name 与 apply_physical_output_name（读取、保存原值、写入同目标）
+            retarget(&p.conf_file, &target_a);
+            fsutil::atomic_write(&target_a, b"a = 1\noutput_name = 5\n", 0o600).unwrap();
+            assert!(
+                apply_virtual_output_name_with_hook(&p, "62", || retarget(&p.conf_file, &target_b))
+                    .unwrap()
+            );
+            assert_eq!(fs::read_to_string(&target_b).unwrap(), b_orig);
+            assert!(
+                fs::read_to_string(&target_a)
+                    .unwrap()
+                    .contains("output_name = 62")
+            );
+
+            retarget(&p.conf_file, &target_a);
+            assert!(
+                apply_physical_output_name_with_hook(&p, || retarget(&p.conf_file, &target_b))
+                    .unwrap()
+            );
+            assert_eq!(fs::read_to_string(&target_b).unwrap(), b_orig);
+            assert!(
+                !fs::read_to_string(&target_a)
+                    .unwrap()
+                    .contains("output_name")
+            );
+        }
+
+        // 3. rollback
+        {
+            let (d, p) = paths();
+            fs::create_dir_all(&p.config_dir).unwrap();
+            let target_a = d.path().join("a.conf");
+            let target_b = d.path().join("b.conf");
+            let a_orig = "lan_encryption_mode = 1\nwan_encryption_mode = 0\n";
+            let b_orig = "custom_b = keep\n";
+            fsutil::atomic_write(&target_a, a_orig.as_bytes(), 0o600).unwrap();
+            fsutil::atomic_write(&target_b, b_orig.as_bytes(), 0o600).unwrap();
+            symlink(&target_a, &p.conf_file).unwrap();
+            enforce(&p).unwrap();
+
+            rollback_with_hook(&p, || retarget(&p.conf_file, &target_b)).unwrap();
+            assert_eq!(
+                fs::read_to_string(&target_b).unwrap(),
+                b_orig,
+                "rollback must not overwrite retargeted destination B"
+            );
+            assert_eq!(fs::read_to_string(&target_a).unwrap(), a_orig);
+        }
     }
 }
