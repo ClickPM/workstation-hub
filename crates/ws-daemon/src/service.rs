@@ -93,7 +93,7 @@ fn end_session_outcome(ended: bool) -> Result<RpcResult, WireError> {
     if !ended {
         return Err(wire_err(
             ErrorCode::Internal,
-            "Sunshine did not end the session (status: false)",
+            "Sunshine did not confirm that the stream session ended",
         ));
     }
     Ok(RpcResult::SunshineEndSession(rpc::EndSessionResult {}))
@@ -1274,14 +1274,22 @@ mod tests {
     }
 
     // (#18) Sunshine 返回 status:false 必须变成 RPC internal 错误，不得报成功。
+    // (review-4 #7) end_session 未获确认（status: false 或空响应体）时错误文案应表述为未确认结束，
+    // 不得声称 Sunshine 明确返回了 status: false。
     #[test]
     fn end_session_status_false_is_error() {
-        let err = super::end_session_outcome(false).expect_err("status false must be an RPC error");
+        let err = super::end_session_outcome(false)
+            .expect_err("unconfirmed end_session must be an RPC error");
         assert_eq!(err.code, ws_proto::error_code::ErrorCode::Internal);
         assert!(
             err.message
-                .contains("Sunshine did not end the session (status: false)"),
+                .contains("Sunshine did not confirm that the stream session ended"),
             "unexpected message: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("status: false"),
+            "message must not claim explicit status: false: {}",
             err.message
         );
         assert!(super::end_session_outcome(true).is_ok());
