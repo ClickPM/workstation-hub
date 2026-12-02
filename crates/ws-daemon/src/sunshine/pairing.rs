@@ -220,6 +220,18 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// 已登记的在途 pairing 槽位；drop 时自动释放。
+pub(crate) struct PairSlot<'a> {
+    _guard: InflightGuard<'a>,
+    cancel_rx: watch::Receiver<bool>,
+}
+
+impl PairSlot<'_> {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.cancel_rx.borrow()
+    }
+}
+
 /// 单实例 pairing 协调器。
 pub struct PairingCoordinator {
     inflight: Mutex<Option<Inflight>>,
@@ -261,24 +273,19 @@ impl PairingCoordinator {
         false
     }
 
-    /// 执行 pairing。错误路径的 DELETE 清理结果放入 `PairFailure.cleanup`。
-    ///
-    /// 调用方必须在独立任务中把返回 future 驱动到完成：DELETE 清理是异步操作，
-    /// 无法在 future 被丢弃时同步执行。丢弃 future 会通过 RAII 释放在途槽位，
-    /// 但不再保证 Sunshine 侧会话已被 DELETE。
-    pub async fn pair_begin<A: PinApi>(
+    /// 在等待外部 API 初始化前先校验参数并登记在途槽位，防止初始化窗口内丢失 pair_cancel。
+    pub(crate) fn reserve(
         &self,
         owner: ws_core::HostId,
-        api: &A,
-        req: PairRequest,
-    ) -> Result<PairSuccess, PairFailure> {
+        req: &PairRequest,
+    ) -> Result<PairSlot<'_>, PairFailure> {
         if let Err(reason) = req.validate() {
             return Err(PairFailure {
                 error: PairError::InvalidArgument(reason),
                 cleanup: Cleanup::NotNeeded,
             });
         }
-        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         {
             let mut guard = self
                 .inflight
@@ -295,10 +302,37 @@ impl PairingCoordinator {
                 cancel: cancel_tx,
             });
         }
-        let _slot = InflightGuard {
-            inflight: &self.inflight,
-        };
-        self.pair_inner(api, &req, &mut cancel_rx).await
+        Ok(PairSlot {
+            _guard: InflightGuard {
+                inflight: &self.inflight,
+            },
+            cancel_rx,
+        })
+    }
+
+    /// 使用已登记的在途槽位执行 pairing。
+    pub(crate) async fn run_reserved<A: PinApi>(
+        &self,
+        slot: &mut PairSlot<'_>,
+        api: &A,
+        req: &PairRequest,
+    ) -> Result<PairSuccess, PairFailure> {
+        self.pair_inner(api, req, &mut slot.cancel_rx).await
+    }
+
+    /// 执行 pairing。错误路径的 DELETE 清理结果放入 `PairFailure.cleanup`。
+    ///
+    /// 调用方必须在独立任务中把返回 future 驱动到完成：DELETE 清理是异步操作，
+    /// 无法在 future 被丢弃时同步执行。丢弃 future 会通过 RAII 释放在途槽位，
+    /// 但不再保证 Sunshine 侧会话已被 DELETE。
+    pub async fn pair_begin<A: PinApi>(
+        &self,
+        owner: ws_core::HostId,
+        api: &A,
+        req: PairRequest,
+    ) -> Result<PairSuccess, PairFailure> {
+        let mut slot = self.reserve(owner, &req)?;
+        self.run_reserved(&mut slot, api, &req).await
     }
 
     async fn pair_inner<A: PinApi>(
@@ -307,6 +341,10 @@ impl PairingCoordinator {
         req: &PairRequest,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<PairSuccess, PairFailure> {
+        if *cancel_rx.borrow() {
+            let cleanup = discovery_cleanup(api, req, "cancelled").await;
+            return Err(failure(PairError::Cancelled, cleanup));
+        }
         let start = Instant::now();
         let deadline = start + req.timeout;
         let mut last_pending_count = 0usize;

@@ -509,6 +509,22 @@ impl<H: SunshineHost> DaemonService<H> {
         peer: &PeerInfo,
         params: rpc::PairBeginParams,
     ) -> Result<RpcResult, WireError> {
+        self.handle_pair_begin_with_api(peer, params, || self.sunshine.api_async())
+            .await
+    }
+
+    async fn handle_pair_begin_with_api<A, E, F, Fut>(
+        &self,
+        peer: &PeerInfo,
+        params: rpc::PairBeginParams,
+        init_api: F,
+    ) -> Result<RpcResult, WireError>
+    where
+        A: crate::sunshine::pairing::PinApi,
+        E: std::fmt::Display,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<A, E>>,
+    {
         // peer IP 集合 = 该 host 全部控制连接地址 ∪ 当前连接地址。
         let mut set: Vec<IpAddr> = vec![peer.remote_addr.ip()];
         if let Some(handle) = self.handle.get() {
@@ -520,19 +536,33 @@ impl<H: SunshineHost> DaemonService<H> {
         }
         let pin =
             Pin::new(params.pin.as_str()).map_err(|e| wire_err(ErrorCode::InvalidParams, e))?;
-        let api = self.sunshine.api_async().await.map_err(|e| {
-            wire_err(
-                ErrorCode::Internal,
-                format!("sunshine api unavailable: {e}"),
-            )
-        })?;
         let req = PairRequest {
             pin,
             client_name: params.client_name,
             peers: set,
             timeout: Duration::from_secs(u64::from(params.timeout_s)),
         };
-        match self.pairing.pair_begin(peer.host_id, &api, req).await {
+        let mut slot = self
+            .pairing
+            .reserve(peer.host_id, &req)
+            .map_err(|failure| {
+                let (code, message) = pair_error_mapping(&failure.error);
+                wire_err(code, message)
+            })?;
+        let api = match init_api().await {
+            Ok(api) => api,
+            Err(e) => {
+                if slot.is_cancelled() {
+                    let (code, message) = pair_error_mapping(&PairError::Cancelled);
+                    return Err(wire_err(code, message));
+                }
+                return Err(wire_err(
+                    ErrorCode::Internal,
+                    format!("sunshine api unavailable: {e}"),
+                ));
+            }
+        };
+        match self.pairing.run_reserved(&mut slot, &api, &req).await {
             Ok(_) => Ok(RpcResult::SunshinePairBegin(rpc::PairBeginResult {})),
             Err(failure) => {
                 use crate::sunshine::pairing::Cleanup;
@@ -1372,6 +1402,175 @@ mod tests {
         assert_eq!(
             found,
             Some((Some("physical".to_owned()), Some("987654".to_owned())))
+        );
+    }
+
+    // (review-3 #2) API 初始化期间收到 pair_cancel 不得丢失：放行后应立即返回 pair_cancelled、
+    // 不提交 PIN，并清理已出现的匹配会话。
+    #[tokio::test]
+    async fn pair_cancel_during_api_init_cancels_pairing() {
+        use crate::sunshine::api::ApiError;
+        use crate::sunshine::pairing::{PairingId, PendingPairing, PinApi};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct DummyHost;
+        impl SunshineHost for DummyHost {
+            fn verify_install(
+                &self,
+            ) -> Result<crate::sunshine::install::InstallInfo, crate::sunshine::install::InstallError>
+            {
+                unimplemented!()
+            }
+            fn set_credentials(
+                &self,
+                _: &crate::sunshine::creds::AdminCredentials,
+            ) -> Result<(), crate::sunshine::HostError> {
+                unimplemented!()
+            }
+            fn restart(&self) -> Result<(), crate::sunshine::HostError> {
+                unimplemented!()
+            }
+        }
+        struct DummyDdc;
+        impl crate::display::DdcBackend for DummyDdc {
+            fn list(&self) -> Result<Vec<crate::display::DisplayInfo>, crate::display::DdcError> {
+                Ok(Vec::new())
+            }
+            fn read_vcp(
+                &self,
+                _: &str,
+                _: u8,
+            ) -> Result<crate::display::VcpValue, crate::display::DdcError> {
+                unimplemented!()
+            }
+            fn write_vcp(&self, _: &str, _: u8, _: u16) -> Result<(), crate::display::DdcError> {
+                unimplemented!()
+            }
+        }
+        struct DummyPower;
+        impl PowerControl for DummyPower {
+            fn display_sleep(
+                &self,
+            ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+            fn display_wake(
+                &self,
+            ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        #[derive(Clone)]
+        struct RecordingPinApi {
+            submitted: Arc<AtomicBool>,
+            deleted: Arc<AtomicUsize>,
+        }
+        impl PinApi for RecordingPinApi {
+            async fn pending_pairings(&self) -> Result<Vec<PendingPairing>, ApiError> {
+                Ok(vec![PendingPairing {
+                    id: "11111111111111111111111111111111".parse().unwrap(),
+                    name: "roth".to_owned(),
+                    address: "127.0.0.1".to_owned(),
+                }])
+            }
+            async fn submit_pin(
+                &self,
+                _: &PairingId,
+                _: &Pin,
+                _: &str,
+                _: tokio::time::Instant,
+            ) -> Result<bool, ApiError> {
+                self.submitted.store(true, Ordering::SeqCst);
+                Ok(true)
+            }
+            async fn cancel_pairing(&self, _: &PairingId) -> Result<bool, ApiError> {
+                self.deleted.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sunshine = Arc::new(Sunshine::new(
+            crate::sunshine::SunshinePaths::with_dirs(tmp.path().join("sc"), tmp.path().join("ss")),
+            Arc::new(DummyHost),
+        ));
+        let store = crate::trust::TrustStore::load(&tmp.path().join("trust.toml")).unwrap();
+        let tls = ws_core::tls::TrustStore::new(vec![]);
+        let slot = HandleSlot::new();
+        let tm = Arc::new(TrustManager::new(store, tls, slot.clone()));
+        let cfg = crate::config::parse_daemon_config("[network]\nlisten = [\"127.0.0.1:7443\"]\n")
+            .unwrap();
+        let svc = Arc::new(DaemonService::new(
+            Arc::new(DisplayService::new(Arc::new(DummyDdc), host().to_string())),
+            Arc::new(DummyPower),
+            sunshine,
+            #[cfg(target_os = "macos")]
+            None,
+            cfg,
+            host(),
+            slot,
+            tm,
+            PairingCoordinator::new(Duration::from_secs(1)),
+        ));
+        let peer = PeerInfo {
+            host_id: host(),
+            remote_addr: "127.0.0.1:9999".parse().unwrap(),
+            session_id: SessionId::from([1u8; 16]),
+            connection_id: 1,
+        };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let api = RecordingPinApi {
+            submitted: Arc::new(AtomicBool::new(false)),
+            deleted: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let svc_task = Arc::clone(&svc);
+        let peer_task = peer.clone();
+        let started_task = Arc::clone(&started);
+        let release_task = Arc::clone(&release);
+        let api_task = api.clone();
+        let task = tokio::spawn(async move {
+            svc_task
+                .handle_pair_begin_with_api(
+                    &peer_task,
+                    rpc::PairBeginParams {
+                        pin: rpc::PairPin::new("1234"),
+                        client_name: "wsc".to_owned(),
+                        timeout_s: 10,
+                    },
+                    move || async move {
+                        started_task.notify_one();
+                        release_task.notified().await;
+                        Ok::<_, &'static str>(api_task)
+                    },
+                )
+                .await
+        });
+
+        started.notified().await;
+        // 正在等待 API 初始化：此时发起 pair_cancel 必须命中在途槽位。
+        assert!(
+            svc.pairing.pair_cancel(&peer.host_id),
+            "pair_cancel during API init must match the inflight pairing"
+        );
+        release.notify_one();
+
+        let err = task
+            .await
+            .unwrap()
+            .expect_err("cancelled pairing must fail");
+        assert_eq!(err.code, ErrorCode::PairCancelled);
+        assert!(
+            !api.submitted.load(Ordering::SeqCst),
+            "cancelled pairing must never submit PIN"
+        );
+        assert_eq!(
+            api.deleted.load(Ordering::SeqCst),
+            1,
+            "pending session discovered on cancel must be cleaned up"
         );
     }
 }
