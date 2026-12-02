@@ -43,7 +43,7 @@
 | 自检 | `host.info` / `host.privacy_status` | C→S | OS 版本、Sunshine 状态。macOS 额外返回：Sunshine 的屏幕录制、辅助功能、系统录音 TCC 状态，以及 ws-daemon 的剪贴板访问策略（`NSPasteboard.accessBehavior`）；Linux 额外返回：`i2c` 权限、`gsd-power` 挂起设置（当前用户与 `gdm` 两侧分开报）、GDM 自动登录、Sunshine `setcap` 状态。字段与取值见 § 1.5 |
 | 自检 | `host.network_interfaces` | C→S | 列出远端接口，**含网桥成员关系**（如 `bridge0: [en0 wired, en7 usb_ethernet, en2..en4 thunderbolt]`）与监听状态，`kind` 取值见 § 1.5；只作为提示，客户端最终仍按本机出口网卡判定 |
 | 显示 | `display.list` | C→S | `edid_hash?`、`uuid?`、`connector?`、`hpd`、`ddc_capable`、`is_virtual`（是否为本项目创建的虚拟屏；其他虚拟屏不列出）。没有 EDID 的显示器省略 `edid_hash`，平台给不出的 `uuid` / `connector` 省略，见 § 1.5 |
-| 显示 | `display.read_vcp` | C→S | `{ edid_hash, code }` → `{ value, max }`；用于推导 owner，可靠性由该输入的 `vcp_readback` 标注（`active_only`：本机是当前源时可靠，读失败即判定本机不是当前源；`unreliable`：不参与推导）。E13 实测：XMI27A1 上 Windows 为 `active_only`（非当前源时报 `ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND`），Mac 为 `unreliable`（E13 经 `m1ddc` 测得，它同样走 IOAVService；`ws-daemon` 自实现后复测） |
+| 显示 | `display.read_vcp` | C→S | `{ edid_hash, code }` → `{ value, max }`；用于推导 owner，可靠性由该输入的 `vcp_readback` 标注（`active_only`：本机是当前源时可靠，读失败即判定本机不是当前源；`unreliable`：不参与推导）。实测：XMI27A1 上 Windows（E13）为 `active_only`（非当前源时报 `ERROR_GRAPHICS_DDCCI_INVALID_MESSAGE_COMMAND`）；Mac HDMI（2026-12-01 现场实测，`ws-daemon` 自实现的 IOAVService）为 `active_only`（当前源返回 `17`，非当前源校验应答失败报 `invalid DDC reply`；历史说明：E13 经 `m1ddc` 测得随机值，系 `m1ddc` 未校验应答所致） |
 | 显示 | `display.set_vcp` | C→S | `{ edid_hash, code, value, expected_owner, switch_cooldown_s? }`。`expected_owner` 是客户端推导出的当前视频源主机的 `host_id`（SPKI 哈希的 64 位小写十六进制，规则 4；不是 `hosts.toml` 的 `id`）。服务端先比较再设置：只在 `expected_owner` 等于本机 `host_id` 时继续，否则返回 `cas_mismatch`、不碰总线；再执行冷却时间，时长取请求里的 `switch_cooldown_s`（客户端从 `displays.toml` 对应 monitor 带上），省略为 4 s；**幂等**。**写入返回成功不代表生效**（E13：非当前源的 `SetVCPFeature` 返回成功、被显示器静默丢弃），切换结果以 `active_only` 输入的读回确认 |
 | 显示 | `display.ensure_capture_target` | C→S | mac：`{ target: physical\|virtual }`，**幂等**。`physical`（默认）：确保没有本项目创建的虚拟屏、Sunshine 不设 `output_name`；`virtual`（仅当该输入 `hpd_on_switch_away = "dropped"`）：确保虚拟屏存在（**不设为主显示器**），把它当前的 `CGDirectDisplayID` 写入 `output_name` 并重启 Sunshine，再从 Sunshine 日志确认选中的就是该编号（指向不存在的编号时 Sunshine 静默改采物理屏，E2）。返回 `{ target, display_id }`。只在 Sunshine 托管已生效时提供（§ 3.4「Sunshine 托管」）；未生效时 ServerHello 不声明 `virtual_display`，本方法返回 `not_supported`，不碰 `sunshine.conf`、不重启 Sunshine |
 | 电源 | `policy.report_master_state` | C→S | `{ state: awake\|idle\|sleeping\|lid_closed }`；只能尽力投递，以租约过期为准 |
@@ -55,7 +55,7 @@
 | 会话 | `session.ping` | C→S | `{}` → `{}`；由 `ws-core` 框架直接应答，不进去重缓存、不交给业务处理器；用于升档探测与被提升 Standby 的 Active 保活 |
 | 剪贴板 | `clipboard.offer` | 双向（仅 Win ↔ Mac） | 只含元数据：`{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name, size, mtime}], image?{w, h} }`；**不预先计算内容哈希** |
 | 剪贴板 | `clipboard.pull` | C↔S | 申请一次性 `ticket`（TTL 60s，绑定 `offer_id` 与对端身份）→ 在数据连接上传输，按分片用 BLAKE3 校验 |
-| 事件 | `event.display_changed` / `event.owner_changed` / `event.health_changed` / `event.clip_offer` | S→C | 带会话序号 `seq`，可重放。`owner_changed`：服务端不推导 owner（Mac 读回为 `unreliable`），只在某 `edid_hash` 出现、消失、HPD 变化，或本机实际写了 `0x60` 时发 `{ edid_hash }`，省略 `owner` 表示请主控端重新推导。`health_changed` 表示服务端整体健康：任一主控端（按 `host_id`，以它最近续租的会话为准，旧会话的到期不计）的 `presence_lease` 过期即 `degraded`（`message = "presence lease expired"`），全部恢复即 `healthy`（`message = "presence lease renewed"`）；撤销某主控端的信任（`trust remove`）时移除它的租约与主控状态记录，此后它的续租与到期都不再计入，移除后整体恢复即 `healthy`（`message = "presence lease removed"`）；只在整体状态翻转时发 |
+| 事件 | `event.display_changed` / `event.owner_changed` / `event.health_changed` / `event.clip_offer` | S→C | 带会话序号 `seq`，可重放。`owner_changed`：服务端不推导 owner（由主控端汇总各端 `display.read_vcp` 统一推导），只在某 `edid_hash` 出现、消失、HPD 变化，或本机实际写了 `0x60` 时发 `{ edid_hash }`，省略 `owner` 表示请主控端重新推导。`health_changed` 表示服务端整体健康：任一主控端（按 `host_id`，以它最近续租的会话为准，旧会话的到期不计）的 `presence_lease` 过期即 `degraded`（`message = "presence lease expired"`），全部恢复即 `healthy`（`message = "presence lease renewed"`）；撤销某主控端的信任（`trust remove`）时移除它的租约与主控状态记录，此后它的续租与到期都不再计入，移除后整体恢复即 `healthy`（`message = "presence lease removed"`）；只在整体状态翻转时发 |
 | 本地 | `event.hosts_changed` | agent 内部 | 注册表变更后通知 Host Actor 做差量协调 |
 
 ### 1.4 会话、顺序与幂等（审计 C1）
@@ -256,7 +256,7 @@ switch_cooldown_s = 4
   port_label = "HDMI-1"
   vcp_code = 0x60
   vcp_value = 17
-  vcp_readback = "unreliable"       # E13：m1ddc get input 无论是否为当前源都返回随机值
+  vcp_readback = "active_only"      # 2026-12-01 现场实测：ws-daemon 自实现 IOAVService 校验应答，非当前源报 invalid DDC reply（E13 用 m1ddc 曾读到随机值）
   hpd_on_switch_away = "kept"       # E13 / E2：XMI27A1 切到 USB-C 后 Mac 的 HDMI 仍在线
 ```
 
