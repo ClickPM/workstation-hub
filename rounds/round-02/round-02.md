@@ -1382,6 +1382,138 @@ systemctl --user daemon-reload && systemctl --user enable --now ws-daemon
 - **待现场**：没有新增。仍是 Mac `0x60` 读回和虚拟屏画面目视确认；验收 9 的真机熄屏排在 R2 最后。
 - **失败项**：没有。
 
+### 2026-12-01 · 第八批：审查第 2 轮整改
+
+范围：按「代码审查 · 第 2 轮」的判定修第 1–15 条，并按五类在 `ws-daemon` 内做同类自查。第 16 条（Mac 真机熄屏 → 唤醒）按计划留到 R2 最后，本批不做。起点 `b205647`，未 push。证据：Mac `/tmp/ws-r2b8/`，Arch `~/ws-r2b8/`。
+
+**提交**（02 先行，按条目与自查类别单独提交）
+
+| 提交 | 条目 | 内容 |
+|---|---|---|
+| `f14b886` | 02 (#11) | 契约：`sunshine.manage = true` 时 `admin_url` 须为固定端点 `https://127.0.0.1:47990`（末尾 `/` 可选）；`manage = false` 时不校验 |
+| `64386f0` | #11 | 对齐 `ws-proto` 与 `ws-daemon` 的 `admin_url` 校验，`manage = false` 时放行 |
+| `3bf7437` | #1 | UDS 关闭先停 listener、清理 socket 并排空在途请求，再释放 `TrustLock` |
+| `b49db41` | #2 | `report_master_state` 在锁内复核信任，阻止已撤销对端迟到写回 |
+| `ecfc2b3` | #7 | `atomic_replace` 仅在 `create_new` 成功后才在错误分支删除临时文件 |
+| `a7698b3` | #15 | UDS 关闭测试改为直接读取原始字节断言 EOF / 连接重置 |
+| `5e285d6` | #3 | 配对发现阶段零匹配到期退出时执行有界 `discovery_cleanup` |
+| `78a3dfb` | #4 | `submit_pin` 将发现截止时间覆盖到 TCP / TLS / HTTP 握手与发出请求前 |
+| `a394b2e` | #5 | 首次 `ensure_capture_target physical` 确认实际采集屏并保存确认后的 `display_id` |
+| `e34354e` | #6 | 回滚与 macOS 启动清理只删除确认由本项目写入的那一行 |
+| `7c76b75` | #8 | 启动日志不可读时（`live_enforced = None`）不重启 Sunshine，按托管未确认处理 |
+| `eaa83fc` | #12 | `read_tail_capped` 改用 `Read::take(LOG_READ_CAP)` 封顶读取字节数 |
+| `090aad8` | #10 | macOS 终止 Sunshine 前经 `proc_pidinfo` + `proc_pidpath` 核对路径与启动时间 |
+| `313e2cf` | #9 | `host.info` 与 Linux `host.privacy_status` 阻塞探测移入 `spawn_blocking` |
+| `d8dbef4` | #13 | Linux `libddcutil` 不支持的 VCP 状态码映射为 `DdcError::UnsupportedVcp` |
+| `17d3fd8` | #14 | Linux `getxattr` 返回 `ENODATA` 映射为 `sunshine_setcap = Some(false)` |
+| `5b628fd` | 自查 · 类 1 | 配对发现阶段 `pending_pairings` 返回 API 错误时执行 `discovery_cleanup`；提交前复核取消状态 |
+| `5449139` | 自查 · 类 3 | 异步 Sunshine / capture / trust 处理器中的同步文件读写移入 `spawn_blocking` |
+| `2f2a493` | 自查 · 类 5 | 小日志文件缺启动标记返回 `None`；`end_session` 缺布尔 `status` 不判成功；GDM 配置非 `NotFound` 读错误返回 `None` |
+
+- **逐提交门禁**：18 个代码提交（`64386f0`..`2f2a493`）均在 Mac 与 Arch 分别通过 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --locked -- -D warnings`（Arch 通过 `git archive` + `tar -m` 解包逐个检查），全部 18/18 rc 0（Mac `per-commit-mac.txt`、Arch `per-commit-arch.txt`）。`f14b886` 只改 02。
+
+**逐条：改法 / 测试 / 修复前是否失败**
+- **#1 UDS 退出顺序**：`UdsServer` 用 `JoinSet` 追踪已接受连接，idle 读帧响应 `stop` 通知；`run()` 退出时先停 listener、`cleanup()` 删除 socket，再等待全部在途请求完成；`run.rs` 先 `uds_task.await`、再 `server.shutdown().await`、最后 `drop(_lock)`。
+  - 测试：`local::tests::shutdown_waits_for_inflight_trust_write_and_closes_idle`。
+  - 修复前：失败（`UdsServer::run must not return before in-flight trust write finishes`）。
+- **#2 `report_master_state` 复核信任**：`PeerStates` 新增 `set_master_state`，在持有 `master_states` 锁期间复核 `self.trust.is_trusted(host_id)`，拒绝已撤销对端的迟到写回。
+  - 测试：集成测试 `tests/dispatch.rs::revoked_peer_late_report_master_state_does_not_repopulate`、单测 `service::tests::set_master_state_rechecks_trust_under_lock`。
+  - 修复前：失败（`got keys ["displays", "health", "lease", "master_state"]`）。
+- **#3 发现阶段零匹配到期清理**：`sunshine/pairing.rs` 两处零匹配到期退出分支改为调用有界 `discovery_cleanup`，仍返回 `PairError::NoMatchingSession`。
+  - 测试：`sunshine::pairing::tests::zero_match_deadline_cleans_up_session_arriving_during_final_sleep`。
+  - 修复前：失败（`got NotNeeded`）。
+  - 实机见下验收 8b。
+- **#4 提交 PIN 前执行发现截止**：`sunshine/api.rs` 与 `pairing.rs` 把发现截止 `deadline` 传入 `submit_pin`，`exchange_inner` 用 `timeout_at(deadline, ...)` 约束 TCP + TLS + HTTP/1 握手并在 `send_request` 前复核 `Instant::now() >= deadline`；请求发出后仍沿用响应宽限期；`ApiError::Timeout` 映射为 `PairError::Timeout` 并清理。
+  - 测试：`submit_pin_enforces_send_deadline_before_http_send`、`submit_pin_send_deadline_timeout_maps_to_pair_timeout_and_deletes`。
+  - 修复前：失败（`called Result::unwrap_err() on an Ok value: true`）。
+- **#5 物理屏首次确认与保存 `display_id`**：`CaptureState.display_id` 改为非可选 `u32`；新增 `PhysicalConfirmAction` 判定，首次请求（`Unknown`）或主屏变更时先读运行日志确认 Sunshine 实际选中的屏，不符则重启并保存 `display_id`；`service.rs` 的快照与 RPC 直接用已确认的 `display_id`，不再现查 `CGMainDisplayID()`。
+  - 测试：`capture::tests::physical_confirmation_decision`、`verify_or_restart_checks_live_log_before_confirming`、`service::tests::snapshot_uses_stored_confirmed_physical_display_id`。
+  - 修复前：失败（`first physical request with Unknown state must not skip confirmation`）。
+- **#6 只删确认拥有的配置行**：`sunshine/conf.rs` 新增 `remove_first` 与 `remove_owned_output_name`，`rollback` 改用 `remove_first`，macOS 启动清理改用 `remove_owned_output_name` + 清除来源记录 + 重启确认，保留用户手写的后续同名行。
+  - 测试：`rollback_removes_only_first_owned_duplicate_line`、`remove_owned_output_name_preserves_subsequent_user_line`。
+  - 修复前：失败（`user duplicate line must be preserved, got: x = 1`）。
+- **#7 `atomic_replace` 临时文件清理归属**：仅在 `OpenOptions::create_new` 成功后标记 `created = true`，错误分支只在 `created` 为真时删除临时文件。
+  - 测试：`fsutil::tests::atomic_replace_preserves_preexisting_temp_file`。
+  - 修复前：失败（`pre-existing temp file must not be removed`）。
+- **#8 启动日志不可读时不重启 Sunshine**：`sunshine/mod.rs` 的 `needs_restart` 第三参改为 `Option<bool>`，仅在 `Some(false)`（确认不符）或 `changed` 时重启；`None`（日志截断或无启动标记，无法确认）不重启，最终由确认步骤返回 `EnforceUnconfirmed`，关闭采集控制。
+  - 测试：`needs_restart_decision_table`、`live_enforced_none_when_startup_marker_outside_window_does_not_restart`。
+  - 修复前：失败（`unknown live_enforced must not trigger Sunshine restart`）。
+  - 实机见下 F8。
+- **#9 `host.info` 与 Linux 隐私探测移出工作线程**：`rpc/host.rs` 新增 `host_info_async` / `host_info_with` 与 Linux `linux_privacy_with`，全部经 `spawn_blocking` 执行；`service.rs` 的 `RpcCall::HostInfo` 改调 `host_info_async`。
+  - 测试：`host_info_runs_probe_off_tokio_worker_thread`（双平台）、`linux_privacy_status_runs_probe_off_tokio_worker_thread`（Arch）。
+  - 修复前：失败（`left: ThreadId(2), right: ThreadId(2)`）。
+- **#10 macOS 终止进程前校验路径与启动时间**：`platform/macos/sunshine.rs` 通过 `proc_pidinfo(PROC_PIDTBSDINFO)` 读取启动时间（`pbi_start_tvsec` / `pbi_start_tvusec`），配合 `proc_pidpath` 前后复核启动时间构造 `ProcessIdentity`；拆出 `terminate_matching_processes`，在发 `SIGTERM`、存活轮询与发 `SIGKILL` 前均核对完整身份，身份变化即视为原进程已退出。
+  - 测试：`pid_reused_before_sigterm_sends_no_signal`、`pid_reused_after_sigterm_sends_no_sigkill`、`same_process_past_deadline_receives_sigkill`、`process_identity_reads_current_process_stably`。
+  - 修复前：失败（`assertion failed: !killed`）。
+- **#11 `admin_url` 校验对齐**：先改 02 § 3（`f14b886`），再同步 `ws-proto/src/config/daemon.rs`、`ws-proto/tests/protocol.rs` 与 `ws-daemon/src/config.rs`：`manage = true` 时仅接受 `https://127.0.0.1:47990`（末尾 `/` 可选）；`manage = false` 时不校验 `admin_url`。
+  - 测试：`ws-proto` 配置单测与集成测试、`ws-daemon::config::tests` 对应正负用例。
+  - 修复前：失败（`ws-proto` 在 `manage = true` 时放行 `https://[::1]:47990`；`ws-daemon` 在 `manage = false` 时误拒 `https://[::1]:47990`）。
+- **#12 日志末尾读取封顶**：`sunshine/log.rs` 拆出 `read_tail_capped`，改用 `reader.take(cap).read_to_end`。
+  - 测试：`read_tail_capped_bounds_bytes_appended_after_seek`。
+  - 修复前：失败（`read must not exceed cap 1024, got 3075`）。
+- **#13 Linux 不支持的 VCP 码映射**：`platform/linux/ddc.rs` 将 `DDCRC_REPORTED_UNSUPPORTED`（`-3005`）与 `DDCRC_DETERMINED_UNSUPPORTED`（`-3012`）映射为 `DdcError::UnsupportedVcp`（对应线协议 `not_supported`）。
+  - 测试：`platform::linux::ddc::tests::unsupported_vcp_status_codes_map_to_unsupported_vcp`（Arch）。
+  - 修复前：失败（`left: Io("ddca_get_non_table_vcp_value: rc -3005"), right: UnsupportedVcp`）。
+- **#14 Linux `getxattr` 的 `ENODATA` 映射**：`platform/linux/privacy.rs` 为 `SetcapStatus` 增加 `known: bool`，`getxattr` 返回 `< 0` 且 `errno == ENODATA` 时返回 `known: true, has_cap_sys_admin: false`，其余错误仍为 `known: false`；`rpc/host.rs` 用 `known.then_some(has_cap_sys_admin)`。
+  - 测试：`platform::linux::privacy::tests::setcap_enodata_is_known_false_and_enoent_is_unknown`（Arch）。
+  - 修复前：失败（`ENODATA on existing file must be known (cap absent)`）。
+- **#15 UDS 关闭测试断言原始 EOF / 重置**：`local.rs` 直接调用 `stream.read(&mut byte)` 断言返回 `Ok(0)` 或 `ConnectionReset` / `BrokenPipe`，收到任意字节直接失败；新增 `close_check_rejects_invalid_frame_bytes` 验证对端发送 4 字节 0 长度非法帧但不关连接时新检查判失败。
+  - 修复前：失败（旧 `read_frame_async` 把非法帧解包错误当成「已关闭」误判通过）。
+
+**自查新增（按五类在 `ws-daemon` 内排查）**
+1. **配对退出路径是否清理已出现的待配对会话（新增，`5b628fd`）**：`sunshine/pairing.rs` 发现阶段 `pending_pairings()` 返回 `Err(e)` 时原直接返回 `Cleanup::NotNeeded`；改为走有界 `discovery_cleanup`，并在 `matches.len() == 1` 后提交前复核 `*cancel_rx.borrow()`。
+   - 测试：`discovery_api_error_runs_cleanup`。修复前失败（`got NotNeeded`）。
+2. **配对截止时间是否覆盖到实际发出 HTTP 请求（无新增）**：逐处核对 `pairing.rs` 与 `api.rs`，发现循环、`GET /api/pin`、`submit_pin` 的连接/TLS/HTTP 握手与 `send_request` 前复核均已受 `deadline` 约束。
+3. **异步处理器里的同步子进程、文件读取或 `sleep`（新增，`5449139`）**：`sunshine/mod.rs` 新增 `api_async()` 并将 `read_run` / `status` / `restart_and_wait_for` / `ensure_admin_credentials` / `ensure_managed` 中的同步配置/凭据/元数据 I/O 移入 `spawn_blocking`；`service.rs` 的 `handle_pair_begin`、`SunshineEndSession`、`TrustManager::add_client`/`remove` 的原子写+fsync、`capture.rs` 的 `conf::*` 及 `rpc/host.rs` macOS 隐私查询均改走 `spawn_blocking`。
+   - 回归验证：全部既有 `sunshine` / `capture` / `service` / `dispatch` 单测与集成测试双平台通过（属于无外在语义变化的调度重构）。
+4. **改写 Sunshine 配置时是否只动自己确认拥有的行（无新增）**：逐处核对 `conf.rs`、`capture.rs`、`run.rs`，`enforce`、`rollback` 与启动清理均已限定到确认拥有的首行或来源记录匹配的行。
+5. **「无法确认」是否被当成「确认不符」或「确认相符」（新增，`2f2a493`）**：
+   - `sunshine/log.rs`：`read_tail_capped` 对小于 1 MiB 但不含 `Sunshine version:` 标记的日志原返回 `Some(RunLog)` 导致 `live_enforced` 判 `Some(false)` 触发误重启，改为返回 `Ok(None)`；
+   - `sunshine/session.rs`：JSON 缺少布尔 `status` 字段时原 `unwrap_or(true)` 误判成功，改为 `unwrap_or(false)`；
+   - `platform/linux/privacy.rs` + `rpc/host.rs`：`GdmAutologin` 增加 `known: bool`，`/etc/gdm/custom.conf` 非 `NotFound` 的读取错误映射为 `None`（未知）而非 `Some(false)`。
+   - 测试：`read_current_run_small_file_without_marker_is_none`、`missing_or_non_bool_status_is_not_confirmed_success`、`gdm_autologin_distinguishes_not_found_from_read_error`（Arch）。前两项修复前均失败，Linux 项在 Arch 通过。
+
+**门禁（`2f2a493`）**
+- 两台机器均持测试锁跑完整 `scripts/validate.sh`，7 步全过：
+  - Mac：362 个测试（`ws-daemon` 166 + 16；`Z-mac-validate.txt`）。
+  - Arch：351 个测试（`ws-daemon` 156 + 15；`~/ws-r2b8/Z-arch-validate.txt`），差额为 macOS 专有测试。
+- Windows 交叉检查：`cargo check -p ws-daemon --target x86_64-pc-windows-msvc --locked` 通过。
+- 规则 2 自查：`grep -rn "/api/apps/close" crates/` 仍仅命中 `crates/ws-daemon/src/sunshine/session.rs:7`。
+
+**现场测试**（HEAD `2f2a493` release 构建；7443 按「归已安装服务所有」顺序操作，测完恢复服务）
+- **F8（#8，Mac 实测）：通过**（`F8-summary.txt`、`F8-daemon-padded.log`、`F8-daemon-normal.log`）。
+  - 测前 Sunshine PID `91706`。向 `~/.config/sunshine/sunshine.log` 追加填充至 `1,280,647` 字节（启动标记落在末尾 1 MiB 之外），启动测试 daemon：
+  - daemon 告警 `sunshine manage chain failed; capture control unavailable error=enforced values not confirmed live: [...]`，正常监听；Sunshine PID 仍为 `91706`（未重启）；客户端看到 `capabilities=[Ddc, PowerDisplay, Sunshine]`（无 `VirtualDisplay`），`capture:virtual` 返回 `not_supported`。
+  - 还原日志（5,647 字节）后重启测试 daemon：日志输出 `sunshine managed: enforce confirmed live`，Sunshine PID 仍为 `91706`。
+- **验收 3（双向，含 #2 验证）：通过**（`live-part2.txt`）。
+  - `identity show`：Mac `2e0961ab`、Arch `3a88d73f`；`identity.pem` 与 `sunshine-admin.cred` 均为 `0600`。
+  - 双向未受信密钥被拒（`PinnedKeyMismatch`）；经 UDS `trust add-client` 后可连；远端 QUIC 调 `trust.*` 均返回 `unknown_method`；`trust remove` 立即断开活跃连接（Arch 1673 ms、Mac 4392 ms），之后重连被拒；重加信任后快照不含已撤销前的旧 `master_state`。
+- **验收 7（双向）：通过**（`live-part2.txt`）。
+  - Mac `sunshine.status` 为 SCK + `videotoolbox`，Arch 为 KMS + `vaapi`；Arch `host.privacy_status` 报 `sunshine_setcap: Some(true)`、`gdm_autologin_enabled: Some(true)`；两台 Sunshine PID 全程不变（Mac `91706`、Arch `346540`）。
+- **验收 8（Arch moonlight-qt 6.2.0 → Mac Sunshine，经 `192.168.100.169`）：通过**（`live-part2.txt`、`acc8bc.txt`、`acc8b-exact.txt`）。
+  - 8a（空发现到期，`timeout_s = 2`）：返回 `pair_no_pending_session`，日志 `pairing discovery cleanup branch="no matching session at deadline" cleanup_count=0`，`GET /api/pin` 为 0。
+  - 8b（发现到期时 Moonlight 恰在末尾休眠窗口建出会话，`delay = 1.60 s`）：2006 ms 返回 `pair_no_pending_session`，日志 `pairing discovery cleanup branch="no matching session at deadline" cleanup_count=1`，`GET /api/pin` 为 0（无孤儿会话）。
+  - 8c（发现阶段取消，`cancel` 延迟 300 ms）：返回 `pair_cancelled`，日志 `pairing discovery cleanup branch="cancelled" cleanup_count=0`，`GET /api/pin` 为 0。
+  - 8d（错误 PIN）：10010 ms 返回 `pin_rejected`，`GET /api/pin` 为 0。
+  - 8e（正常配对）：19 ms 成功，Sunshine 客户端 1 → 2，随后 `unpair` 还原只剩 `ROG`，`GET /api/pin` 为 0。
+- **验收 9（双向，不含 Mac 真机熄屏）：通过**（`live-part2.txt`）。
+  - 双向 `display_sleep` 返回 `not_supported`，`display_wake` 返回 ok。
+  - Mac → Arch：`lease:3000` 到期收到 `degraded`，续租收到 `healthy`。
+  - Arch → Mac：KA2 `lease:3000` 到期收到 `degraded`，`trust remove` KA2 后 KA1 立即收到 `healthy`（"presence lease removed"）。
+
+**结束状态与脱敏检查**
+- 两台已安装服务已恢复运行（安装二进制仍为 `ded78db`，未重装）：
+  - Mac LaunchAgent `state = running`，pid `37197`，`runs = 1`，只监听 `10.0.0.2:7443` / `192.168.100.169:7443`；
+  - Arch `ws-daemon.service` `active (running)`，Main PID `1080722`，`NRestarts=0`，只监听 `10.0.0.3:7443` / `192.168.100.130:7443`。
+- 全部基线文件 sha256 与测前逐字节一致（`final-verify.txt`）：Mac `sunshine.conf` / `daemon.toml` / `trust.toml`；Arch `sunshine.conf` / `daemon.toml` / `trust.toml` / `Moonlight.conf`。
+- 两台 `trust list` 为空；无残留来源记录或强制项回滚记录；Mac Sunshine 客户端仅剩 `ROG`、`GET /api/pin` 为 0；Arch `sunshine_state.json` 未动；无残留测试进程；端口锁与测试锁均已释放。
+- 脱敏检查（规则 8）：两台证据目录（Mac `/tmp/ws-r2b8/`、Arch `~/ws-r2b8/`）及 Mac 服务日志中，Sunshine 管理凭据值、所用测试 PIN、配对握手字段（`salt=` / `clientchallenge=` 等）命中均为 0。
+
+**偏离、失败项与待现场**
+- **偏离**：无。
+- **失败项**：无。
+- **待现场**：无新增。仍是 Mac `0x60` 读回、虚拟屏画面目视确认，以及第 16 条（验收 9 Mac 真机熄屏 → 唤醒，排在 R2 最后）。
+
 ## 现场批次（待所有者就绪）
 
 1. **Mac 读回 `0x60` 的可靠性（验收 5 后半，决定 Mac HDMI 输入的 `vcp_readback`）**
