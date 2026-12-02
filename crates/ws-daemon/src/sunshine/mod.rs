@@ -166,7 +166,7 @@ impl<H: SunshineHost> Sunshine<H> {
         Ok(conf::enforce(&self.paths)?)
     }
 
-    pub fn rollback(&self) -> Result<(), SunshineError> {
+    pub fn rollback(&self) -> Result<conf::RollbackOutcome, SunshineError> {
         Ok(conf::rollback(&self.paths)?)
     }
 

@@ -44,7 +44,16 @@ mod imp {
                 }),
             "rollback" => sunshine()
                 .and_then(|s| s.rollback().map_err(|e| e.to_string()))
-                .map(|()| println!("rollback: ok")),
+                .map(|out| {
+                    println!(
+                        "rollback: ok restored={} conflicts={}",
+                        out.restored.len(),
+                        out.conflicts.len()
+                    );
+                    if !out.conflicts.is_empty() {
+                        println!("conflicts (kept user values): {}", out.conflicts.join(", "));
+                    }
+                }),
             "ensure-creds" => {
                 let s = sunshine()?;
                 match s.ensure_admin_credentials().await {

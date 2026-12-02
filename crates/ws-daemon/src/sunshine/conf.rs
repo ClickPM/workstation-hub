@@ -350,15 +350,31 @@ pub fn enforce(paths: &SunshinePaths) -> Result<EnforceOutcome, ConfError> {
     })
 }
 
+/// 回滚结果：恢复了的键与被用户改动保留的键。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RollbackOutcome {
+    pub restored: Vec<String>,
+    pub conflicts: Vec<String>,
+}
+
 /// 按首次强制时保存的原值回滚；无记录是 no-op。
-pub fn rollback(paths: &SunshinePaths) -> Result<(), ConfError> {
+pub fn rollback(paths: &SunshinePaths) -> Result<RollbackOutcome, ConfError> {
     let record = read_record(&paths.enforce_record)?;
+    let mut outcome = RollbackOutcome::default();
     if record.keys.is_empty() && !paths.enforce_record.exists() {
-        return Ok(());
+        return Ok(outcome);
     }
     let (mut conf, _) = read_conf_or_empty(&paths.conf_file)?;
     let before = conf.render();
     for (key, original) in &record.keys {
+        // 只有当前值仍等于本进程写入的强制值时才恢复；用户改过的保留并报冲突。
+        let enforced = ENFORCED.iter().find(|(k, _)| k == key).map(|(_, v)| *v);
+        let still_owned = enforced.is_some_and(|v| conf.get(key) == Some(v));
+        if !still_owned {
+            warn_key_conflict(key);
+            outcome.conflicts.push(key.clone());
+            continue;
+        }
         if original.present {
             if original.line.is_empty() {
                 conf.set(key, &original.value);
@@ -368,6 +384,7 @@ pub fn rollback(paths: &SunshinePaths) -> Result<(), ConfError> {
         } else {
             conf.remove(key);
         }
+        outcome.restored.push(key.clone());
     }
     let after = conf.render();
     if before != after {
@@ -379,7 +396,14 @@ pub fn rollback(paths: &SunshinePaths) -> Result<(), ConfError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    Ok(())
+    Ok(outcome)
+}
+
+fn warn_key_conflict(key: &str) {
+    tracing::warn!(
+        key,
+        "sunshine conf key user-edited after enforce; kept on rollback"
+    );
 }
 
 /// 设置 output_name（只接受十进制数字）；None 表示删除全部出现。
@@ -606,6 +630,54 @@ mod tests {
         assert!(!text.contains("lan_encryption_mode"));
         assert!(!text.contains("wan_encryption_mode"));
         assert!(!text.contains("origin_web_ui_allowed"));
+    }
+
+    fn user_edit(conf: &std::path::Path, key: &str, value: &str) {
+        let text = fs::read_to_string(conf).unwrap();
+        let mut c = SunshineConf::parse(&text);
+        c.set(key, value);
+        fsutil::atomic_write(conf, c.render().as_bytes(), 0o600).unwrap();
+    }
+
+    #[test]
+    fn rollback_keeps_user_edit_when_original_absent() {
+        let (_d, p) = paths();
+        fs::create_dir_all(&p.config_dir).unwrap();
+        fsutil::atomic_write(&p.conf_file, b"x = 1\n", 0o600).unwrap();
+        enforce(&p).unwrap();
+        // 用户把强制值 2 改成 5：原记录是「键不存在」，回滚不得动它。
+        user_edit(&p.conf_file, "lan_encryption_mode", "5");
+        let out = rollback(&p).unwrap();
+        let text = fs::read_to_string(&p.conf_file).unwrap();
+        assert!(
+            text.contains("lan_encryption_mode = 5"),
+            "user edit must be kept, got: {text}"
+        );
+        assert!(!p.enforce_record.exists());
+        assert_eq!(out.conflicts, vec!["lan_encryption_mode".to_string()]);
+        assert!(!out.restored.iter().any(|k| k == "lan_encryption_mode"));
+        // 未动过的两键照常移除（原记录为不存在）。
+        assert_eq!(out.restored.len(), 2);
+    }
+
+    #[test]
+    fn rollback_keeps_user_edit_when_original_present() {
+        let (_d, p) = paths();
+        fs::create_dir_all(&p.config_dir).unwrap();
+        fsutil::atomic_write(&p.conf_file, b"lan_encryption_mode = 1\n", 0o600).unwrap();
+        enforce(&p).unwrap();
+        // 用户接管后改成 7：不得恢复成原始的 1。
+        user_edit(&p.conf_file, "lan_encryption_mode", "7");
+        let out = rollback(&p).unwrap();
+        let text = fs::read_to_string(&p.conf_file).unwrap();
+        assert!(
+            text.contains("lan_encryption_mode = 7"),
+            "user edit must be kept, got: {text}"
+        );
+        // 未动过的键照常恢复 / 移除。
+        assert!(!text.contains("origin_web_ui_allowed"));
+        assert_eq!(out.conflicts, vec!["lan_encryption_mode".to_string()]);
+        assert_eq!(out.restored.len(), 2);
     }
 
     #[test]
