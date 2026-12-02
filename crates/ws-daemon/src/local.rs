@@ -14,7 +14,9 @@ use ws_proto::version::API_MIN_REVISION;
 
 impl Drop for UdsServer {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if !self.cleaned {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -116,7 +118,8 @@ fn param_text<'a>(params: &'a [(String, ParamValue)], key: &str) -> Option<&'a s
 
 pub struct UdsServer {
     path: PathBuf,
-    listener: UnixListener,
+    listener: Option<UnixListener>,
+    cleaned: bool,
 }
 
 impl UdsServer {
@@ -148,7 +151,8 @@ impl UdsServer {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         Ok(Self {
             path: path.to_path_buf(),
-            listener,
+            listener: Some(listener),
+            cleaned: false,
         })
     }
 
@@ -156,20 +160,34 @@ impl UdsServer {
         &self.path
     }
 
-    pub fn cleanup(&self) {
-        let _ = std::fs::remove_file(&self.path);
+    pub fn cleanup(&mut self) {
+        if !self.cleaned {
+            let _ = std::fs::remove_file(&self.path);
+            self.cleaned = true;
+        }
     }
 
-    /// accept 循环直到 cancel 通知。
+    /// accept 循环直到 stop 通知；退出前停止接受新连接、清理 socket 并等待在途写入完成。
     pub async fn run(
-        self,
+        mut self,
         trust: Arc<crate::service::TrustManager>,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
         let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        loop {
+        let mut tasks = tokio::task::JoinSet::new();
+        while !*stop.borrow() {
+            while tasks.try_join_next().is_some() {}
+            let Some(listener) = self.listener.as_ref() else {
+                break;
+            };
             tokio::select! {
-                accept = self.listener.accept() => {
+                biased;
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        break;
+                    }
+                }
+                accept = listener.accept() => {
                     match accept {
                         Ok((stream, _)) => {
                             let permit = match semaphore.clone().try_acquire_owned() {
@@ -180,9 +198,10 @@ impl UdsServer {
                                 }
                             };
                             let trust2 = trust.clone();
-                            tokio::spawn(async move {
+                            let stop2 = stop.clone();
+                            tasks.spawn(async move {
                                 let _permit = permit;
-                                handle_connection(stream, trust2).await;
+                                handle_connection(stream, trust2, stop2).await;
                             });
                         }
                         Err(e) => {
@@ -191,18 +210,30 @@ impl UdsServer {
                         }
                     }
                 }
-                changed = stop.changed() => {
-                    if changed.is_ok() && *stop.borrow() {
-                        break;
-                    }
-                }
             }
         }
+        drop(self.listener.take());
         self.cleanup();
+        while tasks.join_next().await.is_some() {}
     }
 }
 
-async fn handle_connection(mut stream: UnixStream, trust: Arc<crate::service::TrustManager>) {
+async fn wait_stop(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    if *stop.borrow() {
+        return;
+    }
+    while stop.changed().await.is_ok() {
+        if *stop.borrow() {
+            return;
+        }
+    }
+}
+
+async fn handle_connection(
+    mut stream: UnixStream,
+    trust: Arc<crate::service::TrustManager>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
     // 只接受同 uid 的本机进程。
     let cred = match stream.peer_cred() {
         Ok(c) => c,
@@ -212,9 +243,15 @@ async fn handle_connection(mut stream: UnixStream, trust: Arc<crate::service::Tr
         return;
     }
     // 首帧必须是 LocalHello 且 api_revision 兼容。
-    let hello = tokio::time::timeout(HELLO_TIMEOUT, read_frame_async(&mut stream)).await;
-    let Ok(Ok(payload)) = hello else {
-        return;
+    let payload = tokio::select! {
+        biased;
+        _ = wait_stop(&mut stop) => return,
+        hello = tokio::time::timeout(HELLO_TIMEOUT, read_frame_async(&mut stream)) => {
+            let Ok(Ok(payload)) = hello else {
+                return;
+            };
+            payload
+        }
     };
     let Ok(ws_proto::local::LocalMessage::LocalHello(hello)) =
         decode_payload::<ws_proto::local::LocalMessage>(&payload)
@@ -225,9 +262,15 @@ async fn handle_connection(mut stream: UnixStream, trust: Arc<crate::service::Tr
         return;
     }
     loop {
-        let frame = tokio::time::timeout(IDLE_TIMEOUT, read_frame_async(&mut stream)).await;
-        let Ok(Ok(payload)) = frame else {
-            return;
+        let payload = tokio::select! {
+            biased;
+            _ = wait_stop(&mut stop) => return,
+            frame = tokio::time::timeout(IDLE_TIMEOUT, read_frame_async(&mut stream)) => {
+                let Ok(Ok(payload)) = frame else {
+                    return;
+                };
+                payload
+            }
         };
         // hello 之后只接受 Request；其它任何帧或解码失败一律关闭连接。
         let Ok(ws_proto::local::LocalMessage::Request(req)) =
@@ -740,5 +783,71 @@ mod tests {
         drop(stuck);
         let _ = stop_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    // (#1) 退出时必须先停止接受请求并等待在途 UDS 写入完成及 socket 清理，再返回（释放 TrustLock）。
+    #[tokio::test]
+    async fn shutdown_waits_for_inflight_trust_write_and_closes_idle() {
+        use crate::service::{HandleSlot, TrustManager};
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("ws.sock");
+        let trust_path = tmp.path().join("trust.toml");
+        let store = crate::trust::TrustStore::load(&trust_path).unwrap();
+        let tls = ws_core::tls::TrustStore::new(vec![]);
+        let tm = Arc::new(TrustManager::new(store, tls, HandleSlot::new()));
+        let server = UdsServer::bind(&sock).unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let mut uds_task = tokio::spawn(server.run(tm.clone(), stop_rx));
+
+        // 1. 建立一条空闲连接（只发 hello，不发请求）：关闭时不得卡住 30s IDLE_TIMEOUT。
+        let mut idle = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let hello = ws_proto::local::LocalMessage::LocalHello(ws_proto::local::LocalHello {
+            api_revision: ws_proto::version::API_REVISION,
+            client_kind: ws_proto::local::ClientKind::Cli,
+            pid: std::process::id(),
+        });
+        write_frame_async(&mut idle, &hello).await.unwrap();
+
+        // 2. 持住 store 锁，让第二条连接的 trust.add_client 停在写入路径中。
+        let guard = tm.lock_store_for_test().await;
+        let spki = "dd".repeat(32);
+        let sock2 = sock.clone();
+        let spki2 = spki.clone();
+        let client_task = tokio::spawn(async move {
+            let params = encode_text_map(&[("spki_sha256", &spki2), ("label", "inflight")]);
+            call_once(&sock2, &request(LocalMethod::TrustAddClient, Some(params))).await
+        });
+        // 等待服务端接收并进入 dispatch（阻塞在 store.lock()）。
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // 3. 触发退出：在途写尚未结束，uds_task 不得提前返回。
+        let _ = stop_tx.send(true);
+        let premature = tokio::time::timeout(Duration::from_millis(120), &mut uds_task).await;
+        assert!(
+            premature.is_err(),
+            "UdsServer::run must not return before in-flight trust write finishes"
+        );
+
+        // 4. 放开 store 锁后，写入落盘、空闲连接退出、socket 清理，uds_task 迅速返回。
+        drop(guard);
+        let resp = tokio::time::timeout(Duration::from_secs(2), client_task)
+            .await
+            .expect("client timed out")
+            .unwrap()
+            .expect("call_once failed");
+        assert!(resp.outcome.is_ok());
+        tokio::time::timeout(Duration::from_secs(2), &mut uds_task)
+            .await
+            .expect("UdsServer::run must finish promptly after in-flight write completes")
+            .unwrap();
+        assert!(!sock.exists(), "socket must be removed before run returns");
+        let reloaded = crate::trust::TrustStore::load(&trust_path).unwrap();
+        assert!(
+            reloaded
+                .list()
+                .iter()
+                .any(|c| c.spki_sha256.to_string() == spki),
+            "trust write must be committed before run returns"
+        );
     }
 }

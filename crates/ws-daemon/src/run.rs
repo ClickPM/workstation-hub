@@ -262,7 +262,7 @@ async fn run_inner() -> i32 {
 
     // 9. UDS accept loop。
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    tokio::spawn(uds_server.run(trust_manager.clone(), stop_rx));
+    let uds_task = tokio::spawn(uds_server.run(trust_manager.clone(), stop_rx));
 
     // 10. macOS 热插拔监听（事件驱动，无轮询）。不丢当前值：初扫期间的变化也要补刷新。
     #[cfg(target_os = "macos")]
@@ -299,10 +299,15 @@ async fn run_inner() -> i32 {
         _ = sigterm.recv() => {}
     }
     info!("shutting down");
+    // 先停本地 UDS 并等待在途写入与 socket 清理完成，再关 QUIC 并释放 TrustLock。
     let _ = stop_tx.send(true);
+    if let Err(e) = uds_task.await {
+        warn!(error = %e, "uds server task join error during shutdown");
+    }
     if let Some(server) = handle_slot.take() {
         server.shutdown().await;
     }
+    drop(_lock);
     0
 }
 

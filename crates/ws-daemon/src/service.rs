@@ -241,6 +241,13 @@ impl TrustManager {
         self.store.lock().await.list()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn lock_store_for_test(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, crate::trust::TrustStore> {
+        self.store.lock().await
+    }
+
     /// 写文件在前，TLS TrustStore 在后。返回 created。
     pub async fn add_client(
         &self,
