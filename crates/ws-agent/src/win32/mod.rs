@@ -1,0 +1,16 @@
+//! Win32 平台层；规则 6 允许 `unsafe` 的唯一位置（每处必须附 `// SAFETY:` 注释）。
+
+pub mod ipc;
+
+#[cfg(feature = "agent")]
+pub mod atomic;
+#[cfg(feature = "agent")]
+pub mod crash;
+#[cfg(feature = "agent")]
+pub mod ddc;
+#[cfg(feature = "agent")]
+pub mod dpapi;
+#[cfg(feature = "agent")]
+pub mod egress;
+#[cfg(feature = "agent")]
+pub mod sensors;
