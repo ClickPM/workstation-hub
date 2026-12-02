@@ -5,6 +5,8 @@
 pub mod win32;
 
 #[cfg(feature = "agent")]
+pub mod bootstrap;
+#[cfg(feature = "agent")]
 pub mod check;
 #[cfg(feature = "agent")]
 pub mod display;
