@@ -40,14 +40,6 @@ pub enum AtomicWriteError {
     NotDurable(io::Error),
 }
 
-impl AtomicWriteError {
-    pub fn source(&self) -> &io::Error {
-        match self {
-            AtomicWriteError::NotReplaced(e) | AtomicWriteError::NotDurable(e) => e,
-        }
-    }
-}
-
 /// 同目录临时文件 + fsync + rename 的原子写入，区分失败阶段。
 pub fn atomic_replace(path: &Path, bytes: &[u8], mode: u32) -> Result<(), AtomicWriteError> {
     let parent = path.parent().ok_or_else(|| {

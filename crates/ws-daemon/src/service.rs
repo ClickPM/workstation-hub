@@ -248,39 +248,31 @@ impl TrustManager {
         label: &str,
     ) -> Result<bool, crate::trust::TrustError> {
         let mut store = self.store.lock().await;
+        // NotDurable：rename 已生效，照常同步 TLS，再把持久化错误报给调用方（02 § 3.4）。
+        let outcome = match store.add_client(spki, label) {
+            Err(e @ crate::trust::TrustError::NotDurable { .. }) => Err(e),
+            Err(e) => return Err(e),
+            ok => ok,
+        };
         let normalized = crate::trust::normalize_spki(spki);
-        let existed_before = store
-            .list()
-            .iter()
-            .any(|c| c.spki_sha256.to_string() == normalized);
-        let result = store.add_client(spki, label);
-        let applied =
-            result.is_ok() || matches!(result, Err(crate::trust::TrustError::NotDurable { .. }));
-        if !applied {
-            return Err(result.expect_err("not applied implies err"));
-        }
-        let created = !existed_before;
         if let Ok(id) = normalized.parse::<HostId>() {
             self.tls.insert(id);
         }
         let short: String = normalized.chars().take(8).collect();
-        info!(spki = %short, created, "trust add/update");
-        match result {
-            Ok(_) => Ok(created),
-            Err(e) => Err(e),
-        }
+        info!(spki = %short, created = ?outcome.as_ref().ok(), "trust add/update");
+        outcome
     }
 
     /// 写文件在前，TLS 移除与断连在后。返回 removed。
     pub async fn remove(&self, spki: &str) -> Result<bool, crate::trust::TrustError> {
         let mut store = self.store.lock().await;
-        let result = store.remove(spki);
-        let removed = match &result {
-            Ok(r) => *r,
-            Err(crate::trust::TrustError::NotDurable { .. }) => true,
-            Err(_) => return Err(result.expect_err("err")),
+        // NotDurable：条目已从生效的文件里移除，照常断连，再报告持久化错误。
+        let outcome = match store.remove(spki) {
+            Err(e @ crate::trust::TrustError::NotDurable { .. }) => Err(e),
+            Err(e) => return Err(e),
+            ok => ok,
         };
-        if removed {
+        if matches!(outcome, Ok(true) | Err(_)) {
             let normalized = crate::trust::normalize_spki(spki);
             if let Ok(id) = normalized.parse::<HostId>() {
                 self.tls.remove(&id);
@@ -292,10 +284,7 @@ impl TrustManager {
             let short: String = normalized.chars().take(8).collect();
             info!(spki = %short, "trust remove");
         }
-        match result {
-            Ok(_) => Ok(removed),
-            Err(e) => Err(e),
-        }
+        outcome
     }
 }
 
@@ -1055,6 +1044,46 @@ mod tests {
     }
 
     #[cfg(unix)]
+    // (#7) remove 的 NotDurable 同样保持内存与 TLS 同步。
+    #[tokio::test]
+    async fn not_durable_trust_remove_keeps_memory_and_tls_in_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("trustdir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trust.toml");
+        let store = crate::trust::TrustStore::load(&path).unwrap();
+        let tls = ws_core::tls::TrustStore::new(vec![]);
+        let mgr = TrustManager::new(store, tls, HandleSlot::new());
+        let spki = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        mgr.add_client(spki, "t").await.unwrap();
+        let id: HostId = spki.parse().unwrap();
+        assert!(mgr.is_trusted(&id));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result = mgr.remove(spki).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err(), "dir fsync must fail under 0o300");
+        assert!(
+            !mgr.is_trusted(&id),
+            "tls trust must be removed on NotDurable"
+        );
+        assert!(
+            !mgr.list()
+                .await
+                .iter()
+                .any(|c| c.spki_sha256.to_string() == spki),
+            "memory list must drop the entry on NotDurable"
+        );
+        let reloaded = crate::trust::TrustStore::load(&path).unwrap();
+        assert!(
+            !reloaded
+                .list()
+                .iter()
+                .any(|c| c.spki_sha256.to_string() == spki),
+            "disk must agree with memory after restoring 0o700"
+        );
+    }
+
     #[tokio::test]
     async fn not_durable_trust_write_keeps_memory_and_tls_in_sync() {
         use std::os::unix::fs::PermissionsExt;
