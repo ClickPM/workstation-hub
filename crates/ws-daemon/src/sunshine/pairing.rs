@@ -337,7 +337,10 @@ impl PairingCoordinator {
                     last_pending_count = p.len();
                     p
                 }
-                Ok(Err(e)) => return Err(failure(PairError::Api(e), Cleanup::NotNeeded)),
+                Ok(Err(e)) => {
+                    let cleanup = discovery_cleanup(api, req, "api error during discovery").await;
+                    return Err(failure(PairError::Api(e), cleanup));
+                }
                 Err(_) => {
                     let cleanup = discovery_cleanup(api, req, "deadline during discovery").await;
                     return Err(failure(PairError::Timeout, cleanup));
@@ -353,6 +356,10 @@ impl PairingCoordinator {
                 .collect();
             match matches.len() {
                 1 => {
+                    if *cancel_rx.borrow() {
+                        let cleanup = delete_one(api, &matches[0].id).await;
+                        return Err(failure(PairError::Cancelled, cleanup));
+                    }
                     if Instant::now() >= deadline {
                         let cleanup = delete_one(api, &matches[0].id).await;
                         return Err(failure(PairError::Timeout, cleanup));
@@ -536,6 +543,7 @@ mod tests {
     #[derive(Default)]
     struct MockPinApi {
         pending: StdMutex<Vec<PendingPairing>>,
+        pending_errors: StdMutex<VecDeque<ApiError>>,
         calls: StdMutex<Vec<&'static str>>,
         submit_result: StdMutex<VecDeque<Result<bool, ApiError>>>,
         submit_delay: StdMutex<Option<Duration>>,
@@ -559,6 +567,9 @@ mod tests {
             let delay = *self.pending_delay.lock().unwrap();
             if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
+            }
+            if let Some(err) = self.pending_errors.lock().unwrap().pop_front() {
+                return Err(err);
             }
             Ok(self.pending.lock().unwrap().clone())
         }
@@ -1081,6 +1092,28 @@ mod tests {
             err.error
         );
         assert!(matches!(err.cleanup, Cleanup::Deleted(1)));
+        assert!(!peer_left(&api));
+    }
+
+    // (自查 Cat-1) 发现阶段 GET /api/pin 遇到瞬时错误退出时，也必须尝试有界清理已出现的会话。
+    #[tokio::test(start_paused = true)]
+    async fn discovery_api_error_runs_cleanup() {
+        let api = MockPinApi::default();
+        api.add(&id(1), "192.0.2.10");
+        api.pending_errors
+            .lock()
+            .unwrap()
+            .push_back(ApiError::Status(500));
+        let err = coordinator()
+            .pair_begin(owner_a(), &api, req())
+            .await
+            .unwrap_err();
+        assert!(matches!(err.error, PairError::Api(ApiError::Status(500))));
+        assert!(
+            matches!(err.cleanup, Cleanup::Deleted(1)),
+            "discovery API error must clean up existing matching session, got {:?}",
+            err.cleanup
+        );
         assert!(!peer_left(&api));
     }
 }
