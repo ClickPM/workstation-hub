@@ -160,17 +160,20 @@ impl<H: SunshineHost> CaptureController<H> {
         spec: vdisplay::VirtualDisplaySpec,
     ) -> Result<CaptureState, CaptureError> {
         let _op = self.op.lock().await;
-        let result = match target {
-            CaptureTarget::Virtual => self.ensure_virtual(spec).await,
-            CaptureTarget::Physical => self.ensure_physical().await,
+        let (result, next_state) = match target {
+            CaptureTarget::Virtual => match self.ensure_virtual(spec).await {
+                Ok(state) => (Ok(state), ConfirmState::Confirmed(state)),
+                Err(err) => (Err(err), ConfirmState::Dirty),
+            },
+            CaptureTarget::Physical => match self.ensure_physical().await {
+                Ok(state) => (Ok(state), ConfirmState::Confirmed(state)),
+                Err((err, err_state)) => (Err(err), err_state),
+            },
         };
         *self
             .confirm_state
             .lock()
-            .expect("capture confirm-state mutex poisoned") = match &result {
-            Ok(state) => ConfirmState::Confirmed(*state),
-            Err(_) => ConfirmState::Dirty,
-        };
+            .expect("capture confirm-state mutex poisoned") = next_state;
         result
     }
 
@@ -218,48 +221,82 @@ impl<H: SunshineHost> CaptureController<H> {
         Ok(state)
     }
 
+    /// 验证或重启确认物理屏；失败时同时返回应写入的 ConfirmState（缺日志依据且未重启时
+    /// 保持 Unknown，留给下一次请求继续走 VerifyOrRestart 而非直接重启）。
     async fn confirm_physical_selection(
         &self,
         action: PhysicalConfirmAction,
         main: u32,
-    ) -> Result<(), CaptureError> {
+    ) -> Result<(), (CaptureError, ConfirmState)> {
         match action {
             PhysicalConfirmAction::AlreadyConfirmed => Ok(()),
             PhysicalConfirmAction::VerifyOrRestart => {
-                let already_selected =
-                    self.sunshine.read_run().await.is_some_and(|run| {
-                        sunshine::log::confirm_selected_display(&run, main).is_ok()
-                    });
-                if already_selected {
-                    return Ok(());
+                let Some(run) = self.sunshine.read_run().await else {
+                    return Err((
+                        CaptureError::Unconfirmed(
+                            "current Sunshine run log unavailable".to_owned(),
+                        ),
+                        ConfirmState::Unknown,
+                    ));
+                };
+                match sunshine::log::confirm_selected_display(&run, main) {
+                    Ok(()) => Ok(()),
+                    Err(sunshine::log::ConfirmError::OtherSelected(_)) => {
+                        let run = self
+                            .sunshine
+                            .restart_and_wait()
+                            .await
+                            .map_err(|e| (CaptureError::from(e), ConfirmState::Dirty))?;
+                        sunshine::log::confirm_selected_display(&run, main).map_err(|e| {
+                            (
+                                CaptureError::Unconfirmed(format!("{e:?}")),
+                                ConfirmState::Dirty,
+                            )
+                        })
+                    }
+                    Err(other) => Err((
+                        CaptureError::Unconfirmed(format!("{other:?}")),
+                        ConfirmState::Unknown,
+                    )),
                 }
-                let run = self.sunshine.restart_and_wait().await?;
-                sunshine::log::confirm_selected_display(&run, main)
-                    .map_err(|e| CaptureError::Unconfirmed(format!("{e:?}")))
             }
             PhysicalConfirmAction::RestartAndConfirm => {
-                let run = self.sunshine.restart_and_wait().await?;
-                sunshine::log::confirm_selected_display(&run, main)
-                    .map_err(|e| CaptureError::Unconfirmed(format!("{e:?}")))
+                let run = self
+                    .sunshine
+                    .restart_and_wait()
+                    .await
+                    .map_err(|e| (CaptureError::from(e), ConfirmState::Dirty))?;
+                sunshine::log::confirm_selected_display(&run, main).map_err(|e| {
+                    (
+                        CaptureError::Unconfirmed(format!("{e:?}")),
+                        ConfirmState::Dirty,
+                    )
+                })
             }
         }
     }
 
-    async fn ensure_physical(&self) -> Result<CaptureState, CaptureError> {
+    async fn ensure_physical(&self) -> Result<CaptureState, (CaptureError, ConfirmState)> {
         let paths = self.sunshine.paths.clone();
         let previous_virtual =
             tokio::task::spawn_blocking(move || sunshine::conf::read_output_name(&paths))
                 .await
                 .map_err(|e| {
-                    CaptureError::Conf(sunshine::conf::ConfError::Io(std::io::Error::other(e)))
-                })??
+                    (
+                        CaptureError::Conf(sunshine::conf::ConfError::Io(std::io::Error::other(e))),
+                        ConfirmState::Dirty,
+                    )
+                })?
+                .map_err(|e| (CaptureError::from(e), ConfirmState::Dirty))?
                 .and_then(|value| value.parse::<u32>().ok());
-        let destroyed = mainloop::on_main(vdisplay::destroy).await?;
+        let destroyed = mainloop::on_main(vdisplay::destroy)
+            .await
+            .map_err(|e| (CaptureError::from(e), ConfirmState::Dirty))?;
         if destroyed
             && let Some(id) = previous_virtual
             && !vdisplay::wait_online(id, false, Duration::from_secs(2)).await
         {
-            return Err(CaptureError::StillOnline);
+            return Err((CaptureError::StillOnline, ConfirmState::Dirty));
         }
         let main = CGMainDisplayID();
         let paths = self.sunshine.paths.clone();
@@ -270,8 +307,12 @@ impl<H: SunshineHost> CaptureController<H> {
         })
         .await
         .map_err(|e| {
-            CaptureError::Conf(sunshine::conf::ConfError::Io(std::io::Error::other(e)))
-        })??;
+            (
+                CaptureError::Conf(sunshine::conf::ConfError::Io(std::io::Error::other(e))),
+                ConfirmState::Dirty,
+            )
+        })?
+        .map_err(|e| (CaptureError::from(e), ConfirmState::Dirty))?;
         let state = CaptureState {
             target: CaptureTarget::Physical,
             display_id: main,
@@ -281,7 +322,7 @@ impl<H: SunshineHost> CaptureController<H> {
                 .confirm_state
                 .lock()
                 .expect("capture confirm-state mutex poisoned");
-            physical_confirm_action(changed, *confirm_state, main)
+            physical_confirm_action(changed || destroyed, *confirm_state, main)
         };
         self.confirm_physical_selection(action, main).await?;
         Ok(state)
@@ -462,6 +503,81 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(host.restarts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // (review-3 #3) 首次确认物理屏时，日志缺失（启动标记滚出 1 MiB）或缺少选择依据，
+    // 不得重启 Sunshine，返回 Unconfirmed，且下一次重试继续走 VerifyOrRestart。
+    #[tokio::test]
+    async fn verify_or_restart_missing_log_returns_unconfirmed_without_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sc = tmp.path().join("sc");
+        let ss = tmp.path().join("ss");
+        std::fs::create_dir_all(&sc).unwrap();
+        std::fs::create_dir_all(&ss).unwrap();
+        let log_path = sc.join("sunshine.log");
+
+        // 启动标记滚出末尾 1 MiB。
+        let mut padded = log_with_selected(3);
+        while padded.len() < (crate::sunshine::log::LOG_READ_CAP as usize) + 8192 {
+            padded.push_str("[2026-12-01 02:00:00.000]: Info: streaming frame telemetry line\n");
+        }
+        std::fs::write(&log_path, padded).unwrap();
+
+        let host = Arc::new(RestartingHost {
+            log_path: log_path.clone(),
+            after_restart_id: 3,
+            restarts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let sunshine = Arc::new(crate::sunshine::Sunshine::new(
+            crate::sunshine::SunshinePaths::with_dirs(sc, ss),
+            Arc::clone(&host),
+        ));
+        let ctl = CaptureController::new(sunshine);
+
+        let (err, next_state) = ctl
+            .confirm_physical_selection(PhysicalConfirmAction::VerifyOrRestart, 3)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CaptureError::Unconfirmed(_)),
+            "missing log must return Unconfirmed, got {err:?}"
+        );
+        assert_eq!(
+            next_state,
+            ConfirmState::Unknown,
+            "missing log must keep Unknown so retry still runs VerifyOrRestart"
+        );
+        assert_eq!(
+            physical_confirm_action(false, next_state, 3),
+            PhysicalConfirmAction::VerifyOrRestart
+        );
+        assert_eq!(
+            host.restarts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "missing log must not trigger Sunshine restart"
+        );
+
+        // 日志有启动标记但缺少 Configuring selected display 行 → 同样不重启、返回 Unconfirmed 并保持 Unknown。
+        std::fs::write(
+            &log_path,
+            "[2026-12-01 01:00:00.000]: Info: Sunshine version: 2026.1128.53041 commit: abc\n\
+             [2026-12-01 01:00:00.003]: Info: Starting main loop\n",
+        )
+        .unwrap();
+        let (err, next_state) = ctl
+            .confirm_physical_selection(PhysicalConfirmAction::VerifyOrRestart, 3)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CaptureError::Unconfirmed(_)));
+        assert_eq!(next_state, ConfirmState::Unknown);
+        assert_eq!(host.restarts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 后续日志恢复有效证据 → 重试 VerifyOrRestart 直接确认通过、仍不重启。
+        std::fs::write(&log_path, log_with_selected(3)).unwrap();
+        ctl.confirm_physical_selection(PhysicalConfirmAction::VerifyOrRestart, 3)
+            .await
+            .unwrap();
+        assert_eq!(host.restarts.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     struct DummyHost;
