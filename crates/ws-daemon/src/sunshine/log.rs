@@ -46,14 +46,23 @@ pub const LOG_READ_CAP: u64 = 1 << 20;
 
 /// 读取日志文件末尾一段并截取当前一次启动；被截断且末尾看不到启动标记时为 None。
 pub fn read_current_run(path: &Path) -> io::Result<Option<String>> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let truncated = len > LOG_READ_CAP;
     let start = len.saturating_sub(LOG_READ_CAP);
     file.seek(SeekFrom::Start(start))?;
+    read_tail_capped(file, truncated, LOG_READ_CAP)
+}
+
+fn read_tail_capped<R: io::Read>(
+    reader: R,
+    truncated: bool,
+    cap: u64,
+) -> io::Result<Option<String>> {
+    use std::io::Read as _;
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
+    reader.take(cap).read_to_end(&mut buf)?;
     let mut text = String::from_utf8_lossy(&buf).into_owned();
     if truncated {
         // 窗口从半个字节序列开始：丢掉第一行残段。
@@ -390,6 +399,25 @@ mod tests {
     fn read_current_run_missing_file_is_err() {
         let dir = tempfile::tempdir().unwrap();
         assert!(read_current_run(&dir.path().join("nope.log")).is_err());
+    }
+
+    // (review-2 #12) 定位后继续追加超过 cap 的字节时，单次读取仍受 cap 上限约束。
+    #[test]
+    fn read_tail_capped_bounds_bytes_appended_after_seek() {
+        let cap: u64 = 1024;
+        let mut growing = String::from("[b]: Info: Sunshine version: 2.0\n");
+        while growing.len() < (cap as usize) + 2048 {
+            growing.push_str("[b]: Info: appended after metadata len\n");
+        }
+        let cursor = io::Cursor::new(growing.into_bytes());
+        let run = read_tail_capped(cursor, false, cap)
+            .unwrap()
+            .expect("marker is at start");
+        assert!(
+            run.len() <= cap as usize,
+            "read must not exceed cap {cap}, got {}",
+            run.len()
+        );
     }
 
     #[test]
