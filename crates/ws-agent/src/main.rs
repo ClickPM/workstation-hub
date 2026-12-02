@@ -100,14 +100,14 @@ mod daemon {
     use ws_proto::local::{
         DeltaOp, DeltaOpKind, LocalBootstrapStatus, LocalCancelBootstrapParams,
         LocalCancelBootstrapResult, LocalChannelForceParams, LocalChannelForceResult,
-        LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams, LocalDisplayListResult,
-        LocalDisplayReadVcpParams, LocalDisplaySetVcpParams, LocalDisplaySetVcpResult,
-        LocalDisplayState, LocalHealthEntry, LocalHostsBootstrapParams, LocalHostsBootstrapResult,
-        LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams,
-        LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLeaseState,
-        LocalPolicyListResult, LocalPolicyReloadResult, LocalTrustListResult,
-        LocalTrustRemoveParams, LocalTrustRemoveResult, SnapshotHealth, SnapshotTransfers,
-        StateDelta, StateSnapshot, Topic, encode_raw,
+        LocalChannelState, LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams,
+        LocalDisplayListResult, LocalDisplayReadVcpParams, LocalDisplaySetVcpParams,
+        LocalDisplaySetVcpResult, LocalDisplayState, LocalHealthEntry, LocalHostsBootstrapParams,
+        LocalHostsBootstrapResult, LocalHostsCheckParams, LocalHostsCheckResult,
+        LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams,
+        LocalHostsRemoveResult, LocalLeaseState, LocalPolicyListResult, LocalPolicyReloadResult,
+        LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult, SnapshotHealth,
+        SnapshotTransfers, StateDelta, StateSnapshot, Topic, encode_raw,
     };
     use ws_proto::wire::Capability;
     use ws_proto::wire::event::{EventBody, HealthStatus};
@@ -312,15 +312,22 @@ mod daemon {
             };
             let mut ops = Vec::new();
             let snap = self.registry.hosts_snapshot().await;
-            if let Some(host) = snap.items.into_iter().find(|h| h.id == *host_id)
-                && let Ok(raw) = encode_raw(&host)
-            {
-                ops.push(DeltaOp {
-                    topic: Topic::Hosts,
-                    op: DeltaOpKind::Upsert,
-                    key: host.id,
-                    value: Some(raw),
-                });
+            if let Some(host) = snap.items.into_iter().find(|h| h.id == *host_id) {
+                let is_active = host.enabled && host.state == LocalChannelState::Active;
+                self.health
+                    .lock()
+                    .expect("health")
+                    .host_active
+                    .entry(host.id.clone())
+                    .or_insert(is_active);
+                if let Ok(raw) = encode_raw(&host) {
+                    ops.push(DeltaOp {
+                        topic: Topic::Hosts,
+                        op: DeltaOpKind::Upsert,
+                        key: host.id,
+                        value: Some(raw),
+                    });
+                }
             }
             let ch_snap = self.registry.channel_snapshots().await;
             if let Some(ch) = ch_snap.items.into_iter().find(|c| c.host_id == *host_id)
@@ -382,15 +389,23 @@ mod daemon {
                         }
                     }
                     for id in added.into_iter().chain(updated) {
-                        if let Some(host) = hosts_by_id.get(&id)
-                            && let Ok(raw) = encode_raw(host)
-                        {
-                            ops.push(DeltaOp {
-                                topic: Topic::Hosts,
-                                op: DeltaOpKind::Upsert,
-                                key: id.clone(),
-                                value: Some(raw),
-                            });
+                        if let Some(host) = hosts_by_id.get(&id) {
+                            let is_active = host.enabled && host.state == LocalChannelState::Active;
+                            {
+                                let mut guard = self.health.lock().expect("health");
+                                guard.host_active.insert(id.clone(), is_active);
+                                if !host.enabled || !is_active {
+                                    guard.remote_health.remove(&id);
+                                }
+                            }
+                            if let Ok(raw) = encode_raw(host) {
+                                ops.push(DeltaOp {
+                                    topic: Topic::Hosts,
+                                    op: DeltaOpKind::Upsert,
+                                    key: id.clone(),
+                                    value: Some(raw),
+                                });
+                            }
                         }
                         if let Some(ch) = channels_by_id.get(&id)
                             && let Ok(raw) = encode_raw(ch)
@@ -645,7 +660,16 @@ mod daemon {
                     .put_host(params)
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
-                let mut ops = Vec::with_capacity(2);
+                let is_active = res.host.enabled && res.host.state == LocalChannelState::Active;
+                let prev_active = {
+                    let mut guard = self.health.lock().expect("health");
+                    let prev = guard.host_active.insert(res.host.id.clone(), is_active);
+                    if !res.host.enabled {
+                        guard.remote_health.remove(&res.host.id);
+                    }
+                    prev
+                };
+                let mut ops = Vec::with_capacity(3);
                 if let Ok(raw) = encode_raw(&res.host) {
                     ops.push(DeltaOp {
                         topic: Topic::Hosts,
@@ -664,6 +688,17 @@ mod daemon {
                         key: ch.host_id,
                         value: Some(raw),
                     });
+                }
+                if !res.host.enabled || prev_active != Some(is_active) {
+                    let health_entry = self.health_entry_for(&res.host.id);
+                    if let Ok(raw) = encode_raw(&health_entry) {
+                        ops.push(DeltaOp {
+                            topic: Topic::Health,
+                            op: DeltaOpKind::Upsert,
+                            key: res.host.id.clone(),
+                            value: Some(raw),
+                        });
+                    }
                 }
                 self.emit_ops(ops);
                 Ok(res)
@@ -1949,6 +1984,243 @@ hpd_on_switch_away = "kept"
             assert!(trust_rem_ops.iter().any(|o| o.topic == Topic::Health
                 && o.key == "arch"
                 && o.op == DeltaOpKind::Remove));
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn r3_1_hosts_put_disable_reload_and_bootstrap_sync_health_tracker() {
+            let (service, mut client, shutdown_tx, root) = build_test_service().await;
+
+            // 1. 让 "mac" 先处于在线 Healthy/Active 状态，再经 hosts_put(enabled = false) 禁用。
+            service
+                .handle_registry_notification(RegistryNotification::ChannelStateChanged {
+                    host_id: "mac".into(),
+                    active: true,
+                })
+                .await;
+            let _ = recv_delta(&mut client).await;
+
+            service
+                .hosts_put(LocalHostsPutParams {
+                    id: "mac".into(),
+                    label: None,
+                    enabled: Some(false),
+                    endpoints: vec![ws_proto::local::LocalEndpointSpec {
+                        id: "lan".into(),
+                        priority: 10,
+                        addr: "127.0.0.1:19991".into(),
+                        kind_hint: ws_proto::local::LocalLinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                })
+                .await
+                .unwrap();
+
+            let mut put_ops = recv_delta(&mut client).await.ops;
+            while let Some(LocalMessage::StateDelta(extra)) =
+                read_msg_timeout(&mut client, Duration::from_millis(80)).await
+            {
+                put_ops.extend(extra.ops);
+            }
+            let health_op = put_ops
+                .iter()
+                .find(|o| o.topic == Topic::Health && o.op == DeltaOpKind::Upsert && o.key == "mac")
+                .expect("hosts_put(enabled=false) must emit Topic::Health Upsert for mac");
+            let put_health: LocalHealthEntry =
+                decode_raw(health_op.value.as_ref().unwrap()).unwrap();
+            assert_eq!(put_health.status, HealthStatus::Degraded);
+            assert_eq!(put_health.lease, Some(LocalLeaseState::None));
+
+            let snap1 = service.snapshot().await;
+            let snap1_health: SnapshotHealth = decode_raw(&snap1.health).unwrap();
+            let mac_snap1 = snap1_health
+                .items
+                .iter()
+                .find(|e| e.id == "mac")
+                .expect("StateSnapshot.health must contain mac after hosts_put disable");
+            assert_eq!(mac_snap1.status, HealthStatus::Degraded);
+            assert_eq!(mac_snap1.lease, Some(LocalLeaseState::None));
+
+            // 2. 模拟 "mac" 原在线且带远端告警，随后 hosts.toml 重载 Applied 禁用 "mac" 并新增 "new-host"。
+            service
+                .handle_registry_notification(RegistryNotification::ChannelStateChanged {
+                    host_id: "mac".into(),
+                    active: true,
+                })
+                .await;
+            let _ = recv_delta(&mut client).await;
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: ChannelEvent::Event(Event {
+                        seq: 10,
+                        body: EventBody::HealthChanged(HealthChanged {
+                            status: HealthStatus::Degraded,
+                            message: Some("stale remote reason".into()),
+                        }),
+                    }),
+                })
+                .await;
+            let _ = recv_delta(&mut client).await;
+
+            service
+                .registry
+                .upsert_trusted_host(HostConfig {
+                    id: "mac".into(),
+                    label: "Mac".into(),
+                    os: Os::Macos,
+                    enabled: false,
+                    pinned_spki_sha256: "33".repeat(32).parse().unwrap(),
+                    ssh_bootstrap_target: "mac".into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "lan".into(),
+                        priority: 10,
+                        addr: "127.0.0.1:19991".parse().unwrap(),
+                        kind_hint: LinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                })
+                .await
+                .unwrap();
+            service
+                .registry
+                .upsert_trusted_host(HostConfig {
+                    id: "new-host".into(),
+                    label: "New Host".into(),
+                    os: Os::Linux,
+                    enabled: true,
+                    pinned_spki_sha256: "66".repeat(32).parse().unwrap(),
+                    ssh_bootstrap_target: "new-host".into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "lan".into(),
+                        priority: 10,
+                        addr: "127.0.0.1:19996".parse().unwrap(),
+                        kind_hint: LinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                })
+                .await
+                .unwrap();
+
+            service
+                .handle_hosts_reload_outcome(ReloadOutcome::Applied {
+                    added: vec!["new-host".into()],
+                    updated: vec!["mac".into()],
+                    removed: vec![],
+                    unchanged: vec![],
+                })
+                .await;
+            let reload_delta = recv_delta(&mut client).await;
+            let mac_reload_h: LocalHealthEntry = decode_raw(
+                reload_delta
+                    .ops
+                    .iter()
+                    .find(|o| {
+                        o.topic == Topic::Health && o.op == DeltaOpKind::Upsert && o.key == "mac"
+                    })
+                    .expect("Applied must emit Health Upsert for disabled mac")
+                    .value
+                    .as_ref()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(mac_reload_h.status, HealthStatus::Degraded);
+            assert_eq!(mac_reload_h.lease, Some(LocalLeaseState::None));
+            assert_eq!(mac_reload_h.message, None);
+
+            let new_reload_h: LocalHealthEntry = decode_raw(
+                reload_delta
+                    .ops
+                    .iter()
+                    .find(|o| {
+                        o.topic == Topic::Health
+                            && o.op == DeltaOpKind::Upsert
+                            && o.key == "new-host"
+                    })
+                    .expect("Applied must emit Health Upsert for added new-host")
+                    .value
+                    .as_ref()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(new_reload_h.status, HealthStatus::Degraded);
+            assert_eq!(new_reload_h.lease, Some(LocalLeaseState::None));
+
+            let snap2 = service.snapshot().await;
+            let snap2_health: SnapshotHealth = decode_raw(&snap2.health).unwrap();
+            let mac_snap2 = snap2_health
+                .items
+                .iter()
+                .find(|e| e.id == "mac")
+                .expect("StateSnapshot.health must contain disabled mac");
+            assert_eq!(mac_snap2.status, HealthStatus::Degraded);
+            assert_eq!(mac_snap2.lease, Some(LocalLeaseState::None));
+            assert_eq!(mac_snap2.message, None);
+            let new_snap2 = snap2_health
+                .items
+                .iter()
+                .find(|e| e.id == "new-host")
+                .expect("StateSnapshot.health must initialize added new-host");
+            assert_eq!(new_snap2.status, HealthStatus::Degraded);
+            assert_eq!(new_snap2.lease, Some(LocalLeaseState::None));
+
+            // 3. Completed 引导必须初始化新主机到 HealthTracker，使 StateSnapshot.health 包含该主机。
+            service
+                .registry
+                .upsert_trusted_host(HostConfig {
+                    id: "boot-host".into(),
+                    label: "Boot Host".into(),
+                    os: Os::Linux,
+                    enabled: true,
+                    pinned_spki_sha256: "77".repeat(32).parse().unwrap(),
+                    ssh_bootstrap_target: "boot-host".into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "lan".into(),
+                        priority: 10,
+                        addr: "127.0.0.1:19997".parse().unwrap(),
+                        kind_hint: LinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                })
+                .await
+                .unwrap();
+            service
+                .emit_bootstrap_delta(&LocalHostsBootstrapResult {
+                    status: LocalBootstrapStatus::Completed,
+                    bootstrap_id: Some("bs-boot".into()),
+                    host: None,
+                    port: None,
+                    key_type: None,
+                    sha256_fingerprint: None,
+                    known_hosts_line: None,
+                    host_id: Some("boot-host".into()),
+                    pinned_spki_sha256: None,
+                    os: None,
+                    suggested_endpoints: None,
+                    suggested_listen: None,
+                    checks: None,
+                    onsite_checklist: None,
+                    steps: None,
+                })
+                .await;
+            let _ = recv_delta(&mut client).await;
+            let snap3 = service.snapshot().await;
+            let snap3_health: SnapshotHealth = decode_raw(&snap3.health).unwrap();
+            let boot_snap3 = snap3_health
+                .items
+                .iter()
+                .find(|e| e.id == "boot-host")
+                .expect("StateSnapshot.health must contain Completed bootstrapped host");
+            assert_eq!(boot_snap3.status, HealthStatus::Degraded);
+            assert_eq!(boot_snap3.lease, Some(LocalLeaseState::None));
 
             let _ = shutdown_tx.send(true);
             service.policy.shutdown().await;
