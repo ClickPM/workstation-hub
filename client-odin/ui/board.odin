@@ -12,7 +12,7 @@ Board_Layout :: struct {
 }
 
 board_nav_ready: bool
-board_nav_host: Host_Id
+board_nav_host: int
 board_nav_last: Nav
 
 Rect :: struct {
@@ -120,13 +120,15 @@ nav_enabled :: proc(h: Host_View, n: Nav) -> bool {
     #partial switch h.id {
     case .Local: return n == .Display
     case .Mac: return n == .Overview || n == .Display || n == .Stream
-    case .Arch: return n == .Stream
+    case .Arch: return n == .Overview || n == .Display || n == .Stream
     }
     return false
 }
 
 selected_host :: proc(s: Ui_State) -> Host_View {
-    return s.hosts[int(s.selected)]
+    if len(s.hosts) == 0 do return {}
+    idx := clamp(s.selected_index, 0, len(s.hosts) - 1)
+    return s.hosts[idx]
 }
 
 emit0 :: proc(l: Board_Layout, k: Intent_Kind) {
@@ -169,7 +171,7 @@ draw_sidebar :: proc(l: Board_Layout, r: Rect) {
     row_radius := sc(l, Sidebar_Row_Radius)
     for h, hi in l.state.hosts {
         row := rect(x, y, r.max.x - r.min.x - sc(l, Sidebar_Pad_X * 2), sc(l, Sidebar_Host_H))
-        selected := h.id == l.state.selected
+        selected := hi == l.state.selected_index
         im.PushIDInt(10 + i32(hi))
         st := press(l, "##host", row, h.name, true)
         if st.hovered || selected do fill(d, row, l.colors.hover, row_radius)
@@ -185,7 +187,7 @@ draw_sidebar :: proc(l: Board_Layout, r: Rect) {
         if h.thunderbolt {
             draw_icon(l, d, {row.max.x - sc(l, Sidebar_Bolt_X), center_y(row)}, sc(l, Icon_Small_Size), l.colors.accent, .Bolt)
         }
-        if st.pressed do l.emit({kind = .Select_Host, host = h.id})
+        if st.pressed do l.emit({kind = .Select_Host, host = h.id, host_index = hi})
         im.PopID()
         y += sc(l, Sidebar_Host_H + Sidebar_Nav_Gap)
 
@@ -194,7 +196,7 @@ draw_sidebar :: proc(l: Board_Layout, r: Rect) {
             nw := r.max.x - sc(l, Sidebar_Pad_X) - nx
             nr := rect(nx, y, nw, sc(l, Sidebar_Nav_H))
             enabled := nav_enabled(h, n)
-            current := h.id == l.state.selected && n == l.state.nav && enabled
+            current := hi == l.state.selected_index && n == l.state.nav && enabled
             im.PushIDInt(100 + i32(hi) * 10 + i32(n))
             st2 := press(l, "##nav", nr, navname(n), enabled)
             if current {
@@ -213,7 +215,7 @@ draw_sidebar :: proc(l: Board_Layout, r: Rect) {
                 fill(d, pr, l.colors.warn_soft, sc(l, Sidebar_Badge_H * 0.5))
                 text_clip(l, pr, {pr.min.x + sc(l, Sidebar_Badge_Text_X), center_y(pr) - sc(l, Sidebar_Badge_Text_Y)}, l.colors.warn, h.pending, Small_Font_Size, l.view.mono_font)
             }
-            if st2.pressed do l.emit({kind = .Select_Nav, host = h.id, nav = n})
+            if st2.pressed do l.emit({kind = .Select_Nav, host = h.id, host_index = hi, nav = n})
             im.PopID()
             y += sc(l, Sidebar_Nav_H + Sidebar_Nav_Gap)
         }
@@ -378,22 +380,26 @@ channel_body :: proc(l: Board_Layout, r: Rect) {
     im.DrawList_AddLineH(d, lx0, lx1, cy, l.colors.accent, sc(l, Topology_Stroke))
 
     active_text := l.state.active.address_rtt
-    atw := measure(l.view.mono_font, Small_Font_Size, active_text).x
     max_active := max(0, lx1 - lx0)
-    aw := min(atw + sc(l, Channel_Pill_Pad_X), max_active)
-    ar := rect(center_x(r) - aw * 0.5, cy - sc(l, Channel_Pill_H * 0.5), aw, sc(l, Channel_Pill_H))
-    fill(d, ar, l.colors.accent, (ar.max.y - ar.min.y) * 0.5)
-    channel_pill_content(l, d, ar, aw, l.colors.on_accent, active_text, link_icon(l.state.active.link))
+    if active_text != nil && len(active_text) > 0 {
+        atw := measure(l.view.mono_font, Small_Font_Size, active_text).x
+        aw := min(atw + sc(l, Channel_Pill_Pad_X), max_active)
+        ar := rect(center_x(r) - aw * 0.5, cy - sc(l, Channel_Pill_H * 0.5), aw, sc(l, Channel_Pill_H))
+        fill(d, ar, l.colors.accent, (ar.max.y - ar.min.y) * 0.5)
+        channel_pill_content(l, d, ar, aw, l.colors.on_accent, active_text, link_icon(l.state.active.link))
+    }
 
     sy := cy + sc(l, Channel_Standby_Gap_Y)
-    dashed(d, lx0, lx1, sy, l.colors.track, sc(l, Channel_Dash), sc(l, Channel_Dash_Gap), sc(l, Channel_Standby_Stroke))
     standby_text := l.state.standby.address_rtt
-    stw := measure(l.view.mono_font, Small_Font_Size, standby_text).x
-    sw := min(stw + sc(l, Channel_Standby_Pad_X), max_active)
-    sr := rect(center_x(r) - sw * 0.5, sy - sc(l, Channel_Standby_H * 0.5), sw, sc(l, Channel_Standby_H))
-    fill(d, sr, l.colors.card, sc(l, Channel_Standby_Radius))
-    stroke(d, sr, l.colors.line, sc(l, Channel_Standby_Radius), sc(l, Hairline))
-    channel_pill_content(l, d, sr, sw, l.colors.muted, standby_text, link_icon(l.state.standby.link))
+    if standby_text != nil && len(standby_text) > 0 {
+        dashed(d, lx0, lx1, sy, l.colors.track, sc(l, Channel_Dash), sc(l, Channel_Dash_Gap), sc(l, Channel_Standby_Stroke))
+        stw := measure(l.view.mono_font, Small_Font_Size, standby_text).x
+        sw := min(stw + sc(l, Channel_Standby_Pad_X), max_active)
+        sr := rect(center_x(r) - sw * 0.5, sy - sc(l, Channel_Standby_H * 0.5), sw, sc(l, Channel_Standby_H))
+        fill(d, sr, l.colors.card, sc(l, Channel_Standby_Radius))
+        stroke(d, sr, l.colors.line, sc(l, Channel_Standby_Radius), sc(l, Hairline))
+        channel_pill_content(l, d, sr, sw, l.colors.muted, standby_text, link_icon(l.state.standby.link))
+    }
 }
 
 channel_card :: proc(l: Board_Layout, r: Rect) {
@@ -415,7 +421,7 @@ display_body :: proc(l: Board_Layout, r: Rect) {
     fill(d, mr, l.colors.accent_soft, screen_radius)
     stroke(d, mr, l.colors.mono, screen_radius, sc(l, Monitor_Stroke))
     draw_icon(l, d, {center_x(mr), center_y(mr) - sc(l, Monitor_Inner_Icon_Y)}, sc(l, Icon_Normal_Size), l.colors.accent, .Monitor)
-    source := l.state.input_labels[int(l.state.selected_input)]
+    source := l.state.display_source if l.state.display_source != nil else ""
     nm := measure(nil, Small_Font_Size, source)
     text_clip(l, mr, {center_x(mr) - nm.x * 0.5, center_y(mr) + sc(l, Monitor_Name_Offset_Y)}, l.colors.accent, source, Small_Font_Size)
 
@@ -427,13 +433,12 @@ display_body :: proc(l: Board_Layout, r: Rect) {
     rx := mr.max.x + sc(l, Monitor_Row_Gap)
     rw := r.max.x - sc(l, Card_Pad_X) - rx
     row_radius := sc(l, Input_Row_Radius)
-    for i in 0..<2 {
-        input := Video_Input(i)
-        sel := input == l.state.selected_input
+    for inp, i in l.state.inputs {
+        sel := inp.selected
         rr := rect(rx, y + sc(l, Monitor_Screen_Inset) + f32(i) * sc(l, Radio_Row_H + Display_Row_Gap), rw, sc(l, Radio_Row_H))
         enabled := rw > sc(l, Display_Min_Row_W)
         im.PushIDInt(400 + i32(i))
-        st := press(l, "##input", rr, l.state.input_labels[i], enabled)
+        st := press(l, "##input", rr, inp.label, enabled)
         if sel {
             fill(d, rr, l.colors.accent_soft, row_radius)
         } else if st.hovered {
@@ -447,13 +452,13 @@ display_body :: proc(l: Board_Layout, r: Rect) {
         if sel do im.DrawList_AddCircleFilled(d, cc, sc(l, Input_Radio_Inner), l.colors.accent, 0)
         draw_icon(l, d, {rr.min.x + sc(l, Input_Row_Icon_X), center_y(rr)}, sc(l, Icon_Small_Size), l.colors.muted, .Monitor)
 
-        pw := measure(nil, Small_Font_Size, l.state.input_ports[i]).x
+        pw := measure(nil, Small_Font_Size, inp.port).x
         label_x := rr.min.x + sc(l, Input_Row_Label_X)
         label_w := max(sc(l, Hairline), rw - sc(l, Input_Row_Port_W) - pw)
-        text_clip(l, rect(label_x, rr.min.y, label_w, rr.max.y - rr.min.y), {label_x, center_y(rr) - sc(l, Input_Row_Text_Y)}, l.colors.text, l.state.input_labels[i])
+        text_clip(l, rect(label_x, rr.min.y, label_w, rr.max.y - rr.min.y), {label_x, center_y(rr) - sc(l, Input_Row_Text_Y)}, l.colors.text, inp.label)
         port_rect := Rect{{rr.max.x - sc(l, Input_Right_Gap) - pw, rr.min.y}, {rr.max.x - sc(l, Input_Right_Pad), rr.max.y}}
-        text_right(l, port_rect, l.colors.muted, l.state.input_ports[i], Small_Font_Size)
-        if st.pressed do l.emit({kind = .Select_Input, input = input})
+        text_right(l, port_rect, l.colors.muted, inp.port, Small_Font_Size)
+        if st.pressed do l.emit({kind = .Select_Input, input = Video_Input(min(i, 1)), input_index = i})
         im.PopID()
     }
 }
@@ -505,7 +510,8 @@ stream_body :: proc(l: Board_Layout, r: Rect) {
     draw_icon(l, d, cc, sc(l, Play_Icon_Size), l.colors.on_accent, .Play)
 
     im.PushIDInt(510)
-    st := press(l, "##play", pr, "开始串流", true)
+    play_tip := l.state.stream_action_tip if l.state.stream_action_tip != nil else "开始串流"
+    st := press(l, "##play", pr, play_tip, true)
     if st.hovered || st.focused do im.DrawList_AddCircle(d, cc, sc(l, Play_Diameter * 0.5 + Play_Hover_Ring_Extra), l.colors.on_accent, 0, sc(l, Channel_Standby_Stroke))
     if st.pressed do emit0(l, .Play)
     im.PopID()
@@ -548,8 +554,13 @@ draw_status :: proc(l: Board_Layout, r: Rect) {
         tx := x + sc(l, Status_Agent_X)
         text_at(l, {tx, cy - sc(l, Status_Text_Y)}, l.colors.warn, "未运行", Small_Font_Size)
         br := rect(tx + sc(l, Status_Start_X), cy - sc(l, Status_Start_H * 0.5), sc(l, Status_Start_W), sc(l, Status_Start_H))
+        im.PushIDInt(600)
+        st := press(l, "##start-agent", br, "启动 ws-agent", true)
         fill(d, br, l.colors.hover, sc(l, Status_Pill_Radius))
-        text_clip(l, br, {br.min.x + sc(l, Status_Start_Text_X), center_y(br) - sc(l, Status_Text_Y)}, l.colors.faint, "启动 ws-agent", Small_Font_Size)
+        if st.focused do stroke(d, br, l.colors.accent, sc(l, Status_Pill_Radius), sc(l, Button_Focus_Stroke))
+        text_clip(l, br, {br.min.x + sc(l, Status_Start_Text_X), center_y(br) - sc(l, Status_Text_Y)}, l.colors.text if st.hovered else l.colors.faint, "启动 ws-agent", Small_Font_Size)
+        if st.pressed do emit0(l, .Start_Agent)
+        im.PopID()
     }
 
     ex := r.max.x - sc(l, Status_Outlets_Width)
@@ -599,10 +610,10 @@ draw_cards :: proc(l: Board_Layout, work: Rect) {
 
         if !board_nav_ready {
             board_nav_ready = true
-            board_nav_host = l.state.selected
+            board_nav_host = l.state.selected_index
             board_nav_last = l.state.nav
-        } else if board_nav_host != l.state.selected || board_nav_last != l.state.nav {
-            board_nav_host = l.state.selected
+        } else if board_nav_host != l.state.selected_index || board_nav_last != l.state.nav {
+            board_nav_host = l.state.selected_index
             board_nav_last = l.state.nav
             im.SetScrollY(scroll_target(l, cols))
         }

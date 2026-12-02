@@ -8,6 +8,7 @@ import win32 "core:sys/windows"
 import im "wsui_deps:imgui"
 import imwin32 "wsui_deps:imgui/backends/win32"
 import imdx11 "wsui_deps:imgui/backends/dx11"
+import ipc "./ipc"
 import ui "./ui"
 
 foreign import user32 "system:User32.lib"
@@ -30,7 +31,11 @@ App :: struct {
     base_style: im.Style,
     presented: u64,
     exit_code: int,
+    use_mock: bool,
     mock: ui.Mock,
+    live: ipc.Live_Client,
+    pipe_suffix: string,
+    agent_exe: string,
     appearance: ui.Appearance,
     strong_font, mono_font: ^im.Font,
     recovery_pending_present: bool,
@@ -66,7 +71,8 @@ mark_dirty :: proc(frames := 2) {
 }
 
 draw_board :: proc() {
-    ui.draw(ui.mock_snapshot(app.mock), ui.Board_View{app.appearance, app.scale, win32.IsZoomed(app.hwnd) != win32.FALSE, app.strong_font, app.mono_font}, handle_ui_intent)
+    state := ui.mock_snapshot(app.mock) if app.use_mock else ipc.live_client_snapshot(&app.live)
+    ui.draw(state, ui.Board_View{app.appearance, app.scale, win32.IsZoomed(app.hwnd) != win32.FALSE, app.strong_font, app.mono_font}, handle_ui_intent)
 }
 
 handle_ui_intent :: proc(intent: ui.Intent) {
@@ -76,7 +82,12 @@ handle_ui_intent :: proc(intent: ui.Intent) {
     case .Close: request_window_action(.Close)
     case .Toggle_Theme:
         app.appearance = .Light if app.appearance == .Dark else .Dark
-    case: ui.mock_apply(&app.mock, intent)
+    case:
+        if app.use_mock {
+            ui.mock_apply(&app.mock, intent)
+        } else {
+            ipc.live_client_handle_intent(&app.live, intent)
+        }
     }
     mark_dirty()
 }
@@ -246,21 +257,48 @@ run_loop_iteration :: proc() -> bool {
         return !app.stop
     }
 
-    handles: [1]win32.HANDLE
+    handles: [2]win32.HANDLE
     handle_count: win32.DWORD
+    latency_idx := -1
+    ipc_idx := -1
+    ipc_is_read := false
     if can_draw {
-        handles[0] = app.renderer.latency
-        handle_count = 1
+        latency_idx = int(handle_count)
+        handles[handle_count] = app.renderer.latency
+        handle_count += 1
     }
-    wait_result := MsgWaitForMultipleObjectsEx(handle_count, &handles[0], win32.INFINITE, win32.QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+    if !app.use_mock {
+        if h, is_read, ok := ipc.live_client_wait_handle(&app.live); ok {
+            ipc_idx = int(handle_count)
+            ipc_is_read = is_read
+            handles[handle_count] = h
+            handle_count += 1
+        }
+    }
+    wait_ptr: ^win32.HANDLE = &handles[0] if handle_count > 0 else nil
+    wait_result := MsgWaitForMultipleObjectsEx(handle_count, wait_ptr, win32.INFINITE, win32.QS_ALLINPUT, MWMO_INPUTAVAILABLE)
     input_result := win32.WAIT_OBJECT_0 + handle_count
     if wait_result == win32.WAIT_FAILED {
         die("message wait", win32.HRESULT(-2147467259))
         return false
     }
     if wait_result == input_result do return true
-    if handle_count == 1 && wait_result == win32.WAIT_OBJECT_0 {
+    if latency_idx >= 0 && wait_result == win32.WAIT_OBJECT_0 + win32.DWORD(latency_idx) {
         app.frame_ready = true
+        return true
+    }
+    if ipc_idx >= 0 && wait_result == win32.WAIT_OBJECT_0 + win32.DWORD(ipc_idx) {
+        if ipc_is_read {
+            ipc.live_client_on_read_ready(&app.live)
+        } else {
+            ipc.live_client_on_timer_ready(&app.live)
+        }
+        if app.live.dirty {
+            app.live.dirty = false
+            if window_visible_for_render() {
+                mark_dirty()
+            }
+        }
         return true
     }
     die("message wait result", win32.HRESULT(-2147467259))
@@ -349,16 +387,41 @@ run_app :: proc() -> int {
 
     app.taskbar_created = win32.RegisterWindowMessageW(win32.utf8_to_wstring("TaskbarCreated"))
     offline := false
-    for a in os.args {
-        if a == "--mock-offline" do offline = true
-        if a == "--dark" do app.appearance = .Dark
+    for i := 1; i < len(os.args); i += 1 {
+        a := os.args[i]
+        switch a {
+        case "--mock":
+            app.use_mock = true
+        case "--mock-offline":
+            app.use_mock = true
+            offline = true
+        case "--dark":
+            app.appearance = .Dark
+        case "--pipe-suffix":
+            if i + 1 < len(os.args) {
+                i += 1
+                app.pipe_suffix = os.args[i]
+            }
+        case "--agent-exe":
+            if i + 1 < len(os.args) {
+                i += 1
+                app.agent_exe = os.args[i]
+            }
+        }
     }
     app.mock = ui.mock_new(offline)
     when DIAGNOSTICS {
         if probe.mock_nav_set {
+            app.use_mock = true
             app.mock.nav = probe.mock_nav
         }
     }
+    if !app.use_mock {
+        if ipc.live_client_init(&app.live, app.pipe_suffix, app.agent_exe) {
+            _ = ipc.live_client_try_connect(&app.live)
+        }
+    }
+    defer ipc.live_client_destroy(&app.live)
     app.test_window = probe.kind == .Recovery || probe.kind == .Tray || probe.kind == .Crash || probe.kind == .Capture
     if !ensure_per_monitor_v2() {
         return 1

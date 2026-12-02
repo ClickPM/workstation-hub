@@ -5,6 +5,7 @@ import "base:runtime"
 import win32 "core:sys/windows"
 import im "wsui_deps:imgui"
 import imwin32 "wsui_deps:imgui/backends/win32"
+import ipc "./ipc"
 import ui "./ui"
 
 TRAY_CALLBACK :: win32.WM_APP + 0x37
@@ -83,6 +84,9 @@ hide_to_tray :: proc() {
         return
     }
     app.hidden = true
+    if !app.use_mock {
+        ipc.live_client_set_hidden(&app.live, true)
+    }
     win32.ShowWindow(app.hwnd, win32.SW_HIDE)
     diagnostics_event_tray_hidden()
 }
@@ -92,6 +96,9 @@ show_from_tray :: proc() {
         return
     }
     app.hidden = false
+    if !app.use_mock {
+        ipc.live_client_set_hidden(&app.live, false)
+    }
     if win32.IsIconic(app.hwnd) != win32.FALSE {
         win32.ShowWindow(app.hwnd, win32.SW_RESTORE)
     } else {

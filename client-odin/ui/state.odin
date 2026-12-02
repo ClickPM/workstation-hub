@@ -53,8 +53,15 @@ Endpoint_View :: struct {
     link: Link,
 }
 
+Display_Input_View :: struct {
+    label: cstring,
+    port: cstring,
+    selected: bool,
+}
+
 Ui_State :: struct {
-    hosts: [3]Host_View,
+    hosts: []Host_View,
+    selected_index: int,
     selected: Host_Id,
     nav: Nav,
     agent_connected: bool,
@@ -63,14 +70,14 @@ Ui_State :: struct {
     standby: Endpoint_View,
     has_channels: bool,
     display_name: cstring,
-    selected_input: Video_Input,
-    input_labels: [2]cstring,
-    input_ports: [2]cstring,
+    display_source: cstring,
+    inputs: []Display_Input_View,
     has_display: bool,
     stream_resolution: cstring,
     sunshine: cstring,
     moonlight: cstring,
     stream_mode: Stream_Mode,
+    stream_action_tip: cstring,
     has_stream: bool,
 }
 
@@ -83,6 +90,7 @@ Intent_Kind :: enum {
     Resync_Input,
     Play,
     Stream_Mode,
+    Start_Agent,
     Toggle_Theme,
     Minimize,
     Maximize_Toggle,
@@ -92,8 +100,10 @@ Intent_Kind :: enum {
 Intent :: struct {
     kind: Intent_Kind,
     host: Host_Id,
+    host_index: int,
     nav: Nav,
     input: Video_Input,
+    input_index: int,
     mode: Stream_Mode,
 }
 
