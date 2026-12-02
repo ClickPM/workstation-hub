@@ -26,9 +26,9 @@ use ws_proto::config::displays::{
 };
 use ws_proto::error_code::ErrorCode;
 use ws_proto::local::{
-    LocalDisplayEnsureCaptureTargetParams, LocalDisplayListResult, LocalDisplayReadVcpParams,
-    LocalDisplaySetVcpParams, LocalDisplaySetVcpResult, LocalDisplayState, LocalOwnerConfidence,
-    LocalVcpReadback, SnapshotDisplays,
+    LocalDisplayEnsureCaptureTargetParams, LocalDisplayInput, LocalDisplayListResult,
+    LocalDisplayReadVcpParams, LocalDisplaySetVcpParams, LocalDisplaySetVcpResult,
+    LocalDisplayState, LocalOwnerConfidence, LocalVcpReadback, SnapshotDisplays,
 };
 use ws_proto::wire::ids::EdidHash;
 use ws_proto::wire::rpc::{
@@ -218,7 +218,7 @@ impl RemoteDisplayBackend for RegistryRemoteDisplay {
         Box::pin(async move {
             let handle = self
                 .registry
-                .channel_handle(&host_id)
+                .active_channel_handle(&host_id)
                 .await
                 .ok_or_else(|| DisplayError::NotFound(format!("host '{host_id}' unavailable")))?;
             let res = handle
@@ -248,7 +248,7 @@ impl RemoteDisplayBackend for RegistryRemoteDisplay {
         Box::pin(async move {
             let handle = self
                 .registry
-                .channel_handle(&host_id)
+                .active_channel_handle(&host_id)
                 .await
                 .ok_or_else(|| DisplayError::NotFound(format!("host '{host_id}' unavailable")))?;
             let res = handle
@@ -279,7 +279,7 @@ impl RemoteDisplayBackend for RegistryRemoteDisplay {
         Box::pin(async move {
             let handle = self
                 .registry
-                .channel_handle(&host_id)
+                .active_channel_handle(&host_id)
                 .await
                 .ok_or_else(|| DisplayError::NotFound(format!("host '{host_id}' unavailable")))?;
             let res = handle
@@ -304,7 +304,7 @@ impl RemoteDisplayBackend for RegistryRemoteDisplay {
         Box::pin(async move {
             let handle = self
                 .registry
-                .channel_handle(&host_id)
+                .active_channel_handle(&host_id)
                 .await
                 .ok_or_else(|| DisplayError::NotFound(format!("host '{host_id}' unavailable")))?;
             let res = handle
@@ -421,6 +421,47 @@ impl DisplayCoordinator {
         self.state.lock().await.cached_owners.remove(edid_hash);
     }
 
+    /// D1 辅助：判断该主机在 `displays.toml` 中是否配置了 `hpd_on_switch_away = "dropped"` 的输入口。
+    ///
+    /// 仅在返回 `true` 时 Mac 串流采集才启用虚拟屏；默认（`false`）采集物理屏。
+    pub async fn requires_virtual_capture(&self, host_id: &str) -> bool {
+        let st = self.state.lock().await;
+        st.displays.monitors.iter().any(|m| {
+            m.inputs
+                .iter()
+                .any(|i| i.host_id == host_id && i.hpd_on_switch_away == HpdOnSwitchAway::Dropped)
+        })
+    }
+
+    /// 返回指定 `edid_hash` 当前缓存的视频源配置主机 id（如 `"master-windows"` 或 `"mac-mini-m4"`）。
+    pub async fn cached_owner_config_host_id(&self, edid_hash: &str) -> Option<String> {
+        let st = self.state.lock().await;
+        match st.cached_owners.get(edid_hash) {
+            Some(DerivedOwner::Known { config_host_id, .. }) => Some(config_host_id.clone()),
+            _ => None,
+        }
+    }
+
+    /// 返回按 `monitor_id` 解析出的本机 Windows GDI 显示器设备名（供 E6 一次性 `SetWindowPos` 定位）。
+    pub async fn local_device_name_for_monitor(&self, monitor_id: &str) -> Option<String> {
+        let edid = {
+            let st = self.state.lock().await;
+            st.displays
+                .monitors
+                .iter()
+                .find(|m| m.id == monitor_id)
+                .map(|m| m.edid_hash.as_str().to_owned())
+        }?;
+        let local = self.local.clone();
+        let list = tokio::task::spawn_blocking(move || local.enumerate())
+            .await
+            .ok()?
+            .ok()?;
+        list.into_iter()
+            .find(|d| d.edid_hash.as_deref() == Some(edid.as_str()))
+            .map(|d| d.device_name)
+    }
+
     /// 推导一台已配置显示器的当前视频源 owner（严格遵循 `active_only` 语义）。
     pub async fn derive_owner(&self, monitor: &MonitorConfig) -> DerivedOwner {
         let mut active_candidates: Vec<(String, String, u16)> = Vec::new();
@@ -489,16 +530,16 @@ impl DisplayCoordinator {
                         .edid_hash
                         .as_deref()
                         .and_then(|eh| monitors.iter().find(|m| m.edid_hash.as_str() == eh));
-                    let (owner_spki, confidence) = d
-                        .edid_hash
-                        .as_deref()
-                        .and_then(|eh| owners_by_edid.get(eh))
-                        .map(owner_fields)
-                        .unwrap_or((None, None));
+                    let matched_owner =
+                        d.edid_hash.as_deref().and_then(|eh| owners_by_edid.get(eh));
+                    let (owner_spki, confidence) =
+                        matched_owner.map(owner_fields).unwrap_or((None, None));
+                    let active_cfg_host = matched_owner.and_then(owner_config_host_id);
                     let readback = matched_mon
                         .and_then(|m| m.inputs.iter().find(|i| i.host_id == MASTER_HOST_ID))
                         .map(|i| map_vcp_readback(i.vcp_readback))
                         .unwrap_or(d.vcp_readback);
+                    let inputs = matched_mon.map(|m| build_local_inputs(m, active_cfg_host));
                     out.push(LocalDisplayState {
                         host_id: MASTER_HOST_ID.to_owned(),
                         hpd: true,
@@ -511,6 +552,8 @@ impl DisplayCoordinator {
                         active_video_owner: owner_spki,
                         owner_confidence: confidence,
                         vcp_readback: Some(readback),
+                        label: matched_mon.map(|m| m.label.clone()),
+                        inputs,
                     });
                 }
             }
@@ -530,15 +573,17 @@ impl DisplayCoordinator {
                                 .iter()
                                 .find(|m| m.edid_hash.as_str() == eh.as_str())
                         });
-                        let (owner_spki, confidence) = d
+                        let matched_owner = d
                             .edid_hash
                             .as_ref()
-                            .and_then(|eh| owners_by_edid.get(eh.as_str()))
-                            .map(owner_fields)
-                            .unwrap_or((None, None));
+                            .and_then(|eh| owners_by_edid.get(eh.as_str()));
+                        let (owner_spki, confidence) =
+                            matched_owner.map(owner_fields).unwrap_or((None, None));
+                        let active_cfg_host = matched_owner.and_then(owner_config_host_id);
                         let readback = matched_mon
                             .and_then(|m| m.inputs.iter().find(|i| i.host_id == host_id))
                             .map(|i| map_vcp_readback(i.vcp_readback));
+                        let inputs = matched_mon.map(|m| build_local_inputs(m, active_cfg_host));
                         out.push(LocalDisplayState {
                             host_id: host_id.clone(),
                             hpd: d.hpd,
@@ -551,6 +596,8 @@ impl DisplayCoordinator {
                             active_video_owner: owner_spki,
                             owner_confidence: confidence,
                             vcp_readback: readback,
+                            label: matched_mon.map(|m| m.label.clone()),
+                            inputs,
                         });
                     }
                 }
@@ -948,6 +995,29 @@ impl DisplayCoordinator {
         }
         DerivedOwner::Unknown
     }
+}
+
+fn owner_config_host_id(owner: &DerivedOwner) -> Option<&str> {
+    match owner {
+        DerivedOwner::Known { config_host_id, .. } => Some(config_host_id.as_str()),
+        DerivedOwner::Unknown => None,
+    }
+}
+
+fn build_local_inputs(
+    mon: &MonitorConfig,
+    active_config_host_id: Option<&str>,
+) -> Vec<LocalDisplayInput> {
+    mon.inputs
+        .iter()
+        .map(|i| LocalDisplayInput {
+            host_id: i.host_id.clone(),
+            port_label: i.port_label.clone(),
+            vcp_code: i.vcp_code,
+            vcp_value: i.vcp_value,
+            selected: active_config_host_id == Some(i.host_id.as_str()),
+        })
+        .collect()
 }
 
 fn map_local_ddc_error(err: Win32DdcError) -> DisplayError {
@@ -1352,5 +1422,103 @@ mod tests {
             let vcp = ddc_task.await.expect("ddc join").expect("ddc ok");
             assert_eq!(vcp.value, 16);
         });
+    }
+
+    #[tokio::test]
+    async fn displays_snapshot_short_circuits_non_active_remote_hosts_immediately() {
+        use crate::check::CheckOptions;
+        use crate::paths::AgentPaths;
+        use crate::registry::RegistryConfig;
+        use ws_core::channel::{ChannelParams, ManualEnvironment};
+        use ws_core::identity::Identity;
+        use ws_proto::config::hosts::{EndpointConfig, HostConfig, LinkKind, Os};
+        use ws_proto::wire::Capability;
+
+        let root = std::env::temp_dir().join(format!(
+            "wsh-display-offline-snap-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let identity = Identity::generate().unwrap();
+        let env = Arc::new(ManualEnvironment::new());
+        let registry = Arc::new(
+            HostRegistry::load_and_start(RegistryConfig {
+                paths,
+                identity: identity.clone(),
+                env,
+                channel_params: ChannelParams::default(),
+                capabilities: vec![Capability::Ddc],
+                check_options: CheckOptions::default(),
+                self_write_suppressor: None,
+                notifications: None,
+            })
+            .await
+            .unwrap(),
+        );
+
+        for (id, port, hex_byte) in [
+            ("mac-mini-m4", 19991u16, "aa"),
+            ("arch-130", 19992u16, "bb"),
+        ] {
+            registry
+                .upsert_trusted_host(HostConfig {
+                    id: id.into(),
+                    label: id.into(),
+                    os: Os::Macos,
+                    enabled: true,
+                    pinned_spki_sha256: hex_byte.repeat(32).parse().unwrap(),
+                    ssh_bootstrap_target: id.into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "lan".into(),
+                        priority: 1,
+                        addr: format!("127.0.0.1:{port}").parse().unwrap(),
+                        kind_hint: LinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                    clipboard: ws_proto::config::hosts::HostClipboardConfig::default(),
+                })
+                .await
+                .unwrap();
+        }
+
+        // 离线主机在 registry 中已有 Connecting 状态的 ChannelHandle，但 active_channel_handle 必须返回 None。
+        for id in ["mac-mini-m4", "arch-130"] {
+            assert!(
+                registry.channel_handle(id).await.is_some(),
+                "channel_handle should still expose Connecting handle for {id}"
+            );
+            assert!(
+                registry.active_channel_handle(id).await.is_none(),
+                "active_channel_handle must return None while {id} is not Active"
+            );
+        }
+
+        let coord = DisplayCoordinator::new(
+            DisplayCoordinatorConfig::new(
+                identity.host_id().to_string(),
+                DisplaysFile { monitors: vec![] },
+            ),
+            Arc::new(MockLocalDdc::new(Ok((0, 0)))),
+            Arc::new(RegistryRemoteDisplay::new(registry.clone())),
+        );
+
+        let started = Instant::now();
+        let snap = coord.displays_snapshot().await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "displays_snapshot with 2 non-Active hosts must short-circuit immediately, took {elapsed:?}"
+        );
+        assert!(
+            snap.items.iter().all(|d| d.host_id == MASTER_HOST_ID),
+            "offline remote hosts should be skipped while preserving local displays: {:?}",
+            snap.items
+        );
+
+        registry.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

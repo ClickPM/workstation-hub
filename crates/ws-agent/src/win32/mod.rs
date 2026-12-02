@@ -18,3 +18,5 @@ pub mod egress;
 pub mod sensors;
 #[cfg(feature = "agent")]
 pub mod watch;
+#[cfg(feature = "agent")]
+pub mod window;

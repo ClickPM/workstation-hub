@@ -20,3 +20,5 @@ pub mod paths;
 pub mod policy;
 #[cfg(feature = "agent")]
 pub mod registry;
+#[cfg(feature = "agent")]
+pub mod stream;

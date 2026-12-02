@@ -117,6 +117,11 @@ impl AgentPaths {
         self.config_dir.join("agent.identity.dpapi")
     }
 
+    /// `ws-agent` 托管的 moonlight-qt 隔离便携数据目录（不触碰用户自身 `Moonlight.ini` / 注册表，规则 9）。
+    pub fn moonlight_dir(&self) -> PathBuf {
+        self.config_dir.join("moonlight")
+    }
+
     /// 崩溃转储与 panic 日志目录。
     pub fn crash_dumps_dir(&self) -> PathBuf {
         self.cache_dir.join("crashes")

@@ -8,7 +8,7 @@
 //! 3. **256 有界订阅队列与溢出重同步**：每订阅者维护长度上限为 [`SUBSCRIBER_QUEUE_LEN`]（256）的
 //!    增量队列；溢出时清空积压增量，按顺序下发 [`ResyncRequired`] 与最新全量 [`StateSnapshot`]，
 //!    慢速 UI 客户端绝不反压阻塞 `ws-agent`。
-//! 4. **R3 方法路由边界**：R4（`stream.*`）、R5（`clipboard.*`）、R6（`trust.pair_open`）及
+//! 4. **R4 / R5 方法路由边界**：`stream.*`（R4）与 `clipboard.status|settings|cancel`（R5）已接入 `LocalService`；R6（`clipboard.pull`、`trust.pair_open`）及
 //!    daemon 专属 `trust.add_client` 一律返回 `ErrorCode::NotSupported`；未知方法返回 `UnknownMethod`。
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -33,9 +33,10 @@ use ws_proto::local::{
     LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams,
     LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult, LocalMessage, LocalMethod,
     LocalPolicyListResult, LocalPolicyReloadResult, LocalRequest, LocalResponse,
-    LocalSubscribeResult, LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult,
-    ResyncRequired, SUBSCRIBER_QUEUE_LEN, StateDelta, StateSnapshot, Subscribe, Topic, decode_raw,
-    encode_raw,
+    LocalStreamPairParams, LocalStreamPairResult, LocalStreamStartParams, LocalStreamStartResult,
+    LocalStreamStopParams, LocalStreamStopResult, LocalSubscribeResult, LocalTrustListResult,
+    LocalTrustRemoveParams, LocalTrustRemoveResult, ResyncRequired, SUBSCRIBER_QUEUE_LEN,
+    StateDelta, StateSnapshot, Subscribe, Topic, decode_raw, encode_raw,
 };
 use ws_proto::version::API_REVISION;
 use ws_proto::wire::rpc::{EnsureCaptureTargetResult, VcpValue, WireError};
@@ -206,6 +207,27 @@ pub trait LocalService: SnapshotProvider {
             ))
         })
     }
+    /// `stream.pair`（R4）。
+    fn stream_pair(
+        &self,
+        _params: LocalStreamPairParams,
+    ) -> BoxFuture<'_, Result<LocalStreamPairResult, WireError>> {
+        Box::pin(async { Err(wire_err(ErrorCode::NotSupported, "stream.pair not wired")) })
+    }
+    /// `stream.start`（R4）。
+    fn stream_start(
+        &self,
+        _params: LocalStreamStartParams,
+    ) -> BoxFuture<'_, Result<LocalStreamStartResult, WireError>> {
+        Box::pin(async { Err(wire_err(ErrorCode::NotSupported, "stream.start not wired")) })
+    }
+    /// `stream.stop`（R4）。
+    fn stream_stop(
+        &self,
+        _params: LocalStreamStopParams,
+    ) -> BoxFuture<'_, Result<LocalStreamStopResult, WireError>> {
+        Box::pin(async { Err(wire_err(ErrorCode::NotSupported, "stream.stop not wired")) })
+    }
 }
 
 fn wire_err(code: ErrorCode, msg: impl Into<String>) -> WireError {
@@ -367,11 +389,23 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
                 .and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
         },
-        // 02 § 4.1 明确约定：R4 / R6 方法及 daemon 专属方法在 R3 agent 侧返回 not_supported。
-        LocalMethod::StreamPair
-        | LocalMethod::StreamStart
-        | LocalMethod::StreamStop
-        | LocalMethod::ClipboardPull
+        LocalMethod::StreamPair => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service.stream_pair(p).await.and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::StreamStart => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .stream_start(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::StreamStop => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service.stream_stop(p).await.and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        // 02 § 4.1 明确约定：R6 方法及 daemon 专属方法在 R5 agent 侧返回 not_supported。
+        LocalMethod::ClipboardPull
         | LocalMethod::TrustPairOpen
         | LocalMethod::TrustAddClient => Err(wire_err(
             ErrorCode::NotSupported,
@@ -1107,9 +1141,8 @@ mod tests {
         };
         assert!(resp.outcome.is_ok());
 
-        // 2. R4 / R5 / R6 与 daemon 专属方法一律返回 NotSupported。
+        // 2. R5 / R6 与 daemon 专属方法一律返回 NotSupported。
         for (idx, method) in [
-            LocalMethod::StreamStart,
             LocalMethod::ClipboardPull,
             LocalMethod::TrustPairOpen,
             LocalMethod::TrustAddClient,
@@ -1131,6 +1164,31 @@ mod tests {
                 panic!("expected response");
             };
             assert_eq!(resp.outcome.unwrap_err().code, ErrorCode::NotSupported);
+        }
+
+        // 2b. R4 stream.* 方法缺参返回 InvalidParams。
+        for (idx, method) in [
+            LocalMethod::StreamPair,
+            LocalMethod::StreamStart,
+            LocalMethod::StreamStop,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            send_msg(
+                &mut client,
+                &LocalMessage::Request(LocalRequest {
+                    request_id: RequestId::from([(idx as u8) + 20; 16]),
+                    delivery: Delivery::AtLeastOnce,
+                    method,
+                    params: None,
+                }),
+            )
+            .await;
+            let LocalMessage::Response(resp) = recv_msg(&mut client).await else {
+                panic!("expected response");
+            };
+            assert_eq!(resp.outcome.unwrap_err().code, ErrorCode::InvalidParams);
         }
 
         // 3. Unknown 方法返回 UnknownMethod（直接经 dispatch_request 验证）。
@@ -1518,7 +1576,7 @@ mod tests {
                 .write_local_message(&LocalMessage::Request(LocalRequest {
                     request_id: RequestId::from([78u8; 16]),
                     delivery: Delivery::AtLeastOnce,
-                    method: LocalMethod::StreamStart,
+                    method: LocalMethod::TrustPairOpen,
                     params: None,
                 }))
                 .unwrap();

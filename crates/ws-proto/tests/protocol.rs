@@ -1546,6 +1546,9 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
         active_endpoint_id: Some("tb".into()),
         standby_endpoint_id: Some("lan".into()),
         rtt_ms: Some(1),
+        os_version: None,
+        sunshine: None,
+        stream: None,
     };
     let check = LocalEndpointCheck {
         endpoint_id: "tb".into(),
@@ -1679,6 +1682,8 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
         active_video_owner: Some("ab".repeat(32)),
         owner_confidence: Some(LocalOwnerConfidence::High),
         vcp_readback: Some(LocalVcpReadback::ActiveOnly),
+        label: None,
+        inputs: None,
     };
     rt(&LocalDisplayListParams { host_id: None });
     rt(&LocalDisplayListResult {
@@ -1779,6 +1784,9 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
                 status: HealthStatus::Healthy,
                 message: None,
                 lease: Some(LocalLeaseState::Active),
+                hostname: None,
+                os_version: None,
+                outlets: None,
             }],
         })
         .unwrap(),
@@ -1980,4 +1988,334 @@ fn local_clipboard_types_roundtrip() {
         decode_cbor::<LocalClipboardCancelResult>(&cbor(&cancelled)),
         cancelled
     );
+}
+
+#[test]
+fn local_r4_stream_methods_roundtrip_and_validation() {
+    fn rt<T>(value: &T) -> Vec<u8>
+    where
+        T: Encode<()> + for<'b> Decode<'b, ()> + PartialEq + std::fmt::Debug,
+    {
+        let raw = encode_raw(value).expect("encode_raw");
+        let decoded: T = decode_raw(&raw).expect("decode_raw");
+        assert_eq!(&decoded, value);
+        raw.into_bytes()
+    }
+
+    // stream.pair: 默认与显式 timeout_s、边界校验。
+    let pair_min = LocalStreamPairParams {
+        host_id: "mac-mini-m4".into(),
+        timeout_s: None,
+    };
+    let pair_min_bytes = rt(&pair_min);
+    assert!(!cbor_has_key(&pair_min_bytes, "timeout_s"));
+    assert_eq!(pair_min.effective_timeout_s(), 30);
+    assert!(pair_min.validate().is_ok());
+
+    let pair_full = LocalStreamPairParams {
+        host_id: "mac-mini-m4".into(),
+        timeout_s: Some(20),
+    };
+    let pair_full_bytes = rt(&pair_full);
+    assert!(cbor_has_key(&pair_full_bytes, "timeout_s"));
+    assert_eq!(pair_full.effective_timeout_s(), 20);
+    assert!(pair_full.validate().is_ok());
+
+    assert!(
+        LocalStreamPairParams {
+            host_id: "  ".into(),
+            timeout_s: Some(10),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        LocalStreamPairParams {
+            host_id: "mac-mini-m4".into(),
+            timeout_s: Some(0),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        LocalStreamPairParams {
+            host_id: "mac-mini-m4".into(),
+            timeout_s: Some(31),
+        }
+        .validate()
+        .is_err()
+    );
+
+    rt(&LocalStreamPairResult {
+        paired: true,
+        host_id: "mac-mini-m4".into(),
+        endpoint_id: "tb".into(),
+        client_name: "CKROG14AIR".into(),
+    });
+
+    // stream.start: 最小与完整载荷。
+    let start_min = LocalStreamStartParams {
+        host_id: "mac-mini-m4".into(),
+        display_mode: None,
+        resolution: None,
+        fps: None,
+        bitrate_kbps: None,
+        absolute_mouse: None,
+        monitor_id: None,
+    };
+    let start_min_bytes = rt(&start_min);
+    for omitted in [
+        "display_mode",
+        "resolution",
+        "fps",
+        "bitrate_kbps",
+        "absolute_mouse",
+        "monitor_id",
+    ] {
+        assert!(
+            !cbor_has_key(&start_min_bytes, omitted),
+            "omitted key {omitted} must not appear"
+        );
+    }
+
+    let start_full = LocalStreamStartParams {
+        host_id: "mac-mini-m4".into(),
+        display_mode: Some(LocalStreamDisplayMode::Borderless),
+        resolution: Some("2880x1800".into()),
+        fps: Some(120),
+        bitrate_kbps: Some(80_000),
+        absolute_mouse: Some(false),
+        monitor_id: Some("main-4k".into()),
+    };
+    let start_full_bytes = rt(&start_full);
+    for key in [
+        "host_id",
+        "display_mode",
+        "resolution",
+        "fps",
+        "bitrate_kbps",
+        "absolute_mouse",
+        "monitor_id",
+    ] {
+        assert!(cbor_has_key(&start_full_bytes, key), "missing key {key}");
+    }
+
+    let start_res = LocalStreamStartResult {
+        host_id: "mac-mini-m4".into(),
+        state: LocalStreamState::Streaming,
+        endpoint_id: "tb".into(),
+        addr: "10.0.0.2".into(),
+        display_mode: LocalStreamDisplayMode::Windowed,
+        pid: Some(4242),
+    };
+    let start_res_bytes = rt(&start_res);
+    assert!(cbor_has_key(&start_res_bytes, "pid"));
+    let start_res_no_pid = LocalStreamStartResult {
+        pid: None,
+        ..start_res
+    };
+    assert!(!cbor_has_key(&rt(&start_res_no_pid), "pid"));
+
+    // stream.stop: 默认省略 end_remote_session，显式 true 保留。
+    let stop_default = LocalStreamStopParams {
+        host_id: "mac-mini-m4".into(),
+        end_remote_session: None,
+    };
+    assert!(!cbor_has_key(&rt(&stop_default), "end_remote_session"));
+    let stop_end = LocalStreamStopParams {
+        host_id: "mac-mini-m4".into(),
+        end_remote_session: Some(true),
+    };
+    assert!(cbor_has_key(&rt(&stop_end), "end_remote_session"));
+    rt(&LocalStreamStopResult {
+        host_id: "mac-mini-m4".into(),
+        stopped: true,
+        remote_ended: false,
+    });
+
+    // 枚举文本全覆盖 + 未知文本映射为 Unknown。
+    for mode in [
+        LocalStreamDisplayMode::Windowed,
+        LocalStreamDisplayMode::Borderless,
+    ] {
+        assert_eq!(decode_cbor::<LocalStreamDisplayMode>(&cbor(&mode)), mode);
+    }
+    assert_eq!(
+        decode_cbor::<LocalStreamDisplayMode>(&cbor(&"exclusive_fullscreen")),
+        LocalStreamDisplayMode::Unknown
+    );
+    for state in [
+        LocalStreamState::Idle,
+        LocalStreamState::Pairing,
+        LocalStreamState::Starting,
+        LocalStreamState::Streaming,
+        LocalStreamState::Failover,
+        LocalStreamState::Stopping,
+        LocalStreamState::Error,
+    ] {
+        assert_eq!(decode_cbor::<LocalStreamState>(&cbor(&state)), state);
+    }
+    assert_eq!(
+        decode_cbor::<LocalStreamState>(&cbor(&"paused")),
+        LocalStreamState::Unknown
+    );
+
+    // 未知字段忽略。
+    let mut extra = Vec::new();
+    let mut e = Encoder::new(&mut extra);
+    e.map(2).unwrap();
+    e.str("host_id").unwrap().str("mac-mini-m4").unwrap();
+    e.str("future_flag").unwrap().bool(true).unwrap();
+    let decoded: LocalStreamStopParams = decode_cbor(&extra);
+    assert_eq!(decoded, stop_default);
+}
+
+#[test]
+fn local_r4_snapshot_extensions_and_r3_compat() {
+    let host_r4 = LocalHostSummary {
+        id: "mac-mini-m4".into(),
+        label: "Mac mini M4".into(),
+        os: LocalOs::Macos,
+        enabled: true,
+        pinned_spki_sha256: "ab".repeat(32),
+        ssh_bootstrap_target: "mac".into(),
+        state: LocalChannelState::Active,
+        endpoints: vec![LocalEndpointSummary {
+            id: "tb".into(),
+            priority: 1,
+            addr: "10.0.0.2:7443".into(),
+            kind_hint: LocalLinkKind::Usb4Tb,
+            runtime_kind: Some(LocalLinkKind::Usb4Tb),
+            egress_interface: Some("以太网 4".into()),
+            via_host: None,
+            bind_local_ip: Some("10.0.0.1".into()),
+            role: Some(LocalEndpointRole::Active),
+            rtt_ms: Some(1),
+        }],
+        active_endpoint_id: Some("tb".into()),
+        standby_endpoint_id: Some("lan".into()),
+        rtt_ms: Some(1),
+        os_version: Some("macOS 27.2.1".into()),
+        sunshine: Some(LocalSunshineSummary {
+            running: true,
+            paired: true,
+            version: Some("v2026.1128.53041".into()),
+            encoder: Some("videotoolbox".into()),
+            capture_backend: Some(CaptureBackend::Sck),
+        }),
+        stream: Some(LocalStreamSummary {
+            state: LocalStreamState::Streaming,
+            display_mode: Some(LocalStreamDisplayMode::Windowed),
+            resolution: Some("2880x1800".into()),
+            fps: Some(120),
+            endpoint_id: Some("tb".into()),
+            addr: Some("10.0.0.2".into()),
+            moonlight_version: Some("6.2.0".into()),
+            error: None,
+        }),
+    };
+    let host_raw = encode_raw(&host_r4).unwrap();
+    assert!(cbor_has_key(host_raw.as_bytes(), "os_version"));
+    assert!(cbor_has_key(host_raw.as_bytes(), "sunshine"));
+    assert!(cbor_has_key(host_raw.as_bytes(), "stream"));
+    assert!(!cbor_has_key(host_raw.as_bytes(), "error"));
+    assert_eq!(decode_raw::<LocalHostSummary>(&host_raw).unwrap(), host_r4);
+
+    // 省略所有 R4 字段时，CBOR 中不含新 key（向后兼容 R3）。
+    let host_r3 = LocalHostSummary {
+        os_version: None,
+        sunshine: None,
+        stream: None,
+        ..host_r4.clone()
+    };
+    let host_r3_raw = encode_raw(&host_r3).unwrap();
+    for key in ["os_version", "sunshine", "stream"] {
+        assert!(!cbor_has_key(host_r3_raw.as_bytes(), key));
+    }
+    assert_eq!(
+        decode_raw::<LocalHostSummary>(&host_r3_raw).unwrap(),
+        host_r3
+    );
+
+    // LocalDisplayState 带 label + inputs。
+    let disp_r4 = LocalDisplayState {
+        host_id: "master-windows".into(),
+        hpd: true,
+        ddc_capable: true,
+        is_virtual: false,
+        monitor_id: Some("main-4k".into()),
+        edid_hash: Some(EdidHash::from("xmi27a1-66a124b6238499cd")),
+        uuid: None,
+        connector: Some("DISPLAY6".into()),
+        active_video_owner: Some("ab".repeat(32)),
+        owner_confidence: Some(LocalOwnerConfidence::High),
+        vcp_readback: Some(LocalVcpReadback::ActiveOnly),
+        label: Some("工位主屏 4K".into()),
+        inputs: Some(vec![
+            LocalDisplayInput {
+                host_id: "master-windows".into(),
+                port_label: "USB-C".into(),
+                vcp_code: 0x60,
+                vcp_value: 16,
+                selected: false,
+            },
+            LocalDisplayInput {
+                host_id: "mac-mini-m4".into(),
+                port_label: "HDMI-1".into(),
+                vcp_code: 0x60,
+                vcp_value: 17,
+                selected: true,
+            },
+        ]),
+    };
+    let disp_raw = encode_raw(&disp_r4).unwrap();
+    assert!(cbor_has_key(disp_raw.as_bytes(), "label"));
+    assert!(cbor_has_key(disp_raw.as_bytes(), "inputs"));
+    assert_eq!(decode_raw::<LocalDisplayState>(&disp_raw).unwrap(), disp_r4);
+
+    // LocalHealthEntry (agent) 带 hostname + os_version + outlets。
+    let agent_health = LocalHealthEntry {
+        id: "agent".into(),
+        status: HealthStatus::Healthy,
+        message: None,
+        lease: None,
+        hostname: Some("CKROG14AIR".into()),
+        os_version: Some("Windows 11".into()),
+        outlets: Some(LocalOutlets {
+            tb: true,
+            wired: false,
+            wifi: true,
+        }),
+    };
+    let health_raw = encode_raw(&agent_health).unwrap();
+    for key in ["hostname", "os_version", "outlets"] {
+        assert!(cbor_has_key(health_raw.as_bytes(), key));
+    }
+    assert_eq!(
+        decode_raw::<LocalHealthEntry>(&health_raw).unwrap(),
+        agent_health
+    );
+
+    // 整帧 StateSnapshot 往返。
+    let snap = StateSnapshot {
+        seq: 42,
+        hosts: encode_raw(&SnapshotHosts {
+            items: vec![host_r4],
+        })
+        .unwrap(),
+        channels: encode_raw(&SnapshotChannels { items: vec![] }).unwrap(),
+        displays: encode_raw(&SnapshotDisplays {
+            items: vec![disp_r4],
+        })
+        .unwrap(),
+        transfers: encode_raw(&SnapshotTransfers { items: vec![] }).unwrap(),
+        health: encode_raw(&SnapshotHealth {
+            items: vec![agent_health],
+        })
+        .unwrap(),
+        clipboard: None,
+    };
+    let frame = encode_frame(&LocalMessage::StateSnapshot(snap.clone())).unwrap();
+    let decoded: LocalMessage = decode_payload(&frame[4..]).unwrap();
+    assert_eq!(decoded, LocalMessage::StateSnapshot(snap));
 }
