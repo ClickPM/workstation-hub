@@ -80,7 +80,7 @@
 - 规则 1 清单内已裁定：`windows`（`=0.62.2`，仅 `cfg(windows)`）、`tokio`、`quinn`、`rustls`、`minicbor`、`serde`、`toml`、`sha2`、`thiserror`、`tracing`、`rand`。
 - 清单外新增直接依赖：
   - `windows-core = "=0.62.2"`（`MIT OR Apache-2.0`，仅 `crates/ws-agent` `[target.'cfg(windows)'.dependencies]`）：`windows =0.62.2` 的配套核心 crate，用于在 `win32/sensors.rs` 通过 `#[windows_core::implement(INetworkListManagerEvents)]` 实现 COM 网络列表事件接收器；已通过 `cargo deny check`。
-- 后续批次若再需清单外直接依赖（如 `serde_json` / `notify` 等），实现批次回报时须在本段补齐理由与许可证，并保证 `cargo deny check` 通过。
+  - `serde_json = "=1.0.154"`（`MIT OR Apache-2.0`，纳入 workspace 并在 `crates/ws-agent` `agent` feature 启用；原已在 `Cargo.lock` 为 `ws-daemon` 锁定，零新增外部包）：用于解析 `ws-daemon net list --json` 端点列表及向 `extras/install.sh` stdin 序列化参数 JSON（杜绝 shell 拼接，04 § 1.1）；已通过 `cargo deny check`。
 
 ## 验收
 
@@ -162,6 +162,35 @@
   - **ROG**：`"C:\Program Files\Git\bin\bash.exe" scripts/validate.sh` 7 步全过（`ws-agent` 36 passed、`ws-core` 单元 2 + `failover` 33 passed、`cargo deny check` ok、两项 `unsafe`/`forbid` 门与画板门均通过）；`cargo clippy -p ws-agent --no-default-features --all-targets --locked -- -D warnings` 0 警告。
   - **锁残留核对**：ROG、Mac、Arch 三机 `ls -d ~/.ws-dev-*.lock` 均无残留（Dev 另已在 Arch `~/ws-dev/r3-b3a` 实测 `validate.sh` 7 步全过并已清理）。
 
+### 2026-12-02 · 第三批 B：SSH 引导 / `ws-agent.exe` / `ws.exe` 与跨机 / 10 分钟 RSS 实测
+
+- **提交**（基线 `5dd8c4b`）：
+  - `1412176`（7 文件：`.gitattributes`、`Cargo.toml`、`Cargo.lock`、`crates/ws-agent/{Cargo.toml,src/lib.rs,src/bootstrap.rs}`、`extras/install.sh`）— 交付物 D：加固版 SSH 引导与纯 LF POSIX 安装/回滚脚本 `extras/install.sh`（stdin JSON、SHA-256 校验、macOS `.app`/LaunchAgent 与 Linux `current` 软链/systemd 原子安装、RFC 8731 之前首版两段确认、取消回滚）。
+  - `9e15bbf`（1 文件：`crates/ws-agent/src/main.rs`）— 交付物 D：`#![forbid(unsafe_code)]`、`worker_threads(2)`，装配 DPAPI、Egress、HostRegistry、DisplayCoordinator、PolicyEngine、BootstrapManager、SensorHub、ConfigDirWatcher、LocalIpcServer 与 `ctrl_c` `LeaseDisarm` 优雅退出。
+  - `2a193d1`（3 文件：`Cargo.lock`、`crates/ws-cli/{Cargo.toml,src/main.rs}`）— 交付物 E：`ws.exe` 同构 CLI（`#![forbid(unsafe_code)]`、无 `clap`、`connect_verified` 映像校验、`hosts list/check/put/remove/bootstrap/cancel-bootstrap`、`trust list/remove`、`pair open`）。
+  - `d0fe8ec`（3 文件：`crates/ws-cli/src/main.rs`、`crates/ws-agent/src/bootstrap.rs`、`extras/install.sh`）— 补齐非 Windows `cfg` 门控与隔离 `XDG_RUNTIME_DIR`。
+  - `d02ab46`（1 文件：`crates/ws-agent/src/bootstrap.rs`）— 解决 ROG Windows OpenSSH 9.5p2 `ssh-keyscan.exe` 对 OpenSSH 10.5/10.6 报 `unsupported KEX method sntrup761x25519-sha512@openssh.com`，新增纯 Rust RFC 8731（`curve25519-sha256`）只读密钥扫描回退，并过滤 `docker0`/`br-*` 容器网桥。
+- **主控复核门禁与构建（ROG）**：
+  - `"C:\Program Files\Git\bin\bash.exe" scripts/validate.sh` 7 步全过（`ws-agent` lib 42 + bin 1 passed、`ws-cli` 3 passed、`ws-core`/`ws-proto` 全过、`cargo deny check` ok、两项 `unsafe`/`forbid` 门与画板门均通过）；`cargo clippy -p ws-agent --no-default-features --all-targets --locked -- -D warnings` 0 警告；`cargo build --release --locked -p ws-agent -p ws-cli` 通过。
+  - Batch 3A CI 复跑（`46856602827` / `46856609350`）`macos` / `windows` / `linux` 三平台全绿。
+- **主控独立实测：未启动报错 + 跨机对接 Mac/Arch 生产 `7443` + `release` 10 分钟空闲 RSS 压测（验收 #7 / #9 / #11 / #12）**：
+  - 未启动 `ws-agent.exe` 时 `D:\target\release\ws.exe --pipe-suffix r3soak hosts list` 退出 `1`，明确提示 `ws-agent is not running (named pipe not found: ... Start ws-agent.exe first.)`。
+  - 在隔离目录 `D:\target\r3-soak-verify` 生成 DPAPI 身份（仅将临时公钥 SPKI 前缀 `66bdc19355c68153` 经 UDS 临时写入 Mac/Arch `trust.toml`，生产 `7443` PID `1257` / `1193738` 全程未中断），实测：
+    - `ws hosts list`：`mac`（`os=Macos state=Active active=tb standby=lan egress=Usb4Tb/以太网 4`）与 `arch`（`os=Linux state=Active`）双主机在线；
+    - `ws hosts check`：4 端点全绿 `reachable`（`mac tb 10.0.0.2:7443 rtt=0ms`、`mac lan 192.168.100.169:7443 rtt=1ms`、`arch tb 10.0.0.3:7443 rtt=0ms via=mac`、`arch lan 192.168.100.130:7443 rtt=0ms`，均为 `以太网 4(Usb4Tb) api_rev=1`）；
+    - `ws hosts put arch ...` 保存前诊断通过；`ws hosts bootstrap mac --dry-run` 探测 `OS=Macos arch=arm64`（`DryRunOk`）；`ws trust list` 正常；`ws pair open --ttl 120` 退出 `1` 返回 `not_supported`；`ws hosts remove arch/mac` 均返回 `removed=true`；
+    - **10 分钟空闲 RSS 长稳实测**（`ws-agent.exe` release 版 PID `39100`，双机 `7443` 在连，19:04:02–19:14:02 每分钟采样 `min=0..10`）：
+      - **Working Set（RSS）**：`17.82–18.07 MB`（规则 12 上限 **≤ 30 MB**）；
+      - **Private Bytes**：`3.75–3.98 MB`；
+      - **Peak Working Set**：`18.07 MB`（规则 12 上限 **≤ 80 MB**）；
+      - **CPU 时间**：`31.2 ms` → `1046.9 ms`（600 s 总计 `~1.02 s`，空闲仅 QUIC/PresenceLease 心跳，零高频轮询）；
+      - **句柄 / 线程**：`Handles 258 → 242`（稳定无泄漏）、`Threads 14 → 6–11`；
+      - 日志仅记录 `spki_prefix=66bdc19355c68153`，零私钥/凭据泄露；测完已清 Mac/Arch 临时 SPKI 与临时目录。
+- **Dev 跨端实测（均在 `d02ab46`）**：
+  - Mac 与 Arch `scripts/validate.sh` 7 步全过、`ws-agent --no-default-features` clippy 通过；
+  - 隔离端口 `17443` + 临时 `known_hosts` 实测 `-oProxyCommand=` 拒绝、未知主机密钥 RFC 8731 指纹匹配（Mac `SHA256:JMRs...` / Arch `SHA256:JINp...`）、篡改 SHA-256 触发 `install.sh` 退出 `10` 自动回滚、Mac/Arch 原子安装 + `suggested_listen`（排除 Wi‑Fi 与 `docker0`/`br-*`）+ Arch `10.0.0.3 via_host=mac` + `host.privacy_status` 现场清单、及在途取消清理 staging（零残留）；
+  - 三机 `ls -d ~/.ws-dev-*.lock` 与 `~/ws-dev/r3-*` 均无残留，`ws-daemon trust list` 无临时测试项。
+
 ## 现场批次（待所有者就绪）
 
 > 按 § 5 A 收集所有需人在场操作 / 目视的场景，编码期间一律跳过并汇总于此，等所有者一次验证。
@@ -171,14 +200,18 @@
    - 步骤：Mac 运行 `wsd_dev capture-cycle` 虚拟屏阶段时用 moonlight 连 Mac，目视确认画面是一块 1440×900（HiDPI）空桌面；结束后确认切回物理屏。
    - 需要所有者做的：看画面并确认。
 2. **雷电线真机拔插 20 次（R3 验收 5）**
-   - 前提：`ws-agent.exe` 与 Mac / Arch `ws-daemon` 建连运行中（`以太网 4` 走 `10.0.0.x` Active，LAN 走 `192.168.100.x` Standby）。
-   - 步骤：待开发完成后补齐具体观察命令与预期输出；由所有者拔插雷电线 20 次并核对状态一致、句柄与内存无泄漏。
+   - 前提：在 ROG 启动 `D:\target\release\ws-agent.exe`（或配合 `--root D:\target\r3-onsite --pipe-suffix onsite`）并连接已互信的 Mac（`10.0.0.2:7443` `usb4_tb` + `192.168.100.169:7443` `wired`）；先记录初始 PID 与内存 `Get-Process ws-agent | Select Id,WorkingSet64,HandleCount`。
+   - 步骤：运行 `D:\target\release\ws.exe hosts list`（加相同 `--pipe-suffix`）确认 `active=tb`；拔掉雷电线后 300 ms 内再次执行 `ws.exe hosts list` 确认切到 `active=lan`；插回雷电线等约 8–10 s 后再查确认自动回切 `active=tb`。重复物理拔插共 **20 次**，结束后查 `ws.exe hosts check` 与 `Get-Process ws-agent | Select WorkingSet64,PeakWorkingSet64,HandleCount,Threads`。
+   - 预期结果：20 次均平滑切换并回切 `tb`，状态一致，`WorkingSet64` 无持续上涨、句柄数稳定不泄漏（Peak ≤ 80 MB、稳态 ≤ 30 MB）。
 3. **实际切走 XMI27A1 输入源（R3 验收 3）**
-   - 前提：ROG USB‑C 与 Mac HDMI 均接入 XMI27A1，`ws-agent` 与 `ws-daemon` 均已运行。
-   - 步骤：待开发完成后补齐命令；由所有者切走/切回 OSD 输入或允许 `ddc_switch` 实切，验证 Windows 与 Mac 双路 `active_only` owner 推导与 3 s 读回确认。
+   - 前提：ROG USB‑C 与 Mac HDMI 均接入 XMI27A1，ROG `ws-agent.exe` 与 Mac `ws-daemon` 正常运行，且 `displays.toml` 已配置该显示器输入映射。
+   - 步骤：先用 `ws-daemon`/本地读确认当前源；用显示器 OSD（或触发本地 `display.set_vcp` 切换至 Mac HDMI 输入后切回）实际切走再切回输入源。
+   - 预期结果：切到 Mac HDMI 时 Windows 端 VCP `0x60` 退化或失配，Mac 端 `active_only` 读回确认 `owner = mac`（3 s 窗口内 `confirmed = true`）；切回 ROG USB‑C 时 Windows 端 `active_only` 读回恢复 `owner = master-windows`。
 4. **SSH 引导未知主机密钥人工核对（R3 验收 10）**
-   - 前提：使用临时空 `known_hosts` 指向测试目标。
-   - 步骤：待开发完成后补齐命令；由所有者核对展示的 SHA256 指纹与服务端 `/etc/ssh/ssh_host_ed25519_key.pub` 一致后确认写入。
+   - 前提：使用临时隔离根目录及空临时 `known_hosts`（或确认目标不在 `~/.ssh/known_hosts`），备好目标平台 `ws-daemon` 构件。
+   - 步骤：执行 `D:\target\release\ws.exe hosts bootstrap <target> --artifact <ws-daemon-path>`；当 CLI 输出 `host_key_confirmation_required` 与 `SHA256:...` 指纹时，在目标机对照 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` 核对一致后输入 `yes`（或传 `--confirm-host-key <sha256>` 重调）。
+   - 预期结果：未确认前不修改 `known_hosts` 且零写入远端；人工确认后完成投递、sha256 校验、原子安装、SPKI 交换、端点建议与现场一次性清单生成。
 5. **锁屏 / 合盖 / 睡眠 / 真实 USB Hub 到达与断开感知（R3 验收 4 / 7）**
-   - 前提：`ws-agent.exe` 运行中。
-   - 步骤：待开发完成后补齐命令；由所有者触发锁屏/解锁、合盖/开盖、睡眠/唤醒与插拔带 `VID_1A86&PID_8091` 的 USB Hub，核对事件与策略动作。
+   - 前提：`D:\target\release\ws-agent.exe` 运行中，`policies.toml` 已配置 `master_usb_arrived`（`match_vid_pid` 匹配真实 Hub VID/PID）、`master_display_off`、`master_session_locked` / `master_session_unlocked`。
+   - 步骤：待启动稳态后（忽略刚启动时的 `initial: true` 回调），依次执行：① `Win+L` 锁屏再解锁；② 短暂合盖/熄屏并唤醒；③ 物理插拔带目标 VID/PID 的 USB Hub（如 XMI27A1 内置 Hub）。观察 `ws-agent` 日志与远端 `ws-daemon` 状态。
+   - 预期结果：仅在实际事件触发时按规则下发动作（无开机初始风暴）；`coalesce_ms` 内亮屏能取消待发熄屏；`custom_hook` 严格仅触发一次（`at_most_once`）。
