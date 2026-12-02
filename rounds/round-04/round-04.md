@@ -1,6 +1,6 @@
 # Round 04 — ws-ui 最小版（两阶段）
 
-> 状态：阶段一进行中（环境门已通过）　里程碑：M1-④⑤　分支：`round-04`　基线：`origin/main` = `408567ced2f8525b9e183b9f88cc1bad7a92b5df`
+> 状态：阶段一候选已完成编码与无人验证，待现场验收　里程碑：M1-④⑤　分支：`round-04`　基线：`origin/main` = `408567ced2f8525b9e183b9f88cc1bad7a92b5df`
 
 ## 角色（由所有者指定；未指定不开工）
 
@@ -69,6 +69,7 @@
 
 - 审查器与模型见「角色」；按所有者裁定，阶段一封存并留草稿 PR，阶段二完成后统一独立审查。尚未发起审查，无 findings 或 PASS 结论。
 - 只读独立审查按 `docs/review-workflow.md`；前两轮 `--scope branch`，第 3 轮起 `--scope since --base <上一轮已审提交>`。采纳项整改后复审，0 high 才能收口。所有方向的合并时机由所有者决定。
+- 2026-12-02 阶段一代码自查：已修正 C 绑定默认参数导致的 ABI 不匹配、帧延迟信号在隐藏 / resize 时丢失、诊断恢复调度、样例视频源与导航一致性及页面样式字面量；正常与诊断构建通过。此处不是独立审查结论。
 
 ## 失败处理
 
@@ -87,7 +88,12 @@
 | GitHub | `gh auth status --hostname github.com` → 已登录（退出码 0）；不记录凭据，登录不等于推送授权 |
 | ImGui | `"/c/Program Files/Git/bin/bash.exe" scripts/fetch-imgui.sh` 拉取成功；`git -C client-odin/vendor/imgui rev-parse HEAD` → `5402a803e04966bbaf1c3a4632ed44e1a59f9af8`（钉定 Dear ImGui `1.92.9b-docking`）；`git check-ignore -v client-odin/vendor/imgui/` 命中 `.gitignore:11`，vendor 与根仓 `git status --porcelain` 在写卡前均为空 |
 
-### 阶段一收口证据（待测）
+### 2026-12-02 · 阶段一无人验证（ROG）
 
-- 构建、无人冒烟、现场批次及资源预算：待测，未用 Phase 0′ 数据冒充产品结果。
-- 画板阶段收口提交 SHA：待填。
+- 候选代码提交：`b35ee7f59e3ec88954a470aa40cbf8d0c50b408f`。现场批次未验，不把候选提交记为画板阶段正式收口 SHA。
+- `powershell.exe -NoProfile -ExecutionPolicy Bypass -File client-odin/build.ps1` 及同命令加 `-Diagnostics`：均成功。`dumpbin /directives` 有 `LIBCMT`，`dumpbin /dependents` 无 `VCRUNTIME`、`MSVCP`、`MSVCRT`、`UCRTBASE` 或 `api-ms-win-crt-*`。钉定 vendor 工作树干净且被忽略。
+- 规则门：检查变更范围、页面样式取值与业务 API 边界，`git diff --check` 干净；JSON 与两个 TOML 的画板 token 一致。未运行 Rust 构建 / 测试；未接 `ws-local`，未编排串流。
+- 使用诊断 EXE 的 `--smoke-recovery --probe-dir <目录>`：同一进程重建并成功呈现 10 次，正常退出；`msyh` 已加载，10 次句柄数均为 1052。Private Bytes 样本范围 `82276352`–`84611072`，末三次在 `84578304`–`84611072` 内；这里只记录 10 次注入观测，未验证真实 TDR，也未裁定跨屏内存预算。
+- `--smoke-tray --probe-dir <目录>`：走真实托盘隐藏；同一进程采样 `60.0192078 s`，帧计数 `2 → 2`，CPU 时间增量 `0.0 s`，末次 Private Bytes `81768448`，Working Set `84369408`。托盘人工还原仍待现场。
+- `--smoke-crash --probe-dir <目录>`：捕获预期异常 `0xE0425753`，生成 `247262 B` minidump。CDB 只使用本轮归档 PDB，识别为 private PDB，解析 `ImGui_ImplDX11_RenderDrawData` 等符号及 `diagnostics_event_ready` 调用栈。原始证据与转储仅保留在忽略的 `client-odin/out/accept-20261202-204758/`，不入库。
+- 待现场：浅 / 深逐区对照、175% ↔ 150% 跨屏与内存基线、托盘还原、新版微软拼音。现场通过后才记录正式收口 SHA；R3 合入及所有者另行授权前不启动第二阶段。
