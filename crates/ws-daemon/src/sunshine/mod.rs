@@ -178,9 +178,9 @@ impl<H: SunshineHost> Sunshine<H> {
             .map_err(|e| HostError::Process(e.to_string()))??;
         let started = tokio::time::Instant::now();
         loop {
-            if let Ok(text) = std::fs::read_to_string(&log_file) {
-                let current = log::current_run(&text);
-                let identity_changed = std::fs::metadata(&log_file)
+            let log_file2 = log_file.clone();
+            let poll = tokio::task::spawn_blocking(move || {
+                let identity_changed = std::fs::metadata(&log_file2)
                     .ok()
                     .map(|m| {
                         #[cfg(unix)]
@@ -194,9 +194,15 @@ impl<H: SunshineHost> Sunshine<H> {
                         }
                     })
                     .unwrap_or(true);
-                if identity_changed && log::startup_complete(current) {
-                    return Ok(current.to_owned());
-                }
+                let run = log::read_current_run(&log_file2).ok().flatten();
+                (identity_changed, run)
+            })
+            .await
+            .map_err(|e| HostError::Process(e.to_string()))?;
+            if let (true, Some(run)) = poll
+                && log::startup_complete(&run)
+            {
+                return Ok(run);
             }
             if started.elapsed() >= timeout {
                 return Err(SunshineError::RestartTimeout);
@@ -263,23 +269,24 @@ impl<H: SunshineHost> Sunshine<H> {
         let conf_enforced = conf::ENFORCED.iter().all(|(k, v)| conf.get(k) == Some(*v));
         let output_name = conf.get("output_name").map(str::to_owned);
         let log_file = self.paths.log_file(&conf);
-        let current = std::fs::read_to_string(&log_file)
-            .ok()
-            .map(|s| log::current_run(&s).to_owned());
-        let live_enforced = current.as_deref().map(|run| {
-            conf::ENFORCED
-                .iter()
-                .all(|(k, v)| log::configured_value(run, k) == Some(*v))
-        });
-        let encoders = current
-            .as_deref()
-            .map(log::found_encoders)
-            .unwrap_or_default();
-        let capture_backend = current
-            .as_deref()
-            .map(log::capture_backend)
-            .unwrap_or(log::CaptureBackend::Unknown);
-        let sessions = current.as_deref().map(log::active_sessions);
+        let log_state = tokio::task::spawn_blocking(move || {
+            let run = log::read_current_run(&log_file).ok().flatten();
+            let live_enforced = run.as_deref().map(|run| {
+                conf::ENFORCED
+                    .iter()
+                    .all(|(k, v)| log::configured_value(run, k) == Some(*v))
+            });
+            let encoders = run.as_deref().map(log::found_encoders).unwrap_or_default();
+            let capture_backend = run
+                .as_deref()
+                .map(log::capture_backend)
+                .unwrap_or(log::CaptureBackend::Unknown);
+            let sessions = run.as_deref().map(log::active_sessions);
+            (live_enforced, encoders, capture_backend, sessions)
+        })
+        .await
+        .unwrap_or((None, Vec::new(), log::CaptureBackend::Unknown, None));
+        let (live_enforced, encoders, capture_backend, sessions) = log_state;
         let mut version = install.as_ref().ok().map(|i| i.version.clone());
         let mut api_ok = false;
         if let Ok(api) = self.api()

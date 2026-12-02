@@ -1,5 +1,8 @@
 //! Sunshine 日志的纯文本解析器。
 
+use std::io;
+use std::path::Path;
+
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +39,35 @@ pub fn current_run(log: &str) -> &str {
     } else {
         log
     }
+}
+
+/// 单次日志读取的字节上限。
+pub const LOG_READ_CAP: u64 = 1 << 20;
+
+/// 读取日志文件末尾一段并截取当前一次启动；被截断且末尾看不到启动标记时为 None。
+pub fn read_current_run(path: &Path) -> io::Result<Option<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let truncated = len > LOG_READ_CAP;
+    let start = len.saturating_sub(LOG_READ_CAP);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        // 窗口从半个字节序列开始：丢掉第一行残段。
+        if let Some(pos) = text.find('\n') {
+            text = text.split_off(pos + 1);
+        } else {
+            text.clear();
+        }
+    }
+    let run = current_run(&text);
+    if truncated && !run.contains("Sunshine version:") {
+        return Ok(None);
+    }
+    Ok(Some(run.to_owned()))
 }
 
 /// 当前运行日志里的 Sunshine version 字段。
@@ -304,6 +336,60 @@ mod tests {
         assert_eq!(active_sessions(run), 0);
         let run = "[x] CLIENT DISCONNECTED\n[x] New streaming session started [active sessions: 2]\n[x] CLIENT DISCONNECTED\n";
         assert_eq!(active_sessions(run), 1);
+    }
+
+    fn write_log(dir: &tempfile::TempDir, text: &str) -> std::path::PathBuf {
+        let path = dir.path().join("sunshine.log");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn read_current_run_truncated_without_marker_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        // 标记只在文件开头，末尾 1 MiB 窗口内看不到 → 运行未知。
+        let mut text =
+            String::from("[a]: Info: Sunshine version: 1.0\n[a]: Info: Starting main loop\n");
+        while text.len() < (LOG_READ_CAP as usize) + 4096 {
+            text.push_str("[x]: Info: noise noise noise noise noise noise noise noise\n");
+        }
+        let path = write_log(&dir, &text);
+        assert_eq!(read_current_run(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn read_current_run_marker_in_tail_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = String::new();
+        while text.len() < (LOG_READ_CAP as usize) + 2048 {
+            text.push_str("[x]: Info: noise noise noise noise noise noise noise noise\n");
+        }
+        text.push_str(
+            "[b]: Info: Sunshine version: 2.0\n[b]: Info: Starting main loop\n[b]: Info: tail\n",
+        );
+        let path = write_log(&dir, &text);
+        let run = read_current_run(&path).unwrap().expect("run must be known");
+        assert!(run.starts_with("[b]: Info: Sunshine version: 2.0"));
+        assert_eq!(version(&run), Some("2.0"));
+        assert!(
+            run.len() <= LOG_READ_CAP as usize,
+            "len {} > cap",
+            run.len()
+        );
+    }
+
+    #[test]
+    fn read_current_run_small_file_reads_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_log(&dir, RUN);
+        let run = read_current_run(&path).unwrap().expect("run");
+        assert_eq!(version(&run), Some("2026.1128.53041"));
+    }
+
+    #[test]
+    fn read_current_run_missing_file_is_err() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_current_run(&dir.path().join("nope.log")).is_err());
     }
 
     #[test]
