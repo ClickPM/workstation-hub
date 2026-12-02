@@ -140,13 +140,24 @@ async fn run_inner() -> i32 {
             recorded.as_deref(),
             crate::platform::macos::vdisplay::display_is_online,
         ) {
-            if let Some(cap) = &capture {
-                match cap
-                    .ensure(crate::capture::CaptureTarget::Physical, Default::default())
-                    .await
-                {
-                    Ok(_) => info!("cleared stale owned output_name from previous process"),
-                    Err(e) => warn!(error = %e, "failed to clear stale capture target"),
+            if let Some(expected) = recorded.as_deref() {
+                match crate::sunshine::conf::remove_owned_output_name(&sunshine.paths, expected) {
+                    Ok(true) => {
+                        let _ = crate::sunshine::conf::clear_owned_output_name(&sunshine.paths);
+                        match sunshine.restart_and_wait().await {
+                            Ok(_) => {
+                                info!("cleared stale owned output_name from previous process")
+                            }
+                            Err(e) => warn!(
+                                error = %e,
+                                "cleared stale owned output_name but sunshine restart failed"
+                            ),
+                        }
+                    }
+                    Ok(false) => {
+                        let _ = crate::sunshine::conf::clear_owned_output_name(&sunshine.paths);
+                    }
+                    Err(e) => warn!(error = %e, "failed to clear stale owned output_name"),
                 }
             }
         } else {

@@ -225,6 +225,20 @@ impl SunshineConf {
             .retain(|line| !matches!(line, Line::Key { key: k, .. } if k == key));
     }
 
+    /// 删除第一个有效出现；返回是否删除了行。
+    pub fn remove_first(&mut self, key: &str) -> bool {
+        if let Some(pos) = self
+            .lines
+            .iter()
+            .position(|line| matches!(line, Line::Key { key: k, .. } if k == key))
+        {
+            self.lines.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
     /// 渲染；未触碰行逐字节保持输入。
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -382,7 +396,7 @@ pub fn rollback(paths: &SunshinePaths) -> Result<RollbackOutcome, ConfError> {
                 conf.set_raw(key, &original.line);
             }
         } else {
-            conf.remove(key);
+            conf.remove_first(key);
         }
         outcome.restored.push(key.clone());
     }
@@ -428,6 +442,23 @@ pub fn set_output_name(paths: &SunshinePaths, value: Option<&str>) -> Result<boo
     }
     if let Some(parent) = paths.conf_file.parent() {
         fs::create_dir_all(parent)?;
+    }
+    let mode = fsutil::file_mode(&paths.conf_file).unwrap_or(0o600) & 0o7777;
+    fsutil::atomic_write(&paths.conf_file, after.as_bytes(), mode)?;
+    Ok(true)
+}
+
+/// 只删除第一个有效且值等于 `expected` 的 `output_name` 行，保留其余同名行。
+pub fn remove_owned_output_name(paths: &SunshinePaths, expected: &str) -> Result<bool, ConfError> {
+    let (mut conf, created) = read_conf_or_empty(&paths.conf_file)?;
+    if created || conf.get("output_name") != Some(expected) {
+        return Ok(false);
+    }
+    let before = conf.render();
+    conf.remove_first("output_name");
+    let after = conf.render();
+    if before == after {
+        return Ok(false);
     }
     let mode = fsutil::file_mode(&paths.conf_file).unwrap_or(0o600) & 0o7777;
     fsutil::atomic_write(&paths.conf_file, after.as_bytes(), mode)?;
@@ -705,5 +736,50 @@ mod tests {
         clear_owned_output_name(&p).unwrap();
         assert_eq!(owned_output_name(&p).unwrap(), None);
         clear_owned_output_name(&p).unwrap();
+    }
+
+    // (review-2 #6) 回滚只删除自己确认拥有的首行，保留用户后加的同名行。
+    #[test]
+    fn rollback_removes_only_first_owned_duplicate_line() {
+        let (_d, p) = paths();
+        fs::create_dir_all(&p.config_dir).unwrap();
+        fsutil::atomic_write(&p.conf_file, b"x = 1\n", 0o600).unwrap();
+        enforce(&p).unwrap();
+        // 用户在 daemon 追加的强制行之后又手写了一条同名配置。
+        let mut text = fs::read_to_string(&p.conf_file).unwrap();
+        text.push_str("lan_encryption_mode = 1\n");
+        fsutil::atomic_write(&p.conf_file, text.as_bytes(), 0o600).unwrap();
+
+        let out = rollback(&p).unwrap();
+        assert!(out.restored.iter().any(|k| k == "lan_encryption_mode"));
+        let after = fs::read_to_string(&p.conf_file).unwrap();
+        assert!(
+            !after.contains("lan_encryption_mode = 2"),
+            "daemon-added line must be removed, got: {after}"
+        );
+        assert!(
+            after.contains("lan_encryption_mode = 1\n"),
+            "user duplicate line must be preserved, got: {after}"
+        );
+    }
+
+    // (review-2 #6) 启动清理只删除自己确认拥有的 output_name 首行，保留其后的用户副屏设置。
+    #[test]
+    fn remove_owned_output_name_preserves_subsequent_user_line() {
+        let (_d, p) = paths();
+        fs::create_dir_all(&p.config_dir).unwrap();
+        fsutil::atomic_write(&p.conf_file, b"output_name = 60\noutput_name = 5\n", 0o600).unwrap();
+        // 不匹配时不删。
+        assert!(!remove_owned_output_name(&p, "99").unwrap());
+        assert_eq!(
+            fs::read_to_string(&p.conf_file).unwrap(),
+            "output_name = 60\noutput_name = 5\n"
+        );
+        // 匹配首行时只删首行，保留后续用户的 output_name = 5。
+        assert!(remove_owned_output_name(&p, "60").unwrap());
+        assert_eq!(
+            fs::read_to_string(&p.conf_file).unwrap(),
+            "output_name = 5\n"
+        );
     }
 }
