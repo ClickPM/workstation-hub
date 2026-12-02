@@ -135,6 +135,7 @@
   3. `[P2]` `crates/ws-agent/src/main.rs:564-576` `ChannelEvent::Snapshot` 只解析健康字段、忽略 `snap.state["displays"]`，建连前订阅的客户端漏收初始远端屏幕 → **采纳** → 识别顶层 `"displays"` 键后刷新该主机缓存并补发 `Topic::Displays` Upsert，先写先失败单测再修。
   4. `[P2]` `crates/ws-agent/src/main.rs:415-434, 524-540, 684-693, 850-862` `Topic::Displays` 在远端拔屏或删主机时未追踪发射 `DeltaOpKind::Remove` → **审查边界（非阻断状态追踪机制项），记 `rounds/BACKLOG.md`（P1）** → 本轮仅 `ws-cli` 未启用 UI 订阅，记入 BACKLOG 排入 R5 `ws-ui` 接线前补齐，第 4 轮 `--note` 提示勿重复报。
   5. `[P3]` `extras/install.sh:600-610` `do_rollback_linux` `upgraded` 分支残留 `elif [ ! -f "$prev_file" ]`，跨版本升级（如 `0.1.0 -> 0.2.0` 无 `0.2.0.bak`）回滚后未删新建 `0.2.0/` → **采纳** → 先还原 `$cur_link` 并删 `$prev_file`，当无 `$ver_bak` 且 `prev_target != ver_dir` 时删除 `$ver_dir`，在 Arch 先失败复现再修。
+  - **第 3 轮整改与验证**：提交 `1da3a60`（R3-#1）、`66b4a2d`（R3-#2）、`ba176ee`（R3-#3）、`142a937`（R3-#5）；4 项先失败回归 / Arch `0.1.0 -> 0.2.0` 跨版本回滚复现全部先败后过，主控在 ROG 复核 `scripts/validate.sh`（7/7，`ws-agent` 46 + bin 7 / `ws-cli` 3）与 `--no-default-features` clippy 通过，Dev 在 Mac 与 Arch 同过 `validate.sh` 7/7 且三机零 `.ws-dev-*.lock` 残留。
 
 ## 失败处理
 
