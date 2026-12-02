@@ -221,6 +221,45 @@ esac
 case "/$INSTALL_ROOT/" in
     */../*) echo "install.sh: path traversal in install_root" >&2; exit 2 ;;
 esac
+case "$REGISTER_SERVICE" in
+    true|false) ;;
+    *) echo "install.sh: register_service must be true or false" >&2; exit 2 ;;
+esac
+case "$LISTEN_PORT" in
+    ""|*[!0-9]*) echo "install.sh: invalid listen_port" >&2; exit 2 ;;
+esac
+if [ "${#LISTEN_PORT}" -gt 5 ] || [ "$LISTEN_PORT" -lt 1 ] || [ "$LISTEN_PORT" -gt 65535 ]; then
+    echo "install.sh: listen_port out of range 1..=65535" >&2
+    exit 2
+fi
+
+validate_safe_token() {
+    tok_name="$1"
+    tok_val="$2"
+    case "$tok_val" in
+        ""|*[!A-Za-z0-9._-]*|*..*)
+            echo "install.sh: invalid ${tok_name}" >&2
+            exit 2
+            ;;
+    esac
+}
+
+if [ "$ACTION" = "install" ]; then
+    validate_safe_token "version" "$VERSION"
+    validate_safe_token "artifact_name" "$ARTIFACT_NAME"
+    case "$EXPECTED_SHA256" in
+        *[!0-9a-f]*)
+            echo "install.sh: invalid expected_sha256" >&2
+            exit 2
+            ;;
+    esac
+    if [ "${#EXPECTED_SHA256}" -ne 64 ]; then
+        echo "install.sh: invalid expected_sha256 length" >&2
+        exit 2
+    fi
+elif [ -n "$VERSION" ]; then
+    validate_safe_token "version" "$VERSION"
+fi
 
 OS_NAME="$(uname -s)"
 
