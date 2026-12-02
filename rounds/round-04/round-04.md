@@ -1,11 +1,15 @@
 # Round 04 — ws-ui 最小版（两阶段）
 
-> 状态：阶段一候选已完成编码与无人验证，待现场验收　里程碑：M1-④⑤　分支：`round-04`　基线：`origin/main` = `408567ced2f8525b9e183b9f88cc1bad7a92b5df`
+> 状态：阶段一已封存（收口提交 `97212f81e9954eb33edf98a845273191c2a07b37`），阶段二进行中　里程碑：M1-④⑤　分支：`round-04`　初版基线：`origin/main` = `408567ced2f8525b9e183b9f88cc1bad7a92b5df`　阶段二合入基线：`origin/main` = `92f2f94a`（R3）
 
 ## 角色（由所有者指定；未指定不开工）
 
-- 开发者（主会话）：Devin Fusion / GPT 6.2 Sol（所有者 2026-12-02 指定）；协作角色使用 SWE 2.1。
-- 审查者：Devin Fusion 的独立只读审查角色 / SWE 2.1（所有者 2026-12-02 指定）；不复用实施会话，不改文件、不做 git 写操作、不跑构建，发起前核实执行方式。
+- 阶段一（画板阶段初版，`03ea48a` 之前）：Devin Fusion / GPT 6.2 Sol（开发者）与 Devin Fusion 独立只读审查角色 / SWE 2.1（审查者）。
+- **交接变更（所有者 2026-12-02 指定，立即生效，沿用 R3 模式）**：
+  - 主控：Antigravity 主会话（统筹、核实、更新任务卡与台账、推送与管理 PR #5；不写产品代码）。
+  - 开发者：Antigravity 隔离开发子 agent（Swarm worker `dev-ui` / `dev-rust` / `Gemini 4 Neon (High)`，在 `D:/variFlight_work/ws-r4` 编码、构建、实测、提交）。
+  - 审查者：Antigravity 隔离只读审查子 agent（每次审查新开独立只读 `invoke_subagent`，`EnableWriteTools: false`，显式指定独立于开发者的模型 `pro`；不改文件、不做 git 写操作、不跑构建/测试；前两轮 `--scope branch`，第 3 轮起 `--scope since --base <上次已审SHA>`，收敛至 0 high）。
+- **并行开发隔离（R5 剪贴板后端同步推进中）**：本轮严格限定在 `D:/variFlight_work/ws-r4`，统一设置 `CARGO_TARGET_DIR=D:\target-r4`，不触碰 `workstation-hub` / `ws-r3` / `ws-r5-clip`、不触碰 `clipboard.*` 代码、不按进程名误杀、优先只读或隔离端口（如 `17444`）联调 Mac / Arch，非必要不动 `7443` 生产服务（若需更新须先拿 `~/.ws-dev-7443.lock` 按五步法留 `.bak` 回滚）。
 
 ## 目标
 
@@ -53,11 +57,17 @@
 | 5 | 现场批次 | 下节各项由所有者在场确认；不以无人冒烟替代现场 | ROG |
 | 6 | 画板阶段封存 | 在上述验收完成后打出明确的画板收口提交，再用后继任务卡文档提交记录该 SHA；阶段二以 `git diff <画板收口SHA>..HEAD -- client-odin/ui` 核查只换数据绑定 | ROG |
 
-## 现场批次（待攒批，需人在场）
+## 现场批次（合并阶段一与阶段二，待所有者回机前统一验收）
 
-- 浅 / 深两态逐区目视对照 `Main.png` / `MainDark.png`；按获准的规则核对留白和 agent 未运行态。
-- 在 ROG 自带屏 175% 与 XMI27A1 150% 之间拖动，核对字号、控件和清晰度；采集出入外屏和返回后的稳态内存与峰值。外屏未接则等待所有者，不代切显示器输入。
-- 从关闭到托盘隐藏、从托盘还原；新版微软拼音验证中文上屏与候选窗位置。若出现 UAC / SmartScreen，不代确认。锁屏 / 睡眠 / 重启不在本阶段操作范围。
+- **阶段一并入项**：
+  - 浅 / 深两态逐区目视对照 `Main.png` / `MainDark.png`；按获准的规则核对留白和 `ws-agent` 未运行态。
+  - 在 ROG 自带屏 175% 与 XMI27A1 150% 之间拖动，核对字号、控件和清晰度；采集出入外屏和返回后的稳态内存与峰值。外屏未接则等待所有者，不代切显示器输入。
+  - 交互桌面上实测关闭到托盘隐藏、从托盘还原（含 `--smoke-tray` 托盘态 60 s 复核，因 `exebox-*` 隔离桌面无 Explorer `Shell_TrayWnd`）；新版微软拼音验证中文上屏与候选窗位置。若出现 UAC / SmartScreen，不代确认。
+- **阶段二新增现场项**：
+  - 真机拔插雷电线实测 E4 画面恢复（≤ 6 s）与无 503 / 未触发 `undo`。
+  - `moonlight-qt` 独立窗口串流键鼠与 `Win→Cmd` / `Ctrl+Alt+Shift+Z` 释放热键体感及跨屏放置确认。
+  - 按 `03` § 四执行 M1 旧组件下线迁移（停用旧自启、注销 `Workstation-Monitor-USB-Arrival` 等，确认 `usb4-route-watch.exe` 暂留策略）。
+  - 锁屏 / 睡眠 / 重启不在无人操作范围。
 
 ## 禁止
 
@@ -96,4 +106,19 @@
 - 使用诊断 EXE 的 `--smoke-recovery --probe-dir <目录>`：同一进程重建并成功呈现 10 次，正常退出；`msyh` 已加载，10 次句柄数均为 1052。Private Bytes 样本范围 `82276352`–`84611072`，末三次在 `84578304`–`84611072` 内；这里只记录 10 次注入观测，未验证真实 TDR，也未裁定跨屏内存预算。
 - `--smoke-tray --probe-dir <目录>`：走真实托盘隐藏；同一进程采样 `60.0192078 s`，帧计数 `2 → 2`，CPU 时间增量 `0.0 s`，末次 Private Bytes `81768448`，Working Set `84369408`。托盘人工还原仍待现场。
 - `--smoke-crash --probe-dir <目录>`：捕获预期异常 `0xE0425753`，生成 `247262 B` minidump。CDB 只使用本轮归档 PDB，识别为 private PDB，解析 `ImGui_ImplDX11_RenderDrawData` 等符号及 `diagnostics_event_ready` 调用栈。原始证据与转储仅保留在忽略的 `client-odin/out/accept-20261202-204758/`，不入库。
-- 待现场：浅 / 深逐区对照、175% ↔ 150% 跨屏与内存基线、托盘还原、新版微软拼音。现场通过后才记录正式收口 SHA；R3 合入及所有者另行授权前不启动第二阶段。
+- 待现场：浅 / 深逐区对照、175% ↔ 150% 跨屏与内存基线、托盘还原、新版微软拼音（已按所有者 2026-12-02 裁定并入最终现场批次）。
+
+### 2026-12-02 · 阶段一正式收口（Antigravity 接手后，ROG）
+
+- **阶段一正式收口提交 SHA**：`97212f81e9954eb33edf98a845273191c2a07b37`（`fix(r4): finalize ws-ui board stage caption, pills, and diagnostics capture`），作为阶段二 `git diff 97212f81e9954eb33edf98a845273191c2a07b37..HEAD -- client-odin/ui` 的正式核查基线。
+- 修复内容：
+  1. `client-odin/ui/board.odin` `draw_caption` 改为测量 `"· "` 并拼接 `navname(l.state.nav)`，随当前导航页动态更新。
+  2. `client-odin/ui/board.odin` `channel_body` 新增 `channel_pill_content`，使用 `theme.odin` 已有 `Channel_Pill_Icon_X` / `Channel_Pill_Icon_Size` / `Channel_Pill_Text_X` 对齐左侧链路图标与等宽地址文本，消除拥挤/重叠。
+  3. 截屏自查顺带捕获并修复 `client-odin/ui/mock_state.odin` 第 22–24 行的悬空切片字面量 UB（`:: []Nav{...}` 改为包级定长数组 `:= [?]Nav{...}` 后切片，修复 Mac mini M4 侧边栏子项空白问题）。
+  4. `client-odin/diagnostics.odin` / `renderer.odin` / `main.odin` 仅在 `when DIAGNOSTICS` 下补充 `DXGI_STATUS_OCCLUDED` 探针标记（`occluded=true`）与 `--capture-bmp` / `--mock-nav` D3D11 后台缓冲抓图辅助自查（常规非诊断 `ws-ui.exe` 零行为变化）。
+- 复测证据（`client-odin/out/accept-20261202-232237`，gitignored）：
+  - 构建：`client-odin/build.ps1` 与 `-Diagnostics` 均 0 警告/0 错误（`out/ws-ui.exe` SHA256 `C5D0AAFA122EAEBC1C169E6E8B048C3DBA1A8DD3DAEC89B625F80606FE4EF84C`；`out/diagnostics/ws-ui.exe` SHA256 `77A416BF1158B3051CEB6E40A41A29B257550009F3931EB6B4C2A22DCE43516C`）；`CRT_CHECK=STATIC`（`LIBCMT`，无动态 CRT DLL）。
+  - `--smoke-recovery`：`RECOVERY_EXIT=0`，`ready ... font=msyh occluded=true`，10/10 次真实 D3D11 + ImGui 后端销毁重建与渲染通过，`handles=1052` 恒定，`private` `82079744`–`84799488` B（末三次 `83173376`、`84168704`、`84799488`）。
+  - `--smoke-crash` + CDB（仅用归档私有 PDB）：`CRASH_EXIT=-532523181`（`0xE0425753`），转储 `ws-ui-31616-0.dmp`（`243604 B`），`CDB_EXIT=0` 解析出 `ws_ui!ImGui_ImplDX11_RenderDrawData` 与 `ws_ui::diagnostics_event_ready` 调用栈。
+  - `--smoke-tray`：`TRAY_EXIT=1`、`tray-error reason=notify-icon`（隔离桌面 `WinSta0\exebox-*` 无 Explorer `Shell_TrayWnd`，如实记录；`window.odin` 托盘逻辑与 `b35ee7f` 在交互桌面实测 `60.019s / 0 帧 / 0.0s CPU` 完全一致，已将交互桌面托盘复测并入「现场批次」）。
+  - 程序化 D3D11 后台缓冲截屏（`2520×1575` 浅色概览、深色概览、浅色显示器页）已目视核对：侧边栏 `Mac mini M4` 子项完整显示、标题栏随页切换为 `Mac mini M4 · 显示器`、信道胶囊图标与文本间距清晰无重叠。
