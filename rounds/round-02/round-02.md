@@ -1,6 +1,6 @@
 # Round 02 — `ws-daemon`（macOS / Linux）
 
-> 状态：进行中（2026-12-01 开工：第一批平台层 + Sunshine 托管；第二批合入 R1 `ws-proto`、`daemon.toml`、与传输无关的 RPC 业务逻辑；第三批合入 R1 `ws-core`，接网络层、RPC 分发、事件与 `identity` / `trust` 子命令；第四批验收 14 Mac RSS 归因，所有者已裁定按 macOS ≤ 80 MB 重判为通过（裁定门第 6 行）；第五批验收 13 服务安装，两台保留运行；第六批合入 `main`（`cc0b18c`，R1 收口）、适配 R1 接口、完成缺口清单第 15–22 条；剩验收 9 的真机熄屏、R2 收尾重装服务、代码审查）　里程碑：M1-②　分支：`round-02`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-ca76dcd3-acc091e8214e0e87`）　基线：`round-01` 骨架提交 = `82f40f5`；2026-12-01 已合入 `main` `cc0b18c`（合入提交 `ace818d`），审查范围 `main...HEAD`
+> 状态：进行中（2026-12-01 开工：第一批平台层 + Sunshine 托管；第二批合入 R1 `ws-proto`、`daemon.toml`、与传输无关的 RPC 业务逻辑；第三批合入 R1 `ws-core`，接网络层、RPC 分发、事件与 `identity` / `trust` 子命令；第四批验收 14 Mac RSS 归因，所有者已裁定按 macOS ≤ 80 MB 重判为通过（裁定门第 6 行）；第五批验收 13 服务安装，两台保留运行；第六批合入 `main`（`cc0b18c`，R1 收口）、适配 R1 接口、完成缺口清单第 15–22 条；第七批完成审查第 1 轮整改；剩验收 9 的真机熄屏、R2 收尾重装服务、代码审查）　里程碑：M1-②　分支：`round-02`（独立 worktree，由 T3 建立，路径 `/Users/clcik/.t3/worktrees/workstation-hub/t3-ca76dcd3-acc091e8214e0e87`）　基线：`round-01` 骨架提交 = `82f40f5`；2026-12-01 已合入 `main` `cc0b18c`（合入提交 `ace818d`），审查范围 `main...HEAD`
 
 ## 角色（由所有者指定；空着就先问，不自选）
 
@@ -1175,6 +1175,193 @@ systemctl --user daemon-reload && systemctl --user enable --now ws-daemon
 - 两台 `trust list` 都为空。
 - 没有残留的测试 daemon 和 `wsc_dev` 进程，测试锁与端口锁都已释放。Mac 上的测试客户端密钥（`/tmp/fhk*.pem`）已删除。
 - 这次补测不涉及 PIN 和凭据，证据脱敏检查命中 0。
+
+### 2026-12-01 · 第七批：审查第 1 轮整改
+
+范围：按「代码审查 · 第 1 轮」的判定修采纳条目。第 2 条（裁定门 #7，维持现状）、第 13 条（不采纳）、第 3 条的有效期检查都没做。起点 `1f406e4`，未 push。证据：Mac `/tmp/ws-r2b7/`，Arch `~/ws-r2b7/`。
+
+**`f8fa282` 的 Mac 门禁补跑**（上一批被 SMB 挂载卡住）：`git diff f8fa282 1f406e4 -- crates Cargo.toml Cargo.lock` 为空，所以在 `1f406e4` 上跑。
+- Mac 原生 `cargo clippy --workspace --all-targets --locked -- -D warnings` 通过（`A-mac-clippy-f8fa282.txt`）。
+- Mac 加锁跑完整 `scripts/validate.sh`，7 步全过、315 个测试（`A-mac-validate-f8fa282.txt`）。
+
+**提交**（02 先行，按条目单独提交）
+
+| 提交 | 条目 | 内容 |
+|---|---|---|
+| `2763aee` | 02 | 契约：Sunshine 托管生效条件与来源记录；`pair_begin` 发现阶段的截止与清理；`end_session` 被拒时报错；快照 `displays` / `capture_target` 何时省略；`sessions` 是日志推导值、可能滞后（第 20 条）；`trust.toml` 替换后持久化失败；UDS 陈旧 socket 与 10 s 写超时 |
+| `6567e7f` | #17 | Sunshine 日志有界读取，移出 Tokio 工作线程 |
+| `2321a60` | #1 #4 | 重启并读回强制配置；只有托管生效才提供采集控制 |
+| `e310283` | #5 | 只清理本项目写入、已失效的 `output_name` |
+| `f608982` | #14 | 快照的 `capture_target` 改读采集控制器的已确认状态 |
+| `ab8430c` | #15 | 显示器基线先于 QUIC accept；基线失败时快照省略 `displays` |
+| `d20a430` | #6 | 回滚保留用户改过的条目并报告冲突 |
+| `f6f0d5a` | #7 | `trust.toml` 已替换、未持久化时，内存与 TLS 信任库照常同步 |
+| `e6aac15` | #12 | 健康状态的计算与发布放进租约锁 |
+| `71a0645` | #8 #19 #23 #24 | UDS：只删本用户的陈旧 socket；响应写超时；先分类方法再解参数；关闭断言收紧 |
+| `88a774f` | #10 #11 | `pair_begin` 发现阶段的截止与清理 |
+| `de0b358` | #16 #21 | 显示电源调用移出运行时线程；检查 `IOPMAssertionRelease` 返回值 |
+| `203ef24` | #18 | `end_session` 被 Sunshine 拒绝时报错 |
+| `43c66ab` | #7 | 审查跟进：`TrustManager` 改用普通 `match`，补 `remove` 路径测试，删未用的访问器 |
+| `7e34823` | #3 | TLS 换私钥用例断言真实的握手失败 |
+| `bdc5e22` | #9 | `sign.sh` 在临时目录打包、校验通过后才替换 |
+| `5e6bfd8` | #4 | `wsc_dev` 打印 ServerHello 的 capabilities（现场核对用） |
+
+- 每个提交都单独过了门禁：Mac `cargo fmt --check` + `cargo clippy --workspace --all-targets --locked -D warnings`，Arch 用该提交导出的代码树跑同样的 clippy，全部 rc 0（`gates.txt`）。
+  - 导出树解包时用 `tar -m`，保证每个提交都真的重新检查了 `ws-daemon`。第一次没加，`git archive` 保留的修改时间早于上次构建，cargo 判为无需重编、等于没查，已作废重跑。
+- 序列整理过一次：初版里有几处修正落在后面的提交（C2–C4 在 Linux 上 `managed` 未使用，C7 的 `err_expect`，C8 遗留的 `publish_health`），单独编译不过。已把这些修正挪回所属的提交，整理前后的最终代码树逐字节相同（`git diff r2b7-pre-squash HEAD` 为空；备份分支 `r2b7-pre-squash` 留在本地，可删）。
+
+**逐条：改法 / 测试 / 修复前是否失败**
+- **#1 托管生效**：新增 `Sunshine::ensure_managed`：校验安装 → `enforce` → 确保管理凭据 → 读本次启动日志里三项的取值。`sunshine.conf` 有改动、或运行中取值不符，且凭据没有轮换（轮换时本来就重启过）时，重启 Sunshine。最后经管理 API `GET /api/config` 与本次启动日志读回三项，都符合才算托管生效；否则返回 `EnforceUnconfirmed`，daemon 照常启动，但不提供采集控制。
+  - 测试：`needs_restart_decision_table`、`enforced_mismatches_reports_wrong_and_missing`。
+  - 修复前：失败。辅助函数先按旧逻辑实现（从不重启、从不确认），`assertion failed: needs_restart(true, false, true)`；`left: [] right: ["origin_web_ui_allowed"]`。
+  - 实机见 F1。
+- **#3 TLS 测试**（只改测试）：服务端出示被固定的证书，但用另一把私钥签 CertificateVerify（自定义 `ResolvesServerCert`，绕过 rustls 的私钥匹配检查）。
+  - 测试 `pinned_cert_with_other_private_key_fails_signature` 断言客户端得到 `InvalidCertificate(BadSignature)`；`different_cert_fails_even_with_same_subject` 改为断言 `InvalidCertificate(ApplicationVerificationFailure)`。旧的无条件 `return false` 分支已删。
+  - 修复前：旧测试在这一分支无条件返回 false，抓不到问题，没有可失败的对象。改做变异检验：让 `verify_tls13_signature` 直接返回 `assertion()`，新测试失败（`left: None right: Some(InvalidCertificate(BadSignature))`），还原后通过（`prefix-c13-mutation.txt`）。
+- **#4 采集控制**：只有 `manage = true` 且托管生效时，才创建（唯一的一个）`CaptureController`，并在 ServerHello 里声明 `VirtualDisplay`；否则 `display.ensure_capture_target` 返回 `not_supported`。启动清理复用同一个控制器。
+  - 测试：`ensure_capture_target_without_controller_is_not_supported`（macOS）。
+  - 修复前：旧代码在 macOS 上无条件创建控制器，这一路径到不了 `not_supported`。
+  - 实机见 F1b。
+- **#5 `output_name` 来源记录**：写虚拟屏编号之前，先把值记到状态目录的 `sunshine-output-name-owned.toml`（`0600`）；切回物理屏后删除该记录。启动时只有「当前值 = 记录值，且该编号的显示器不在线」才清理；记录与当前值不符时只删记录，不动 conf。
+  - 测试：`stale_owned_output_name_decision_table`、`output_name_record_roundtrip`。
+  - 修复前：失败。判定函数先按旧规则实现（只要有值就清），`assertion failed: !stale_owned_output_name(Some("5"), None, offline)`。
+- **#6 回滚冲突**：`rollback` 只恢复当前值仍等于强制值的条目；用户改过（含删掉）的条目保留当前值，记进 `RollbackOutcome.conflicts` 并告警。`wsd_dev sunshine rollback` 会打印冲突。
+  - 测试：`rollback_keeps_user_edit_when_original_absent` / `_present`。
+  - 修复前：失败。`user edit must be kept, got: x = 1`；`got: lan_encryption_mode = 1`。
+- **#7 替换后持久化失败**：`fsutil::atomic_replace` 区分 `NotReplaced`（rename 之前失败）和 `NotDurable`（rename 之后目录 fsync 失败）。遇到 `NotDurable` 时，`TrustStore` 的内存按新内容更新；`TrustManager::add_client` / `remove` 照常同步 TLS 信任库、断连并清理租约，再把 `TrustError::NotDurable` 报给调用方。UDS 回 `internal`（`local.rs:354`、`local.rs:372`），CLI 的文件路径打印错误并返回 1（`cli.rs:209` 等处）。
+  - 测试：`not_durable_trust_write_keeps_memory_and_tls_in_sync`、`not_durable_trust_remove_keeps_memory_and_tls_in_sync`。做法是把目录设为 `0o300`：临时文件能建、能 rename，打开目录做 fsync 时得到 EACCES，两台都实测如此。
+  - 修复前：失败。`tls trust must be updated on NotDurable`。
+- **#8 陈旧 socket**：先 `symlink_metadata` 检查：不存在就直接绑定；是 socket 且属主为当前用户才删；其他情况（普通文件、目录、符号链接、别人的 socket）拒绝启动，什么都不删。
+  - 测试：`bind_stale_socket_rules`。
+  - 修复前：失败。`assertion failed: UdsServer::bind(&regular).is_err()`。
+  - 实机：F6 里 SIGKILL 后重启，残留的本用户 socket 被正常替换。
+- **#9 `sign.sh`**：目标已存在时，必须是 `CFBundleIdentifier = dev.workstationhub.daemon` 的 bundle，否则拒绝。新包在输出目录内的 `mktemp -d` 里打包、签名、`rcodesign verify`，都通过后才把旧包移开、新包就位。就位失败时由 EXIT trap 放回旧包；临时目录总会清理。
+  - 实机 F5（只在 `/tmp` 下，没有碰 `~/Applications`）：
+    - (a) 旧脚本，模拟签名失败：原有的包被删掉，留下一个未签名的半成品（`rcodesign verify` rc 1）和残留的 `ws-dev-requirement.bin`。这就是修复前的失败。
+    - (b) 新脚本，同样的失败：原包逐字节不变，没有临时文件残留。
+    - (c) 新脚本走成功路径：替换成功，`rcodesign verify` rc 0。
+    - (d) 目标 bundle 的标识是别的：拒绝替换，目标不动。
+  - 证据 `F5-signsh.txt`。
+- **#10 发现阶段截止**：轮询（含进行中的 `GET`，用 `timeout_at`）以 `timeout_s` 为截止；轮询间隔的睡眠也不超过截止。找到唯一匹配时，如果已过截止就 `DELETE` 并返回 `timeout`，不再 POST。没有匹配直到截止时仍是 `pair_no_pending_session`。
+  - 测试：`discovery_get_past_deadline_times_out_and_cleans_up`（暂停时钟，超时 1 s，`GET` 要 1.5 s）。
+  - 修复前：失败，而且是真的配上了：`unwrap_err() on an Ok value: PairSuccess { …, elapsed: 11.5s }`。
+- **#11 发现阶段取消**：发现阶段被取消或到截止时，再做一次有界（3 s）的 `GET /api/pin`，把属于发起方的会话全部 `DELETE`，并在日志里记下分支和清理数。
+  - 测试：`discovery_cancel_cleans_up_matching_session`。
+  - 修复前：失败。`cancel during discovery must delete the matching session, got NotNeeded`。
+  - 原有测试 `cancel_during_slow_pending_list_returns_promptly` 的模拟延迟改为 200 ms，断言取消在 400 ms 内返回（一次有界补查加余量）。
+  - 实机见 F2。
+- **#12 健康事件顺序**：`PeerStates` 新增 `renew` / `expire` / `forget`，在持有租约锁期间完成计算和 `publish`（`publish` 只取 ws-core 的 `sessions` 锁并做 `try_send`，不 await）。
+  - 锁的顺序：租约锁 → `sessions`，租约锁 → TLS 信任库锁。核对过 ws-core `server.rs`：`on_lease`、`on_lease_expired`、`state_snapshot`、`on_connected` / `on_disconnected` 都不在持有 `sessions` 时调用，也没有路径先取 TLS 锁再取租约锁。
+  - 测试：`renew_` / `expire_` / `forget_publishes_under_lease_lock`，在发布回调里断言 `leases.try_lock()` 失败。
+  - 修复前：失败。这三个方法先按旧语义实现（释放锁后再发布），`publish must run while the leases lock is held` ×3。
+- **#14 快照采集目标**：删掉 `DaemonService::capture_target`，快照改读 `CaptureController::confirmed()`。确认状态本来就在 `op` 锁内写，所以切换与已确认状态共用一个串行区。`ensure` 失败后状态为 Dirty，快照省略 `capture_target`。
+  - 测试：`failed_ensure_invalidates_confirmed_state`。
+  - 修复前：没有可失败的对象。旧代码里这个字段只在成功时写（`let state = result?;` 之后），失败时旧值原样保留；旧代码也没有确认状态的读取接口。竞态本身要靠主线程 run loop 交错才能复现，单测做不到。
+- **#15 显示器基线**：`display_cache` 改为 `Option`，`None` 表示还没有基线。初扫失败时告警，快照省略 `displays`；之后第一次刷新成功照常发 `display_changed`（从 `None` 变为空列表也发）。没有基线且刷新失败时，`display.list` 回 `internal`。
+  - `run.rs`：先初扫，再 `serve()`。macOS 先订阅、再初扫，监听循环不再丢掉当前值，初扫期间的变化会补一次刷新。
+  - 测试：`displays_omitted_until_first_successful_enumeration`；测试夹具改为先初扫再 `serve`；`snapshot_shape` 断言首份快照含 1 块显示器。
+  - 修复前：失败。`failed baseline must omit displays, got keys ["displays", "health", "lease"]`。
+  - macOS 订阅覆盖初扫期间的变化，只能靠真实的 CG 回调验证，没写单测。
+- **#16 #21 显示电源**：`MacPower` 的 `display_wake` / `display_sleep` 改用 `spawn_blocking`。`IOPMAssertionRelease` 按 SDK 声明为返回 `i32`，非零时返回 `PowerError::ReleaseAssertion`。
+  - 没写单测：单测会真的调用 IOKit 的电源断言。
+  - 实机见 F4（修复前后对照）。
+- **#17 日志读取**：`log::read_current_run` 只读日志末尾不超过 1 MiB（`LOG_READ_CAP`）。被截断、且末尾这段里看不到 `Sunshine version:` 时，按「当前一次启动未知」处理。`status()` 与 `restart_and_wait` 的读取和解析都放进 `spawn_blocking`。
+  - 测试：`read_current_run_*` 4 个。
+  - 修复前：失败。辅助函数先按旧语义实现（整文件读），`read_current_run_truncated_without_marker_is_none` 得到 `Some(..)`，期望 `None`。
+- **#18 `end_session`**：Sunshine 回 `status: false` 时返回 `internal`（"Sunshine did not end the session (status: false)"）。
+  - 测试：`end_session_status_false_is_error`，测的是映射函数。不用假 API 是因为它要绑 47990，而 Mac 上真 Sunshine 就在用这个端口。
+  - 修复前：失败。`status false must be an RPC error: SunshineEndSession(EndSessionResult)`。
+- **#19 UDS 写超时**：每条响应的写入限时 10 s（单测里是 2 s），超时即关闭连接、释放名额。
+  - 测试：`stuck_readers_release_connection_slots`。8 个客户端各起一个写任务，持续流水线发请求、从不读，让服务端的响应写入真正阻塞（Linux 的 UDS 缓冲比 macOS 大得多，只发一个请求在 Linux 上阻塞不住）。第 9 个连接必须在写超时之后得到服务。
+  - 修复前：两台都失败（临时去掉写超时）：`stuck readers must be closed within WRITE_TIMEOUT so slots are released`（`prefix-c9-19-mac.txt`、`~/ws-r2b7/prefix-c9-19-arch.txt`）。修复后两台都通过。
+- **#20**：只改了 02 § 1.5 的措辞（`2763aee`），代码不动。
+- **#21**：见 #16。
+- **#22**：Mac 侧「撤销信任 → 恢复 healthy」已补测，见 F3。
+- **#23 先分类再解参数**：只有实际处理的方法才解码参数（`trust.list` 仍校验参数形状）。目录内未实现的方法回 `not_supported`，目录外的回 `unknown_method`，两者都不看参数。
+  - 测试：`method_first_dispatch_ignores_params_for_unknown_and_unimplemented`，覆盖 `hosts.list` 与 `trust.pair_open` 带数组参数 → `not_supported`，`bogus.method` 带数组参数 → `unknown_method`、响应 `method = unknown`。
+  - 修复前：失败（`prefix-c9-23-unknown.txt`）。两种情况都得到 `InvalidParams`，期望分别是 `NotSupported` 和 `UnknownMethod`。
+- **#24 关闭断言**：两个非法帧用例只认期限内读到 EOF 或读错误，超时算失败。
+  - 修复前：这是测试本身的强度问题，旧断言在服务端不关连接时也会通过。改做变异检验：让服务端收到非法帧后不关连接，新断言失败（`non-request frame must close the connection`），旧断言会因为接受超时而通过（`prefix-c9-24-mutation.txt`）。
+
+**门禁（`5e6bfd8`）**：两台都加锁跑完整 `scripts/validate.sh`，7 步全过。
+- Mac：340 个测试（`Z-mac-validate.txt`）。
+- Arch：331 个测试（`~/ws-r2b7/Z-arch-validate.txt`），差额是 macOS 专有测试。
+
+**现场测试**（HEAD release 构建；7443 按「归已安装的服务所有」的步骤处理：先拿 Mac 的锁、再拿 Arch 的锁，停服务，测完恢复）
+- **F1（#1，Mac）：通过**（`F1-enforce.txt`）。
+  - Sunshine 运行中，把 conf 改成 `lan_encryption_mode = 0` 后启动测试 daemon。
+  - 约 2 s 内：conf 改回 2，Sunshine 被重启（pid 73485 → 90185，日志 inode 变化），新一轮日志里三项都是强制值，日志出现「sunshine managed: enforce confirmed live」。
+  - `wsd_dev sunshine status`：`api_ok: true`、`conf_enforced: true`、`live_enforced: Some(true)`。
+  - 第二次启动时没有需要改的：conf 的 mtime 和 sha 不变，Sunshine 的 pid 和日志 inode 不变。
+  - F1 新建的强制项回滚记录已删除（测前不存在）；`sunshine.conf` 与测前逐字节一致。
+- **F1b（#4，Mac）：通过**（`F1b-manage-false.txt`）。
+  - 临时把 `daemon.toml` 改为 `manage = false`：ServerHello 的 capabilities 为 `[Ddc, PowerDisplay, Sunshine]`，没有 `VirtualDisplay`。
+  - `capture:virtual` → `not_supported`；`sunshine.conf` 的 sha 和 Sunshine 的 pid 都没变。
+  - `daemon.toml` 已按字节还原。
+- **F2（#11 + 验收 8 抽测，Arch moonlight-qt → Mac Sunshine，经 `192.168.100.169`）：通过**（`F2-pairing.txt`）。
+  - 无待配对会话、`timeout_s = 3` → `pair_no_pending_session`。
+  - 正常配对成功，客户端数 1 → 2；测试客户端已 unpair，只剩 `ROG`。
+  - 发现阶段取消：moonlight 先挂起一个待配对会话，`pair_begin` 后 0 ms 发 `pair_cancel`，返回 `pair_cancelled`。daemon 日志 `pairing discovery cleanup branch="cancelled" cleanup_count=1`，之后 `GET /api/pin` 为 0。
+  - 各用例结束后都没有残留的待配对会话；`Moonlight.conf` 已还原。
+- **F3（#22 + 验收 9，Mac 测试 daemon，Arch 客户端 A、B）：通过**（`F3-lease-mac.txt`）。
+
+  | 时刻（Arch 本地） | 事件 |
+  |---|---|
+  | 10:37:45.455 | B 续租一次（3 s），之后不再续租 |
+  | 10:37:48.456 | 收到 `degraded`，距 B 续租 3.00 s |
+  | 10:37:54.338 | Mac 上 `trust remove` B；同一毫秒收到 `healthy`（"presence lease removed"），B 的连接被断开 |
+  | 之后 | B 的迟到回调没有产生任何事件 |
+  | 10:38:10.486 | A 最后一次续租 3 s 后收到 `degraded` |
+  | 10:38:15.457 | A 续租，收到 `healthy`（"presence lease renewed"） |
+
+  - `display_sleep` → `not_supported`；`display_wake` → ok。
+  - Arch daemon 方向（Mac 客户端）：K2 停止续租 3.0 s 后收到 `degraded`，再续租收到 `healthy`；`display_sleep` → `not_supported`（`acc3-4-9-mac-to-arch.txt`）。
+- **F4（#16，Mac）：通过**（`F4-wake-stall.txt`）。两条连接同时发 `display_wake`，0.4 s 后发一次探测（新连接加 3 次 `policy.report_master_state`），记总耗时：
+
+  | 目标 | 基线 | 并发唤醒期间 |
+  |---|---|---|
+  | 已安装的旧服务（`ded78db`，修复前） | 9–24 ms | **1634–1689 ms**（被两次 2 s 阻塞卡住） |
+  | 测试 daemon（HEAD） | 9–11 ms | **10 ms** |
+
+  - 探测密钥经旧服务自己的 CLI 加入信任，测后已移除。
+- **F5（#9）**：见 #9。
+- **验收 3（双向）：通过。**
+  - 未受信的密钥被拒（`PinnedKeyMismatch`）。
+  - `trust add-client` 后可以连接。
+  - `trust remove` 立即断开现有连接：Mac daemon 2.9 s 时、Arch daemon 3.2 s 时（都是测试里发起撤销的时刻），之后重连被拒。
+  - 经远端调 `trust.*` → `unknown_method`。
+- **验收 4（双向，各两个地址）：通过。**
+  - `host.info`、`host.network_interfaces`（Mac 列出 `bridge0` 成员 en0/en2/en3/en4/en7）、`display.list`（Mac 列出 XMI27A1；Arch 为空列表）、`sunshine.status`（含 `sessions: 0`）都正确，Arch 另测了 `host.privacy_status`。
+  - 首份快照是在基线建立之后发的：Mac 为 `displays=1`。
+- **验收 6（Mac）：通过**（`acc6-capture.txt`、`acc6-crash.txt`、`acc6-user-output-name.txt`）。
+  - 切到 virtual：返回 `display_id = 59`（主显示器是 3），收到 `display_changed`，`output_name = 59`，来源记录内容为 `"59"`、权限 `0600`；重复调用幂等。
+  - 切回 physical：收到 `display_changed`，`output_name` 和来源记录都已删除；重复调用幂等。
+  - 切到 virtual（60）后 SIGKILL 测试 daemon，再重启：日志「cleared stale owned output_name from previous process」，`output_name` 与记录都已清除，Sunshine 日志选中显示器 3；残留的 `ws.sock` 被正常替换。
+  - 手工写 `output_name = 3`（没有来源记录）后重启：日志「left untouched」，值保留。测后 conf 已按字节还原。
+  - 虚拟屏没有设为主显示器，测完已移除（`system_profiler` 里没有 virtual）。
+- **验收 7：通过。**
+  - 强制配置幂等（F1 第二次启动）。
+  - 两台凭据文件都是 `0600`。
+  - 在 Mac 测试 daemon 日志和证据里，凭据值命中 0，PIN 字样命中 0；配对握手内容（`salt=` 等）在两台证据文件里命中 0（只有导出的源码树里有这些字符串）。
+  - `sunshine.status` 返回版本、会话数、编码器、采集后端。
+
+**结束状态**
+- 两台的测试 daemon 都已停止。已安装服务恢复运行：
+  - Mac `state = running`，pid 96280，只监听 `10.0.0.2` / `192.168.100.169:7443`；
+  - Arch `active`，Main PID 1016615，`NRestarts=0`，只监听 `10.0.0.3` / `192.168.100.130:7443`。
+- 装的仍是 `ded78db`，没有重装。
+- 文件与测前逐字节一致（sha256 对比，`restore.txt`）：
+  - Mac：`sunshine.conf`、`daemon.toml`、`trust.toml`；
+  - Arch：`sunshine.conf`、`Moonlight.conf`、`daemon.toml`、`trust.toml`。
+- Mac 没有残留的来源记录或强制项回滚记录。Arch 的 Sunshine 没有重启，`sunshine_state.json` 未动。
+- 两台 `trust list` 为空；测试配对已删；没有残留的 `wsc_dev` / `wsd_dev` / moonlight 进程；端口锁与测试锁都已释放。
+
+**偏离、遗留与待现场**
+- **偏离 1**：第 7 条的审查跟进（`TrustManager` 改写、`remove` 路径测试）单独成了一个提交 `43c66ab`，没有并进 `f6f0d5a`。原因是那段代码之后被 `e6aac15` 改过，折回去会和后者冲突。
+- **偏离 2**：新增 `5e6bfd8`，只改开发客户端 `wsc_dev`，用于现场核对 capabilities。
+- **已知限制（#1）**：daemon 启动时如果 Sunshine 没在运行，确保凭据这一步会失败，托管不生效、采集控制关闭，直到下次 daemon 启动。为了不擅自拉起用户关掉的 Sunshine，这里没加自动启动或重试，请所有者决定是否记入 BACKLOG。
+- **待现场**：没有新增。仍是 Mac `0x60` 读回和虚拟屏画面目视确认；验收 9 的真机熄屏排在 R2 最后。
+- **失败项**：没有。
 
 ## 现场批次（待所有者就绪）
 

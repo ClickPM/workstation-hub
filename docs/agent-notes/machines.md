@@ -16,6 +16,11 @@
   2026-11-30 红队审计时，文档里「macOS 27.0.1」「雷电与有线是不同子网」两条都被本机探针推翻过。
 - 系统版本可能已升级：引用版本号前重跑 `sw_vers`。
 - 旧原型仓库在 `/Users/clcik/Projects/workstation-dashboard`（本机），退役清单见 `docs/architecture/03` § 四。
+- **不要从 `/` 或 `~` 做全盘遍历**（`find`、`grep -r`、`du`、`fd`、`rg` 等），只在 worktree 或明确的目录里搜（本机；所有者规定，2026-12-01）。
+  - 现象：2026-12-01 约 15:13 起，`cargo check`（连空项目也是）、`df`、`mount`、`lsof` 全部卡在内核里不返回，进程处于 `U` 状态；`NetAuthSysAgent`、`fseventsd`、`diskarbitrationd` 一并卡住。
+  - 真因：`~/WinD` 是指向 ROG `smb://…/D` 的自动挂载，一次从 `/` 开始的 `find` 遍历进了这块卷，挂载随之死掉。cargo 给 `target/` 设「不备份」属性时会让 Spotlight 查询所有已挂载的卷，于是卡在这块死卷上。
+  - 判据：`ps -axo pid,stat,comm` 里有长时间处于 `U` 状态的进程，且 `mount` 本身不返回。
+  - 怎么办：不要杀进程、不要重启；请所有者卸载那块 SMB 卷（当时由总监督在所有者同意后卸载，cargo 随即恢复）。
 - 本机可用的工具（2026-11-30 实测）：`cargo` / `rustc`、`python3`、`node`、`gh`、Microsoft Edge（`scripts/render-design.sh` 默认用它）；**没有 `odin`**（`ws-ui` 只在 Windows 构建）。
 
 ## 换机器 / 换执行器要重核
