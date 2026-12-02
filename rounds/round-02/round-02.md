@@ -8,6 +8,7 @@
 - 开发者（主会话）：Devin Fusion（Claude Opus 5.5 + SWE-2.1）/ `thought_level = xhigh`，经 T3 `delegate_task` 派发（所有者指定 2026-12-01）
 - 审查者：Codex CLI / `gpt-6.2-sol`，`model_reasoning_effort = xhigh`，`codex exec -s read-only`（所有者指定 2026-12-01）
 - **额度受限时的替换**（所有者预先指定 2026-12-01）：任一方因额度受限无法继续，替换为 Antigravity（`agy`）/ `gemini-4-neon`、`high`。两方同时落到 Gemini → 停下等所有者。
+- **执行器替换记录**：2026-12-01 19:07，开发者 Devin Fusion 在派发第八批（审查第 2 轮整改）时失败，没有产生任何提交，worktree 干净。原文：「Your weekly usage quota has been exhausted. … visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.」按上条预先指定的规则，属于额度受限，开发者改为 Antigravity / `gemini-4-neon`、`thought_level = high`，在同一线程、同一 worktree 继续。审查者仍是 Codex `gpt-6.2-sol`，没有出现两方同为 Gemini 的情况。
 
 ## 目标
 
