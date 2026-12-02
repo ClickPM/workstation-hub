@@ -1700,6 +1700,11 @@ dependencies = [
 [[package]]
 name = "ws-cli"
 version = "0.1.0"
+dependencies = [
+ "rand",
+ "ws-agent",
+ "ws-proto",
+]
 
 [[package]]
 name = "ws-core"

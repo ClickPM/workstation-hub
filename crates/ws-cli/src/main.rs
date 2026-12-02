@@ -1,4 +1,1304 @@
-//! Workstation Hub 命令行入口。
+//! Workstation Hub 同构命令行入口 `ws.exe`（04 § 1.3、02 § 4.1、规则 6 / 7 / 裁定门 #8）。
+//!
+//! 关键约束：
+//! - `#![forbid(unsafe_code)]`：通过 `ws-agent`（`default-features = false`）复用
+//!   `win32::ipc::connect_verified`（核验服务端 PID 与映像路径），不引入任何 `unsafe` 或 agent 业务依赖。
+//! - 手写参数解析（不引入 `clap`）。
+//! - `ws-agent` 未启动时以非零退出码退出并打印清晰提示。
 #![forbid(unsafe_code)]
 
-fn main() {}
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use ws_proto::error_code::ErrorCode;
+use ws_proto::local::{
+    LocalBootstrapStatus, LocalCancelBootstrapParams, LocalCancelBootstrapResult, LocalCheckStatus,
+    LocalEndpointSpec, LocalHostsBootstrapParams, LocalHostsBootstrapResult, LocalHostsCheckParams,
+    LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult,
+    LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLinkKind, LocalMethod,
+    LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult, encode_raw,
+};
+
+const DEFAULT_CONTROL_PORT: u16 = 7443;
+
+const USAGE: &str = "usage:
+  ws [--pipe-suffix <suffix>] [--agent-exe <path>] <command>
+
+commands:
+  ws hosts list
+  ws hosts check [host_id]
+  ws hosts put <id> --endpoint <prio>:<addr>[,kind=<k>][,via=<host>][,bind=<ip>][,id=<ep_id>] ... [--label <label>] [--enabled true|false]
+  ws hosts remove <id> [--confirm-streaming]
+  ws hosts bootstrap <ssh-target> [--host-id <id>] [--label <label>] [--dry-run] [--no-sunshine-pair] [--artifact <path>] [--confirm-host-key <sha256>]
+  ws hosts cancel-bootstrap <bootstrap_id>
+  ws trust list
+  ws trust remove <spki>
+  ws pair open --ttl <sec>
+";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GlobalOpts {
+    pipe_suffix: Option<String>,
+    agent_exe: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Command {
+    Help,
+    HostsList,
+    HostsCheck {
+        host_id: Option<String>,
+    },
+    HostsPut {
+        id: String,
+        endpoints: Vec<LocalEndpointSpec>,
+        label: Option<String>,
+        enabled: Option<bool>,
+    },
+    HostsRemove {
+        id: String,
+        confirm_streaming: Option<bool>,
+    },
+    HostsBootstrap {
+        ssh_target: String,
+        host_id: Option<String>,
+        label: Option<String>,
+        dry_run: bool,
+        no_sunshine_pair: bool,
+        artifact_path: Option<String>,
+        confirm_host_key_fp: Option<String>,
+    },
+    HostsCancelBootstrap {
+        bootstrap_id: String,
+    },
+    TrustList,
+    TrustRemove {
+        spki: String,
+    },
+    PairOpen {
+        ttl_s: u32,
+    },
+}
+
+fn parse_cli(args: &[String]) -> Result<(GlobalOpts, Command), String> {
+    let mut globals = GlobalOpts {
+        pipe_suffix: None,
+        agent_exe: None,
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok((globals, Command::Help)),
+            "--pipe-suffix" => {
+                let val = args
+                    .get(i + 1)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+                            })
+                    })
+                    .ok_or_else(|| {
+                        format!("--pipe-suffix requires a valid [A-Za-z0-9._-] value\n{USAGE}")
+                    })?;
+                globals.pipe_suffix = Some(val.clone());
+                i += 2;
+            }
+            "--agent-exe" => {
+                let val = args
+                    .get(i + 1)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("--agent-exe requires a path\n{USAGE}"))?;
+                globals.agent_exe = Some(PathBuf::from(val));
+                i += 2;
+            }
+            _ => break,
+        }
+    }
+
+    let rest = &args[i..];
+    let Some(group) = rest.first().map(String::as_str) else {
+        return Err(USAGE.to_owned());
+    };
+    let cmd = match group {
+        "hosts" => parse_hosts(&rest[1..])?,
+        "trust" => parse_trust(&rest[1..])?,
+        "pair" => parse_pair(&rest[1..])?,
+        "-h" | "--help" => Command::Help,
+        other => return Err(format!("unknown command '{other}'\n{USAGE}")),
+    };
+    Ok((globals, cmd))
+}
+
+fn parse_hosts(args: &[String]) -> Result<Command, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(format!("missing 'hosts' subcommand\n{USAGE}"));
+    };
+    let rest = &args[1..];
+    match sub {
+        "list" if rest.is_empty() => Ok(Command::HostsList),
+        "check" => match rest {
+            [] => Ok(Command::HostsCheck { host_id: None }),
+            [id] if !id.starts_with('-') => Ok(Command::HostsCheck {
+                host_id: Some(id.clone()),
+            }),
+            _ => Err(format!("usage: ws hosts check [host_id]\n{USAGE}")),
+        },
+        "put" => parse_hosts_put(rest),
+        "remove" => parse_hosts_remove(rest),
+        "bootstrap" => parse_hosts_bootstrap(rest),
+        "cancel-bootstrap" => match rest {
+            [bid] if !bid.starts_with('-') => Ok(Command::HostsCancelBootstrap {
+                bootstrap_id: bid.clone(),
+            }),
+            _ => Err(format!(
+                "usage: ws hosts cancel-bootstrap <bootstrap_id>\n{USAGE}"
+            )),
+        },
+        other => Err(format!("unknown 'hosts' subcommand '{other}'\n{USAGE}")),
+    }
+}
+
+fn parse_hosts_put(args: &[String]) -> Result<Command, String> {
+    let Some(id) = args.first().filter(|s| !s.starts_with('-')) else {
+        return Err(format!("ws hosts put requires <host_id>\n{USAGE}"));
+    };
+    let mut endpoints = Vec::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut label = None;
+    let mut enabled = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--endpoint requires a value".to_owned())?;
+                endpoints.push(parse_endpoint_arg(raw, &mut used_ids)?);
+                i += 2;
+            }
+            "--label" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--label requires a value".to_owned())?;
+                label = Some(val.clone());
+                i += 2;
+            }
+            "--enabled" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--enabled requires true|false".to_owned())?;
+                enabled = Some(match val.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(format!(
+                            "invalid --enabled value '{val}' (expected true|false)"
+                        ));
+                    }
+                });
+                i += 2;
+            }
+            other => return Err(format!("unknown flag for hosts put: {other}\n{USAGE}")),
+        }
+    }
+    if endpoints.is_empty() {
+        return Err("ws hosts put requires at least one --endpoint".into());
+    }
+    Ok(Command::HostsPut {
+        id: id.clone(),
+        endpoints,
+        label,
+        enabled,
+    })
+}
+
+fn parse_endpoint_arg(
+    raw: &str,
+    used_ids: &mut HashSet<String>,
+) -> Result<LocalEndpointSpec, String> {
+    let Some((prio_str, remainder)) = raw.split_once(':') else {
+        return Err(format!(
+            "invalid --endpoint '{raw}': expected <priority>:<addr>[,kind=...][,via=...][,bind=...]"
+        ));
+    };
+    let priority: u32 = prio_str
+        .parse()
+        .map_err(|_| format!("invalid endpoint priority '{prio_str}'"))?;
+
+    let mut parts = remainder.split(',');
+    let addr_raw = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("missing endpoint address in '{raw}'"))?;
+    let addr = normalize_endpoint_addr(addr_raw)?;
+
+    let mut kind_hint = LocalLinkKind::Wired;
+    let mut via_host = None;
+    let mut bind_local_ip = None;
+    let mut explicit_id = None;
+
+    for kv in parts {
+        let Some((k, v)) = kv.split_once('=') else {
+            return Err(format!(
+                "invalid endpoint attribute '{kv}' (expected key=val)"
+            ));
+        };
+        match k.trim() {
+            "kind" => {
+                kind_hint = match v.trim() {
+                    "usb4_tb" => LocalLinkKind::Usb4Tb,
+                    "wired" => LocalLinkKind::Wired,
+                    "wifi" => LocalLinkKind::Wifi,
+                    "other" => LocalLinkKind::Other,
+                    other => {
+                        return Err(format!(
+                            "invalid endpoint kind '{other}' (expected usb4_tb|wired|wifi|other)"
+                        ));
+                    }
+                };
+            }
+            "via" => {
+                let v = v.trim();
+                if v.is_empty() {
+                    return Err("via= must not be empty".into());
+                }
+                via_host = Some(v.to_owned());
+            }
+            "bind" => {
+                let ip: IpAddr = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid bind IP address '{}'", v.trim()))?;
+                bind_local_ip = Some(ip.to_string());
+            }
+            "id" => {
+                let v = v.trim();
+                if v.is_empty() {
+                    return Err("id= must not be empty".into());
+                }
+                explicit_id = Some(v.to_owned());
+            }
+            other => return Err(format!("unknown endpoint attribute '{other}'")),
+        }
+    }
+
+    let id = match explicit_id {
+        Some(custom) => {
+            used_ids.insert(custom.clone());
+            custom
+        }
+        None => {
+            let base = match kind_hint {
+                LocalLinkKind::Usb4Tb => "tb",
+                LocalLinkKind::Wifi => "wifi",
+                LocalLinkKind::Wired => "lan",
+                LocalLinkKind::Other | LocalLinkKind::Unknown => "ep",
+            };
+            unique_id(base, used_ids)
+        }
+    };
+
+    Ok(LocalEndpointSpec {
+        id,
+        priority,
+        addr: addr.to_string(),
+        kind_hint,
+        via_host,
+        bind_local_ip,
+    })
+}
+
+fn unique_id(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    let mut n = 2u32;
+    loop {
+        let candidate = format!("{base}{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// 规范化端点地址：支持显式 `IP:port` 或裸 IP（自动补全 `:7443`），拒绝域名、端口 0 与未指定地址。
+fn normalize_endpoint_addr(raw: &str) -> Result<SocketAddr, String> {
+    let trimmed = raw.trim();
+    let addr = if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        sa
+    } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        SocketAddr::new(ip, DEFAULT_CONTROL_PORT)
+    } else if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(ip) = inner.parse::<IpAddr>()
+    {
+        SocketAddr::new(ip, DEFAULT_CONTROL_PORT)
+    } else {
+        return Err(format!(
+            "invalid endpoint address '{trimmed}': expected IP or IP:port"
+        ));
+    };
+    if addr.port() == 0 {
+        return Err("endpoint port must not be zero".into());
+    }
+    if addr.ip().is_unspecified() {
+        return Err("unspecified endpoint IP is not allowed".into());
+    }
+    Ok(addr)
+}
+
+fn parse_hosts_remove(args: &[String]) -> Result<Command, String> {
+    let Some(id) = args.first().filter(|s| !s.starts_with('-')) else {
+        return Err(format!("ws hosts remove requires <host_id>\n{USAGE}"));
+    };
+    let mut confirm_streaming = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--confirm-streaming" => {
+                confirm_streaming = Some(true);
+                i += 1;
+            }
+            other => return Err(format!("unknown flag for hosts remove: {other}\n{USAGE}")),
+        }
+    }
+    Ok(Command::HostsRemove {
+        id: id.clone(),
+        confirm_streaming,
+    })
+}
+
+fn parse_hosts_bootstrap(args: &[String]) -> Result<Command, String> {
+    let Some(target) = args.first() else {
+        return Err(format!("ws hosts bootstrap requires <ssh-target>\n{USAGE}"));
+    };
+    if target.starts_with('-') {
+        return Err(format!(
+            "invalid ssh-target '{target}': must not start with '-'"
+        ));
+    }
+    let mut host_id = None;
+    let mut label = None;
+    let mut dry_run = false;
+    let mut no_sunshine_pair = false;
+    let mut artifact_path = None;
+    let mut confirm_host_key_fp = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host-id" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--host-id requires a value".to_owned())?;
+                host_id = Some(v.clone());
+                i += 2;
+            }
+            "--label" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--label requires a value".to_owned())?;
+                label = Some(v.clone());
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            "--no-sunshine-pair" => {
+                no_sunshine_pair = true;
+                i += 1;
+            }
+            "--artifact" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--artifact requires a path".to_owned())?;
+                artifact_path = Some(v.clone());
+                i += 2;
+            }
+            "--confirm-host-key" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--confirm-host-key requires SHA256:...".to_owned())?;
+                confirm_host_key_fp = Some(v.clone());
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unknown flag for hosts bootstrap: {other}\n{USAGE}"
+                ));
+            }
+        }
+    }
+    Ok(Command::HostsBootstrap {
+        ssh_target: target.clone(),
+        host_id,
+        label,
+        dry_run,
+        no_sunshine_pair,
+        artifact_path,
+        confirm_host_key_fp,
+    })
+}
+
+fn parse_trust(args: &[String]) -> Result<Command, String> {
+    match args {
+        [sub] if sub == "list" => Ok(Command::TrustList),
+        [sub, spki] if sub == "remove" && !spki.starts_with('-') => {
+            Ok(Command::TrustRemove { spki: spki.clone() })
+        }
+        _ => Err(format!(
+            "usage: ws trust list | ws trust remove <spki>\n{USAGE}"
+        )),
+    }
+}
+
+fn parse_pair(args: &[String]) -> Result<Command, String> {
+    match args {
+        [sub, flag, ttl] if sub == "open" && flag == "--ttl" => {
+            let ttl_s: u32 = ttl
+                .parse()
+                .map_err(|_| format!("invalid --ttl value '{ttl}'"))?;
+            if ttl_s == 0 {
+                return Err("--ttl must be > 0".into());
+            }
+            Ok(Command::PairOpen { ttl_s })
+        }
+        _ => Err(format!("usage: ws pair open --ttl <sec>\n{USAGE}")),
+    }
+}
+
+// ---- 输出格式化（跨平台纯函数，含单测）----
+
+fn spki_prefix_8bytes(spki: &str) -> &str {
+    let end = spki.len().min(16);
+    &spki[..end]
+}
+
+fn format_hosts_list(res: &LocalHostsListResult) -> String {
+    if res.hosts.is_empty() {
+        return "No hosts configured.\n".into();
+    }
+    let mut out = String::new();
+    for h in &res.hosts {
+        let active = h.active_endpoint_id.as_deref().unwrap_or("-");
+        let standby = h.standby_endpoint_id.as_deref().unwrap_or("-");
+        let rtt = h
+            .rtt_ms
+            .map(|v| format!("{v}ms"))
+            .unwrap_or_else(|| "-".into());
+        let active_egress = h
+            .endpoints
+            .iter()
+            .find(|e| Some(e.id.as_str()) == h.active_endpoint_id.as_deref())
+            .and_then(|e| {
+                e.runtime_kind
+                    .map(|k| format!("{k:?}/{}", e.egress_interface.as_deref().unwrap_or("-")))
+            })
+            .unwrap_or_else(|| "-".into());
+        out.push_str(&format!(
+            "{} ({}) os={:?} state={:?} active={} standby={} egress={} rtt={} spki={}\n",
+            h.id,
+            h.label,
+            h.os,
+            h.state,
+            active,
+            standby,
+            active_egress,
+            rtt,
+            spki_prefix_8bytes(&h.pinned_spki_sha256)
+        ));
+    }
+    out
+}
+
+fn format_hosts_check(res: &LocalHostsCheckResult) -> (String, bool) {
+    if res.results.is_empty() {
+        return ("No hosts to check.\n".into(), false);
+    }
+    let mut out = String::new();
+    let mut has_mismatch = false;
+    for host in &res.results {
+        out.push_str(&format!("host {}:\n", host.host_id));
+        for ep in &host.endpoints {
+            let status_tag = match ep.status {
+                LocalCheckStatus::PinnedKeyMismatch => {
+                    has_mismatch = true;
+                    "PINNED_KEY_MISMATCH [HIGH-RISK ALERT]"
+                }
+                LocalCheckStatus::Reachable => "reachable",
+                LocalCheckStatus::NotReachableFromHere => "not_reachable_from_here",
+                LocalCheckStatus::BlockedByDependency => "blocked_by_dependency",
+                LocalCheckStatus::Down => "down",
+                LocalCheckStatus::Timeout => "timeout",
+                LocalCheckStatus::VersionIncompatible => "version_incompatible",
+                LocalCheckStatus::Unknown => "unknown",
+            };
+            let rtt = ep.rtt_ms.map(|v| format!(" rtt={v}ms")).unwrap_or_default();
+            let iface = ep
+                .egress_interface
+                .as_deref()
+                .map(|n| format!(" egress={n}({:?})", ep.runtime_kind))
+                .unwrap_or_default();
+            let rev = ep
+                .peer_api_revision
+                .map(|r| format!(" api_rev={r}"))
+                .unwrap_or_default();
+            let via = ep
+                .via_host
+                .as_deref()
+                .map(|v| format!(" via={v}"))
+                .unwrap_or_default();
+            let msg = ep
+                .message
+                .as_deref()
+                .map(|m| format!(" msg=\"{m}\""))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  - {} ({}): {status_tag}{rtt}{iface}{rev}{via}{msg}\n",
+                ep.endpoint_id, ep.addr
+            ));
+        }
+    }
+    (out, has_mismatch)
+}
+
+fn format_bootstrap_result(res: &LocalHostsBootstrapResult) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "bootstrap status={:?} id={}\n",
+        res.status,
+        res.bootstrap_id.as_deref().unwrap_or("-")
+    ));
+    if let Some(ref hid) = res.host_id {
+        out.push_str(&format!(
+            "host_id={hid} os={:?} spki={}\n",
+            res.os,
+            res.pinned_spki_sha256
+                .as_deref()
+                .map(spki_prefix_8bytes)
+                .unwrap_or("-")
+        ));
+    }
+    if let Some(ref eps) = res.suggested_endpoints {
+        out.push_str("suggested endpoints:\n");
+        for e in eps {
+            out.push_str(&format!(
+                "  - [{}] {} {} kind={:?} via={:?} bind={:?}\n",
+                e.priority, e.id, e.addr, e.kind_hint, e.via_host, e.bind_local_ip
+            ));
+        }
+    }
+    if let Some(ref listen) = res.suggested_listen {
+        out.push_str(&format!("suggested daemon listen: {:?}\n", listen));
+    }
+    if let Some(ref checks) = res.checks {
+        out.push_str("checks:\n");
+        for c in checks {
+            out.push_str(&format!(
+                "  - {} ({}): {:?} rtt={:?}\n",
+                c.endpoint_id, c.addr, c.status, c.rtt_ms
+            ));
+        }
+    }
+    if let Some(ref todos) = res.onsite_checklist
+        && !todos.is_empty()
+    {
+        out.push_str("onsite checklist:\n");
+        for item in todos {
+            out.push_str(&format!("  * {item}\n"));
+        }
+    }
+    if let Some(ref steps) = res.steps {
+        out.push_str("steps:\n");
+        for s in steps {
+            out.push_str(&format!("  - {s}\n"));
+        }
+    }
+    out
+}
+
+fn format_trust_list(res: &LocalTrustListResult) -> String {
+    if res.clients.is_empty() {
+        return "No trusted hosts/clients.\n".into();
+    }
+    let mut out = String::new();
+    for c in &res.clients {
+        out.push_str(&format!(
+            "{} ({}) {}\n",
+            spki_prefix_8bytes(&c.spki_sha256),
+            c.spki_sha256,
+            c.label
+        ));
+    }
+    out
+}
+
+#[cfg(windows)]
+mod win_client {
+    use super::*;
+    use std::io::{self, IsTerminal, Write};
+    use ws_agent::win32::ipc::{
+        IpcError, VerifiedPipeClient, connect_verified, current_user_sid_string, default_pipe_name,
+        test_pipe_name_for_sid,
+    };
+    use ws_proto::RawCbor;
+    use ws_proto::local::{
+        ClientKind, LocalHello, LocalHostKeyConfirmation, LocalMessage, LocalRequest,
+        LocalResponse, decode_raw,
+    };
+    use ws_proto::version::API_REVISION;
+    use ws_proto::wire::ids::RequestId;
+    use ws_proto::wire::rpc::Delivery;
+
+    fn resolve_pipe_and_exe(globals: &GlobalOpts) -> Result<(String, PathBuf), String> {
+        let pipe_name = match &globals.pipe_suffix {
+            Some(suffix) => {
+                let sid = current_user_sid_string()
+                    .map_err(|e| format!("failed to query current user SID: {e}"))?;
+                test_pipe_name_for_sid(&sid, suffix)
+            }
+            None => default_pipe_name()
+                .map_err(|e| format!("failed to resolve ws-local pipe name: {e}"))?,
+        };
+        let agent_exe = match &globals.agent_exe {
+            Some(p) => p.clone(),
+            None => std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("ws-agent.exe")))
+                .unwrap_or_else(|| PathBuf::from("ws-agent.exe")),
+        };
+        Ok((pipe_name, agent_exe))
+    }
+
+    fn connect_client(globals: &GlobalOpts) -> Result<VerifiedPipeClient, String> {
+        let (pipe_name, agent_exe) = resolve_pipe_and_exe(globals)?;
+        let mut client = connect_verified(&pipe_name, &agent_exe).map_err(|err| match err {
+            IpcError::Os(ref io_err) if io_err.raw_os_error() == Some(2) => format!(
+                "ws-agent is not running (named pipe not found: {pipe_name}). Start ws-agent.exe first."
+            ),
+            IpcError::ServerImageMismatch { expected, actual } => format!(
+                "refusing to connect: pipe server image mismatch (expected {}, actual {})",
+                expected.display(),
+                actual.display()
+            ),
+            other => format!("failed to connect to ws-agent ({pipe_name}): {other}"),
+        })?;
+        client
+            .write_local_message(&LocalMessage::LocalHello(LocalHello {
+                api_revision: API_REVISION,
+                client_kind: ClientKind::Cli,
+                pid: std::process::id(),
+            }))
+            .map_err(|e| format!("failed to send LocalHello: {e}"))?;
+        Ok(client)
+    }
+
+    fn call_once(
+        client: &mut VerifiedPipeClient,
+        method: LocalMethod,
+        params: Option<RawCbor>,
+    ) -> Result<LocalResponse, String> {
+        let req = LocalRequest {
+            request_id: RequestId::from(rand::random::<[u8; 16]>()),
+            delivery: Delivery::AtLeastOnce,
+            method,
+            params,
+        };
+        client
+            .write_local_message(&LocalMessage::Request(req))
+            .map_err(|e| format!("failed to send ws-local request: {e}"))?;
+        match client
+            .read_local_message()
+            .map_err(|e| format!("failed to read ws-local response: {e}"))?
+        {
+            LocalMessage::Response(resp) => Ok(resp),
+            other => Err(format!("unexpected ws-local frame: {other:?}")),
+        }
+    }
+
+    fn unwrap_outcome(resp: LocalResponse) -> Result<RawCbor, String> {
+        match resp.outcome {
+            Ok(raw) => Ok(raw),
+            Err(err) => Err(format!("{}: {}", err.code.as_str(), err.message)),
+        }
+    }
+
+    macro_rules! encode_params {
+        ($value:expr) => {
+            encode_raw($value).map_err(|e| format!("failed to encode request params: {e}"))
+        };
+    }
+
+    macro_rules! call_decode {
+        ($client:expr, $method:expr, $params:expr, $ty:ty) => {{
+            call_once($client, $method, $params)
+                .and_then(unwrap_outcome)
+                .and_then(|raw| {
+                    decode_raw::<$ty>(&raw).map_err(|e| format!("invalid response payload: {e}"))
+                })
+        }};
+    }
+
+    pub fn execute(globals: &GlobalOpts, cmd: Command) -> i32 {
+        let mut client = match connect_client(globals) {
+            Ok(c) => c,
+            Err(msg) => {
+                eprintln!("ws: {msg}");
+                return 1;
+            }
+        };
+
+        match cmd {
+            Command::Help => {
+                print!("{USAGE}");
+                0
+            }
+            Command::HostsList => {
+                match call_decode!(
+                    &mut client,
+                    LocalMethod::HostsList,
+                    None,
+                    LocalHostsListResult
+                ) {
+                    Ok(res) => {
+                        print!("{}", format_hosts_list(&res));
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::HostsCheck { host_id } => {
+                let res = encode_params!(&LocalHostsCheckParams { host_id }).and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::HostsCheck,
+                        Some(raw),
+                        LocalHostsCheckResult
+                    )
+                });
+                match res {
+                    Ok(res) => {
+                        let (text, mismatch) = format_hosts_check(&res);
+                        print!("{text}");
+                        if mismatch { 3 } else { 0 }
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::HostsPut {
+                id,
+                endpoints,
+                label,
+                enabled,
+            } => {
+                let res = encode_params!(&LocalHostsPutParams {
+                    id,
+                    endpoints,
+                    label,
+                    enabled,
+                })
+                .and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::HostsPut,
+                        Some(raw),
+                        LocalHostsPutResult
+                    )
+                });
+                match res {
+                    Ok(res) => {
+                        print!(
+                            "{}",
+                            format_hosts_list(&LocalHostsListResult {
+                                hosts: vec![res.host.clone()]
+                            })
+                        );
+                        let (chk, _) = format_hosts_check(&LocalHostsCheckResult {
+                            results: vec![ws_proto::local::LocalHostCheckResult {
+                                host_id: res.host.id,
+                                endpoints: res.checks,
+                            }],
+                        });
+                        print!("{chk}");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::HostsRemove {
+                id,
+                confirm_streaming,
+            } => {
+                let res = encode_params!(&LocalHostsRemoveParams {
+                    id: id.clone(),
+                    confirm_streaming,
+                })
+                .and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::HostsRemove,
+                        Some(raw),
+                        LocalHostsRemoveResult
+                    )
+                });
+                match res {
+                    Ok(res) => {
+                        println!("removed={} host={id}", res.removed);
+                        if res.removed { 0 } else { 1 }
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::HostsBootstrap {
+                ssh_target,
+                host_id,
+                label,
+                dry_run,
+                no_sunshine_pair,
+                artifact_path,
+                confirm_host_key_fp,
+            } => {
+                let first_params = LocalHostsBootstrapParams {
+                    ssh_target: ssh_target.clone(),
+                    host_id: host_id.clone(),
+                    label: label.clone(),
+                    dry_run: Some(dry_run),
+                    no_sunshine_pair: Some(no_sunshine_pair),
+                    artifact_path: artifact_path.clone(),
+                    confirm_host_key: None,
+                };
+                let first_res = match encode_params!(&first_params).and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::HostsBootstrap,
+                        Some(raw),
+                        LocalHostsBootstrapResult
+                    )
+                }) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("ws: bootstrap failed: {e}");
+                        return 1;
+                    }
+                };
+
+                if first_res.status != LocalBootstrapStatus::HostKeyConfirmationRequired {
+                    print!("{}", format_bootstrap_result(&first_res));
+                    return 0;
+                }
+
+                let (Some(host), Some(port), Some(key_type), Some(fp), Some(line)) = (
+                    first_res.host,
+                    first_res.port,
+                    first_res.key_type,
+                    first_res.sha256_fingerprint,
+                    first_res.known_hosts_line,
+                ) else {
+                    eprintln!("ws: incomplete host key confirmation response from ws-agent");
+                    return 1;
+                };
+
+                println!("Unknown SSH host key for {host}:{port}");
+                println!("  key_type:    {key_type}");
+                println!("  fingerprint: {fp}");
+                println!(
+                    "Verify on the target machine with: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"
+                );
+
+                let confirmed = if let Some(expected_fp) = confirm_host_key_fp {
+                    if expected_fp == fp {
+                        true
+                    } else {
+                        eprintln!(
+                            "ws: host key fingerprint mismatch! --confirm-host-key={expected_fp}, scanned={fp}"
+                        );
+                        return 3;
+                    }
+                } else if io::stdin().is_terminal() {
+                    print!("Type 'yes' to trust and save to known_hosts: ");
+                    let _ = io::stdout().flush();
+                    let mut answer = String::new();
+                    if io::stdin().read_line(&mut answer).is_err() {
+                        false
+                    } else {
+                        answer.trim() == "yes"
+                    }
+                } else {
+                    eprintln!(
+                        "ws: non-interactive session; host key NOT written to known_hosts. Re-run with --confirm-host-key {fp}"
+                    );
+                    return 3;
+                };
+
+                if !confirmed {
+                    eprintln!(
+                        "ws: host key rejected by user; aborted without modifying known_hosts."
+                    );
+                    return 3;
+                }
+
+                let second_params = LocalHostsBootstrapParams {
+                    ssh_target,
+                    host_id,
+                    label,
+                    dry_run: Some(dry_run),
+                    no_sunshine_pair: Some(no_sunshine_pair),
+                    artifact_path,
+                    confirm_host_key: Some(LocalHostKeyConfirmation {
+                        host,
+                        port,
+                        key_type,
+                        sha256_fingerprint: fp,
+                        known_hosts_line: line,
+                    }),
+                };
+                match encode_params!(&second_params).and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::HostsBootstrap,
+                        Some(raw),
+                        LocalHostsBootstrapResult
+                    )
+                }) {
+                    Ok(res) => {
+                        print!("{}", format_bootstrap_result(&res));
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: bootstrap failed: {e}");
+                        1
+                    }
+                }
+            }
+            Command::HostsCancelBootstrap { bootstrap_id } => {
+                let res = encode_params!(&LocalCancelBootstrapParams {
+                    bootstrap_id: Some(bootstrap_id.clone()),
+                })
+                .and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::HostsCancelBootstrap,
+                        Some(raw),
+                        LocalCancelBootstrapResult
+                    )
+                });
+                match res {
+                    Ok(res) => {
+                        println!("cancelled={} bootstrap_id={bootstrap_id}", res.cancelled);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::TrustList => {
+                match call_decode!(
+                    &mut client,
+                    LocalMethod::TrustList,
+                    None,
+                    LocalTrustListResult
+                ) {
+                    Ok(res) => {
+                        print!("{}", format_trust_list(&res));
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::TrustRemove { spki } => {
+                let res = encode_params!(&LocalTrustRemoveParams {
+                    spki_sha256: spki.clone(),
+                })
+                .and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::TrustRemove,
+                        Some(raw),
+                        LocalTrustRemoveResult
+                    )
+                });
+                match res {
+                    Ok(res) => {
+                        println!("removed={} spki={}", res.removed, spki_prefix_8bytes(&spki));
+                        if res.removed { 0 } else { 1 }
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::PairOpen { ttl_s } => {
+                let _ = ttl_s;
+                match call_once(&mut client, LocalMethod::TrustPairOpen, None) {
+                    Ok(resp) => match resp.outcome {
+                        Ok(_) => {
+                            println!("pair window opened");
+                            0
+                        }
+                        Err(err) if err.code == ErrorCode::NotSupported => {
+                            eprintln!(
+                                "ws: pair open is not_supported in R3/M1 (CPace pairing window lands in R6/M3): {}",
+                                err.message
+                            );
+                            1
+                        }
+                        Err(err) => {
+                            eprintln!("ws: {}: {}", err.code.as_str(), err.message);
+                            1
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (globals, cmd) = match parse_cli(&args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
+    if cmd == Command::Help {
+        print!("{USAGE}");
+        return;
+    }
+
+    #[cfg(windows)]
+    {
+        std::process::exit(win_client::execute(&globals, cmd));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (globals, cmd);
+        eprintln!(
+            "ws: Windows named pipe IPC client requires Windows; on macOS/Linux use ws-daemon CLI"
+        );
+        std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ws_proto::local::{
+        LocalChannelState, LocalEndpointCheck, LocalEndpointSummary, LocalHostCheckResult,
+        LocalHostSummary, LocalOs,
+    };
+
+    fn args(slice: &[&str]) -> Vec<String> {
+        slice.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_cli_covers_all_r3_subcommands_and_bare_ip_normalization() {
+        let (g, c) = parse_cli(&args(&["--pipe-suffix", "s1", "hosts", "list"])).unwrap();
+        assert_eq!(g.pipe_suffix.as_deref(), Some("s1"));
+        assert_eq!(c, Command::HostsList);
+
+        let (_, c) = parse_cli(&args(&["hosts", "check", "mac-mini-m4"])).unwrap();
+        assert_eq!(
+            c,
+            Command::HostsCheck {
+                host_id: Some("mac-mini-m4".into())
+            }
+        );
+
+        let (_, c) = parse_cli(&args(&[
+            "hosts",
+            "put",
+            "arch-130",
+            "--endpoint",
+            "1:10.0.0.3,kind=usb4_tb,via=mac-mini-m4,bind=10.0.0.1",
+            "--endpoint",
+            "2:192.168.100.130:7443,kind=wifi",
+            "--label",
+            "Arch 130",
+            "--enabled",
+            "true",
+        ]))
+        .unwrap();
+        match c {
+            Command::HostsPut {
+                id,
+                endpoints,
+                label,
+                enabled,
+            } => {
+                assert_eq!(id, "arch-130");
+                assert_eq!(label.as_deref(), Some("Arch 130"));
+                assert_eq!(enabled, Some(true));
+                assert_eq!(endpoints.len(), 2);
+                assert_eq!(endpoints[0].addr, "10.0.0.3:7443");
+                assert_eq!(endpoints[0].via_host.as_deref(), Some("mac-mini-m4"));
+                assert_eq!(endpoints[0].bind_local_ip.as_deref(), Some("10.0.0.1"));
+                assert_eq!(endpoints[1].addr, "192.168.100.130:7443");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let (_, c) = parse_cli(&args(&[
+            "hosts",
+            "remove",
+            "arch-130",
+            "--confirm-streaming",
+        ]))
+        .unwrap();
+        assert_eq!(
+            c,
+            Command::HostsRemove {
+                id: "arch-130".into(),
+                confirm_streaming: Some(true),
+            }
+        );
+
+        let (_, c) = parse_cli(&args(&[
+            "hosts",
+            "bootstrap",
+            "mac",
+            "--dry-run",
+            "--no-sunshine-pair",
+            "--confirm-host-key",
+            "SHA256:abc",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            c,
+            Command::HostsBootstrap {
+                dry_run: true,
+                no_sunshine_pair: true,
+                ..
+            }
+        ));
+
+        let (_, c) = parse_cli(&args(&["hosts", "cancel-bootstrap", "bs-1"])).unwrap();
+        assert_eq!(
+            c,
+            Command::HostsCancelBootstrap {
+                bootstrap_id: "bs-1".into()
+            }
+        );
+
+        assert_eq!(
+            parse_cli(&args(&["trust", "list"])).unwrap().1,
+            Command::TrustList
+        );
+        assert_eq!(
+            parse_cli(&args(&["trust", "remove", "abcd"])).unwrap().1,
+            Command::TrustRemove {
+                spki: "abcd".into()
+            }
+        );
+        assert_eq!(
+            parse_cli(&args(&["pair", "open", "--ttl", "120"]))
+                .unwrap()
+                .1,
+            Command::PairOpen { ttl_s: 120 }
+        );
+    }
+
+    #[test]
+    fn parse_cli_rejects_option_injection_and_bad_endpoints() {
+        assert!(parse_cli(&args(&["hosts", "bootstrap", "-oProxyCommand=calc"])).is_err());
+        assert!(
+            parse_cli(&args(&[
+                "hosts",
+                "put",
+                "h",
+                "--endpoint",
+                "1:0.0.0.0:7443"
+            ]))
+            .is_err()
+        );
+        assert!(parse_cli(&args(&["hosts", "put", "h", "--endpoint", "1:10.0.0.2:0"])).is_err());
+        assert!(
+            parse_cli(&args(&[
+                "hosts",
+                "put",
+                "h",
+                "--endpoint",
+                "1:mac.local:7443"
+            ]))
+            .is_err()
+        );
+        assert!(parse_cli(&args(&["pair", "open", "--ttl", "0"])).is_err());
+    }
+
+    #[test]
+    fn formatters_highlight_spki_prefix_and_pinned_key_mismatch() {
+        let list = format_hosts_list(&LocalHostsListResult {
+            hosts: vec![LocalHostSummary {
+                id: "mac".into(),
+                label: "Mac".into(),
+                os: LocalOs::Macos,
+                enabled: true,
+                pinned_spki_sha256:
+                    "0123456789abcdef999999999999999999999999999999999999999999999999".into(),
+                ssh_bootstrap_target: "mac".into(),
+                state: LocalChannelState::Active,
+                endpoints: vec![LocalEndpointSummary {
+                    id: "tb".into(),
+                    priority: 1,
+                    addr: "10.0.0.2:7443".into(),
+                    kind_hint: LocalLinkKind::Usb4Tb,
+                    runtime_kind: Some(LocalLinkKind::Usb4Tb),
+                    egress_interface: Some("以太网 4".into()),
+                    via_host: None,
+                    bind_local_ip: Some("10.0.0.1".into()),
+                    role: None,
+                    rtt_ms: Some(1),
+                }],
+                active_endpoint_id: Some("tb".into()),
+                standby_endpoint_id: None,
+                rtt_ms: Some(1),
+            }],
+        });
+        assert!(list.contains("spki=0123456789abcdef\n"));
+
+        let (chk, mismatch) = format_hosts_check(&LocalHostsCheckResult {
+            results: vec![LocalHostCheckResult {
+                host_id: "mac".into(),
+                endpoints: vec![LocalEndpointCheck {
+                    endpoint_id: "lan".into(),
+                    addr: "192.168.100.169:7443".into(),
+                    status: LocalCheckStatus::PinnedKeyMismatch,
+                    rtt_ms: None,
+                    runtime_kind: None,
+                    egress_interface: None,
+                    peer_api_revision: None,
+                    via_host: None,
+                    message: Some("SPKI mismatch".into()),
+                }],
+            }],
+        });
+        assert!(mismatch);
+        assert!(chk.contains("PINNED_KEY_MISMATCH"));
+    }
+}
