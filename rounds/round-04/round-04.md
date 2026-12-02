@@ -1,6 +1,6 @@
 # Round 04 — ws-ui 最小版（两阶段）
 
-> 状态：阶段一已封存（收口提交 `97212f81e9954eb33edf98a845273191c2a07b37`），阶段二进行中　里程碑：M1-④⑤　分支：`round-04`　初版基线：`origin/main` = `408567ced2f8525b9e183b9f88cc1bad7a92b5df`　阶段二合入基线：`origin/main` = `92f2f94a`（R3）
+> 状态：已完成开发、无人联调与独立审查收口（0 high），待现场验收与合并确认　里程碑：M1-④⑤　分支：`round-04`　Draft PR：[#5](https://github.com/ClickPM/workstation-hub/pull/5)　阶段一正式收口：`97212f81e9954eb33edf98a845273191c2a07b37`　阶段二合入基线：`origin/main` = `92f2f94a`（R3）
 
 ## 角色（由所有者指定；未指定不开工）
 
@@ -103,6 +103,7 @@
 - **第 3 轮**（`11374b83..8dddf8d5`，`--scope since --base 11374b83`，`.review/runs/20261203-013444-1791-review.out.md`，`R4 Read-Only Reviewer R3` / `pro`，审查前后 `git status --porcelain` 均为空）：**`findings: 1（high 1 / P2 0 / P3 0）`**
   1. `[high]` `crates/ws-agent/src/stream.rs:1242-1249, 1337-1345, 1861-1874` `pair` 与 `launch_on_endpoint` 在未经 `stop_local_only` 推高代次而仅因 `!host_exists` 早退时未重置 `sess.state`，可将非空闲会话永久卡死在 `Pairing` / `Starting` / `Failover` → **采纳** → 在 5 处 `!host_exists` / `!still_valid_before_spawn` 早退返回前补调 `self.mark_error_if_gen(&host_id, <pair_gen|generation>, msg).await`（已由 `stop_local_only` 推高代次时为空操作），并补回归单测。
   - **第 3 轮整改与验证**：提交 `10fef955`（`ws-agent` + `validate.sh` 7/7、261 Rust tests 通过、release `ws-agent.exe` 重建通过）。
+- **第 4 轮**（`8dddf8d5..3d8c9293`，`--scope since --base 8dddf8d5`，`.review/runs/20261203-014515-84-review.out.md`，`R4 Read-Only Reviewer R4` / `pro`，审查前后 `git status --porcelain` 均为空）：**`findings: 0（high 0 / P2 0 / P3 0）`**，第 3 轮整改核验彻底闭环且未引入新缺陷，PR #5 自动审查评论为 `0`。按 [`AGENTS.md`](../../AGENTS.md) 复审收口标准（4 轮收敛：`10 → 5 → 1 → 0`，最新一轮 0 high）完成审查收口，保持 Draft PR #5 待所有者现场批次验收与合并确认。
 
 ## 失败处理
 
