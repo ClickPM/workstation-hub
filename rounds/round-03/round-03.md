@@ -129,6 +129,12 @@
   4. `[P2]` `crates/ws-agent/src/local_ipc.rs:593-610` `state.subscribe` 在 `snapshot()` 与管线写出之后才注册广播器，窗口期内增量静默丢失 → **采纳** → 改为在 `snapshot().await` 之前注册广播器并按 `seq <= baseline_seq` 去重（含 `Resync` 重设基准），先写先失败并发单测再修。
   5. `[P3]` `extras/install.sh:127-223` 无 `python3` 走 POSIX `awk` 降级分支时缺少 `VERSION` / `ARTIFACT_NAME` / `EXPECTED_SHA256` / `REGISTER_SERVICE` / `LISTEN_PORT` 的 shell 二次校验 → **采纳** → 在 shell 二次防御段用 POSIX `case` 补齐 5 字段格式与范围校验并测通先败后过。
   - **第 2 轮整改与验证**：提交 `f1b0623`（R2-#1）、`025fbea`（R2-#5）、`df0632a`（R2-#2）、`07f1409`（R2-#3）、`ee5d48c`（R2-#4）；5 项先失败回归 / Mac 与 Arch 隔离 `install.sh` 复现全部先败后过，主控在 ROG 复核 `scripts/validate.sh`（7/7，`ws-agent` 46 + bin 4 / `ws-cli` 3）与 `--no-default-features` clippy 通过，Dev 在 Mac 与 Arch 同过 `validate.sh` 7/7 且三机零 `.ws-dev-*.lock` 残留。
+- **第 3 轮**（`86affc8..65f9a21`，`--scope since --base 86affc8`，`.review/runs/20261202-205632-1016-review.out.md`，374 s，`gemini-4-hydrogen-tiered-xhigh`，审查前后 `git status --porcelain` 均为空）：**`findings: 5（high 1 / P2 3 / P3 1）`**
+  1. `[high]` `crates/ws-agent/src/main.rs:341-436, 638-671` `hosts_put` 禁用主机与 `hosts.toml` 重载切换启停/SPKI 直接中止旧 Actor 时未发出 `ChannelStateChanged(false)`，且 `hosts_put` / `Applied` 未同步 `HealthTracker` 与 `Topic::Health`（`Applied` 会广播过期 `Healthy`/`Active`）→ **采纳** → 在 `Applied`、`hosts_put`、`emit_bootstrap_delta(Completed)` 按 `enabled && state == Active` 同步 `host_active` / 清理 `remote_health` 并补发 `Topic::Health` 增量，先写先失败单测再修。
+  2. `[P2]` `crates/ws-agent/src/main.rs:129-158` `message_implies_lease_expired` 含 `lease` 即判过期，把 `"presence lease renewed"` 在后续断连时误报为 `lease: expired` → **采纳** → 改为仅匹配 `expired`，并在 `!active` 分支不沿用原 `Healthy` 恢复文案作为降级原因，先写先失败单测再修。
+  3. `[P2]` `crates/ws-agent/src/main.rs:564-576` `ChannelEvent::Snapshot` 只解析健康字段、忽略 `snap.state["displays"]`，建连前订阅的客户端漏收初始远端屏幕 → **采纳** → 识别顶层 `"displays"` 键后刷新该主机缓存并补发 `Topic::Displays` Upsert，先写先失败单测再修。
+  4. `[P2]` `crates/ws-agent/src/main.rs:415-434, 524-540, 684-693, 850-862` `Topic::Displays` 在远端拔屏或删主机时未追踪发射 `DeltaOpKind::Remove` → **审查边界（非阻断状态追踪机制项），记 `rounds/BACKLOG.md`（P1）** → 本轮仅 `ws-cli` 未启用 UI 订阅，记入 BACKLOG 排入 R5 `ws-ui` 接线前补齐，第 4 轮 `--note` 提示勿重复报。
+  5. `[P3]` `extras/install.sh:600-610` `do_rollback_linux` `upgraded` 分支残留 `elif [ ! -f "$prev_file" ]`，跨版本升级（如 `0.1.0 -> 0.2.0` 无 `0.2.0.bak`）回滚后未删新建 `0.2.0/` → **采纳** → 先还原 `$cur_link` 并删 `$prev_file`，当无 `$ver_bak` 且 `prev_target != ver_dir` 时删除 `$ver_dir`，在 Arch 先失败复现再修。
 
 ## 失败处理
 
