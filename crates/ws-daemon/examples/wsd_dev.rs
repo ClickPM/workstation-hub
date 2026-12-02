@@ -237,8 +237,8 @@ mod imp {
                 println!("vcp: {code:#04x}");
                 println!("value: {}", value.value);
                 println!("max: {}", value.max);
-                if code == 0x60 {
-                    println!("readback_annotation: unreliable");
+                if let Some(annotation) = ws_daemon::display::vcp_readback_annotation(code) {
+                    println!("readback_annotation: {annotation}");
                 }
                 Ok(())
             }

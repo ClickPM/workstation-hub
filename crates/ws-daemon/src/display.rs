@@ -89,6 +89,23 @@ pub fn is_valid_edid_hash(value: &str) -> bool {
         && bytes[8..24].iter().all(lower_hex)
 }
 
+/// 输入源切换码（0x60）的读回可靠性标注（02 § 1.3 / § 3.2）。
+/// Mac HDMI 经 2026-12-01 现场实测为 `active_only`（非当前源报 `invalid DDC reply`）；
+/// Linux 未现场实测，保持保守标注 `unreliable`。
+pub fn vcp_readback_annotation(code: u8) -> Option<&'static str> {
+    if code != 0x60 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some("active_only")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some("unreliable")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +149,14 @@ mod tests {
         assert_eq!(edid_hash(&[]), None);
         assert_eq!(edid_hash(&[0u8; 127]), None);
         assert_eq!(edid_hash(&[0u8; 128]), None);
+    }
+
+    #[test]
+    fn vcp_readback_annotation_by_platform() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(vcp_readback_annotation(0x60), Some("active_only"));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(vcp_readback_annotation(0x60), Some("unreliable"));
+        assert_eq!(vcp_readback_annotation(0x10), None);
     }
 }
