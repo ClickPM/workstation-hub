@@ -138,6 +138,7 @@
   - **第 3 轮整改与验证**：提交 `1da3a60`（R3-#1）、`66b4a2d`（R3-#2）、`ba176ee`（R3-#3）、`142a937`（R3-#5）；4 项先失败回归 / Arch `0.1.0 -> 0.2.0` 跨版本回滚复现全部先败后过，主控在 ROG 复核 `scripts/validate.sh`（7/7，`ws-agent` 46 + bin 7 / `ws-cli` 3）与 `--no-default-features` clippy 通过，Dev 在 Mac 与 Arch 同过 `validate.sh` 7/7 且三机零 `.ws-dev-*.lock` 残留。
 - **第 4 轮**（`65f9a21..9c9c8ad`，`--scope since --base 65f9a21`，`.review/runs/20261202-212520-687-review.out.md`，244 s，`gemini-4-hydrogen-tiered-xhigh`，审查前后 `git status --porcelain` 均为空）：**`findings: 1（high 0 / P2 1 / P3 0）`**
   1. `[P2]` `crates/ws-agent/src/main.rs:323-361` `emit_bootstrap_delta` 用 `.entry(...).or_insert(is_active)` 未刷新重引导已有在线主机的 `host_active` / `remote_health`，且未向订阅者发射 `Topic::Health` 增量 → **采纳** → 在 `host` 存在分支改用 `insert` 同步 `host_active`、`!is_active` 时移除 `remote_health` 并追加该主机的 `Topic::Health` `Upsert`（避免 host 不存在时误发幽灵条目），先写先失败单测再修。
+  - **第 4 轮整改与验证**：提交 `85ffe69`（R4-#1）；更新 `bootstrap_dry_run_emits_no_delta_and_completed_carries_host_summary`（2 ops vs 3 ops 先失败后通过）并新增 `r4_1_rebootstrap_active_host_resets_health_and_emits_health_delta`（先失败后通过，且验证未知 `host_id` 不发幽灵增量），主控在 ROG 复核 `scripts/validate.sh`（7/7，`ws-agent` 46 + bin 8 / `ws-cli` 3）与 `--no-default-features` clippy 通过，Dev 在 Mac 与 Arch 同过 `validate.sh` 7/7 且三机零 `.ws-dev-*.lock` 残留。
 
 ## 失败处理
 
