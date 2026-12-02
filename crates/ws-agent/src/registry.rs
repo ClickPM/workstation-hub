@@ -571,18 +571,10 @@ impl HostRegistry {
             .self_write_suppressor
             .as_ref()
             .map(|sup| sup.begin("hosts.toml", Some(last_good.as_bytes().to_vec())));
-        // 优先尝试用既有 `.bak` 回滚（若其本身有效），否则直接原子写回内存保存的最后有效快照。
-        tokio::task::spawn_blocking(move || {
-            if rollback_file(&path).unwrap_or(false)
-                && let Ok(restored_raw) = std::fs::read_to_string(&path)
-                && HostsFile::from_toml_str(&restored_raw).is_ok()
-            {
-                return true;
-            }
-            atomic_write_file(&path, last_good.as_bytes()).is_ok()
-        })
-        .await
-        .unwrap_or(false)
+        // 直接原子写回内存保存的权威快照 `last_good`，避免 `.bak` 指向旧版本导致回退与自写抑制失配。
+        tokio::task::spawn_blocking(move || atomic_write_file(&path, last_good.as_bytes()).is_ok())
+            .await
+            .unwrap_or(false)
     }
 
     fn notify_rollback(&self, reason: &str) {
@@ -953,25 +945,6 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
             let _ = std::fs::remove_file(&tmp);
             e.to_string()
         })
-    }
-}
-
-fn rollback_file(path: &Path) -> Result<bool, String> {
-    #[cfg(windows)]
-    {
-        crate::win32::atomic::rollback_from_backup(path).map_err(|e| e.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        let bak = crate::win32::atomic::backup_path_for(path);
-        match std::fs::read(&bak) {
-            Ok(bytes) => {
-                atomic_write_file(path, &bytes)?;
-                Ok(true)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(err.to_string()),
-        }
     }
 }
 
@@ -1425,6 +1398,95 @@ mod tests {
         reg.shutdown().await;
         mac_srv.shutdown().await;
         arch_srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn rollback_after_two_puts_restores_v2_not_stale_v1_backup() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-reg-r2-1-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let identity = Identity::generate().unwrap();
+        let env = Arc::new(ManualEnvironment::new());
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths: paths.clone(),
+            identity,
+            env,
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions {
+                connect_timeout: Duration::from_millis(50),
+                ..CheckOptions::default()
+            },
+            self_write_suppressor: Some(SelfWriteSuppressor::default()),
+            notifications: None,
+        })
+        .await
+        .unwrap();
+
+        reg.upsert_trusted_host(HostConfig {
+            id: "mac".into(),
+            label: "Mac v0".into(),
+            os: ws_proto::config::hosts::Os::Macos,
+            enabled: false,
+            pinned_spki_sha256: "44".repeat(32).parse().unwrap(),
+            ssh_bootstrap_target: "mac".into(),
+            endpoints: vec![EndpointConfig {
+                id: "lan".into(),
+                priority: 1,
+                addr: "127.0.0.1:19991".parse().unwrap(),
+                kind_hint: LinkKind::Wired,
+                via_host: None,
+                bind_local_ip: None,
+            }],
+        })
+        .await
+        .unwrap();
+
+        // 写 v1，再写 v2（此时磁盘 .bak = v1，hosts.toml = v2，内存 last_good_toml = v2）。
+        for (label, port) in [("Mac v1", 19992), ("Mac v2", 19993)] {
+            reg.put_host(LocalHostsPutParams {
+                id: "mac".into(),
+                label: Some(label.into()),
+                enabled: Some(false),
+                endpoints: vec![LocalEndpointSpec {
+                    id: "lan".into(),
+                    priority: 1,
+                    addr: format!("127.0.0.1:{port}"),
+                    kind_hint: LocalLinkKind::Wired,
+                    via_host: None,
+                    bind_local_ip: None,
+                }],
+            })
+            .await
+            .unwrap();
+        }
+
+        // 外部破坏 hosts.toml 并触发 reload_from_disk。
+        std::fs::write(paths.hosts_toml(), "[[hosts\nbroken syntax").unwrap();
+        let outcome = reg.reload_from_disk().await;
+        assert!(matches!(
+            outcome,
+            ReloadOutcome::RolledBack {
+                disk_restored: true,
+                ..
+            }
+        ));
+
+        let restored_raw = std::fs::read_to_string(paths.hosts_toml()).unwrap();
+        let restored = HostsFile::from_toml_str(&restored_raw).unwrap();
+        assert_eq!(restored.hosts.len(), 1);
+        assert_eq!(
+            restored.hosts[0].label, "Mac v2",
+            "rollback must restore authoritative v2 snapshot instead of stale v1 .bak"
+        );
+        assert_eq!(restored.hosts[0].endpoints[0].addr.port(), 19993);
+
+        reg.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }
