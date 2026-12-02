@@ -155,7 +155,7 @@
 | 2 | 只监听显式地址 | `listen` 含 `0.0.0.0` 时拒绝启动。正常启动后 `lsof -nP -iUDP:7443`（mac）和 `ss -ulpn`（linux）只显示配置的地址 | Mac、Arch | **通过**（第三批拒绝未指定地址；第五批、第十二批、第十三批 `lsof` / `ss` 均只绑定显式地址） |
 | 3 | 身份与信任 | `identity show` 输出 SPKI 哈希，私钥 `0600`；`trust add-client` 后该客户端可以连接，`trust remove` 后被拒；经远端 QUIC 调信任操作被拒 | Mac、Arch | **通过**（第三批、第六批、第七批、第八批双向实测 + 第十三批 Mac 实测 `trust remove` 同步取消在途配对；远端 `trust.*` 回 `unknown_method`） |
 | 4 | 跨机 RPC | Arch 上的测试客户端 → Mac 上的 daemon，以及 Mac → Arch：`host.info`、`host.network_interfaces`（Mac 列出 `bridge0` 成员）、`display.list`、`sunshine.status` 都返回正确内容；未信任的密钥连不上 | Mac ↔ Arch | **通过**（第三批、第六批、第七批四地址全覆盖 + 第十二批已安装服务双向四地址冒烟） |
-| 5 | Mac DDC | `display.list` 列出 XMI27A1（`edid_hash`、`ddc_capable`）；`read_vcp 0x60` 返回值或按 `unreliable` 标注；`set_vcp` 的 CAS 不匹配被拒、冷却期内被拒、同一 `request_id` 只执行一次 | Mac | **前半通过；非当前源 `0x60` 读回待现场**（第三批：列表 / 读 VCP / 同值写 / CAS / `request_id` 去重通过，冷却由 `tests/dispatch.rs::write_then_cooldown` 覆盖；切源读回见「现场批次 #1」） |
+| 5 | Mac DDC | `display.list` 列出 XMI27A1（`edid_hash`、`ddc_capable`）；`read_vcp 0x60` 返回值或按 `unreliable` 标注；`set_vcp` 的 CAS 不匹配被拒、冷却期内被拒、同一 `request_id` 只执行一次 | Mac | **通过**（第三批：列表 / 读 VCP / 同值写 / CAS / `request_id` 去重通过，冷却由 `tests/dispatch.rs::write_then_cooldown` 覆盖；2026-12-01 现场批次 #1 确认 Mac HDMI 读回 `0x60` 非当前源稳定报 `invalid DDC reply`，标注已改为 `active_only`） |
 | 6 | 采集目标 | `ensure_capture_target virtual`：虚拟屏被创建且不是主显示器，`output_name` 已写入，Sunshine 已重启，日志确认选中该编号；再切回 `physical`：虚拟屏移除，`output_name` 清空。两个方向重复调用都幂等，并都发出 `event.display_changed` | Mac | **功能通过；（可选）画面目视确认待现场**（第三批、第六批、第七批、第九批、第十批、第十二批已安装服务 `virtual ×2 → physical ×2` + 第十三批 Mac 实测接管 `output_name = 3` → 虚拟屏 → 物理屏清键 → `rollback` 恢复原值；画面目视见「现场批次 #2」） |
 | 7 | Sunshine 托管 | 强制项生效且重复执行无副作用；凭据文件 `0600`，`rg` 检查日志里没有凭据或 PIN；`sunshine.status` 返回版本、会话数、编码器、采集后端 | Mac、Arch | **通过**（第三批、第七批 F1/F1b、第八批 F8、第九批、第十二批、第十三批 + 第十四批补齐单次解析符号链接、冲突保留原值记录与 Mac 停止+缺凭据首启实测；两台凭据 `0600`，日志/证据凭据与 PIN 脱敏命中 0） |
 | 8 | 配对 | 用 moonlight-qt 客户端发起配对，覆盖：正常、PIN 错误、超时、两个待配对会话时拒绝、取消。异常路径都会 `DELETE /api/pin`，`GET /api/pin` 里不留孤儿会话。另有单测在模拟 API 上覆盖同样分支 | Mac（单测三端） | **通过**（第三批、第六批、第七批 F2、第八批含 8b 末尾休眠窗口命中 `cleanup_count=1`、第九批 + 第十三批 Mac 实测发现阶段 `trust remove` 取消配对 `cleanup_count=1`、`GET /api/pin` = 0；双待配对拒绝与清理截止由 `sunshine/pairing.rs` 单测覆盖） |
@@ -1879,6 +1879,14 @@ systemctl --user daemon-reload && systemctl --user enable --now ws-daemon
   - `systemctl --user show ws-daemon` 为 `ActiveState=active` / `SubState=running`（Main PID `1193738`，`NRestarts=0`）；`ss -ulpn` 仅监听 `10.0.0.3:7443`、`192.168.100.130:7443`；`$XDG_RUNTIME_DIR/workstation-hub/ws.sock` 为 `srw-------`；journal 输出 `sunshine managed: enforce confirmed live`，凭据检索命中 0。
 - **收尾与锁核对**：两台 `trust list` 为空；全部基线文件 sha256 与测前一致；双机日志与证据脱敏命中均为 0；两台 `ls -d ~/.ws-dev-*.lock` 均无匹配（Mac `no matches found`，Arch `No such file or directory`），零锁残留。
 
+### 现场批次 · 2026-12-01 所有者在场
+
+R2 以 `--merge` 合入 `main`（合并提交 `5061cb5`）后，所有者在工位完成验收 5 后半实测（由总监督在 Mac 上执行 `target/release/examples/wsd_dev`，代码为 `f14728d`）：
+- **Mac 是当前源（HDMI）**：`ddc read xmi27a1-9a5e19b758511d6b 0x60` 连续两次返回 `value: 17 max: 22`，`0x10` 读到 `76`。
+- **OSD 切到 USB‑C（ROG）后**（22:36–22:37）：连续读 `0x60` 7 次，全部返回 `error: invalid DDC reply`（`rc=1`），无一次返回错误值。
+- **OSD 切回 HDMI 后**（22:38）：`0x60` 两次均返回 `17`，`0x10` 返回 `76`。
+- **结论与落地**：符合 02 对 `active_only` 的定义（本机是当前源时可靠，读失败即可判定本机不是当前源；R0 E13 用 `m1ddc` 读到随机值系未校验应答所致）。已在分支 `round-02-readback` 按规则 4 同步更新 02 契约（`bc5d03f`）与 `ws-daemon` 平台标注及单测（`c1c1071`），验收 5 改为**通过**。
+
 **留在机器上的东西及卸载 / 回滚命令**
 - **Mac（Mac mini M4）**：
   - 已安装服务（保留运行，`ce6331a`，pid `88158`）：`~/Applications/WorkStationDaemon.app`（备份旧版 `~/Applications/WorkStationDaemon.app.bak`，对应 `1aeaf55`）、`~/Library/LaunchAgents/dev.workstationhub.daemon.plist`、`~/Library/Logs/WorkstationHub/ws-daemon.log`。
@@ -1918,17 +1926,14 @@ systemctl --user daemon-reload && systemctl --user enable --now ws-daemon
 
 ## 现场批次（待所有者就绪，最终清单）
 
-R2 无人值守阶段已完成全部 14 项验收中的 12 项完整通过及 2 项的自动部分通过；以下 2 项需要所有者在工位操作 / 目视确认（未因熄屏锁屏新增任何受阻项）：
+R2 全部 14 项验收中已完成 13 项完整通过及 1 项（验收 6）的功能通过；以下第 1 项已于 2026-12-01 完成，仅余第 2 项（可选目视确认）：
 
-1. **Mac 读回 `0x60` 的可靠性（验收 5 后半，决定 Mac HDMI 输入的 `vcp_readback`）**
-   - 前提：所有者在工位，ROG 经 USB‑C 接着 XMI27A1；Mac 当前是视频源。
-   - 步骤：
-     1. Mac：`cargo run -p ws-daemon --example wsd_dev -- ddc read xmi27a1-9a5e19b758511d6b 0x60` → 预期 `value=17 max=22`。
-     2. 所有者用显示器 OSD 切到 USB‑C（不要用 Mac 写 0x60：切走后 Mac 无法再切回）。
-     3. Mac 连续执行第 1 步的命令 5 次，记录每次是报错还是返回值。
-     4. 所有者用 OSD 切回 HDMI；Mac 再读一次 → 预期 17。
-   - 判定：非当前源时稳定报错 → Mac 这一路可改标 `active_only`（改 02 § 3.2 示例与 displays.toml 约定，规则 4）；返回值或时好时坏 → 维持 `unreliable`。
-   - 需要所有者做的：两次 OSD 切换，并确认画面在预期的输入上。
+1. **Mac 读回 `0x60` 的可靠性（验收 5 后半，决定 Mac HDMI 输入的 `vcp_readback`）—— 已完成（2026-12-01）**
+   - 实测（`target/release/examples/wsd_dev`，代码 `f14728d`）：
+     1. Mac 为当前源（HDMI）：`ddc read xmi27a1-9a5e19b758511d6b 0x60` 连续两次 `value: 17 max: 22`，`0x10` 为 `76`。
+     2. OSD 切到 USB‑C（ROG）后（22:36–22:37）：连读 7 次全部返回 `error: invalid DDC reply`（`rc=1`），无一次返回错误值。
+     3. OSD 切回 HDMI（22:38）：`0x60` 两次均为 `17`，`0x10` 为 `76`。
+   - 结论：Mac HDMI 这一路的 `vcp_readback` 改标为 **`active_only`**（`ws-daemon` 自实现 IOAVService 校验应答，非当前源稳定报错；区别于 R0 E13 中 `m1ddc` 返回随机值）。02 契约（`bc5d03f`）、`ws-daemon` 标注与单测（`c1c1071`）及验收表第 5 项均已同步。
 2. **（可选）虚拟屏串流画面的目视确认（验收 6 的观感部分）**
    - 前提：有一台 moonlight 客户端能看画面（ROG）。
    - 步骤：Mac 运行 `wsd_dev capture-cycle` 的虚拟屏阶段时用 moonlight 连 Mac，确认画面是一块 1440×900（HiDPI）的空桌面；结束后确认回到物理屏。
