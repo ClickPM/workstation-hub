@@ -549,12 +549,20 @@ impl<H: SunshineHost> DaemonService<H> {
                 let (code, message) = pair_error_mapping(&failure.error);
                 wire_err(code, message)
             })?;
+        const CLEANUP_UNCONFIRMED_MSG: &str = "pending sessions may remain unconfirmed";
         let api = match init_api().await {
             Ok(api) => api,
             Err(e) => {
                 if slot.is_cancelled() {
+                    warn!(
+                        error = %e,
+                        "sunshine api unavailable after pairing cancellation; {CLEANUP_UNCONFIRMED_MSG}"
+                    );
                     let (code, message) = pair_error_mapping(&PairError::Cancelled);
-                    return Err(wire_err(code, message));
+                    return Err(wire_err(
+                        code,
+                        format!("{message}; sunshine api unavailable; {CLEANUP_UNCONFIRMED_MSG}"),
+                    ));
                 }
                 return Err(wire_err(
                     ErrorCode::Internal,
@@ -569,16 +577,14 @@ impl<H: SunshineHost> DaemonService<H> {
                 use crate::sunshine::pairing::Cleanup;
                 let suffix = match &failure.cleanup {
                     Cleanup::Failed(ApiError::Timeout) => {
-                        warn!(
-                            "sunshine pairing cleanup timed out; pending sessions may remain unconfirmed"
-                        );
-                        "; cleanup timed out; pending sessions may remain unconfirmed"
+                        warn!("sunshine pairing cleanup timed out; {CLEANUP_UNCONFIRMED_MSG}");
+                        format!("; cleanup timed out; {CLEANUP_UNCONFIRMED_MSG}")
                     }
                     Cleanup::Failed(_) => {
                         warn!("sunshine pairing cleanup DELETE failed");
-                        "; cleanup DELETE failed"
+                        "; cleanup DELETE failed".to_owned()
                     }
-                    _ => "",
+                    _ => String::new(),
                 };
                 let (code, message) = pair_error_mapping(&failure.error);
                 Err(wire_err(code, format!("{message}{suffix}")))
@@ -1584,6 +1590,47 @@ mod tests {
             api.deleted.load(Ordering::SeqCst),
             1,
             "pending session discovered on cancel must be cleaned up"
+        );
+
+        // (review-4 #5) 初始化期间取消且 API 初始化失败：错误码仍为 PairCancelled，
+        // 但 message 必须带上清理未确认提示。
+        let started2 = Arc::new(tokio::sync::Notify::new());
+        let release2 = Arc::new(tokio::sync::Notify::new());
+        let svc_task2 = Arc::clone(&svc);
+        let peer_task2 = peer.clone();
+        let started2_task = Arc::clone(&started2);
+        let release2_task = Arc::clone(&release2);
+        let task2 = tokio::spawn(async move {
+            svc_task2
+                .handle_pair_begin_with_api(
+                    &peer_task2,
+                    rpc::PairBeginParams {
+                        pin: rpc::PairPin::new("1234"),
+                        client_name: "wsc".to_owned(),
+                        timeout_s: 10,
+                    },
+                    move || async move {
+                        started2_task.notify_one();
+                        release2_task.notified().await;
+                        Err::<RecordingPinApi, _>("cert read failed")
+                    },
+                )
+                .await
+        });
+        started2.notified().await;
+        assert!(svc.pairing.pair_cancel(&peer.host_id));
+        release2.notify_one();
+
+        let err2 = task2
+            .await
+            .unwrap()
+            .expect_err("cancelled pairing with failed API init must fail");
+        assert_eq!(err2.code, ErrorCode::PairCancelled);
+        assert!(
+            err2.message
+                .contains("pending sessions may remain unconfirmed"),
+            "must report unconfirmed cleanup when API init fails after cancel, got: {}",
+            err2.message
         );
     }
 }
