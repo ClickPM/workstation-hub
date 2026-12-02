@@ -1030,7 +1030,7 @@ systemctl --user daemon-reload && systemctl --user enable --now ws-daemon
   - 14：待裁定。
 
 **发现（本批未改，待总监督定）**
-1. **撤销某个主控端的信任后，它的租约条目不会清除。**
+1. **撤销某个主控端的信任后，它的租约条目不会清除。**（总监督判为本轮修，已修，见下一节「第六批追加」）
    - `health` 是「任一主控端过期即 `degraded`」。被移除的主控端如果最后的状态是过期，daemon 会一直报 `degraded`，直到它再续租（已不可能）或 daemon 重启。整体状态不再翻转，所以其他主控端的到期与恢复也都不发 `health_changed`。
    - 实测：验收 8 的第二把密钥 K2 撤销信任后，它留下的过期条目让 Mac 测试 daemon 的整体健康一直停在 `degraded`，K1 之后的续租和到期都没有发 `health_changed`；K2 续租一次后恢复。
    - 产品里通常只有一台主控端，但换主控机、撤销旧机时就会碰上。
@@ -1062,6 +1062,87 @@ systemctl --user daemon-reload && systemctl --user enable --now ws-daemon
 - 第 16 条：ws-local 对 `LocalMethod::Unknown` 回 `method = "unknown"`，属于对 ws-proto 的小改（`4a247ce`），02 § 4.1 在 `d4cadc8` 里先写明。
 
 本批没有新增现场项。
+
+### 2026-12-01 · 第六批追加：`trust remove` 后健康状态卡在 `degraded`
+
+总监督对第六批的判定：
+- 合入提交 `ace818d` 不能单独编译，接受（合入提交保持 git 原样的结果）。
+- 第 18 条沿用 `not_supported` 并扩写语义，采纳。
+- 「撤销信任后整体健康状态一直停在 `degraded`」判为本轮修：这是 R2 自己代码里的真缺陷，后果是 `health_changed` 从此不再发出，且有最小修法。
+
+提交（未 push）：
+- `b82698e` docs(02)：§ 1.3 事件行补一句：撤销某主控端的信任时移除它的租约与主控状态记录，此后它的续租与到期都不再计入；移除后整体恢复即发 `healthy`（`message = "presence lease removed"`）。规则 4，契约先行，单独提交。
+- `f8fa282` round-02: trust remove clears lease state (health stuck degraded)：只改 `crates/ws-daemon/`（`service.rs`、`tests/dispatch.rs`）。
+
+**改法**（不引入新机制）
+- 租约表与主控状态表从 `DaemonService` 移到 `PeerStates`，由 `TrustManager` 创建，`DaemonService` 经 `trust.peer_states()` 共用。`TrustManager::new` 的签名不变。
+- `TrustManager::remove` 的顺序不变（写文件 → `TrustStore::remove` → `disconnect_peer`）。删除成功后再调用 `PeerStates::forget`：移除该 `host_id` 的租约与主控状态。只有被移除的条目已过期、且剩余条目里没有过期的，才在释放锁后 `publish` 一条 `healthy`（"presence lease removed"）。这个判断写成纯函数 `lease_forget_locked`。
+- 竞态护栏：`lease_renew` 持有租约锁时先查该主机是否仍在 TLS 信任库里，不在就不插入。
+  - 锁的顺序：续租路径先取租约锁、再取 TLS 信任库锁；撤销路径先取 TLS 信任库锁并释放、再取租约锁。两条路径没有反向嵌套。
+  - 撤销路径先从 TLS 信任库删除，再清租约记录，所以不论两条路径怎样交错，被撤销的主机最后都不会留下租约条目。
+  - 到期回调找不到条目时本来就忽略，所以不用改。
+
+**测试**（先写测试，修复前失败）
+- 集成测试 `tests/dispatch.rs::trust_remove_clears_lease_and_restores_health`，用真 `serve`：
+  1. A、B 都受信并续租，B 用 300 ms 短租后停止续租，A 的事件流上收到 `degraded`。
+  2. `trust remove` B 后 2 s 内收到 `healthy`，message 为 "presence lease removed"。
+  3. 再对 B 直接调用迟到的 `on_lease` / `on_lease_expired`，500 ms 内没有 `health_changed`。
+  4. A 自己短租到期仍收到 `degraded`，续租后收到 `healthy`。
+- **修复前**：在只加了测试、没有修复的树上运行，失败。时间是 2026-12-01 15:13，在 Mac 上，在下文的环境阻塞出现之前。证据 `/tmp/ws-r2b6/fix-health-prefix.txt`：
+  ```text
+  assertion `left == right` failed: trust remove must restore health
+    left: None
+   right: Some("presence lease removed")
+  ```
+- 修复后在 Arch 上通过（约 1.2 s）。
+- 单测 4 个：`lease_forget_only_expired_recovers`、`lease_forget_active_entry_no_flip`、`lease_forget_other_expired_no_flip`、`lease_forget_unknown_host_none`。
+
+**门禁**
+- **Arch**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo check -p ws-daemon --target x86_64-pc-windows-msvc --locked` 都通过。加锁跑完整 `scripts/validate.sh`，7 步全过、309 个测试，证据 `~/ws-r2b6/Z-arch-validate-fix.txt`。
+- **Mac：受阻（环境问题，见下）**。
+  - `cargo fmt --check` 能跑，结果通过；`cargo clippy` 与 `cargo test` 卡在内核里，300 s 超时（rc 124）。
+  - `f8fa282` 的 Mac 原生 clippy 与 Mac 完整 `validate.sh` 还没跑。
+  - 在 Arch 上用 `--target aarch64-apple-darwin` 做交叉 clippy 也不行：`ring` 的构建脚本需要 macOS 的 C 编译器和 SDK。
+  - 本次改动没有碰 `cfg(target_os = "macos")` 下的代码。
+
+**验收 9 补测「撤销后恢复 healthy」（一个方向：Mac 客户端 → Arch daemon）**
+- 方向取 Arch daemon，是因为 Mac 无法编译 HEAD。测试 daemon 用 Arch 上 HEAD 的 release 构建，每次都新起进程。Mac 客户端用当天早先编好的 `wsc_dev`，客户端代码这次没改。
+- 7443 只用到 Arch 一侧：拿锁 → `systemctl --user stop` → 测试 → `start` 并确认 → 释放锁。证据 `/tmp/ws-r2b6/fix-health-field.txt`，Arch daemon 日志 `~/ws-r2b6/fixfield-daemon2.log`。
+- 测试密钥 K1 = `de4987cc`，K2 = `6185e98c`，都经 Arch 的 UDS 加入信任。
+
+  | 时刻（Mac 本地） | 事件 |
+  |---|---|
+  | 16:14:54.001 | K2 发一次 `lease:3000`，连接保持，不再续租 |
+  | 16:14:57.004 | K1 收到 `degraded`（"presence lease expired"），距 K2 续租 3.00 s |
+  | 16:15:04.16 | Arch 上 `ws-daemon trust remove <K2>`（经 UDS）返回 `removed true`；同一毫秒 K1 收到 `healthy`（"presence lease removed"），K2 的连接被断开 |
+  | 16:15:17–18 | K1 最后一次续租 |
+  | 16:15:20.054 | K1 收到 `degraded`，距它最后一次续租 3.0 s |
+  | 16:15:24.246 | K1 续租；1 ms 后收到 `healthy`（"presence lease renewed"） |
+
+- 结论：通过。
+- 第一次运行无效、已作废：K2 连上后 1 ms 就断开，租约还没登记，什么都没测到。第二次让 K2 保持连接、只是不续租，与集成测试一致。
+- 测后两把测试密钥都已 `trust remove`，经已安装服务的 UDS 查 `trust list` 为空。
+
+**环境阻塞：Mac 文件系统挂起（不是代码问题；本批未做任何系统操作）**
+- 现象：
+  - 约 15:13 起，SMB 自动挂载 `smb://Click@10.0.0.1/D`（挂在 `/Users/clcik/WinD`）挂死。`mount_url`、`NetAuthSysAgent`、`fseventsd`、`diskarbitrationd`、`loginwindow` 等进入不可中断状态。
+  - `df`、`mount`、`lsof`、`sample` 都会挂住。`cargo` 一编译就卡在内核里，即使是新建的空项目也一样；`cargo metadata`、`cargo fmt` 能跑。
+  - 截至 16:40 左右，处于不可中断状态的进程从 11 个降到 1 个（`NetAuthSysAgent`），但编译仍会卡住：当时在 Mac 上跑 `cargo clippy --workspace --all-targets` 仍是 300 s 超时。
+- 原因：大概率是本轮自己的一次 `find /` 下到了 `~/WinD`（Windows 机上很大的 `.pnpm-store` 目录），触发了自动挂载。以后不在 Mac 上做全盘遍历。
+- 已安装的 Mac 服务没受影响：`state = running`，pid 84605，`last exit code = (never exited)`。
+- 没有 unmount、没有强制操作、没有重启（§4 B）。是否强制卸载 `~/WinD`、检查 10.0.0.1 的共享，或者在方便时重启，由所有者决定。
+- 恢复后要补跑：
+  - Mac 加锁跑完整 `scripts/validate.sh`，输出到 `/tmp/ws-r2b6/Z-mac-validate-fix.txt`；
+  - `f8fa282` 的 Mac 原生 `cargo clippy --workspace --all-targets --locked -- -D warnings`。
+
+**结束状态**
+- 服务：
+  - Arch `active (running)`（Main PID 893953，`NRestarts=0`）；
+  - Mac LaunchAgent 运行中（pid 84605）。
+- 两台已安装的二进制没换（`ded78db`）。
+- 两台 `trust list` 都为空。
+- 没有残留的测试 daemon 和 `wsc_dev` 进程，测试锁与端口锁都已释放。Mac 上的测试客户端密钥（`/tmp/fhk*.pem`）已删除。
+- 这次补测不涉及 PIN 和凭据，证据脱敏检查命中 0。
 
 ## 现场批次（待所有者就绪）
 
