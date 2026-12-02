@@ -22,6 +22,8 @@ pub struct GsdPower {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GdmAutologin {
+    /// true 表示已确认配置（含文件不存在时的默认关闭）；false 表示读取出错/未知。
+    pub known: bool,
     pub enabled: bool,
     pub user: Option<String>,
     pub is_current_user: bool,
@@ -310,8 +312,19 @@ pub fn gsd_power_gdm() -> GsdPower {
     }
 }
 
-pub fn gdm_autologin() -> GdmAutologin {
-    let text = std::fs::read_to_string("/etc/gdm/custom.conf").unwrap_or_default();
+fn gdm_autologin_from_path(path: &Path) -> GdmAutologin {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => {
+            return GdmAutologin {
+                known: false,
+                enabled: false,
+                user: None,
+                is_current_user: false,
+            };
+        }
+    };
     let mut in_daemon = false;
     let mut enabled = false;
     let mut user = None;
@@ -337,10 +350,15 @@ pub fn gdm_autologin() -> GdmAutologin {
     }
     let is_current_user = user.is_some() && user == current_username();
     GdmAutologin {
+        known: true,
         enabled,
         user,
         is_current_user,
     }
+}
+
+pub fn gdm_autologin() -> GdmAutologin {
+    gdm_autologin_from_path(Path::new("/etc/gdm/custom.conf"))
 }
 
 const CAP_NAMES: [&str; 41] = [
@@ -547,5 +565,18 @@ mod tests {
         let missing = setcap_for_path(&dir.path().join("does-not-exist"));
         assert!(!missing.known, "ENOENT must remain unknown");
         assert!(!missing.present);
+    }
+
+    // (自查 Cat-5) gdm custom.conf 缺失按默认关闭（known=true, enabled=false）；
+    // 读取出错（例如路径是目录）必须报 unknown（known=false），不得当成确认关闭。
+    #[test]
+    fn gdm_autologin_distinguishes_not_found_from_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = gdm_autologin_from_path(&dir.path().join("missing.conf"));
+        assert!(absent.known);
+        assert!(!absent.enabled);
+
+        let unreadable = gdm_autologin_from_path(dir.path());
+        assert!(!unreadable.known);
     }
 }

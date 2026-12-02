@@ -148,7 +148,10 @@ pub fn linux_privacy_out(privacy: &LinuxPrivacy) -> LinuxPrivacyStatus {
         i2c_permission: Some(!privacy.i2c.accessible.is_empty()),
         gsd_power_suspend_user: gsd_suspend_enabled(&privacy.gsd_power_user),
         gsd_power_suspend_gdm: gsd_suspend_enabled(&privacy.gsd_power_gdm),
-        gdm_autologin_enabled: Some(privacy.gdm_autologin.enabled),
+        gdm_autologin_enabled: privacy
+            .gdm_autologin
+            .known
+            .then_some(privacy.gdm_autologin.enabled),
         sunshine_setcap: privacy
             .sunshine_setcap
             .known
@@ -283,6 +286,7 @@ mod tests {
             gsd_power_user: gsd(Some("nothing"), Some("suspend")),
             gsd_power_gdm: gsd(Some("nothing"), Some("nothing")),
             gdm_autologin: GdmAutologin {
+                known: true,
                 enabled: true,
                 user: Some("chenkun".to_owned()),
                 is_current_user: true,
@@ -373,6 +377,7 @@ mod tests {
                     note: None,
                 },
                 gdm_autologin: GdmAutologin {
+                    known: true,
                     enabled: false,
                     user: None,
                     is_current_user: false,

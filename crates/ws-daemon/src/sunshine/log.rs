@@ -73,7 +73,7 @@ fn read_tail_capped<R: io::Read>(
         }
     }
     let run = current_run(&text);
-    if truncated && !run.contains("Sunshine version:") {
+    if !run.contains("Sunshine version:") {
         return Ok(None);
     }
     Ok(Some(run.to_owned()))
@@ -418,6 +418,16 @@ mod tests {
             "read must not exceed cap {cap}, got {}",
             run.len()
         );
+    }
+
+    // (自查 Cat-5) 小于 1 MiB 但缺少启动标记的日志也必须返回 None（无法确认），不得当成确认不符。
+    #[test]
+    fn read_current_run_small_file_without_marker_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_log(&dir, "[x]: Info: runtime line without startup header\n");
+        assert_eq!(read_current_run(&path).unwrap(), None);
+        let empty = write_log(&dir, "");
+        assert_eq!(read_current_run(&empty).unwrap(), None);
     }
 
     #[test]
