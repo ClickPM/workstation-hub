@@ -128,18 +128,58 @@ impl PeerStates {
         })
     }
 
-    /// 移除该 host 的租约与主控状态。只有移除的是过期条目、且剩余无过期条目时，
-    /// 返回需要发布的 healthy 翻转。
-    pub fn forget(&self, host: &HostId) -> Option<(HealthStatus, &'static str)> {
+    /// 续租：在租约锁内计算并发布健康翻转；`trusted` 是撤销竞态护栏。
+    pub fn renew(
+        &self,
+        host: HostId,
+        session: ws_proto::wire::ids::SessionId,
+        trusted: impl FnOnce(&HostId) -> bool,
+        publish: impl FnOnce(EventBody),
+    ) {
+        let mut leases = self.leases.lock().expect("leases poisoned");
+        if !trusted(&host) {
+            return;
+        }
+        let flipped = lease_renew_locked(&mut leases, host, session);
+        if let Some((status, message)) = flipped {
+            publish(health_event(status, message));
+        }
+    }
+
+    /// 到期：在租约锁内计算并发布健康翻转。
+    pub fn expire(
+        &self,
+        host: HostId,
+        session: ws_proto::wire::ids::SessionId,
+        publish: impl FnOnce(EventBody),
+    ) {
+        let mut leases = self.leases.lock().expect("leases poisoned");
+        let flipped = lease_expire_locked(&mut leases, host, session);
+        if let Some((status, message)) = flipped {
+            publish(health_event(status, message));
+        }
+    }
+
+    /// 移除该 host 的租约与主控状态，在租约锁内计算并发布健康翻转。
+    pub fn forget(&self, host: &HostId, publish: impl FnOnce(EventBody)) {
         let mut leases = self.leases.lock().expect("leases poisoned");
         let flipped = lease_forget_locked(&mut leases, host);
+        if let Some((status, message)) = flipped {
+            publish(health_event(status, message));
+        }
         drop(leases);
         self.master_states
             .lock()
             .expect("master states poisoned")
             .remove(host);
-        flipped
     }
+}
+
+fn health_event(status: HealthStatus, message: &str) -> EventBody {
+    EventBody::HealthChanged(HealthChanged {
+        status,
+        message: Some(message.to_owned()),
+    })
 }
 
 /// trust.toml 管理：文件 + TLS TrustStore + 断连；所有写经一把 tokio Mutex 串行。
@@ -226,12 +266,7 @@ impl TrustManager {
                 if let Some(handle) = self.handle.get() {
                     handle.disconnect_peer(&id);
                 }
-                if let Some((status, message)) = self.peer_states.forget(&id) {
-                    self.handle.publish(EventBody::HealthChanged(HealthChanged {
-                        status,
-                        message: Some(message.to_owned()),
-                    }));
-                }
+                self.peer_states.forget(&id, |ev| self.handle.publish(ev));
             }
             let short: String = normalized.chars().take(8).collect();
             info!(spki = %short, "trust remove");
@@ -395,34 +430,22 @@ impl<H: SunshineHost> DaemonService<H> {
         Ok(fresh)
     }
 
-    fn publish_health(&self, publish_status: Option<(HealthStatus, &str)>) {
-        if let Some((status, message)) = publish_status {
-            self.publish(EventBody::HealthChanged(HealthChanged {
-                status,
-                message: Some(message.to_owned()),
-            }));
-        }
-    }
-
     /// 续租：写入（或覆盖）该 host 的会话条目并标记未过期。
     fn lease_renew(&self, host: HostId, session: ws_proto::wire::ids::SessionId) {
-        let mut leases = self.peer_states.leases.lock().expect("leases poisoned");
         // 竞态护栏：已撤销的 host 不得重新插入（tls 锁在 leases 锁内取，
         // remove 路径不在持有 tls 锁时取 leases，无反向嵌套）。
-        if !self.trust.is_trusted(&host) {
-            return;
-        }
-        let publish_status = lease_renew_locked(&mut leases, host, session);
-        drop(leases);
-        self.publish_health(publish_status);
+        self.peer_states.renew(
+            host,
+            session,
+            |h| self.trust.is_trusted(h),
+            |ev| self.handle.publish(ev),
+        );
     }
 
     /// 租约到期：只有条目会话匹配才生效；旧会话的到期不离线已在新会话续租的 host。
     fn lease_expire(&self, host: HostId, session: ws_proto::wire::ids::SessionId) {
-        let mut leases = self.peer_states.leases.lock().expect("leases poisoned");
-        let publish_status = lease_expire_locked(&mut leases, host, session);
-        drop(leases);
-        self.publish_health(publish_status);
+        self.peer_states
+            .expire(host, session, |ev| self.handle.publish(ev));
     }
 
     async fn handle_pair_begin(
@@ -1049,6 +1072,77 @@ mod tests {
                 .list()
                 .iter()
                 .any(|c| c.spki_sha256.to_string() == spki)
+        );
+    }
+
+    fn states_with_expired(h: HostId) -> Arc<PeerStates> {
+        let states = PeerStates::new();
+        let s = SessionId::from([1u8; 16]);
+        states.renew(h, s, |_| true, |_| {});
+        states.expire(h, s, |_| {});
+        states
+    }
+
+    #[test]
+    fn renew_publishes_under_lease_lock() {
+        let states = PeerStates::new();
+        let h = host();
+        let s = SessionId::from([1u8; 16]);
+        states.expire(h, s, |_| {}); // 无条目，忽略
+        states.renew(h, s, |_| true, |_| {});
+        states.expire(h, s, |_| {});
+        let probe = states.clone();
+        let mut events = Vec::new();
+        states.renew(
+            h,
+            s,
+            |_| true,
+            |ev| {
+                assert!(
+                    probe.leases.try_lock().is_err(),
+                    "publish must run while the leases lock is held"
+                );
+                events.push(ev);
+            },
+        );
+        assert_eq!(events.len(), 1, "expired→renew must flip healthy");
+    }
+
+    #[test]
+    fn expire_publishes_under_lease_lock() {
+        let states = PeerStates::new();
+        let h = host();
+        let s = SessionId::from([1u8; 16]);
+        states.renew(h, s, |_| true, |_| {});
+        let probe = states.clone();
+        let mut events = Vec::new();
+        states.expire(h, s, |ev| {
+            assert!(
+                probe.leases.try_lock().is_err(),
+                "publish must run while the leases lock is held"
+            );
+            events.push(ev);
+        });
+        assert_eq!(events.len(), 1, "active→expire must flip degraded");
+    }
+
+    #[test]
+    fn forget_publishes_under_lease_lock() {
+        let h = host();
+        let states = states_with_expired(h);
+        let probe = states.clone();
+        let mut events = Vec::new();
+        states.forget(&h, |ev| {
+            assert!(
+                probe.leases.try_lock().is_err(),
+                "publish must run while the leases lock is held"
+            );
+            events.push(ev);
+        });
+        assert_eq!(
+            events.len(),
+            1,
+            "forget of sole expired entry must flip healthy"
         );
     }
 }
