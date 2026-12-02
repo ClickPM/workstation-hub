@@ -128,83 +128,121 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-    async fn serve_once(
-        listener: TcpListener,
-        cert: CertificateDer<'static>,
-        key: PrivateKeyDer<'static>,
-    ) {
-        let mut server = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key)
-            .unwrap();
-        server.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = TlsAcceptor::from(Arc::new(server));
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut tls = acceptor.accept(stream).await.unwrap();
-        let mut buf = [0u8; 4];
-        tls.read_exact(&mut buf).await.unwrap();
-        tls.write_all(&buf).await.unwrap();
+    #[derive(Debug)]
+    struct FixedCert(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for FixedCert {
+        fn resolve(
+            &self,
+            _hello: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
     }
 
-    async fn handshake_case(mismatch_key: bool, pin_other: bool) -> bool {
-        let key = KeyPair::generate().unwrap();
-        let params = CertificateParams::new(vec!["test.local".to_owned()]).unwrap();
-        let cert = params.self_signed(&key).unwrap();
-        let cert_der = cert.der().clone();
-        let server_key: PrivateKeyDer<'static> = if mismatch_key {
-            PrivateKeyDer::from_pem_slice(KeyPair::generate().unwrap().serialize_pem().as_bytes())
-                .unwrap()
-        } else {
-            PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap()
-        };
+    fn key_der(key: &KeyPair) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap()
+    }
+
+    /// 服务端出示 `cert`、用 `signing_key` 签 CertificateVerify（CertifiedKey::new 不校验两者是否匹配）。
+    fn server_config(
+        cert: CertificateDer<'static>,
+        signing_key: &PrivateKeyDer<'static>,
+    ) -> rustls::ServerConfig {
+        let key = rustls::crypto::ring::sign::any_supported_type(signing_key).unwrap();
+        let certified = rustls::sign::CertifiedKey::new(vec![cert], key);
+        let mut server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(FixedCert(Arc::new(certified))));
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        server
+    }
+
+    fn self_signed(key: &KeyPair) -> CertificateDer<'static> {
+        CertificateParams::new(vec!["test.local".to_owned()])
+            .unwrap()
+            .self_signed(key)
+            .unwrap()
+            .der()
+            .clone()
+    }
+
+    /// 客户端用 `pin` 握手并回显一次；成功为 None，失败为客户端看到的 rustls 错误。
+    async fn client_handshake(
+        server: rustls::ServerConfig,
+        pin: CertificateDer<'static>,
+    ) -> Option<rustls::Error> {
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
             .unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_once(listener, cert_der.clone(), server_key));
-        let pin = if pin_other {
-            let other_key = KeyPair::generate().unwrap();
-            CertificateParams::new(vec!["test.local".to_owned()])
-                .unwrap()
-                .self_signed(&other_key)
-                .unwrap()
-                .der()
-                .clone()
-        } else {
-            cert_der.clone()
-        };
-        let cfg = client_config(pin).unwrap();
-        let connector = TlsConnector::from(cfg);
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            if let Ok(mut tls) = acceptor.accept(stream).await {
+                let mut buf = [0u8; 4];
+                if tls.read_exact(&mut buf).await.is_ok() {
+                    let _ = tls.write_all(&buf).await;
+                }
+            }
+        });
+        let connector = TlsConnector::from(client_config(pin).unwrap());
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         let name = ServerName::try_from("test.local").unwrap().to_owned();
-        let result = connector.connect(name, tcp).await;
-        if mismatch_key {
-            server.abort();
-            return false;
-        }
-        match result {
+        let outcome = match connector.connect(name, tcp).await {
             Ok(mut tls) => {
                 tls.write_all(b"ping").await.unwrap();
                 let mut buf = [0u8; 4];
-                let ok = tls.read_exact(&mut buf).await.is_ok() && &buf == b"ping";
-                server.await.unwrap();
-                ok
+                tls.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping");
+                None
             }
-            Err(_) => {
-                server.abort();
-                false
-            }
-        }
+            Err(e) => Some(
+                e.get_ref()
+                    .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                    .cloned()
+                    .unwrap_or_else(|| panic!("handshake failed without a rustls error: {e}")),
+            ),
+        };
+        let _ = server_task.await;
+        outcome
     }
 
     #[tokio::test]
     async fn pinned_cert_handshake_roundtrip() {
-        assert!(handshake_case(false, false).await);
+        let key = KeyPair::generate().unwrap();
+        let cert = self_signed(&key);
+        let err = client_handshake(server_config(cert.clone(), &key_der(&key)), cert).await;
+        assert_eq!(err, None);
     }
 
     #[tokio::test]
     async fn different_cert_fails_even_with_same_subject() {
-        assert!(!handshake_case(false, true).await);
+        let key = KeyPair::generate().unwrap();
+        let cert = self_signed(&key);
+        let pin = self_signed(&KeyPair::generate().unwrap());
+        let err = client_handshake(server_config(cert, &key_der(&key)), pin).await;
+        assert_eq!(
+            err,
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure
+            ))
+        );
+    }
+
+    /// 对端出示被固定的证书但不持有它的私钥：握手签名校验必须失败。
+    #[tokio::test]
+    async fn pinned_cert_with_other_private_key_fails_signature() {
+        let key = KeyPair::generate().unwrap();
+        let cert = self_signed(&key);
+        let other = KeyPair::generate().unwrap();
+        let err = client_handshake(server_config(cert.clone(), &key_der(&other)), cert).await;
+        assert_eq!(
+            err,
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature
+            ))
+        );
     }
 
     #[test]
