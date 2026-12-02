@@ -10,14 +10,12 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use ws_proto::error_code::ErrorCode;
+#[cfg(any(windows, test))]
 use ws_proto::local::{
-    LocalBootstrapStatus, LocalCancelBootstrapParams, LocalCancelBootstrapResult, LocalCheckStatus,
-    LocalEndpointSpec, LocalHostsBootstrapParams, LocalHostsBootstrapResult, LocalHostsCheckParams,
-    LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult,
-    LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLinkKind, LocalMethod,
-    LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult, encode_raw,
+    LocalBootstrapStatus, LocalCheckStatus, LocalHostsBootstrapResult, LocalHostsCheckResult,
+    LocalHostsListResult, LocalTrustListResult,
 };
+use ws_proto::local::{LocalEndpointSpec, LocalLinkKind};
 
 const DEFAULT_CONTROL_PORT: u16 = 7443;
 
@@ -471,11 +469,13 @@ fn parse_pair(args: &[String]) -> Result<Command, String> {
 
 // ---- 输出格式化（跨平台纯函数，含单测）----
 
+#[cfg(any(windows, test))]
 fn spki_prefix_8bytes(spki: &str) -> &str {
     let end = spki.len().min(16);
     &spki[..end]
 }
 
+#[cfg(any(windows, test))]
 fn format_hosts_list(res: &LocalHostsListResult) -> String {
     if res.hosts.is_empty() {
         return "No hosts configured.\n".into();
@@ -513,6 +513,7 @@ fn format_hosts_list(res: &LocalHostsListResult) -> String {
     out
 }
 
+#[cfg(any(windows, test))]
 fn format_hosts_check(res: &LocalHostsCheckResult) -> (String, bool) {
     if res.results.is_empty() {
         return ("No hosts to check.\n".into(), false);
@@ -564,6 +565,7 @@ fn format_hosts_check(res: &LocalHostsCheckResult) -> (String, bool) {
     (out, has_mismatch)
 }
 
+#[cfg(any(windows, test))]
 fn format_bootstrap_result(res: &LocalHostsBootstrapResult) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -619,6 +621,7 @@ fn format_bootstrap_result(res: &LocalHostsBootstrapResult) -> String {
     out
 }
 
+#[cfg(any(windows, test))]
 fn format_trust_list(res: &LocalTrustListResult) -> String {
     if res.clients.is_empty() {
         return "No trusted hosts/clients.\n".into();
@@ -644,9 +647,13 @@ mod win_client {
         test_pipe_name_for_sid,
     };
     use ws_proto::RawCbor;
+    use ws_proto::error_code::ErrorCode;
     use ws_proto::local::{
-        ClientKind, LocalHello, LocalHostKeyConfirmation, LocalMessage, LocalRequest,
-        LocalResponse, decode_raw,
+        ClientKind, LocalCancelBootstrapParams, LocalCancelBootstrapResult, LocalHello,
+        LocalHostKeyConfirmation, LocalHostsBootstrapParams, LocalHostsCheckParams,
+        LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult,
+        LocalMessage, LocalMethod, LocalRequest, LocalResponse, LocalTrustRemoveParams,
+        LocalTrustRemoveResult, decode_raw, encode_raw,
     };
     use ws_proto::version::API_REVISION;
     use ws_proto::wire::ids::RequestId;
@@ -1300,5 +1307,37 @@ mod tests {
         });
         assert!(mismatch);
         assert!(chk.contains("PINNED_KEY_MISMATCH"));
+
+        let bs = format_bootstrap_result(&LocalHostsBootstrapResult {
+            status: LocalBootstrapStatus::DryRunOk,
+            bootstrap_id: Some("bs-test".into()),
+            host: None,
+            port: None,
+            key_type: None,
+            sha256_fingerprint: None,
+            known_hosts_line: None,
+            host_id: Some("mac".into()),
+            pinned_spki_sha256: Some(
+                "0123456789abcdef999999999999999999999999999999999999999999999999".into(),
+            ),
+            os: Some(LocalOs::Macos),
+            suggested_endpoints: None,
+            suggested_listen: Some(vec!["10.0.0.2:7443".into()]),
+            checks: None,
+            onsite_checklist: Some(vec!["check TCC".into()]),
+            steps: Some(vec!["step 0".into()]),
+        });
+        assert!(bs.contains("status=DryRunOk"));
+        assert!(bs.contains("spki=0123456789abcdef"));
+
+        let trust = format_trust_list(&LocalTrustListResult {
+            clients: vec![ws_proto::local::LocalTrustClient {
+                spki_sha256: "0123456789abcdef999999999999999999999999999999999999999999999999"
+                    .into(),
+                label: "Mac".into(),
+                added_at: "2026-12-02T00:00:00Z".into(),
+            }],
+        });
+        assert!(trust.contains("0123456789abcdef (0123456789abcdef"));
     }
 }

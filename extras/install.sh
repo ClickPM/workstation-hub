@@ -403,6 +403,10 @@ do_install_linux() {
     prev_file="${lib_base}/.current.prev"
 
     mkdir -p "$lib_base"
+    if [ "$INSTALL_ROOT" != "$HOME" ]; then
+        mkdir -p "${INSTALL_ROOT}/.config" "${INSTALL_ROOT}/run"
+        chmod 0700 "${INSTALL_ROOT}/run"
+    fi
     if [ -L "$cur_link" ]; then
         readlink "$cur_link" >"$prev_file"
     fi

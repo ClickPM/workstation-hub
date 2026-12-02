@@ -1278,7 +1278,11 @@ impl BootstrapManager {
         // ---- 步骤 5：SSH 会话内完成 SPKI 双向信任交换（stdin 传入本机 SPKI）----
         let master_label = sanitize_label(&opts.master_label);
         let env_prefix = match &opts.install_root {
-            Some(root) => format!("env HOME={root} XDG_CONFIG_HOME={root}/.config "),
+            Some(root) => {
+                format!(
+                    "env HOME={root} XDG_CONFIG_HOME={root}/.config XDG_RUNTIME_DIR={root}/run "
+                )
+            }
             None => String::new(),
         };
         let trust_cmd =
