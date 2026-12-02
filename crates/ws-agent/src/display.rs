@@ -393,6 +393,34 @@ impl DisplayCoordinator {
         st.cached_owners.clear();
     }
 
+    /// 远端 `display_changed` 到达时失效与该主机相关的 owner 缓存。
+    pub async fn invalidate_host_cache(&self, host_id: &str) {
+        let mut st = self.state.lock().await;
+        let affected_edids: Vec<String> = st
+            .displays
+            .monitors
+            .iter()
+            .filter(|m| m.inputs.iter().any(|i| i.host_id == host_id))
+            .map(|m| m.edid_hash.as_str().to_owned())
+            .collect();
+        for edid in affected_edids {
+            st.cached_owners.remove(&edid);
+        }
+        st.cached_owners.retain(|_, owner| {
+            !matches!(
+                owner,
+                DerivedOwner::Known {
+                    config_host_id, ..
+                } if config_host_id == host_id
+            )
+        });
+    }
+
+    /// 远端 `owner_changed` 到达时失效指定显示器的 owner 缓存。
+    pub async fn invalidate_edid_cache(&self, edid_hash: &str) {
+        self.state.lock().await.cached_owners.remove(edid_hash);
+    }
+
     /// 推导一台已配置显示器的当前视频源 owner（严格遵循 `active_only` 语义）。
     pub async fn derive_owner(&self, monitor: &MonitorConfig) -> DerivedOwner {
         let mut active_candidates: Vec<(String, String, u16)> = Vec::new();

@@ -94,7 +94,7 @@ mod daemon {
     };
     use ws_agent::win32::sensors::{SensorConfig, SensorEvent, SensorHub};
     use ws_agent::win32::watch::{ConfigDirWatcher, SelfWriteSuppressor, WatchConfig};
-    use ws_core::channel::ChannelParams;
+    use ws_core::channel::{ChannelEvent, ChannelParams};
     use ws_proto::config::displays::DisplaysFile;
     use ws_proto::error_code::ErrorCode;
     use ws_proto::local::{
@@ -110,7 +110,7 @@ mod daemon {
         StateDelta, StateSnapshot, Topic, encode_raw,
     };
     use ws_proto::wire::Capability;
-    use ws_proto::wire::event::HealthStatus;
+    use ws_proto::wire::event::{EventBody, HealthStatus};
     use ws_proto::wire::rpc::{EnsureCaptureTargetResult, VcpValue, WireError};
 
     fn wire_err(code: ErrorCode, msg: impl Into<String>) -> WireError {
@@ -123,6 +123,103 @@ mod daemon {
     struct HealthTracker {
         agent_alert: Option<String>,
         host_active: HashMap<String, bool>,
+        remote_health: HashMap<String, (HealthStatus, Option<String>)>,
+    }
+
+    fn message_implies_lease_expired(message: Option<&str>) -> bool {
+        message.is_some_and(|m| {
+            let lower = m.to_ascii_lowercase();
+            lower.contains("lease") || lower.contains("expired")
+        })
+    }
+
+    fn build_host_health_entry(
+        host_id: &str,
+        active: bool,
+        remote: Option<&(HealthStatus, Option<String>)>,
+    ) -> LocalHealthEntry {
+        if !active {
+            let (status, message) = match remote {
+                Some((HealthStatus::Down, msg)) => (HealthStatus::Down, msg.clone()),
+                Some((_, msg)) => (HealthStatus::Degraded, msg.clone()),
+                None => (HealthStatus::Degraded, None),
+            };
+            let lease = if message_implies_lease_expired(message.as_deref()) {
+                LocalLeaseState::Expired
+            } else {
+                LocalLeaseState::None
+            };
+            return LocalHealthEntry {
+                id: host_id.to_owned(),
+                status,
+                message,
+                lease: Some(lease),
+            };
+        }
+
+        match remote {
+            Some((status @ (HealthStatus::Degraded | HealthStatus::Down), msg)) => {
+                let lease = if message_implies_lease_expired(msg.as_deref()) {
+                    LocalLeaseState::Expired
+                } else {
+                    LocalLeaseState::Active
+                };
+                LocalHealthEntry {
+                    id: host_id.to_owned(),
+                    status: *status,
+                    message: msg.clone(),
+                    lease: Some(lease),
+                }
+            }
+            Some((HealthStatus::Healthy | HealthStatus::Unknown, msg)) => LocalHealthEntry {
+                id: host_id.to_owned(),
+                status: HealthStatus::Healthy,
+                message: msg.clone(),
+                lease: Some(LocalLeaseState::Active),
+            },
+            None => LocalHealthEntry {
+                id: host_id.to_owned(),
+                status: HealthStatus::Healthy,
+                message: None,
+                lease: Some(LocalLeaseState::Active),
+            },
+        }
+    }
+
+    fn parse_snapshot_health(raw: &ws_proto::RawCbor) -> Option<(HealthStatus, Option<String>)> {
+        let mut d = minicbor::Decoder::new(raw.as_bytes());
+        let len = d.map().ok()??;
+        for _ in 0..len {
+            let key = d.str().ok()?;
+            if key == "health" {
+                let hlen = d.map().ok()??;
+                let mut status: Option<HealthStatus> = None;
+                let mut message: Option<String> = None;
+                for _ in 0..hlen {
+                    let hk = d.str().ok()?;
+                    match hk {
+                        "status" => {
+                            status = match d.str().ok()? {
+                                "healthy" => Some(HealthStatus::Healthy),
+                                "degraded" => Some(HealthStatus::Degraded),
+                                "down" => Some(HealthStatus::Down),
+                                _ => None,
+                            };
+                        }
+                        "message" => {
+                            message = d.str().ok().map(ToOwned::to_owned);
+                        }
+                        _ => {
+                            let _ = d.skip();
+                        }
+                    }
+                }
+                return status.map(|s| (s, message));
+            } else {
+                let _ = d.skip();
+            }
+        }
+        None
     }
 
     struct AgentLocalService {
@@ -213,12 +310,30 @@ mod daemon {
             let Some(ref host_id) = res.host_id else {
                 return;
             };
+            let mut ops = Vec::new();
             let snap = self.registry.hosts_snapshot().await;
             if let Some(host) = snap.items.into_iter().find(|h| h.id == *host_id)
                 && let Ok(raw) = encode_raw(&host)
             {
-                self.emit_topic_upsert(Topic::Hosts, host.id, Some(raw));
+                ops.push(DeltaOp {
+                    topic: Topic::Hosts,
+                    op: DeltaOpKind::Upsert,
+                    key: host.id,
+                    value: Some(raw),
+                });
             }
+            let ch_snap = self.registry.channel_snapshots().await;
+            if let Some(ch) = ch_snap.items.into_iter().find(|c| c.host_id == *host_id)
+                && let Ok(raw) = encode_raw(&ch)
+            {
+                ops.push(DeltaOp {
+                    topic: Topic::Channels,
+                    op: DeltaOpKind::Upsert,
+                    key: ch.host_id,
+                    value: Some(raw),
+                });
+            }
+            self.emit_ops(ops);
         }
 
         async fn handle_hosts_reload_outcome(&self, outcome: ReloadOutcome) {
@@ -229,7 +344,15 @@ mod daemon {
                     removed,
                     ..
                 } => {
-                    self.health.lock().expect("health").agent_alert = None;
+                    let cleared_alert = {
+                        let mut guard = self.health.lock().expect("health");
+                        let was_some = guard.agent_alert.take().is_some();
+                        for id in &removed {
+                            guard.host_active.remove(id);
+                            guard.remote_health.remove(id);
+                        }
+                        was_some
+                    };
                     let hosts_by_id: HashMap<String, _> = self
                         .registry
                         .hosts_snapshot()
@@ -238,13 +361,51 @@ mod daemon {
                         .into_iter()
                         .map(|h| (h.id.clone(), h))
                         .collect();
+                    let channels_by_id: HashMap<String, _> = self
+                        .registry
+                        .channel_snapshots()
+                        .await
+                        .items
+                        .into_iter()
+                        .map(|c| (c.host_id.clone(), c))
+                        .collect();
                     let mut ops = Vec::new();
+                    if cleared_alert {
+                        let agent_entry = self.health_entry_for("agent");
+                        if let Ok(raw) = encode_raw(&agent_entry) {
+                            ops.push(DeltaOp {
+                                topic: Topic::Health,
+                                op: DeltaOpKind::Upsert,
+                                key: "agent".into(),
+                                value: Some(raw),
+                            });
+                        }
+                    }
                     for id in added.into_iter().chain(updated) {
                         if let Some(host) = hosts_by_id.get(&id)
                             && let Ok(raw) = encode_raw(host)
                         {
                             ops.push(DeltaOp {
                                 topic: Topic::Hosts,
+                                op: DeltaOpKind::Upsert,
+                                key: id.clone(),
+                                value: Some(raw),
+                            });
+                        }
+                        if let Some(ch) = channels_by_id.get(&id)
+                            && let Ok(raw) = encode_raw(ch)
+                        {
+                            ops.push(DeltaOp {
+                                topic: Topic::Channels,
+                                op: DeltaOpKind::Upsert,
+                                key: id.clone(),
+                                value: Some(raw),
+                            });
+                        }
+                        let health_entry = self.health_entry_for(&id);
+                        if let Ok(raw) = encode_raw(&health_entry) {
+                            ops.push(DeltaOp {
+                                topic: Topic::Health,
                                 op: DeltaOpKind::Upsert,
                                 key: id,
                                 value: Some(raw),
@@ -254,6 +415,18 @@ mod daemon {
                     for id in removed {
                         ops.push(DeltaOp {
                             topic: Topic::Hosts,
+                            op: DeltaOpKind::Remove,
+                            key: id.clone(),
+                            value: None,
+                        });
+                        ops.push(DeltaOp {
+                            topic: Topic::Channels,
+                            op: DeltaOpKind::Remove,
+                            key: id.clone(),
+                            value: None,
+                        });
+                        ops.push(DeltaOp {
+                            topic: Topic::Health,
                             op: DeltaOpKind::Remove,
                             key: id,
                             value: None,
@@ -293,7 +466,39 @@ mod daemon {
                         .expect("health")
                         .host_active
                         .insert(host_id.clone(), active);
-                    self.emit_channel_upsert(&host_id).await;
+                    let mut ops = Vec::with_capacity(3);
+                    let ch_snap = self.registry.channel_snapshots().await;
+                    if let Some(ch) = ch_snap.items.into_iter().find(|c| c.host_id == host_id)
+                        && let Ok(raw) = encode_raw(&ch)
+                    {
+                        ops.push(DeltaOp {
+                            topic: Topic::Channels,
+                            op: DeltaOpKind::Upsert,
+                            key: ch.host_id,
+                            value: Some(raw),
+                        });
+                    }
+                    let host_snap = self.registry.hosts_snapshot().await;
+                    if let Some(host) = host_snap.items.into_iter().find(|h| h.id == host_id)
+                        && let Ok(raw) = encode_raw(&host)
+                    {
+                        ops.push(DeltaOp {
+                            topic: Topic::Hosts,
+                            op: DeltaOpKind::Upsert,
+                            key: host.id,
+                            value: Some(raw),
+                        });
+                    }
+                    let health_entry = self.health_entry_for(&host_id);
+                    if let Ok(raw) = encode_raw(&health_entry) {
+                        ops.push(DeltaOp {
+                            topic: Topic::Health,
+                            op: DeltaOpKind::Upsert,
+                            key: host_id,
+                            value: Some(raw),
+                        });
+                    }
+                    self.emit_ops(ops);
                 }
                 RegistryNotification::ConfigRollbackAlert { file_name, reason } => {
                     self.health.lock().expect("health").agent_alert =
@@ -303,18 +508,87 @@ mod daemon {
                         self.emit_topic_upsert(Topic::Health, "agent".into(), Some(raw));
                     }
                 }
-                RegistryNotification::RemoteEvent { host_id, .. } => {
-                    let entry = self.health_entry_for(&host_id);
-                    if let Ok(raw) = encode_raw(&entry) {
-                        self.emit_topic_upsert(Topic::Health, host_id, Some(raw));
+                RegistryNotification::RemoteEvent { host_id, event } => match event {
+                    ChannelEvent::Event(ev) => match ev.body {
+                        EventBody::HealthChanged(hc) => {
+                            self.health
+                                .lock()
+                                .expect("health")
+                                .remote_health
+                                .insert(host_id.clone(), (hc.status, hc.message));
+                            let entry = self.health_entry_for(&host_id);
+                            if let Ok(raw) = encode_raw(&entry) {
+                                self.emit_topic_upsert(Topic::Health, host_id, Some(raw));
+                            }
+                        }
+                        EventBody::DisplayChanged(_) => {
+                            self.display.invalidate_host_cache(&host_id).await;
+                            if let Ok(listed) = self.display.list_displays(Some(&host_id)).await {
+                                let mut ops = Vec::with_capacity(listed.displays.len());
+                                for d in listed.displays {
+                                    if let Ok(raw) = encode_raw(&d) {
+                                        ops.push(DeltaOp {
+                                            topic: Topic::Displays,
+                                            op: DeltaOpKind::Upsert,
+                                            key: Self::display_delta_key(&d),
+                                            value: Some(raw),
+                                        });
+                                    }
+                                }
+                                self.emit_ops(ops);
+                            }
+                        }
+                        EventBody::OwnerChanged(oc) => {
+                            let edid = oc.edid_hash.as_str().to_owned();
+                            self.display.invalidate_edid_cache(&edid).await;
+                            if let Ok(listed) = self.display.list_displays(None).await {
+                                let mut ops = Vec::new();
+                                for d in listed.displays {
+                                    if d.edid_hash.as_ref().map(|e| e.as_str())
+                                        == Some(edid.as_str())
+                                        && let Ok(raw) = encode_raw(&d)
+                                    {
+                                        ops.push(DeltaOp {
+                                            topic: Topic::Displays,
+                                            op: DeltaOpKind::Upsert,
+                                            key: Self::display_delta_key(&d),
+                                            value: Some(raw),
+                                        });
+                                    }
+                                }
+                                self.emit_ops(ops);
+                            }
+                        }
+                        EventBody::ClipOffer(_) | EventBody::Unknown { .. } => {}
+                    },
+                    ChannelEvent::Snapshot(snap) => {
+                        if let Some((status, msg)) = parse_snapshot_health(&snap.state) {
+                            self.health
+                                .lock()
+                                .expect("health")
+                                .remote_health
+                                .insert(host_id.clone(), (status, msg));
+                            let entry = self.health_entry_for(&host_id);
+                            if let Ok(raw) = encode_raw(&entry) {
+                                self.emit_topic_upsert(Topic::Health, host_id, Some(raw));
+                            }
+                        }
                     }
-                }
+                },
             }
         }
 
         fn build_health_snapshot(&self) -> SnapshotHealth {
             let guard = self.health.lock().expect("health tracker");
-            let mut items = Vec::with_capacity(1 + guard.host_active.len());
+            let mut host_ids: Vec<String> = guard
+                .host_active
+                .keys()
+                .chain(guard.remote_health.keys())
+                .cloned()
+                .collect();
+            host_ids.sort();
+            host_ids.dedup();
+            let mut items = Vec::with_capacity(1 + host_ids.len());
             items.push(LocalHealthEntry {
                 id: "agent".into(),
                 status: if guard.agent_alert.is_some() {
@@ -325,21 +599,10 @@ mod daemon {
                 message: guard.agent_alert.clone(),
                 lease: None,
             });
-            for (host_id, active) in &guard.host_active {
-                items.push(LocalHealthEntry {
-                    id: host_id.clone(),
-                    status: if *active {
-                        HealthStatus::Healthy
-                    } else {
-                        HealthStatus::Degraded
-                    },
-                    message: None,
-                    lease: Some(if *active {
-                        LocalLeaseState::Active
-                    } else {
-                        LocalLeaseState::None
-                    }),
-                });
+            for host_id in host_ids {
+                let active = guard.host_active.get(&host_id).copied().unwrap_or(false);
+                let remote = guard.remote_health.get(&host_id);
+                items.push(build_host_health_entry(&host_id, active, remote));
             }
             SnapshotHealth { items }
         }
@@ -382,11 +645,27 @@ mod daemon {
                     .put_host(params)
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
-                self.emit_topic_upsert(
-                    Topic::Hosts,
-                    res.host.id.clone(),
-                    encode_raw(&res.host).ok(),
-                );
+                let mut ops = Vec::with_capacity(2);
+                if let Ok(raw) = encode_raw(&res.host) {
+                    ops.push(DeltaOp {
+                        topic: Topic::Hosts,
+                        op: DeltaOpKind::Upsert,
+                        key: res.host.id.clone(),
+                        value: Some(raw),
+                    });
+                }
+                let ch_snap = self.registry.channel_snapshots().await;
+                if let Some(ch) = ch_snap.items.into_iter().find(|c| c.host_id == res.host.id)
+                    && let Ok(raw) = encode_raw(&ch)
+                {
+                    ops.push(DeltaOp {
+                        topic: Topic::Channels,
+                        op: DeltaOpKind::Upsert,
+                        key: ch.host_id,
+                        value: Some(raw),
+                    });
+                }
+                self.emit_ops(ops);
                 Ok(res)
             })
         }
@@ -403,9 +682,14 @@ mod daemon {
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
                 if res.removed {
-                    self.health.lock().expect("health").host_active.remove(&id);
+                    {
+                        let mut guard = self.health.lock().expect("health");
+                        guard.host_active.remove(&id);
+                        guard.remote_health.remove(&id);
+                    }
                     self.emit_topic_remove(Topic::Hosts, id.clone());
-                    self.emit_topic_remove(Topic::Channels, id);
+                    self.emit_topic_remove(Topic::Channels, id.clone());
+                    self.emit_topic_remove(Topic::Health, id);
                 }
                 Ok(res)
             })
@@ -549,10 +833,33 @@ mod daemon {
             params: LocalTrustRemoveParams,
         ) -> BoxFuture<'_, Result<LocalTrustRemoveResult, WireError>> {
             Box::pin(async move {
-                self.registry
+                let normalized = params.spki_sha256.trim().to_ascii_lowercase();
+                let removed_host_id = self
+                    .registry
+                    .hosts_snapshot()
+                    .await
+                    .items
+                    .into_iter()
+                    .find(|h| h.pinned_spki_sha256 == normalized)
+                    .map(|h| h.id);
+                let res = self
+                    .registry
                     .trust_remove(&params.spki_sha256)
                     .await
-                    .map_err(|e| wire_err(e.error_code(), e.to_string()))
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
+                if res.removed
+                    && let Some(id) = removed_host_id
+                {
+                    {
+                        let mut guard = self.health.lock().expect("health");
+                        guard.host_active.remove(&id);
+                        guard.remote_health.remove(&id);
+                    }
+                    self.emit_topic_remove(Topic::Hosts, id.clone());
+                    self.emit_topic_remove(Topic::Channels, id.clone());
+                    self.emit_topic_remove(Topic::Health, id);
+                }
+                Ok(res)
             })
         }
     }
@@ -714,6 +1021,7 @@ mod daemon {
         let health = Arc::new(StdMutex::new(HealthTracker {
             agent_alert: None,
             host_active: HashMap::new(),
+            remote_health: HashMap::new(),
         }));
 
         let service = Arc::new(AgentLocalService {
@@ -928,10 +1236,24 @@ mod daemon {
             }
             fn list_displays(
                 &self,
-                _host_id: &str,
+                host_id: &str,
             ) -> ws_agent::display::BoxFuture<'_, Result<Vec<DisplayInfo>, DisplayError>>
             {
-                Box::pin(async { Ok(Vec::new()) })
+                let is_mac = host_id == "mac";
+                Box::pin(async move {
+                    if is_mac {
+                        Ok(vec![DisplayInfo {
+                            hpd: true,
+                            ddc_capable: true,
+                            is_virtual: false,
+                            edid_hash: Some(EdidHash::from(TEST_EDID)),
+                            uuid: Some("mac-uuid".into()),
+                            connector: Some("HDMI-1".into()),
+                        }])
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
             }
             fn read_vcp(
                 &self,
@@ -1083,6 +1405,7 @@ hpd_on_switch_away = "kept"
                 health: Arc::new(StdMutex::new(HealthTracker {
                     agent_alert: None,
                     host_active: HashMap::new(),
+                    remote_health: HashMap::new(),
                 })),
             });
 
@@ -1165,12 +1488,12 @@ hpd_on_switch_away = "kept"
                 "DryRunOk must not emit any StateDelta"
             );
 
-            // 2. Completed 必须携带可解码的 LocalHostSummary。
+            // 2. Completed 必须携带可解码的 LocalHostSummary 与 LocalChannelSnapshot。
             let mut done_res = dry_res;
             done_res.status = LocalBootstrapStatus::Completed;
             service.emit_bootstrap_delta(&done_res).await;
             let delta = recv_delta(&mut client).await;
-            assert_eq!(delta.ops.len(), 1);
+            assert_eq!(delta.ops.len(), 2);
             assert_eq!(delta.ops[0].topic, Topic::Hosts);
             assert_eq!(delta.ops[0].op, DeltaOpKind::Upsert);
             assert_eq!(delta.ops[0].key, "mac");
@@ -1180,8 +1503,13 @@ hpd_on_switch_away = "kept"
                 .expect("Completed Hosts Upsert must carry LocalHostSummary value");
             let host: LocalHostSummary = decode_raw(raw).expect("decode LocalHostSummary");
             assert_eq!(host.id, "mac");
+            assert_eq!(delta.ops[1].topic, Topic::Channels);
+            let ch: LocalChannelSnapshot =
+                decode_raw(delta.ops[1].value.as_ref().expect("channel payload"))
+                    .expect("decode LocalChannelSnapshot");
+            assert_eq!(ch.host_id, "mac");
 
-            // 3. hosts.toml 重载 Applied 必须携带 LocalHostSummary。
+            // 3. hosts.toml 重载 Applied 必须携带 LocalHostSummary + Channels + Health。
             service
                 .handle_hosts_reload_outcome(ReloadOutcome::Applied {
                     added: vec!["mac".into()],
@@ -1191,7 +1519,7 @@ hpd_on_switch_away = "kept"
                 })
                 .await;
             let reload_delta = recv_delta(&mut client).await;
-            assert_eq!(reload_delta.ops.len(), 1);
+            assert_eq!(reload_delta.ops.len(), 3);
             let raw = reload_delta.ops[0]
                 .value
                 .as_ref()
@@ -1348,6 +1676,279 @@ hpd_on_switch_away = "kept"
             .expect("decode host LocalHealthEntry");
             assert_eq!(host_health.id, "mac");
             assert_eq!(host_health.status, HealthStatus::Healthy);
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn r2_3_remote_events_and_complete_delta_coverage() {
+            use ws_proto::wire::event::{ControlStateSnapshot, DisplayChanged, OwnerChanged};
+            let (service, mut client, shutdown_tx, root) = build_test_service().await;
+
+            // 1. ChannelStateChanged 同步发射 Channels / Hosts / Health 三主题 Upsert。
+            service
+                .handle_registry_notification(RegistryNotification::ChannelStateChanged {
+                    host_id: "mac".into(),
+                    active: true,
+                })
+                .await;
+            let d1 = recv_delta(&mut client).await;
+            let topics1: Vec<Topic> = d1.ops.iter().map(|o| o.topic).collect();
+            assert!(
+                topics1.contains(&Topic::Channels)
+                    && topics1.contains(&Topic::Hosts)
+                    && topics1.contains(&Topic::Health),
+                "ChannelStateChanged must emit Channels, Hosts, and Health Upserts; got {topics1:?}"
+            );
+
+            // 2. 远端 HealthChanged(Degraded, "presence lease expired") 不被在线状态覆盖，且 lease = Expired。
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: ChannelEvent::Event(Event {
+                        seq: 2,
+                        body: EventBody::HealthChanged(HealthChanged {
+                            status: HealthStatus::Degraded,
+                            message: Some("presence lease expired".into()),
+                        }),
+                    }),
+                })
+                .await;
+            let d2 = recv_delta(&mut client).await;
+            assert_eq!(d2.ops.len(), 1);
+            assert_eq!(d2.ops[0].topic, Topic::Health);
+            let h2: LocalHealthEntry = decode_raw(d2.ops[0].value.as_ref().unwrap()).unwrap();
+            assert_eq!(h2.status, HealthStatus::Degraded);
+            assert_eq!(h2.message.as_deref(), Some("presence lease expired"));
+            assert_eq!(h2.lease, Some(LocalLeaseState::Expired));
+
+            // 2b. 不含 health 恢复字段的 ControlStateSnapshot 不得覆盖已记录的 Degraded，且不误发 Health。
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: ChannelEvent::Snapshot(ControlStateSnapshot {
+                        seq: 3,
+                        state: ws_proto::RawCbor::from_bytes(vec![0xa0]).unwrap(), // empty CBOR map {}
+                    }),
+                })
+                .await;
+            assert!(
+                read_msg_timeout(&mut client, Duration::from_millis(120))
+                    .await
+                    .is_none(),
+                "Snapshot without health field must not emit bogus Health delta"
+            );
+            assert_eq!(
+                service.health_entry_for("mac").status,
+                HealthStatus::Degraded
+            );
+
+            // 3. DisplayChanged & OwnerChanged 推 Topic::Displays（含 <host_id>:<edid_hash>）且不误推 Health。
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: ChannelEvent::Event(Event {
+                        seq: 4,
+                        body: EventBody::DisplayChanged(DisplayChanged {
+                            displays: Vec::new(),
+                        }),
+                    }),
+                })
+                .await;
+            let d3 = recv_delta(&mut client).await;
+            assert!(d3.ops.iter().all(|o| o.topic == Topic::Displays));
+            assert!(
+                d3.ops.iter().any(|o| o.key == format!("mac:{TEST_EDID}")),
+                "DisplayChanged must emit mac:{TEST_EDID}, got {:?}",
+                d3.ops
+            );
+
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: ChannelEvent::Event(Event {
+                        seq: 5,
+                        body: EventBody::OwnerChanged(OwnerChanged {
+                            edid_hash: EdidHash::from(TEST_EDID),
+                            owner: None,
+                        }),
+                    }),
+                })
+                .await;
+            let d3b = recv_delta(&mut client).await;
+            assert!(d3b.ops.iter().all(|o| o.topic == Topic::Displays));
+            assert!(
+                d3b.ops
+                    .iter()
+                    .any(|o| o.key == format!("{MASTER_HOST_ID}:{TEST_EDID}"))
+            );
+
+            // 3b. Unknown 事件不得误推 Health。
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: ChannelEvent::Event(Event {
+                        seq: 6,
+                        body: EventBody::Unknown {
+                            event: "future_event".into(),
+                            data: None,
+                        },
+                    }),
+                })
+                .await;
+            assert!(
+                read_msg_timeout(&mut client, Duration::from_millis(120))
+                    .await
+                    .is_none(),
+                "Unknown remote event must not emit Health delta"
+            );
+
+            // 4. hosts.toml 重载 Applied：清空 agent_alert 时发 "agent" Healthy；added/updated 补 Channels+Health；removed 清 Health/Channels。
+            service
+                .handle_registry_notification(RegistryNotification::ConfigRollbackAlert {
+                    file_name: "hosts.toml".into(),
+                    reason: "syntax".into(),
+                })
+                .await;
+            let _ = recv_delta(&mut client).await;
+            service
+                .handle_hosts_reload_outcome(ReloadOutcome::Applied {
+                    added: vec!["mac".into()],
+                    updated: vec![],
+                    removed: vec!["old-host".into()],
+                    unchanged: vec![],
+                })
+                .await;
+            let d4 = recv_delta(&mut client).await;
+            assert!(d4.ops.iter().any(|o| {
+                o.topic == Topic::Health
+                    && o.op == DeltaOpKind::Upsert
+                    && o.key == "agent"
+                    && decode_raw::<LocalHealthEntry>(o.value.as_ref().unwrap())
+                        .unwrap()
+                        .status
+                        == HealthStatus::Healthy
+            }));
+            assert!(d4.ops.iter().any(|o| o.topic == Topic::Channels
+                && o.key == "mac"
+                && o.op == DeltaOpKind::Upsert));
+            assert!(d4.ops.iter().any(|o| o.topic == Topic::Health
+                && o.key == "mac"
+                && o.op == DeltaOpKind::Upsert));
+            assert!(d4.ops.iter().any(|o| o.topic == Topic::Hosts
+                && o.key == "old-host"
+                && o.op == DeltaOpKind::Remove));
+            assert!(d4.ops.iter().any(|o| o.topic == Topic::Channels
+                && o.key == "old-host"
+                && o.op == DeltaOpKind::Remove));
+            assert!(d4.ops.iter().any(|o| o.topic == Topic::Health
+                && o.key == "old-host"
+                && o.op == DeltaOpKind::Remove));
+
+            // 5. hosts_put 同步发 Hosts + Channels Upsert。
+            service
+                .hosts_put(LocalHostsPutParams {
+                    id: "mac".into(),
+                    label: Some("Mac 2".into()),
+                    enabled: Some(true),
+                    endpoints: vec![ws_proto::local::LocalEndpointSpec {
+                        id: "lan".into(),
+                        priority: 10,
+                        addr: "127.0.0.1:19991".into(),
+                        kind_hint: ws_proto::local::LocalLinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                })
+                .await
+                .unwrap();
+            let d5 = recv_delta(&mut client).await;
+            let mut ops5 = d5.ops;
+            if let Some(LocalMessage::StateDelta(extra)) =
+                read_msg_timeout(&mut client, Duration::from_millis(80)).await
+            {
+                ops5.extend(extra.ops);
+            }
+            assert!(
+                ops5.iter().any(|o| o.topic == Topic::Hosts
+                    && o.key == "mac"
+                    && o.op == DeltaOpKind::Upsert)
+            );
+            assert!(ops5.iter().any(|o| o.topic == Topic::Channels
+                && o.key == "mac"
+                && o.op == DeltaOpKind::Upsert));
+
+            // 6. hosts_remove 补发 Health Remove，清理 remote_health。
+            service
+                .hosts_remove(LocalHostsRemoveParams {
+                    id: "mac".into(),
+                    confirm_streaming: None,
+                })
+                .await
+                .unwrap();
+            let mut rem_ops = recv_delta(&mut client).await.ops;
+            while let Some(LocalMessage::StateDelta(extra)) =
+                read_msg_timeout(&mut client, Duration::from_millis(80)).await
+            {
+                rem_ops.extend(extra.ops);
+            }
+            assert!(
+                rem_ops.iter().any(|o| o.topic == Topic::Hosts
+                    && o.key == "mac"
+                    && o.op == DeltaOpKind::Remove)
+            );
+            assert!(rem_ops.iter().any(|o| o.topic == Topic::Channels
+                && o.key == "mac"
+                && o.op == DeltaOpKind::Remove));
+            assert!(rem_ops.iter().any(|o| o.topic == Topic::Health
+                && o.key == "mac"
+                && o.op == DeltaOpKind::Remove));
+
+            // 7. 重新注册一台主机并经 trust_remove 删除，必须发射 Hosts / Channels / Health 三主题 Remove。
+            let spki2 = "55".repeat(32);
+            service
+                .registry
+                .upsert_trusted_host(HostConfig {
+                    id: "arch".into(),
+                    label: "Arch".into(),
+                    os: Os::Linux,
+                    enabled: false,
+                    pinned_spki_sha256: spki2.parse().unwrap(),
+                    ssh_bootstrap_target: "130".into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "lan".into(),
+                        priority: 10,
+                        addr: "127.0.0.1:19995".parse().unwrap(),
+                        kind_hint: LinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                })
+                .await
+                .unwrap();
+            let tr = service
+                .trust_remove(LocalTrustRemoveParams { spki_sha256: spki2 })
+                .await
+                .unwrap();
+            assert!(tr.removed);
+            let mut trust_rem_ops = recv_delta(&mut client).await.ops;
+            while let Some(LocalMessage::StateDelta(extra)) =
+                read_msg_timeout(&mut client, Duration::from_millis(80)).await
+            {
+                trust_rem_ops.extend(extra.ops);
+            }
+            assert!(trust_rem_ops.iter().any(|o| o.topic == Topic::Hosts
+                && o.key == "arch"
+                && o.op == DeltaOpKind::Remove));
+            assert!(trust_rem_ops.iter().any(|o| o.topic == Topic::Channels
+                && o.key == "arch"
+                && o.op == DeltaOpKind::Remove));
+            assert!(trust_rem_ops.iter().any(|o| o.topic == Topic::Health
+                && o.key == "arch"
+                && o.op == DeltaOpKind::Remove));
 
             let _ = shutdown_tx.send(true);
             service.policy.shutdown().await;
