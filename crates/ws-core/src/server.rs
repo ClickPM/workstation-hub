@@ -367,7 +367,7 @@ impl ServerHandle {
     }
 
     /// 关闭服务端。
-    pub async fn shutdown(self) {
+    pub async fn shutdown(&self) {
         for l in self.endpoints.lock().expect("endpoints").drain(..) {
             l.ep.close(0u32.into(), b"shutdown");
         }

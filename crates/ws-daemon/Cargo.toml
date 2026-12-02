@@ -14,3 +14,45 @@ path = "src/main.rs"
 
 [lints]
 workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ws-proto = { path = "../ws-proto", version = "0.1.0" }
+ws-core = { path = "../ws-core", version = "0.1.0" }
+minicbor = { workspace = true }
+rand = { workspace = true }
+tracing-subscriber = { workspace = true }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+hyper = { version = "1.12", features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+http-body-util = "0.1.5"
+bytes = "1.12.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.1"
+sha2 = "0.11.1"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+libc = "0.2.191"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString", "NSArray"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSPasteboard", "NSRunningApplication", "NSResponder"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes", "objc2"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGDirectDisplay", "CGDisplayConfiguration", "CGError", "libc"] }
+dispatch2 = "0.3.1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "=5.19.0", default-features = false, features = ["tokio", "p2p"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+tempfile = "3.27"
+hyper = { version = "1.12", features = ["server"] }

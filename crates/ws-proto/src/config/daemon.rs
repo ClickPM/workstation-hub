@@ -79,7 +79,7 @@ pub struct SunshineConfig {
     /// 发布通道。
     #[serde(default)]
     pub release_channel: ReleaseChannel,
-    /// 管理 API URL，必须是回环 HTTPS。
+    /// 管理 API URL；`manage = true` 时必须为 `https://127.0.0.1:47990`（末尾 `/` 可选）。
     #[serde(default = "default_admin_url")]
     pub admin_url: String,
     /// macOS 官方包期望 Team ID。
@@ -200,51 +200,8 @@ pub fn is_unspecified_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn valid_loopback_https(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
-        return false;
-    }
-    // 方括号内只接受 IPv6 回环；无括号只接受 IPv4 回环（无括号 IPv6 已被冒号检查拒绝）。
-    let bracketed = authority.starts_with('[');
-    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
-        let Some((host, after)) = v6.split_once(']') else {
-            return false;
-        };
-        let port = match after.strip_prefix(':') {
-            Some(port) => Some(port),
-            None if after.is_empty() => None,
-            _ => return false,
-        };
-        if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-        (host, port)
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        if host.contains(':') {
-            return false;
-        }
-        (host, Some(port))
-    } else {
-        (authority, None)
-    };
-    if let Some(port) = port
-        && (port.is_empty()
-            || !port.bytes().all(|b| b.is_ascii_digit())
-            || port.parse::<u16>().is_err())
-    {
-        return false;
-    }
-    if bracketed {
-        return host
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    }
-    host.parse::<std::net::Ipv4Addr>()
-        .is_ok_and(|ip| ip.is_loopback())
+fn valid_admin_url(url: &str) -> bool {
+    matches!(url, "https://127.0.0.1:47990" | "https://127.0.0.1:47990/")
 }
 
 impl DaemonConfig {
@@ -284,10 +241,10 @@ impl DaemonConfig {
         if enforce.wan_encryption_mode != 2 {
             errors.push(invalid("sunshine.enforce.wan_encryption_mode", "must be 2"));
         }
-        if !valid_loopback_https(&self.sunshine.admin_url) {
+        if self.sunshine.manage && !valid_admin_url(&self.sunshine.admin_url) {
             errors.push(invalid(
                 "sunshine.admin_url",
-                "must be https:// with a loopback host",
+                "must be https://127.0.0.1:47990 (optional trailing /)",
             ));
         }
         if let Some(v) = &self.display.virtual_display

@@ -1,0 +1,465 @@
+//! ws-daemon 子命令解析与执行（hand-parsed，不用 clap）。
+
+use std::io::Read;
+use std::path::PathBuf;
+
+const USAGE: &str = "usage:
+  ws-daemon run
+  ws-daemon identity show
+  ws-daemon trust add-client --label <name>     (spki hex from stdin)
+  ws-daemon trust list
+  ws-daemon trust remove <spki>
+";
+
+pub enum Command {
+    Run,
+    IdentityShow,
+    TrustAddClient { label: String },
+    TrustList,
+    TrustRemove { spki: String },
+}
+
+pub fn parse_args(args: &[String]) -> Result<Command, String> {
+    let mut rest = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let Some(cmd) = rest.first().copied() else {
+        return Err(USAGE.to_owned());
+    };
+    rest.remove(0);
+    match cmd {
+        "run" if rest.is_empty() => Ok(Command::Run),
+        "identity" if rest.first() == Some(&"show") && rest.len() == 1 => Ok(Command::IdentityShow),
+        "trust" => parse_trust(&rest),
+        _ => Err(USAGE.to_owned()),
+    }
+}
+
+fn parse_trust(args: &[&str]) -> Result<Command, String> {
+    let mut rest = args.to_vec();
+    let Some(sub) = rest.first().copied() else {
+        return Err(USAGE.to_owned());
+    };
+    rest.remove(0);
+    match sub {
+        "add-client" => {
+            let mut label = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--label" if i + 1 < rest.len() => {
+                        label = Some(rest[i + 1].to_owned());
+                        i += 2;
+                    }
+                    _ => return Err(USAGE.to_owned()),
+                }
+            }
+            match label {
+                Some(label) if !label.trim().is_empty() => Ok(Command::TrustAddClient { label }),
+                _ => Err(USAGE.to_owned()),
+            }
+        }
+        "list" if rest.is_empty() => Ok(Command::TrustList),
+        "remove" if rest.len() == 1 => Ok(Command::TrustRemove {
+            spki: rest[0].to_owned(),
+        }),
+        _ => Err(USAGE.to_owned()),
+    }
+}
+
+fn resolve_paths() -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+    let trust = crate::paths::trust_path().ok_or("cannot resolve trust.toml path")?;
+    let lock = crate::paths::trust_lock_path().ok_or("cannot resolve trust lock path")?;
+    let uds = crate::paths::uds_path();
+    Ok((trust, lock, uds))
+}
+
+pub fn identity_show() -> i32 {
+    let Some(path) = crate::paths::identity_path() else {
+        eprintln!("ws-daemon: cannot resolve identity path");
+        return 1;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = crate::fsutil::ensure_private_dir(parent);
+    }
+    match ws_core::identity::Identity::load_or_create(&path) {
+        Ok(identity) => {
+            println!("spki_sha256 {}", identity.host_id());
+            println!("path {}", path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("ws-daemon: identity: {e}");
+            1
+        }
+    }
+}
+
+fn read_stdin_spki() -> Result<String, String> {
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("read stdin: {e}"))?;
+    buf.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "no spki hex on stdin".to_owned())
+}
+
+enum TrustRoute {
+    /// 拿到锁：daemon 未运行，直接文件操作。
+    File(crate::trust::TrustLock),
+    /// 锁被持有：走 UDS。
+    Uds(PathBuf),
+}
+
+fn route() -> Result<TrustRoute, String> {
+    let (_trust, lock_path, uds) = resolve_paths()?;
+    if let Some(parent) = lock_path.parent() {
+        let _ = crate::fsutil::ensure_private_dir(parent);
+    }
+    match crate::trust::TrustLock::try_lock(&lock_path) {
+        Ok(lock) => Ok(TrustRoute::File(lock)),
+        Err(crate::trust::LockError::WouldBlock) => {
+            let uds = uds.ok_or("daemon is running but no UDS path is available")?;
+            Ok(TrustRoute::Uds(uds))
+        }
+        Err(e) => Err(format!("trust lock: {e}")),
+    }
+}
+
+async fn uds_call(
+    path: &std::path::Path,
+    method: ws_proto::local::LocalMethod,
+    params: Option<ws_proto::RawCbor>,
+) -> Result<ws_proto::RawCbor, String> {
+    let request = ws_proto::local::LocalRequest {
+        request_id: ws_proto::wire::ids::RequestId::from(rand::random::<[u8; 16]>()),
+        delivery: ws_proto::wire::rpc::Delivery::AtLeastOnce,
+        method,
+        params,
+    };
+    let response = crate::local::call_once(path, &request).await?;
+    match response.outcome {
+        Ok(raw) => Ok(raw),
+        Err(e) => Err(format!("{}: {}", e.code.as_str(), e.message)),
+    }
+}
+
+fn encode_spki_label(spki: &str, label: &str) -> ws_proto::RawCbor {
+    crate::local::encode_text_map(&[("spki_sha256", spki), ("label", label)])
+}
+
+fn encode_spki(spki: &str) -> ws_proto::RawCbor {
+    crate::local::encode_text_map(&[("spki_sha256", spki)])
+}
+
+fn run_uds<Fut>(f: impl FnOnce() -> Fut) -> i32
+where
+    Fut: std::future::Future<Output = i32>,
+{
+    // trust/identity 子命令不启动 AppKit；用 current_thread runtime 就够。
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("ws-daemon: runtime: {e}");
+            return 1;
+        }
+    };
+    runtime.block_on(f())
+}
+
+pub fn trust_add_client(label: &str) -> i32 {
+    let spki = match read_stdin_spki() {
+        Ok(s) => crate::trust::normalize_spki(&s),
+        Err(e) => {
+            eprintln!("ws-daemon: {e}");
+            return 2;
+        }
+    };
+    if spki.parse::<ws_core::HostId>().is_err() {
+        eprintln!("ws-daemon: invalid spki_sha256 (need 64 hex chars)");
+        return 2;
+    }
+    let route = match route() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ws-daemon: {e}");
+            return 1;
+        }
+    };
+    match route {
+        TrustRoute::File(_lock) => {
+            let (trust_path, _, _) = resolve_paths().expect("paths");
+            let mut store = match crate::trust::TrustStore::load(&trust_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("ws-daemon: {e}");
+                    return 1;
+                }
+            };
+            match store.add_client(&spki, label) {
+                Ok(created) => {
+                    println!("created {created}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ws-daemon: {e}");
+                    1
+                }
+            }
+        }
+        TrustRoute::Uds(path) => run_uds(|| async move {
+            match uds_call(
+                &path,
+                ws_proto::local::LocalMethod::TrustAddClient,
+                Some(encode_spki_label(&spki, label)),
+            )
+            .await
+            {
+                Ok(raw) => {
+                    println!("created {}", decode_bool_field(&raw, "created"));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ws-daemon: {e}");
+                    1
+                }
+            }
+        }),
+    }
+}
+
+pub fn trust_list() -> i32 {
+    let route = match route() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ws-daemon: {e}");
+            return 1;
+        }
+    };
+    match route {
+        TrustRoute::File(_lock) => {
+            let (trust_path, _, _) = resolve_paths().expect("paths");
+            match crate::trust::TrustStore::load(&trust_path) {
+                Ok(store) => {
+                    for c in store.list() {
+                        println!("{} {} {}", c.spki_sha256, c.added_at, c.label);
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ws-daemon: {e}");
+                    1
+                }
+            }
+        }
+        TrustRoute::Uds(path) => run_uds(|| async move {
+            match uds_call(&path, ws_proto::local::LocalMethod::TrustList, None).await {
+                Ok(raw) => {
+                    print_client_list(&raw);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ws-daemon: {e}");
+                    1
+                }
+            }
+        }),
+    }
+}
+
+fn print_client_list(raw: &ws_proto::RawCbor) {
+    let mut d = minicbor::Decoder::new(raw.as_bytes());
+    let Ok(Some(len)) = d.map() else {
+        return;
+    };
+    for _ in 0..len {
+        let Ok(key) = d.str() else {
+            return;
+        };
+        if key != "clients" {
+            let _ = d.skip();
+            continue;
+        }
+        let Ok(Some(count)) = d.array() else {
+            return;
+        };
+        for _ in 0..count {
+            let Ok(Some(fields)) = d.map() else {
+                return;
+            };
+            let mut spki = String::new();
+            let mut label = String::new();
+            let mut added = String::new();
+            for _ in 0..fields {
+                let Ok(fkey) = d.str() else {
+                    break;
+                };
+                match fkey {
+                    "spki_sha256" => spki = d.str().unwrap_or("").to_owned(),
+                    "label" => label = d.str().unwrap_or("").to_owned(),
+                    "added_at" => added = d.str().unwrap_or("").to_owned(),
+                    _ => {
+                        let _ = d.skip();
+                    }
+                }
+            }
+            println!("{spki} {added} {label}");
+        }
+    }
+}
+
+pub fn trust_remove(spki: &str) -> i32 {
+    let spki = crate::trust::normalize_spki(spki);
+    let route = match route() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ws-daemon: {e}");
+            return 1;
+        }
+    };
+    match route {
+        TrustRoute::File(_lock) => {
+            let (trust_path, _, _) = resolve_paths().expect("paths");
+            let mut store = match crate::trust::TrustStore::load(&trust_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("ws-daemon: {e}");
+                    return 1;
+                }
+            };
+            match store.remove(&spki) {
+                Ok(true) => {
+                    println!("removed true");
+                    0
+                }
+                Ok(false) => {
+                    eprintln!("ws-daemon: no such client");
+                    1
+                }
+                Err(e) => {
+                    eprintln!("ws-daemon: {e}");
+                    1
+                }
+            }
+        }
+        TrustRoute::Uds(path) => run_uds(|| async move {
+            match uds_call(
+                &path,
+                ws_proto::local::LocalMethod::TrustRemove,
+                Some(encode_spki(&spki)),
+            )
+            .await
+            {
+                Ok(raw) => {
+                    let removed = decode_removed(&raw);
+                    if removed {
+                        println!("removed true");
+                        0
+                    } else {
+                        eprintln!("ws-daemon: no such client");
+                        1
+                    }
+                }
+                Err(e) => {
+                    eprintln!("ws-daemon: {e}");
+                    1
+                }
+            }
+        }),
+    }
+}
+
+fn decode_bool_field(raw: &ws_proto::RawCbor, field: &str) -> bool {
+    let mut d = minicbor::Decoder::new(raw.as_bytes());
+    let Ok(Some(len)) = d.map() else {
+        return false;
+    };
+    for _ in 0..len {
+        let Ok(key) = d.str() else {
+            return false;
+        };
+        if key == field {
+            return d.bool().unwrap_or(false);
+        }
+        let _ = d.skip();
+    }
+    false
+}
+
+fn decode_removed(raw: &ws_proto::RawCbor) -> bool {
+    let mut d = minicbor::Decoder::new(raw.as_bytes());
+    let Ok(Some(len)) = d.map() else {
+        return false;
+    };
+    for _ in 0..len {
+        let Ok(key) = d.str() else {
+            return false;
+        };
+        if key == "removed" {
+            return d.bool().unwrap_or(false);
+        }
+        let _ = d.skip();
+    }
+    false
+}
+
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Command::Run => write!(f, "Run"),
+            Command::IdentityShow => write!(f, "IdentityShow"),
+            Command::TrustAddClient { label } => write!(f, "TrustAddClient({label})"),
+            Command::TrustList => write!(f, "TrustList"),
+            Command::TrustRemove { spki } => write!(f, "TrustRemove({spki})"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_run() {
+        assert!(matches!(parse_args(&args(&["run"])), Ok(Command::Run)));
+        assert!(parse_args(&args(&["run", "extra"])).is_err());
+        assert!(parse_args(&args(&[])).is_err());
+        assert!(parse_args(&args(&["bogus"])).is_err());
+    }
+
+    #[test]
+    fn parse_identity() {
+        assert!(matches!(
+            parse_args(&args(&["identity", "show"])),
+            Ok(Command::IdentityShow)
+        ));
+        assert!(parse_args(&args(&["identity"])).is_err());
+    }
+
+    #[test]
+    fn parse_trust() {
+        match parse_args(&args(&["trust", "add-client", "--label", "nodev"])) {
+            Ok(Command::TrustAddClient { label }) => assert_eq!(label, "nodev"),
+            other => panic!("bad parse: {other:?}"),
+        }
+        assert!(parse_args(&args(&["trust", "add-client"])).is_err());
+        assert!(parse_args(&args(&["trust", "add-client", "--label", "  "])).is_err());
+        assert!(matches!(
+            parse_args(&args(&["trust", "list"])),
+            Ok(Command::TrustList)
+        ));
+        match parse_args(&args(&["trust", "remove", "abcdef"])) {
+            Ok(Command::TrustRemove { spki }) => assert_eq!(spki, "abcdef"),
+            other => panic!("bad parse: {other:?}"),
+        }
+        assert!(parse_args(&args(&["trust", "remove"])).is_err());
+    }
+}

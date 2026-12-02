@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.workstationhub.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__HOME__/Applications/WorkStationDaemon.app/Contents/MacOS/ws-daemon</string>
+        <string>run</string>
+    </array>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>dev.workstationhub.daemon</string>
+    </array>
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/WorkstationHub/ws-daemon.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/WorkstationHub/ws-daemon.log</string>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+</dict>
+</plist>

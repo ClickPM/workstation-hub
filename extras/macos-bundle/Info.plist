@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>dev.workstationhub.daemon</string>
+    <key>CFBundleName</key>
+    <string>WorkStationDaemon</string>
+    <key>CFBundleDisplayName</key>
+    <string>WorkStationDaemon</string>
+    <key>CFBundleExecutable</key>
+    <string>ws-daemon</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>__VERSION__</string>
+    <key>CFBundleVersion</key>
+    <string>__VERSION__</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.4</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>WorkStationDaemon answers control connections from your Workstation Hub controller on the local network.</string>
+</dict>
+</plist>
