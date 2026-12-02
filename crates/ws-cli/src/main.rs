@@ -1285,6 +1285,9 @@ mod tests {
                 active_endpoint_id: Some("tb".into()),
                 standby_endpoint_id: None,
                 rtt_ms: Some(1),
+                os_version: None,
+                sunshine: None,
+                stream: None,
             }],
         });
         assert!(list.contains("spki=0123456789abcdef\n"));

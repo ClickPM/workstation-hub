@@ -884,6 +884,9 @@ fn build_host_summary(
         active_endpoint_id,
         standby_endpoint_id,
         rtt_ms: None,
+        os_version: None,
+        sunshine: None,
+        stream: None,
     }
 }
 

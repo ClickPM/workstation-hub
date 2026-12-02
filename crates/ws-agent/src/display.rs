@@ -511,6 +511,8 @@ impl DisplayCoordinator {
                         active_video_owner: owner_spki,
                         owner_confidence: confidence,
                         vcp_readback: Some(readback),
+                        label: None,
+                        inputs: None,
                     });
                 }
             }
@@ -551,6 +553,8 @@ impl DisplayCoordinator {
                             active_video_owner: owner_spki,
                             owner_confidence: confidence,
                             vcp_readback: readback,
+                            label: None,
+                            inputs: None,
                         });
                     }
                 }

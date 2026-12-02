@@ -152,6 +152,9 @@ mod daemon {
                 status,
                 message,
                 lease: Some(lease),
+                hostname: None,
+                os_version: None,
+                outlets: None,
             };
         }
 
@@ -167,6 +170,9 @@ mod daemon {
                     status: *status,
                     message: msg.clone(),
                     lease: Some(lease),
+                    hostname: None,
+                    os_version: None,
+                    outlets: None,
                 }
             }
             Some((HealthStatus::Healthy | HealthStatus::Unknown, msg)) => LocalHealthEntry {
@@ -174,12 +180,18 @@ mod daemon {
                 status: HealthStatus::Healthy,
                 message: msg.clone(),
                 lease: Some(LocalLeaseState::Active),
+                hostname: None,
+                os_version: None,
+                outlets: None,
             },
             None => LocalHealthEntry {
                 id: host_id.to_owned(),
                 status: HealthStatus::Healthy,
                 message: None,
                 lease: Some(LocalLeaseState::Active),
+                hostname: None,
+                os_version: None,
+                outlets: None,
             },
         }
     }
@@ -308,6 +320,9 @@ mod daemon {
                     status: HealthStatus::Degraded,
                     message: None,
                     lease: Some(LocalLeaseState::None),
+                    hostname: None,
+                    os_version: None,
+                    outlets: None,
                 })
         }
 
@@ -668,6 +683,9 @@ mod daemon {
                 },
                 message: guard.agent_alert.clone(),
                 lease: None,
+                hostname: None,
+                os_version: None,
+                outlets: None,
             });
             for host_id in host_ids {
                 let active = guard.host_active.get(&host_id).copied().unwrap_or(false);
