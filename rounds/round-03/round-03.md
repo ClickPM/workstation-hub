@@ -121,6 +121,14 @@
 
 <!-- 完成后回填：实际数字（含资源预算，规则 12）、踩的坑、与设计 / 计划的偏离及原因；平台相关改动附目标机命令与输出（规则 10）。 -->
 
+### 2026-12-02 · 第一批：交付物 A（BACKLOG P4、CI Windows 门禁、BACKLOG P5）
+
+- **提交**（主控核实后推送，基线 `006ac41`）：
+  - `6c74811`（3 文件：`crates/ws-core/tests/unit.rs`、`crates/ws-daemon/src/fsutil.rs`、`crates/ws-daemon/examples/wsc_dev.rs`）— 修复 BACKLOG P4：`ws-core` 仅 Unix 身份测试加 `#[cfg(unix)]`，同时补齐 Windows `--all-targets` 实测暴露的 `ws-daemon` `fsutil.rs` 测试模块与 `examples/wsc_dev.rs` 平台门控。
+  - `77b90ae`（1 文件：`.github/workflows/ci.yml`）— Windows job 补齐 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`。
+  - `95c36d7`（3 文件：`docs/architecture/02-protocol-and-ffi-spec.md`、`crates/ws-proto/src/wire/rpc.rs`、`crates/ws-proto/tests/protocol.rs`）— 按规则 4 先改 `02 § 1.5` 限制 `request` 信封顶层键数上限为 `32`（防 16 核并发解码超 80 MB），再增 `MAX_REQUEST_ENVELOPE_KEYS = 32` 与 3 个边界测试（修复前 33 键解码与 `peek_head` 均失败，修复后 `4 passed; 0 failed`）。
+- **主控复核门禁（ROG）**：`"C:\Program Files\Git\bin\bash.exe" scripts/validate.sh` 全部 7 步通过（`cargo fmt --check` / `cargo clippy --all-targets` / `cargo test` 176 passed / `cargo deny check` ok / `unsafe` 位置门 / `forbid(unsafe_code)` 门 / 画板索引一致性）。三机零 `.ws-dev-*.lock` 残留。
+
 ## 现场批次（待所有者就绪）
 
 > 按 § 5 A 收集所有需人在场操作 / 目视的场景，编码期间一律跳过并汇总于此，等所有者一次验证。
