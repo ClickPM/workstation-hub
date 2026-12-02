@@ -8,6 +8,10 @@ use std::sync::{Mutex, OnceLock};
 use crate::display::{DdcBackend, DdcError, DisplayInfo, VcpValue, edid_hash};
 
 const DDCRC_OK: c_int = 0;
+/// `ddcutil_status_codes.h`: `-(3000 + 5)` DDC reply says unsupported.
+const DDCRC_REPORTED_UNSUPPORTED: c_int = -3005;
+/// `ddcutil_status_codes.h`: `-(3000 + 12)` feature determined to be unsupported.
+const DDCRC_DETERMINED_UNSUPPORTED: c_int = -3012;
 const DDCA_SYSLOG_NEVER: c_int = 0;
 const DDCA_INIT_OPTIONS_DISABLE_CONFIG_FILE: c_int = 1;
 const DDCA_IO_I2C: c_int = 0;
@@ -243,8 +247,19 @@ fn rc_name(api: &DdcutilApi, rc: c_int) -> String {
     }
 }
 
+fn map_status_error(
+    operation: &str,
+    rc: c_int,
+    rc_label: impl FnOnce(c_int) -> String,
+) -> DdcError {
+    match rc {
+        DDCRC_REPORTED_UNSUPPORTED | DDCRC_DETERMINED_UNSUPPORTED => DdcError::UnsupportedVcp,
+        _ => DdcError::Io(format!("{operation}: {}", rc_label(rc))),
+    }
+}
+
 fn status_error(api: &DdcutilApi, operation: &str, rc: c_int) -> DdcError {
-    DdcError::Io(format!("{operation}: {}", rc_name(api, rc)))
+    map_status_error(operation, rc, |code| rc_name(api, code))
 }
 
 unsafe fn copy_display_info_list(list: *const c_void) -> Vec<DdcaDisplayInfo> {
@@ -670,5 +685,24 @@ mod tests {
         edid[59..59 + 10].copy_from_slice(b"Mi Monitor");
         assert_eq!(edid_name(&edid).as_deref(), Some("Mi Monitor"));
         assert_eq!(edid_name(&[0u8; 128]), None);
+    }
+
+    // (review-2 #13) libddcutil 明确表示不支持该 VCP 码的状态必须映射为 UnsupportedVcp（线上 not_supported）。
+    #[test]
+    fn unsupported_vcp_status_codes_map_to_unsupported_vcp() {
+        for rc in [DDCRC_REPORTED_UNSUPPORTED, DDCRC_DETERMINED_UNSUPPORTED] {
+            let err = map_status_error("ddca_get_non_table_vcp_value", rc, |c| format!("rc {c}"));
+            assert_eq!(
+                err,
+                DdcError::UnsupportedVcp,
+                "rc {rc} must map to UnsupportedVcp"
+            );
+            let rpc = crate::rpc::RpcError::from(err);
+            assert_eq!(rpc.code, ws_proto::error_code::ErrorCode::NotSupported);
+        }
+        let other = map_status_error("ddca_get_non_table_vcp_value", -3007, |_| {
+            "DDCRC_RETRIES".to_owned()
+        });
+        assert!(matches!(other, DdcError::Io(_)));
     }
 }
