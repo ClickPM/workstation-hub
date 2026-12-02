@@ -100,6 +100,9 @@
   4. `[P2]` `crates/ws-agent/src/main.rs:1266-1299` `AgentLocalService::trust_remove` 移除主机时未停本地串流且未清 `host_meta` → **采纳** → 在 `res.removed` 分支补调 `self.stream.stop(..., end_remote_session=Some(false))` 并移除 `host_meta[id]`。
   5. `[P3]` `client-odin/ipc/client.odin:851-865` 离线或无 `active_kind` 时 `live_client_snapshot` 回退遍历 `h.endpoints` 点亮侧边栏雷电图标 → **采纳** → 非 `Active` 一律 `has_tb = false`，`ch != nil` 时严格仅认 `ch.has_active_kind && ch.active_kind == .Usb4_Tb`。
   - **第 2 轮整改与验证**：提交 `bc82b939`（`ws-ui` IPC + `odin test` 9/9 通过、normal/`-Diagnostics` 构建通过、`client-odin/ui` 零改动）、`05a5d9ec`（`ws-agent` 4 项 + `validate.sh` 7/7、260 Rust tests 通过、release `ws-agent.exe` 重建通过）。
+- **第 3 轮**（`11374b83..8dddf8d5`，`--scope since --base 11374b83`，`.review/runs/20261203-013444-1791-review.out.md`，`R4 Read-Only Reviewer R3` / `pro`，审查前后 `git status --porcelain` 均为空）：**`findings: 1（high 1 / P2 0 / P3 0）`**
+  1. `[high]` `crates/ws-agent/src/stream.rs:1242-1249, 1337-1345, 1861-1874` `pair` 与 `launch_on_endpoint` 在未经 `stop_local_only` 推高代次而仅因 `!host_exists` 早退时未重置 `sess.state`，可将非空闲会话永久卡死在 `Pairing` / `Starting` / `Failover` → **采纳** → 在 5 处 `!host_exists` / `!still_valid_before_spawn` 早退返回前补调 `self.mark_error_if_gen(&host_id, <pair_gen|generation>, msg).await`（已由 `stop_local_only` 推高代次时为空操作），并补回归单测。
+  - **第 3 轮整改与验证**：提交 `10fef955`（`ws-agent` + `validate.sh` 7/7、261 Rust tests 通过、release `ws-agent.exe` 重建通过）。
 
 ## 失败处理
 
