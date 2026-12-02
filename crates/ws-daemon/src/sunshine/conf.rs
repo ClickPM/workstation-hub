@@ -289,6 +289,17 @@ struct RollbackRecord {
     keys: BTreeMap<String, OriginalValue>,
 }
 
+/// `output_name` 接管来源记录：
+/// - `output_name`: 当前由 ws-daemon 写入的虚拟屏 ID（切回物理屏后为 None）；
+/// - `original`: 首次接管前 `sunshine.conf` 中 `output_name` 的原值（存在或不存在）。
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct OutputNameRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original: Option<OriginalValue>,
+}
+
 /// 解析 sunshine.conf 的最终写入目标：
 /// 非符号链接或尚不存在时原样返回；是符号链接时解析真实目标（含悬空链接），
 /// 使后续原子替换落在真实目标所在目录，不覆盖符号链接本身。
@@ -422,11 +433,12 @@ pub struct RollbackOutcome {
     pub conflicts: Vec<String>,
 }
 
-/// 按首次强制时保存的原值回滚；无记录是 no-op。
+/// 按首次强制 / 首次接管 `output_name` 时保存的原值回滚；无记录是 no-op。
 pub fn rollback(paths: &SunshinePaths) -> Result<RollbackOutcome, ConfError> {
     let record = read_record(&paths.enforce_record)?;
+    let output_record = read_output_name_record(&paths.output_name_record)?;
     let mut outcome = RollbackOutcome::default();
-    if record.keys.is_empty() && !paths.enforce_record.exists() {
+    if record.keys.is_empty() && !paths.enforce_record.exists() && output_record.is_none() {
         return Ok(outcome);
     }
     let (mut conf, _) = read_conf_or_empty(&paths.conf_file)?;
@@ -451,14 +463,36 @@ pub fn rollback(paths: &SunshinePaths) -> Result<RollbackOutcome, ConfError> {
         }
         outcome.restored.push(key.clone());
     }
+    if let Some(ref output_rec) = output_record
+        && let Some(ref original) = output_rec.original
+    {
+        // 当前值须等于本进程最后落盘的状态（虚拟屏 ID 或物理模式清键后的 None）；
+        // 接管后用户手工改过的值予以保留并报冲突。
+        let still_owned = conf.get("output_name") == output_rec.output_name.as_deref();
+        if !still_owned {
+            warn_key_conflict("output_name");
+            outcome.conflicts.push("output_name".to_owned());
+        } else if original.present {
+            if original.line.is_empty() {
+                conf.set("output_name", &original.value);
+            } else {
+                conf.set_raw("output_name", &original.line);
+            }
+            outcome.restored.push("output_name".to_owned());
+        } else if conf.remove_first("output_name") {
+            outcome.restored.push("output_name".to_owned());
+        }
+    }
     let after = conf.render();
     if before != after {
         write_conf_atomic(&paths.conf_file, after.as_bytes())?;
     }
-    match fs::remove_file(&paths.enforce_record) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+    for record_path in [&paths.enforce_record, &paths.output_name_record] {
+        match fs::remove_file(record_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(outcome)
 }
@@ -510,34 +544,94 @@ pub fn remove_owned_output_name(paths: &SunshinePaths, expected: &str) -> Result
     Ok(true)
 }
 
-/// 记录本进程写入的 output_name 值（来源记录，0600 原子写）。
-pub fn record_owned_output_name(paths: &SunshinePaths, id: &str) -> Result<(), ConfError> {
-    let text = format!(
-        "# written by ws-daemon: output_name ownership record, safe to delete\noutput_name = \"{id}\"\n"
-    );
-    fsutil::atomic_write(paths.output_name_record.as_path(), text.as_bytes(), 0o600)?;
-    Ok(())
-}
-
-/// 读来源记录里的 output_name；没有记录为 None。
-pub fn owned_output_name(paths: &SunshinePaths) -> Result<Option<String>, ConfError> {
-    match fs::read_to_string(&paths.output_name_record) {
-        Ok(text) => Ok(text.lines().find_map(|line| {
-            let line = line.trim();
-            line.strip_prefix("output_name")
-                .and_then(|rest| rest.trim_start().strip_prefix('='))
-                .map(|v| v.trim().trim_matches('"').to_owned())
-        })),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+fn read_output_name_record(path: &Path) -> Result<Option<OutputNameRecord>, ConfError> {
+    match fs::read_to_string(path) {
+        Ok(s) => toml::from_str(&s)
+            .map(Some)
+            .map_err(|e| ConfError::RecordDecode(e.to_string())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(ConfError::Io(e)),
     }
 }
 
-/// 删除来源记录；不存在视为成功。
+fn write_output_name_record(path: &Path, record: &OutputNameRecord) -> Result<(), ConfError> {
+    if let Some(parent) = path.parent() {
+        fsutil::ensure_private_dir(parent)?;
+    }
+    let body =
+        toml::to_string_pretty(record).map_err(|e| ConfError::RecordEncode(e.to_string()))?;
+    let text = format!(
+        "# written by ws-daemon: output_name ownership & rollback record, safe to delete\n{body}"
+    );
+    fsutil::atomic_write(path, text.as_bytes(), 0o600)?;
+    Ok(())
+}
+
+fn capture_original_output_name(conf: &SunshineConf) -> OriginalValue {
+    match conf.get("output_name") {
+        Some(v) => OriginalValue {
+            present: true,
+            value: v.to_owned(),
+            line: conf.first_raw_line("output_name").unwrap_or_default(),
+        },
+        None => OriginalValue {
+            present: false,
+            value: String::new(),
+            line: String::new(),
+        },
+    }
+}
+
+/// 首次直接从物理模式清除 `output_name` 前，若尚未保存原值且 `sunshine.conf` 原本有该键，
+/// 先将其原子写入来源记录，确保后续 rollback 能恢复。
+pub fn snapshot_original_output_name_if_present(paths: &SunshinePaths) -> Result<(), ConfError> {
+    let existing = read_output_name_record(&paths.output_name_record)?;
+    if existing.as_ref().is_some_and(|rec| rec.original.is_some()) {
+        return Ok(());
+    }
+    let (conf, _) = read_conf_or_empty(&paths.conf_file)?;
+    let original = capture_original_output_name(&conf);
+    if !original.present {
+        return Ok(());
+    }
+    let mut record = existing.unwrap_or_default();
+    record.original = Some(original);
+    write_output_name_record(&paths.output_name_record, &record)
+}
+
+/// 记录本进程写入的 output_name 值（来源记录，0600 原子写）；
+/// 首次接管前同步把 `sunshine.conf` 原有的 `output_name`（或原本没有）存进记录。
+pub fn record_owned_output_name(paths: &SunshinePaths, id: &str) -> Result<(), ConfError> {
+    let mut record = read_output_name_record(&paths.output_name_record)?.unwrap_or_default();
+    if record.original.is_none() {
+        let (conf, _) = read_conf_or_empty(&paths.conf_file)?;
+        record.original = Some(capture_original_output_name(&conf));
+    }
+    record.output_name = Some(id.to_owned());
+    write_output_name_record(&paths.output_name_record, &record)
+}
+
+/// 读来源记录里的当前接管 output_name；没有记录或已切回物理模式为 None。
+pub fn owned_output_name(paths: &SunshinePaths) -> Result<Option<String>, ConfError> {
+    Ok(read_output_name_record(&paths.output_name_record)?.and_then(|r| r.output_name))
+}
+
+/// 清除当前虚拟屏接管标记；若记录里保存着原本存在的用户 `output_name`，
+/// 保留原值记录供 rollback 恢复，否则删除记录文件。
 pub fn clear_owned_output_name(paths: &SunshinePaths) -> Result<(), ConfError> {
+    let Some(mut record) = read_output_name_record(&paths.output_name_record)? else {
+        return Ok(());
+    };
+    if record.original.as_ref().is_some_and(|orig| orig.present) {
+        if record.output_name.is_some() {
+            record.output_name = None;
+            write_output_name_record(&paths.output_name_record, &record)?;
+        }
+        return Ok(());
+    }
     match fs::remove_file(&paths.output_name_record) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(ConfError::Io(e)),
     }
 }
@@ -893,5 +987,89 @@ mod tests {
         assert_link_intact("rollback");
         assert_eq!(fs::read_to_string(&real_conf).unwrap(), original);
         assert_eq!(fsutil::file_mode(&real_conf).unwrap() & 0o777, 0o640);
+    }
+
+    // (PR review #1) 原有 output_name = 5 → 切虚拟屏 → 切物理屏（物理模式仍不写该键）→ 回滚必须恢复原值。
+    #[test]
+    fn output_name_rollback_restores_original_value_after_virtual_and_physical() {
+        let (_d, p) = paths();
+        fs::create_dir_all(&p.config_dir).unwrap();
+        fs::create_dir_all(&p.state_dir).unwrap();
+        let original = "a = 1\noutput_name = 5   # side\n";
+        fsutil::atomic_write(&p.conf_file, original.as_bytes(), 0o600).unwrap();
+
+        // 切虚拟屏（接管 output_name）
+        record_owned_output_name(&p, "62").unwrap();
+        assert!(set_output_name(&p, Some("62")).unwrap());
+        assert_eq!(read_output_name(&p).unwrap().as_deref(), Some("62"));
+
+        // 切物理屏（物理模式仍不写 output_name）
+        assert!(set_output_name(&p, None).unwrap());
+        clear_owned_output_name(&p).unwrap();
+        assert_eq!(read_output_name(&p).unwrap(), None);
+        assert_eq!(owned_output_name(&p).unwrap(), None);
+
+        // 回滚恢复原始 output_name 行
+        let out = rollback(&p).unwrap();
+        assert!(
+            out.restored.iter().any(|k| k == "output_name"),
+            "rollback must restore original output_name, got: {out:?}"
+        );
+        assert!(out.conflicts.is_empty());
+        assert_eq!(
+            fs::read_to_string(&p.conf_file).unwrap(),
+            original,
+            "original output_name line must be restored byte-for-byte"
+        );
+        assert!(!p.output_name_record.exists());
+    }
+
+    // (PR review #1) 对照：原本没有 output_name 时，无论经虚拟→物理→回滚还是虚拟→直接回滚，回滚后仍没有该键。
+    #[test]
+    fn output_name_rollback_keeps_absent_when_originally_absent() {
+        let (_d, p) = paths();
+        fs::create_dir_all(&p.config_dir).unwrap();
+        fs::create_dir_all(&p.state_dir).unwrap();
+        fsutil::atomic_write(&p.conf_file, b"a = 1\n", 0o600).unwrap();
+
+        // 路径 1：虚拟 → 物理 → 回滚
+        record_owned_output_name(&p, "62").unwrap();
+        set_output_name(&p, Some("62")).unwrap();
+        set_output_name(&p, None).unwrap();
+        clear_owned_output_name(&p).unwrap();
+        let out1 = rollback(&p).unwrap();
+        assert!(out1.conflicts.is_empty());
+        assert_eq!(read_output_name(&p).unwrap(), None);
+        assert!(!p.output_name_record.exists());
+
+        // 路径 2：虚拟 → 直接回滚
+        record_owned_output_name(&p, "63").unwrap();
+        set_output_name(&p, Some("63")).unwrap();
+        let out2 = rollback(&p).unwrap();
+        assert!(
+            out2.restored.iter().any(|k| k == "output_name"),
+            "direct rollback from virtual must remove owned output_name, got: {out2:?}"
+        );
+        assert_eq!(read_output_name(&p).unwrap(), None);
+        assert!(!p.output_name_record.exists());
+    }
+
+    // (PR review #1) 接管后用户手工改过 output_name 时，回滚保留用户值并报告冲突。
+    #[test]
+    fn output_name_rollback_keeps_user_edit_after_takeover() {
+        let (_d, p) = paths();
+        fs::create_dir_all(&p.config_dir).unwrap();
+        fs::create_dir_all(&p.state_dir).unwrap();
+        fsutil::atomic_write(&p.conf_file, b"a = 1\noutput_name = 5\n", 0o600).unwrap();
+
+        record_owned_output_name(&p, "62").unwrap();
+        set_output_name(&p, Some("62")).unwrap();
+        user_edit(&p.conf_file, "output_name", "9");
+
+        let out = rollback(&p).unwrap();
+        assert_eq!(read_output_name(&p).unwrap().as_deref(), Some("9"));
+        assert_eq!(out.conflicts, vec!["output_name".to_owned()]);
+        assert!(!out.restored.iter().any(|k| k == "output_name"));
+        assert!(!p.output_name_record.exists());
     }
 }

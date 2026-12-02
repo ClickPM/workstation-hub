@@ -301,6 +301,7 @@ impl<H: SunshineHost> CaptureController<H> {
         let main = CGMainDisplayID();
         let paths = self.sunshine.paths.clone();
         let changed = tokio::task::spawn_blocking(move || {
+            sunshine::conf::snapshot_original_output_name_if_present(&paths)?;
             let changed = sunshine::conf::set_output_name(&paths, None)?;
             sunshine::conf::clear_owned_output_name(&paths)?;
             Ok::<_, sunshine::conf::ConfError>(changed)
