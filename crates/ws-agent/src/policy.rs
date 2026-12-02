@@ -113,7 +113,7 @@ impl PolicyExecutor for LivePolicyExecutor {
         let target_host = target_host.to_owned();
         Box::pin(async move {
             self.display
-                .switch_monitor_to_host(&monitor_id, &target_host, false)
+                .switch_monitor_to_host(&monitor_id, &target_host, true)
                 .await
                 .map(|_| ())
                 .map_err(|e| match e.error_code() {
@@ -949,6 +949,211 @@ actions = [{ host = "arch-130", type = "custom_hook", name = "x", delivery = "at
         assert_eq!(engine.list_rules().await.rules.len(), 4);
 
         engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn live_policy_ddc_switch_resyncs_after_external_osd_switch() {
+        use crate::check::CheckOptions;
+        use crate::display::{
+            DisplayCoordinatorConfig, DisplayError, LocalDdcBackend, MASTER_HOST_ID,
+            RemoteDisplayBackend,
+        };
+        use crate::registry::RegistryConfig;
+        use crate::win32::ddc::{Win32DdcError, Win32Display};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use ws_core::channel::{ChannelParams, ManualEnvironment};
+        use ws_core::identity::Identity;
+        use ws_proto::config::displays::DisplaysFile;
+        use ws_proto::wire::rpc::{
+            CaptureTarget, DisplayInfo, EnsureCaptureTargetResult, SetVcpParams, VcpValue,
+        };
+
+        struct SwitchableLocalDdc {
+            windows_active: Arc<AtomicBool>,
+        }
+        impl LocalDdcBackend for SwitchableLocalDdc {
+            fn enumerate(&self) -> Result<Vec<Win32Display>, Win32DdcError> {
+                Ok(vec![])
+            }
+            fn read_vcp(&self, _edid_hash: &str, _code: u8) -> Result<(u16, u16), Win32DdcError> {
+                if self.windows_active.load(Ordering::SeqCst) {
+                    Ok((0x1B, 0xFF))
+                } else {
+                    Err(Win32DdcError::NotActiveSource)
+                }
+            }
+            fn set_vcp(
+                &self,
+                _edid_hash: &str,
+                _code: u8,
+                _value: u16,
+            ) -> Result<(), Win32DdcError> {
+                Err(Win32DdcError::NotActiveSource)
+            }
+        }
+
+        struct SwitchableRemoteDisplay {
+            windows_active: Arc<AtomicBool>,
+            mac_spki: String,
+            mac_writes: Arc<StdMutex<Vec<SetVcpParams>>>,
+        }
+        impl RemoteDisplayBackend for SwitchableRemoteDisplay {
+            fn known_hosts(&self) -> crate::display::BoxFuture<'_, Vec<String>> {
+                Box::pin(async { vec!["mac-mini-m4".into()] })
+            }
+            fn host_spki(&self, host_id: &str) -> crate::display::BoxFuture<'_, Option<String>> {
+                let spki = (host_id == "mac-mini-m4").then(|| self.mac_spki.clone());
+                Box::pin(async move { spki })
+            }
+            fn list_displays(
+                &self,
+                _host_id: &str,
+            ) -> crate::display::BoxFuture<'_, Result<Vec<DisplayInfo>, DisplayError>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn read_vcp(
+                &self,
+                host_id: &str,
+                _edid_hash: &str,
+                _code: u8,
+            ) -> crate::display::BoxFuture<'_, Result<VcpValue, DisplayError>> {
+                let is_mac = host_id == "mac-mini-m4";
+                let mac_active = !self.windows_active.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if is_mac && mac_active {
+                        Ok(VcpValue {
+                            value: 0x11,
+                            max: 0xFF,
+                        })
+                    } else {
+                        Err(DisplayError::NotSupported("not active".into()))
+                    }
+                })
+            }
+            fn set_vcp(
+                &self,
+                host_id: &str,
+                params: SetVcpParams,
+            ) -> crate::display::BoxFuture<'_, Result<(), DisplayError>> {
+                let host_owned = host_id.to_owned();
+                let is_mac = host_owned == "mac-mini-m4";
+                let windows_active = self.windows_active.clone();
+                let writes = self.mac_writes.clone();
+                Box::pin(async move {
+                    if !is_mac {
+                        return Err(DisplayError::NotFound(host_owned));
+                    }
+                    writes.lock().expect("writes lock").push(params.clone());
+                    if params.value == 0x1B {
+                        windows_active.store(true, Ordering::SeqCst);
+                    }
+                    Ok(())
+                })
+            }
+            fn ensure_capture_target(
+                &self,
+                _host_id: &str,
+                _target: CaptureTarget,
+            ) -> crate::display::BoxFuture<'_, Result<EnsureCaptureTargetResult, DisplayError>>
+            {
+                Box::pin(async { Err(DisplayError::NotSupported("unused".into())) })
+            }
+        }
+
+        let displays_toml = r#"
+[[monitors]]
+id = "main-4k"
+label = "XMI27A1"
+mode = "shared_multi_input"
+edid_hash = "xmi27a1-66a124b6238499cd"
+switch_cooldown_s = 0
+
+[[monitors.inputs]]
+host_id = "master-windows"
+port_label = "USB-C"
+vcp_code = 0x60
+vcp_value = 0x1B
+vcp_readback = "active_only"
+hpd_on_switch_away = "kept"
+
+[[monitors.inputs]]
+host_id = "mac-mini-m4"
+port_label = "HDMI-1"
+vcp_code = 0x60
+vcp_value = 0x11
+vcp_readback = "active_only"
+hpd_on_switch_away = "kept"
+"#;
+        let displays_file = DisplaysFile::from_toml_str(displays_toml).unwrap();
+        let windows_active = Arc::new(AtomicBool::new(true));
+        let mac_writes = Arc::new(StdMutex::new(Vec::new()));
+        let master_spki = "11".repeat(32);
+        let mac_spki = "22".repeat(32);
+
+        let mut cfg = DisplayCoordinatorConfig::new(master_spki, displays_file.clone());
+        cfg.confirm_window = Duration::from_millis(200);
+        cfg.confirm_poll_interval = Duration::from_millis(20);
+        let display = Arc::new(DisplayCoordinator::new(
+            cfg,
+            Arc::new(SwitchableLocalDdc {
+                windows_active: windows_active.clone(),
+            }),
+            Arc::new(SwitchableRemoteDisplay {
+                windows_active: windows_active.clone(),
+                mac_spki: mac_spki.clone(),
+                mac_writes: mac_writes.clone(),
+            }),
+        ));
+
+        // 1. 先推导并缓存 owner = master-windows。
+        let initial_owner = display.derive_owner(&displays_file.monitors[0]).await;
+        assert!(matches!(
+            initial_owner,
+            crate::display::DerivedOwner::Known { ref config_host_id, .. }
+            if config_host_id == MASTER_HOST_ID
+        ));
+
+        // 2. 模拟用户通过显示器 OSD 切到 Mac：Windows read_vcp 报 0xC0262589，Mac 成为真实 owner。
+        windows_active.store(false, Ordering::SeqCst);
+
+        // 3. 经 LivePolicyExecutor::ddc_switch 切回 master-windows：必须强制重探测并向 Mac 发 set_vcp。
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-r1-2-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let registry = Arc::new(
+            HostRegistry::load_and_start(RegistryConfig {
+                paths,
+                identity: Identity::generate().unwrap(),
+                env: Arc::new(ManualEnvironment::new()),
+                channel_params: ChannelParams::default(),
+                capabilities: vec![],
+                check_options: CheckOptions::default(),
+                self_write_suppressor: None,
+                notifications: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let exec = LivePolicyExecutor::new(registry.clone(), display);
+        exec.ddc_switch("main-4k", MASTER_HOST_ID)
+            .await
+            .expect("ddc_switch should re-probe Mac owner and switch back to Windows");
+
+        let recorded = mac_writes.lock().expect("writes lock").clone();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "ddc_switch must force_resync and dispatch set_vcp to Mac instead of short-circuiting on stale cache"
+        );
+        assert_eq!(recorded[0].value, 0x1B);
+        assert_eq!(recorded[0].expected_owner, mac_spki);
+
+        registry.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }
