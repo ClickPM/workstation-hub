@@ -84,26 +84,39 @@ sign_bundle() {
     binary=$1
     outdir=$2
     [ -f "$binary" ] || fail "binary not found: $binary"
+    [ -d "$outdir" ] || fail "out dir not found: $outdir"
     [ -x "$RCODESIGN" ] || fail "rcodesign not found at $RCODESIGN"
     check_identity_permissions
 
+    # 只替换由本脚本管理的目标：已存在时必须是本项目的 bundle。
     app="$outdir/WorkStationDaemon.app"
-    rm -rf "$app"
-    /bin/mkdir -p "$app/Contents/MacOS"
+    if [ -e "$app" ] || [ -L "$app" ]; then
+        if [ -L "$app" ] || [ ! -d "$app" ]; then
+            fail "$app exists and is not a bundle directory; refusing to replace"
+        fi
+        existing_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null || true)
+        [ "$existing_id" = "$IDENTIFIER" ] || fail "$app is not a $IDENTIFIER bundle (CFBundleIdentifier: ${existing_id:-none}); refusing to replace"
+    fi
+
+    # 在同一文件系统的临时目录里打包、签名、校验；全部通过后才替换目标。
+    work=$(/usr/bin/mktemp -d "$outdir/.WorkStationDaemon.sign.XXXXXX")
+    old=""
+    trap 'if [ -n "$old" ] && [ -d "$old" ] && [ ! -e "$app" ]; then /bin/mv "$old" "$app"; fi; rm -rf "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    newapp="$work/WorkStationDaemon.app"
+    /bin/mkdir -p "$newapp/Contents/MacOS"
     version=$(/usr/bin/awk '/^\[workspace\.package\]/{inpkg=1; next} /^\[/{inpkg=0} inpkg && /^version = /{gsub(/"/, "", $3); print $3; exit}' "$REPO_ROOT/Cargo.toml")
     [ -n "$version" ] || fail "could not read workspace version"
-    /usr/bin/sed "s/__VERSION__/$version/g" "$SCRIPT_DIR/Info.plist" > "$app/Contents/Info.plist"
-    /bin/cp "$binary" "$app/Contents/MacOS/ws-daemon"
-    /bin/chmod 755 "$app/Contents/MacOS/ws-daemon"
+    /usr/bin/sed "s/__VERSION__/$version/g" "$SCRIPT_DIR/Info.plist" > "$newapp/Contents/Info.plist"
+    /bin/cp "$binary" "$newapp/Contents/MacOS/ws-daemon"
+    /bin/chmod 755 "$newapp/Contents/MacOS/ws-daemon"
 
     sha1=$(leaf_sha1)
     requirement="identifier \"$IDENTIFIER\" and certificate leaf = H\"$sha1\""
-    reqtext="$outdir/ws-dev-requirement.txt"
-    reqbin="$outdir/ws-dev-requirement.bin"
-    rm -f "$reqtext" "$reqbin"
+    reqtext="$work/ws-dev-requirement.txt"
+    reqbin="$work/ws-dev-requirement.bin"
     printf '%s\n' "$requirement" > "$reqtext"
     /usr/bin/csreq -r "$reqtext" -b "$reqbin"
-    rm -f "$reqtext"
 
     "$RCODESIGN" sign \
         --p12-file "$SIGNING_DIR/ws-dev.p12" \
@@ -111,10 +124,17 @@ sign_bundle() {
         --code-requirements-file "$reqbin" \
         --code-signature-flags runtime \
         --timestamp-url none \
-        "$app"
-    rm -f "$reqbin"
+        "$newapp"
 
-    "$RCODESIGN" verify "$app/Contents/MacOS/ws-daemon"
+    "$RCODESIGN" verify "$newapp/Contents/MacOS/ws-daemon"
+
+    # 替换：旧包先移开，新包就位；新包就位失败时把旧包放回（EXIT trap 兜底）。
+    if [ -d "$app" ]; then
+        old="$work/WorkStationDaemon.app.old"
+        /bin/mv "$app" "$old"
+    fi
+    /bin/mv "$newapp" "$app"
+
     echo "codesign_dv:"
     /usr/bin/codesign -dv --verbose=4 "$app" 2>&1 || true
     echo "designated_requirement:"
