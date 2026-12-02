@@ -2,7 +2,7 @@
 
 <!-- 保存为 rounds/round-03/round-03.md；该轮其他管理产出放同一目录。 -->
 
-> 状态：审查已收口（待所有者确认合并与现场批次）　里程碑：M1-③　分支：`round-03`（独立 worktree，路径 `D:\variFlight_work\ws-r3`）　基线：`main` = `408567c`　PR：[#4](https://github.com/ClickPM/workstation-hub/pull/4)（Draft）
+> 状态：已完成（2026-12-02，合入 main）　里程碑：M1-③　分支：`round-03`（独立 worktree，路径 `D:\variFlight_work\ws-r3`）　基线：`main` = `408567c`　PR：[#4](https://github.com/ClickPM/workstation-hub/pull/4)
 
 ## 角色（由所有者指定；空着就先问，不自选）
 
@@ -34,13 +34,13 @@
 | # | 问题 | 推荐 | 备选 | 理由 | 状态 |
 |---|---|---|---|---|---|
 | 1 | 本轮主控 / 开发者 / 审查者 | —（所有者指定） | — | 2026-12-02 指定全由 Gemini 4 Neon (XHigh) 在 Antigravity 内完成，子 agent 隔离开发与只读审查 | 已裁定（2026-12-02），见「角色」 |
-| 2 | BACKLOG「撤销 ws 信任时是否连带取消该主控端在 Sunshine 里的配对」（影响 `ws hosts remove` 语义） | —（**无推荐项**） | ① 只撤销 ws 信任与配置，不碰 Sunshine 配对；② 连带取消该主控端在 Sunshine 中的配对（需在 02 新增配对记录与 unpair RPC） | 涉及信任撤销后是否保留旧串流权限的安全与产品取舍，不替所有者决定；裁定前 `ws hosts remove` 先只做移除主机配置、撤销本地锚定与 Actor 优雅退出 | **待所有者裁定（无推荐项，暂跳过 Sunshine unpair）** |
-| 3 | `XMI27A1` 跨端 `edid_hash` 不一致（02 § 3.2 待核对项实测推翻） | **先改 `02 § 3.2` 并把 `edid_hash` 算法收进 `ws-proto` 共用**：身份字段改用 `manufacturer(8..10) + product(10..12) + week/year(16..18)` + 优先取 `0xFF` ASCII 序列号描述符（去首尾空白），无 ASCII 序列号时回退 `EDID[12..16]`；同步更新 `ws-daemon` 与 `ws-agent` | 保留 `EDID[8..18]`，在 `displays.toml` 为每个输入口单独配置 `edid_hash` | 02 § 3.2 明确约定不一致时先改契约再改两端，优先取 `0xFF` ASCII 序列号可让 `XMI27A1` 在 Win/Mac 产出完全一致的 24 字符 `edid_hash` | 按推荐开工，待确认 |
-| 4 | 现场批次怎么安排 | **凡需人在场操作/目视的场景（拔插雷电线 20 次、实际切走显示器输入、SSH 未知主机密钥人工核对、锁屏/睡眠/重启感知、UAC/弹窗，以及并入的 R2 现场批次第 2 项虚拟屏目视）统一跳过并攒入本卡「现场批次」；单测/模拟/只读实测照常完成** | 分批打断所有者现场验证 | 遵循所有者「统一攒批、不中断编码」指示 | 按推荐开工，待确认 |
-| 5 | SSH 引导验收如何避开 Mac / Arch 已运行的 7443 服务及回滚 | **在 `ws-daemon` 补齐 04 § 1.1 第 6 步所需的 `ws-daemon net list --json`；SSH 引导全流程实测走隔离测试前缀 + 临时端口（如 `17443`，不碰 `7443` 生产服务与既有安装目录），验证投递/校验/安装/信任交换/端点生成/取消与回滚；对 `7443` 在运服务只做跨机联调（测完清测试信任项）；若按 #3 与 `net list` 需原地更新已安装 `ws-daemon`，按 R2 五步法持 `~/.ws-dev-7443.lock` 备份旧版升级并保留 `.bak` 回滚** | 停掉 `7443` 生产服务直接覆盖重装做引导测试 | 既实测全链路与失败回滚，又不破坏 R2 已验收的生产服务 | 按推荐开工，待确认 |
-| 6 | Windows 提权边界 | **产品代码（`ws-agent.exe` / `ws.exe`）与测试全程以当前普通用户运行（规则 7），不改防火墙/路由/网卡/`HKLM`/计划任务；命名管道用当前用户 SID 的 DACL，身份密钥用用户范围 DPAPI；仅允许用户态无提权安装 `cargo-deny@0.22.2` 到 `%USERPROFILE%\.cargo\bin`，需提权的步骤一律列给所有者** | 测试临时提权 | 严格遵守规则 7 与环境限制 § 5 B | 按推荐开工，待确认 |
-| 7 | GitHub 授权范围 | **参照 R1/R2，授权主控推送 `round-03`、开草稿 PR、查看/重跑 CI、逐条回复 Devin Review 评论；审查收口且 CI 全绿后，先请所有者确认再 `gh pr ready` 与 `gh pr merge --merge` 合入 `main`** | 每次 push / 重跑 CI 均单独请示 | 兼顾推进效率与所有者对合并 `main` 的最终控制 | 按推荐开工，待确认 |
-| 8 | `ws-cli` 遵守规则 6（`#![forbid(unsafe_code)]`）实现 02 § 4.1 命名管道服务端进程校验 | **`crates/ws-agent` 增加带默认 feature `"agent"` 的 `lib.rs`，把 Windows 命名管道客户端安全封装（取当前用户 SID + 连接管道 + `GetNamedPipeServerProcessId` / `QueryFullProcessImageNameW` 校验）放在规则 6 允许的 `crates/ws-agent/src/win32/ipc/`；`ws-cli` 在 Windows 下以 `default-features = false` 仅依赖该封装，保持 `#![forbid(unsafe_code)]` 且不引入 agent 网络/业务依赖** | 申请放宽规则 6 允许 `ws-cli` 写 `unsafe`；或放弃服务端映像路径校验 | 同时满足规则 6、02 § 4.1 与 `ws.exe` 轻量性 | 按推荐开工，待确认 |
+| 2 | BACKLOG「撤销 ws 信任时是否连带取消该主控端在 Sunshine 里的配对」（影响 `ws hosts remove` 语义） | —（**无推荐项**） | ① 只撤销 ws 信任与配置，不碰 Sunshine 配对；② 连带取消该主控端在 Sunshine 中的配对（需在 02 新增配对记录与 unpair RPC） | 涉及信任撤销后是否保留旧串流权限的安全与产品取舍，不替所有者决定；裁定前 `ws hosts remove` 先只做移除主机配置、撤销本地锚定与 Actor 优雅退出 | **已裁定（2026-12-02，不取消 Sunshine 配对：仅撤销 ws 信任与配置，已归档 BACKLOG-CLOSED）** |
+| 3 | `XMI27A1` 跨端 `edid_hash` 不一致（02 § 3.2 待核对项实测推翻） | **先改 `02 § 3.2` 并把 `edid_hash` 算法收进 `ws-proto` 共用**：身份字段改用 `manufacturer(8..10) + product(10..12) + week/year(16..18)` + 优先取 `0xFF` ASCII 序列号描述符（去首尾空白），无 ASCII 序列号时回退 `EDID[12..16]`；同步更新 `ws-daemon` 与 `ws-agent` | 保留 `EDID[8..18]`，在 `displays.toml` 为每个输入口单独配置 `edid_hash` | 02 § 3.2 明确约定不一致时先改契约再改两端，优先取 `0xFF` ASCII 序列号可让 `XMI27A1` 在 Win/Mac 产出完全一致的 24 字符 `edid_hash` | 已裁定（2026-12-02，按推荐） |
+| 4 | 现场批次怎么安排 | **凡需人在场操作/目视的场景（拔插雷电线 20 次、实际切走显示器输入、SSH 未知主机密钥人工核对、锁屏/睡眠/重启感知、UAC/弹窗，以及并入的 R2 现场批次第 2 项虚拟屏目视）统一跳过并攒入本卡「现场批次」；单测/模拟/只读实测照常完成** | 分批打断所有者现场验证 | 遵循所有者「统一攒批、不中断编码」指示 | 已裁定（2026-12-02，按推荐） |
+| 5 | SSH 引导验收如何避开 Mac / Arch 已运行的 7443 服务及回滚 | **在 `ws-daemon` 补齐 04 § 1.1 第 6 步所需的 `ws-daemon net list --json`；SSH 引导全流程实测走隔离测试前缀 + 临时端口（如 `17443`，不碰 `7443` 生产服务与既有安装目录），验证投递/校验/安装/信任交换/端点生成/取消与回滚；对 `7443` 在运服务只做跨机联调（测完清测试信任项）；若按 #3 与 `net list` 需原地更新已安装 `ws-daemon`，按 R2 五步法持 `~/.ws-dev-7443.lock` 备份旧版升级并保留 `.bak` 回滚** | 停掉 `7443` 生产服务直接覆盖重装做引导测试 | 既实测全链路与失败回滚，又不破坏 R2 已验收的生产服务 | 已裁定（2026-12-02，按推荐） |
+| 6 | Windows 提权边界 | **产品代码（`ws-agent.exe` / `ws.exe`）与测试全程以当前普通用户运行（规则 7），不改防火墙/路由/网卡/`HKLM`/计划任务；命名管道用当前用户 SID 的 DACL，身份密钥用用户范围 DPAPI；仅允许用户态无提权安装 `cargo-deny@0.22.2` 到 `%USERPROFILE%\.cargo\bin`，需提权的步骤一律列给所有者** | 测试临时提权 | 严格遵守规则 7 与环境限制 § 5 B | 已裁定（2026-12-02，按推荐） |
+| 7 | GitHub 授权范围 | **参照 R1/R2，授权主控推送 `round-03`、开草稿 PR、查看/重跑 CI、逐条回复 Devin Review 评论；审查收口且 CI 全绿后，先请所有者确认再 `gh pr ready` 与 `gh pr merge --merge` 合入 `main`** | 每次 push / 重跑 CI 均单独请示 | 兼顾推进效率与所有者对合并 `main` 的最终控制 | 已裁定（2026-12-02，按推荐） |
+| 8 | `ws-cli` 遵守规则 6（`#![forbid(unsafe_code)]`）实现 02 § 4.1 命名管道服务端进程校验 | **`crates/ws-agent` 增加带默认 feature `"agent"` 的 `lib.rs`，把 Windows 命名管道客户端安全封装（取当前用户 SID + 连接管道 + `GetNamedPipeServerProcessId` / `QueryFullProcessImageNameW` 校验）放在规则 6 允许的 `crates/ws-agent/src/win32/ipc/`；`ws-cli` 在 Windows 下以 `default-features = false` 仅依赖该封装，保持 `#![forbid(unsafe_code)]` 且不引入 agent 网络/业务依赖** | 申请放宽规则 6 允许 `ws-cli` 写 `unsafe`；或放弃服务端映像路径校验 | 同时满足规则 6、02 § 4.1 与 `ws.exe` 轻量性 | 已裁定（2026-12-02，按推荐） |
 
 ## 交付物
 
