@@ -29,11 +29,37 @@ pub struct GdmAutologin {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetcapStatus {
+    /// true 表示已确认该文件的能力集合（包含明确无 security.capability 属性的 ENODATA）；false 表示读取失败/未知。
+    pub known: bool,
     pub present: bool,
     pub permitted: Vec<String>,
     pub inheritable: Vec<String>,
     pub effective: bool,
     pub has_cap_sys_admin: bool,
+}
+
+impl SetcapStatus {
+    fn unknown() -> Self {
+        Self {
+            known: false,
+            present: false,
+            permitted: Vec::new(),
+            inheritable: Vec::new(),
+            effective: false,
+            has_cap_sys_admin: false,
+        }
+    }
+
+    fn absent() -> Self {
+        Self {
+            known: true,
+            present: false,
+            permitted: Vec::new(),
+            inheritable: Vec::new(),
+            effective: false,
+            has_cap_sys_admin: false,
+        }
+    }
 }
 
 fn current_username() -> Option<String> {
@@ -407,6 +433,7 @@ fn decode_capability_bytes(bytes: &[u8]) -> Option<SetcapStatus> {
     let permitted = capability_names(perm_low, perm_high);
     let has_cap_sys_admin = permitted.iter().any(|name| name == "cap_sys_admin");
     Some(SetcapStatus {
+        known: true,
         present: true,
         permitted,
         inheritable: capability_names(inh_low, inh_high),
@@ -415,20 +442,22 @@ fn decode_capability_bytes(bytes: &[u8]) -> Option<SetcapStatus> {
     })
 }
 
-pub fn sunshine_setcap() -> SetcapStatus {
-    let path = CString::new("/usr/bin/sunshine").expect("path has no NUL");
+fn setcap_for_path(file: &Path) -> SetcapStatus {
+    let Ok(path) = CString::new(file.as_os_str().as_encoded_bytes()) else {
+        return SetcapStatus::unknown();
+    };
     let name = CString::new("security.capability").expect("xattr name has no NUL");
     // SAFETY: path/name 是有效 NUL 结尾字符串；先以 NULL/0 查询长度，再分配足够缓冲区读取一次。
     let bytes = unsafe {
         let needed = libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0);
-        if needed <= 0 {
-            return SetcapStatus {
-                present: false,
-                permitted: Vec::new(),
-                inheritable: Vec::new(),
-                effective: false,
-                has_cap_sys_admin: false,
-            };
+        if needed < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA) {
+                return SetcapStatus::absent();
+            }
+            return SetcapStatus::unknown();
+        }
+        if needed == 0 {
+            return SetcapStatus::unknown();
         }
         let mut bytes = vec![0u8; needed as usize];
         let actual = libc::getxattr(
@@ -437,25 +466,23 @@ pub fn sunshine_setcap() -> SetcapStatus {
             bytes.as_mut_ptr().cast(),
             bytes.len(),
         );
-        if actual <= 0 {
-            return SetcapStatus {
-                present: false,
-                permitted: Vec::new(),
-                inheritable: Vec::new(),
-                effective: false,
-                has_cap_sys_admin: false,
-            };
+        if actual < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA) {
+                return SetcapStatus::absent();
+            }
+            return SetcapStatus::unknown();
+        }
+        if actual == 0 {
+            return SetcapStatus::unknown();
         }
         bytes.truncate(actual as usize);
         bytes
     };
-    decode_capability_bytes(&bytes).unwrap_or(SetcapStatus {
-        present: false,
-        permitted: Vec::new(),
-        inheritable: Vec::new(),
-        effective: false,
-        has_cap_sys_admin: false,
-    })
+    decode_capability_bytes(&bytes).unwrap_or_else(SetcapStatus::unknown)
+}
+
+pub fn sunshine_setcap() -> SetcapStatus {
+    setcap_for_path(Path::new("/usr/bin/sunshine"))
 }
 
 #[cfg(test)]
@@ -500,5 +527,25 @@ mod tests {
         bytes.truncate(3);
         assert_eq!(decode_capability_bytes(&bytes), None);
         assert_eq!(decode_capability_bytes(&[]), None);
+    }
+
+    // (review-2 #14) 文件存在且无 security.capability（ENODATA）⇒ known=true, has_cap_sys_admin=false；
+    // 文件不存在（ENOENT）⇒ known=false。
+    #[test]
+    fn setcap_enodata_is_known_false_and_enoent_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plain-bin");
+        std::fs::write(&file, b"elf").unwrap();
+        let status = setcap_for_path(&file);
+        assert!(
+            status.known,
+            "ENODATA on existing file must be known (cap absent)"
+        );
+        assert!(!status.present);
+        assert!(!status.has_cap_sys_admin);
+
+        let missing = setcap_for_path(&dir.path().join("does-not-exist"));
+        assert!(!missing.known, "ENOENT must remain unknown");
+        assert!(!missing.present);
     }
 }

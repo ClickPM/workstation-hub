@@ -151,7 +151,7 @@ pub fn linux_privacy_out(privacy: &LinuxPrivacy) -> LinuxPrivacyStatus {
         gdm_autologin_enabled: Some(privacy.gdm_autologin.enabled),
         sunshine_setcap: privacy
             .sunshine_setcap
-            .present
+            .known
             .then_some(privacy.sunshine_setcap.has_cap_sys_admin),
     }
 }
@@ -288,6 +288,7 @@ mod tests {
                 is_current_user: true,
             },
             sunshine_setcap: SetcapStatus {
+                known: true,
                 present: true,
                 permitted: vec!["cap_sys_admin".to_owned()],
                 inheritable: Vec::new(),
@@ -307,13 +308,18 @@ mod tests {
         let mut unknown = base.clone();
         unknown.gsd_power_user = gsd(None, None);
         assert_eq!(linux_privacy_out(&unknown).gsd_power_suspend_user, None);
-        // 无 i2c 访问 → false；setcap 缺失 → None。
-        let mut no_access = base.clone();
-        no_access.i2c.accessible = Vec::new();
-        no_access.sunshine_setcap.present = false;
-        let out = linux_privacy_out(&no_access);
+        // 无 i2c 访问 → false；明确无 capability 属性（known=true, present=false）→ Some(false)。
+        let mut no_cap = base.clone();
+        no_cap.i2c.accessible = Vec::new();
+        no_cap.sunshine_setcap.present = false;
+        no_cap.sunshine_setcap.has_cap_sys_admin = false;
+        let out = linux_privacy_out(&no_cap);
         assert_eq!(out.i2c_permission, Some(false));
-        assert_eq!(out.sunshine_setcap, None);
+        assert_eq!(out.sunshine_setcap, Some(false));
+        // 读取失败/未知（known=false）→ None。
+        let mut setcap_err = no_cap;
+        setcap_err.sunshine_setcap.known = false;
+        assert_eq!(linux_privacy_out(&setcap_err).sunshine_setcap, None);
     }
 
     // (review-2 #9) host.info 的同步系统探针必须在 blocking 线程而非 Tokio 工作线程上执行。
@@ -372,6 +378,7 @@ mod tests {
                     is_current_user: false,
                 },
                 sunshine_setcap: SetcapStatus {
+                    known: false,
                     present: false,
                     permitted: Vec::new(),
                     inheritable: Vec::new(),
