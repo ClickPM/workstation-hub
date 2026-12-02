@@ -1,0 +1,93 @@
+# Round 04 — ws-ui 最小版（两阶段）
+
+> 状态：阶段一进行中（环境门已通过）　里程碑：M1-④⑤　分支：`round-04`　基线：`origin/main` = `408567ced2f8525b9e183b9f88cc1bad7a92b5df`
+
+## 角色（由所有者指定；未指定不开工）
+
+- 开发者（主会话）：Devin Fusion / GPT 6.2 Sol（所有者 2026-12-02 指定）；协作角色使用 SWE 2.1。
+- 审查者：Devin Fusion 的独立只读审查角色 / SWE 2.1（所有者 2026-12-02 指定）；不复用实施会话，不改文件、不做 git 写操作、不跑构建，发起前核实执行方式。
+
+## 目标
+
+- **阶段一：画板阶段（与 R3 并行）。** 在 ROG `CKROG14AIR` 的独立 worktree `D:/variFlight_work/ws-r4` 交付 `ws-ui.exe`。用固定样例数据实现画板 01 / 02 的 R4 区域；不接 `ws-local`，不启动 `ws-agent`、不编排串流、不做 M1 验收。
+- **阶段二：接线与串流编排。** R3 合入 `main` 且所有者另行授权把 `main` 合入 `round-04` 后才启动。接 `ws-local` 快照与增量、实现一次性自动配对和独立窗口串流、切信道走 `/resume`，并做 E4 / M1 验收；`client-odin/ui` 只改数据绑定，不改布局与 token。
+
+## 前置
+
+- 阶段一：R1 工程骨架与 pins 已在基线；[E11](../round-00/E11-build-diagnostics.md) 已通过（设备丢失仅注入），[G1-UI](../round-00/G1-UI-cjk-dpi.md) 已通过（新版微软拼音）；只用实验结论，不移植 spike 源码。基线画板为 [01 / 02](../../design/README.md) 的 PNG 及 `Main.dc.html` / `MainDark.dc.html`，区域归属见 [`ROUNDS.md` § 2](../../ROUNDS.md)。
+- 阶段二：除 R3 与合并授权外，使用 E4 / E5 / [E6](../round-00/E6-sidecar-window.md) 结论；E6 验证独立顶层窗口，不做跨进程 owner / parent，V1 内嵌不在本轮。
+- 环境门（阶段 A）：ROG 上已通过，工具版本与 vendor 证据见「本轮实测」。未变更 pins，未开始产品实现。
+
+## 裁定门
+
+| # | 问题 | 推荐 | 备选 | 理由 | 状态 |
+|---|---|---|---|---|---|
+| 1 | 开发者与审查者用什么执行器和模型？ | 见「角色」 | — | 审查必须只读且模型独立 | 已裁定（2026-12-02） |
+| 2 | 画板 01 / 02 的 R5/R6 三卡怎么展示？ | **保留原网格位置；三张 R4 卡照画板，三处只留空白，不画卡框、文案或控件** | 只渲染 R4 三卡，允许重新排布 | 保留串流卡在第二行左列等构图，不提前交付剪贴板、环境策略、事件功能 | 已裁定（2026-12-02，按推荐） |
+| 3 | 主题以何者为准，回写到哪里？ | **保留一致的 Rex 色板，01 / 02 专用 token 按 `Main.dc.html`；新增 token 同步回写 `themes.json` 与两份默认 TOML** | 对冲突逐项另裁，不自动覆盖；若决定改画板，先改设计再实现 | `popup_bg` 当前 TOML 指向 `terminal.background`、JSON 指向 `interface.surface`，建议通用 ImGui 映射按 JSON 同步两份 TOML；真正涉及画板偏离时先记 `DIVERGENCE.md` 再裁定 | 已裁定（2026-12-02，按推荐） |
+| 4 | `ws-ui` 内存预算与 DXGI 适配器策略？ | **保留默认适配器；测内屏、外屏、回内屏及托盘稳态的 Private Bytes / 工作集，按基线提报预算** | 依窗口所在 DXGI output 选适配器，跨适配器时重建设备并专项验证 | G1-UI 的首次外屏增长约 73 MB，原因未证实；先量化，不把 spike 数字当产品阈值 | 已裁定（2026-12-02，按推荐） |
+| 5 | 阶段一是否单独审查？ | **阶段一做明确收口提交并保留草稿 PR；获准进入阶段二并完成后统一独立审查** | 阶段一先独立只读审查一次，接线完成后再审 | 不提前合并；覆盖接线后的端到端行为，仍按仓库审查门禁收口 | 已裁定（2026-12-02，按推荐） |
+| 6 | 是否授权分支推送和草稿 PR？ | **仅推送 `round-04` 并开目标为 `main` 的草稿 PR** | 暂仅在本地保留 | 并行进度可见；不含任何方向的合并、转正式或发布授权 | 已授权（2026-12-02，仅推送和草稿 PR） |
+| 7 | 画板只画了 `ws-agent` 已连接，怎么验证未运行态？ | **沿用状态栏和离线样例；启动只显示不可执行的占位，不拉起进程，按规则 3 记录视觉偏离** | 仅改既有状态文案，暂不展示启动入口；如需新增可操作入口，先补画板 | 覆盖缺 agent 的状态，不新增可执行功能或改动画板源 | 已裁定（2026-12-02，按推荐） |
+
+所有者确认按 2–7 的推荐执行。推送和草稿 PR 的授权不包括任何方向的合并；阶段二及其独立审查尚未启动。
+
+## 交付物
+
+- `client-odin/build/`：自写 `premake5.lua` 与构建入口，在 worktree 内生成产物，MSVC `/MT` + `/Z7` 构建钉定的 Capati/odin-imgui 静态库，Odin 链接 D3D11 / DXGI 并以 `/DEBUG:FULL` 输出 `ws-ui.exe` 与可归档 PDB。仅使用已裁定的 Odin Win32 绑定、Dear ImGui 和系统库；无新增直接第三方依赖。不编辑 vendor。
+- `client-odin/main.odin` 及 Win32 / 渲染 / 诊断实现：主窗口，关闭隐藏到托盘，隐藏后不等待帧句柄、不渲染，仅阻塞在 `MsgWaitForMultipleObjectsEx`；Per-Monitor V2，`WM_DPICHANGED` 重设比例与字号，`msyh.ttc` 动态字形与新版微软拼音（TSF）。若需实际文本框验证 IME，用受控的诊断入口，不新增产品页面或输入功能。
+- D3D11 使用 Flip-Model Waitable SwapChain，拥有并关闭帧延迟句柄；设备失效统一走 `imdx11.Shutdown` → `imwin32.Shutdown` → 释放渲染资源并关闭句柄 → 重建设备与后端。提供只用于验收的设备丢失注入与崩溃注入。`SetUnhandledExceptionFilter` → `MiniDumpWriteDump`（`WithThreadInfo | WithHandleData`）；不写密钥、凭据或业务数据到日志及诊断导出。
+- `client-odin/ui/theme.odin`：唯一运行时主题模块；合并 Rex 色板与画板浅 / 深主题的颜色、间距、圆角、字号，以及 R4 图标 / 缩略图样式值，支持两种外观切换。按裁定回写 `docs/ui-reference/themes/`，运行时不读取主题配置文件。页面不得内联样式字面量。
+- `client-odin/ui/`：标题栏和页头（连接点、主机名、系统版本、测试全部端点）、240 逻辑像素主机树（本机 / Mac / Arch、在线点及雷电、子项导航）、底部状态栏（agent 状态与雷电 / 有线 / Wi-Fi 出口图标）；不做画板未定义页面、菜单或 R5/R6 的子页逻辑。
+- `client-odin/ui/`：信道卡（Active / Standby 拓扑、地址、RTT、编辑端点占位）、显示器卡（当前视频源、输入源单选、「我手动切过输入」）、串流卡（固定预览 / 播放入口、分辨率 / 刷新率、Sunshine / moonlight-qt 信息、窗口 / 无边框全屏）。所有业务动作只提交 UI 意图。本轮样例可演示切换，不实际切输入、不连端点、不启动外部进程。画板的 Sunshine 版本文案是示例，不覆盖 pins。
+- `client-odin/ui/` 的只读 `UiState` 快照与事件回调接口，`client-odin/ui/mock_state.odin` 提供固定样例。视图不保存业务真相；预览不采屏。若有实际偏离，在允许范围内记入 `design/DIVERGENCE.md`，不修改画板或扩功能边界。
+
+## 验收
+
+| # | 检查 | 命令 / 期望 | 平台 |
+|---|---|---|---|
+| 1 | 构建与诊断符号 | 自写构建入口产出 `ws-ui.exe` / `ws-ui.pdb`；`dumpbin /dependents` 无 `VCRUNTIME` / `api-ms-win-crt-*` 等动态 CRT；仅用归档 PDB，调试器可解析 ImGui（如 `ImGui_ImplDX11_*`）；vendor HEAD 对 pins 且 `status --porcelain` 为空 | ROG |
+| 2 | 规则与范围 | 搜索并审阅 `client-odin/ui` 的样式值，只有主题模块定义；搜索并审阅 Odin 源码，确认无网络、TOML 配置、DDC / 电源等业务硬件 API 或跨进程窗口 owner / parent；`git diff --name-only <基线>...HEAD` 只含阶段一允许路径 | ROG |
+| 3 | 无人冒烟：渲染恢复 | 同一 PID 连续注入 10 次；逐次验证重建后有成功呈现，记录各轮稳定后的句柄数与私有内存，无持续增长。真实 TDR 仍属 BACKLOG P5，注入不替代真实 TDR | ROG |
+| 4 | 无人冒烟：托盘、转储 | 外部采样 60 s，托盘期帧增量为零、进程 CPU 增量近零；测试进程的受控崩溃产生可由调试器打开并解析触发堆栈的 minidump。不把转储或私有数据提交到仓库 | ROG |
+| 5 | 现场批次 | 下节各项由所有者在场确认；不以无人冒烟替代现场 | ROG |
+| 6 | 画板阶段封存 | 在上述验收完成后打出明确的画板收口提交，再用后继任务卡文档提交记录该 SHA；阶段二以 `git diff <画板收口SHA>..HEAD -- client-odin/ui` 核查只换数据绑定 | ROG |
+
+## 现场批次（待攒批，需人在场）
+
+- 浅 / 深两态逐区目视对照 `Main.png` / `MainDark.png`；按获准的规则核对留白和 agent 未运行态。
+- 在 ROG 自带屏 175% 与 XMI27A1 150% 之间拖动，核对字号、控件和清晰度；采集出入外屏和返回后的稳态内存与峰值。外屏未接则等待所有者，不代切显示器输入。
+- 从关闭到托盘隐藏、从托盘还原；新版微软拼音验证中文上屏与候选窗位置。若出现 UAC / SmartScreen，不代确认。锁屏 / 睡眠 / 重启不在本阶段操作范围。
+
+## 禁止
+
+- 除建 worktree 和读取基线外，不改 `D:/variFlight_work/workstation-hub` 与 `D:/variFlight_work/ws-r3`；后续开发、构建、测试、提交均在 `D:/variFlight_work/ws-r4`。阶段一允许写入 `client-odin/`（不编辑 `vendor/imgui/` 上游）、`rounds/round-04/`、`docs/ui-reference/themes/` 和确有偏离时的 `design/DIVERGENCE.md`。
+- 不改 `crates/`、`Cargo.toml`、`Cargo.lock`、`docs/architecture/02-protocol-and-ffi-spec.md`、`ROUNDS.md`、`rounds/BACKLOG.md`、`scripts/validate.sh`、`.github/workflows/ci.yml`；不跑 `cargo build` / `cargo test` / `cargo clippy`，不争用 `D:/target`。
+- 不提权、不改系统配置（网络 / 防火墙 / 电源 / 服务 / 计划任务 / `HKLM` / Defender 等），不碰 Parsec、Armoury Crate 或所有者其他应用；不重启、睡眠、注销或锁屏。结束本轮自己的后台原生进程用 `taskkill /PID <pid> /F` 或 PowerShell `Stop-Process`。
+
+## 代码审查
+
+- 审查器与模型见「角色」；按所有者裁定，阶段一封存并留草稿 PR，阶段二完成后统一独立审查。尚未发起审查，无 findings 或 PASS 结论。
+- 只读独立审查按 `docs/review-workflow.md`；前两轮 `--scope branch`，第 3 轮起 `--scope since --base <上一轮已审提交>`。采纳项整改后复审，0 high 才能收口。所有方向的合并时机由所有者决定。
+
+## 失败处理
+
+同一验收项针对性整改后连续 2 次验证仍不过 → 写 `rounds/round-04/BLOCKED.md`，停下呼人，不放宽标准。审查执行器硬失败时记录证据并停下，不回落到其他执行器。
+
+## 本轮实测
+
+### 2026-12-02 · 环境门（已通过）
+
+| 检查 | 命令与实测输出 |
+|---|---|
+| 隔离 / 机器 | `git branch --show-current` → `round-04`；`git rev-parse HEAD origin/main` → 两行均为 `408567ced2f8525b9e183b9f88cc1bad7a92b5df`；`hostname` → `ckROG14air`（Windows 主机名大小写等价） |
+| Odin | `odin version` → `dev-2026-11a` 安装目录，`dev-2026-11-nightly:9a69916`，与 pins 一致 |
+| premake / Git Bash | `premake5 --version` → `5.0.0`；`"/c/Program Files/Git/bin/bash.exe" --version` → `5.2.37(1)-release (x86_64-pc-msys)`；`git config --get core.autocrlf` → `true` |
+| MSVC | `vswhere.exe -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath` → VS 2022 `BuildTools`；用 PowerShell 调 `cmd.exe /c` 激活 `VC/Auxiliary/Build/vcvars64.bat` 后，`where cl` / `where lib` / `where dumpbin` 均位于 `VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64`；`cl /?` → `19.44.35229`，`lib /?` / `dumpbin /?` → `14.44.35229.0`，后两条打印用法后返回 1100，未编译 |
+| GitHub | `gh auth status --hostname github.com` → 已登录（退出码 0）；不记录凭据，登录不等于推送授权 |
+| ImGui | `"/c/Program Files/Git/bin/bash.exe" scripts/fetch-imgui.sh` 拉取成功；`git -C client-odin/vendor/imgui rev-parse HEAD` → `5402a803e04966bbaf1c3a4632ed44e1a59f9af8`（钉定 Dear ImGui `1.92.9b-docking`）；`git check-ignore -v client-odin/vendor/imgui/` 命中 `.gitignore:11`，vendor 与根仓 `git status --porcelain` 在写卡前均为空 |
+
+### 阶段一收口证据（待测）
+
+- 构建、无人冒烟、现场批次及资源预算：待测，未用 Phase 0′ 数据冒充产品结果。
+- 画板阶段收口提交 SHA：待填。
