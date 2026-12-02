@@ -1157,43 +1157,75 @@ impl StreamManager {
             return Err(err);
         }
 
-        // 等待 Moonlight pair 进程将配对证书落盘并正常退出；超时按精确 PID 终止。
-        match tokio::time::timeout(PAIR_EXIT_WAIT_TIMEOUT, pair_proc.wait_exit()).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(code)) => {
-                let err = StreamError::Internal(format!(
-                    "moonlight pair exited with non-zero code {code}"
-                ));
-                self.mark_error(&host_id, err.to_string()).await;
-                return Err(err);
-            }
-            Ok(Err(err)) => {
-                let _ = pair_proc.kill_by_pid().await;
-                self.mark_error(&host_id, err.to_string()).await;
-                return Err(err);
-            }
-            Err(_) => {
-                let _ = pair_proc.kill_by_pid().await;
-                let err = StreamError::Timeout(
-                    "moonlight pair did not exit after Sunshine accepted PIN".into(),
-                );
-                self.mark_error(&host_id, err.to_string()).await;
-                return Err(err);
-            }
-        }
-
-        // 读取便携 Moonlight.ini 中刚写入的客户端身份与服务端配对证书，持久化到 DPAPI 密文库。
+        // 实测（E5 / ROG↔130）：moonlight-qt 6.2.0 的 `pair` 在 Sunshine 接受 PIN 并把
+        // 客户端证书与 `srvcert` 写回便携 `Moonlight.ini` 后，会停留在主 GUI 窗口而不自动退出。
+        // 因此在有界窗口内同时等待：① 进程正常退出；② 便携 `Moonlight.ini` 落盘有效配对记录，
+        // 一旦落盘即按精确 PID 结束该 GUI 进程并持久化到 DPAPI。
         let ini_path = host_cwd
             .join("Moonlight Game Streaming Project")
             .join("Moonlight.ini");
-        let ini_text = std::fs::read_to_string(&ini_path)
-            .map_err(|e| StreamError::Internal(format!("read paired Moonlight.ini failed: {e}")))?;
-        let (parsed_client, parsed_hosts) = parse_moonlight_ini(&ini_text);
-        let parsed_host = parsed_hosts.into_iter().next().ok_or_else(|| {
-            StreamError::Internal(
-                "paired Moonlight.ini did not contain a paired host certificate".into(),
-            )
-        })?;
+        let need_client_id = existing_client.is_none();
+        let deadline = tokio::time::Instant::now() + PAIR_EXIT_WAIT_TIMEOUT;
+        let read_paired = || -> Option<(Option<MoonlightClientIdentity>, ParsedIniHost)> {
+            let text = std::fs::read_to_string(&ini_path).ok()?;
+            let (client, hosts) = parse_moonlight_ini(&text);
+            if need_client_id && client.is_none() {
+                return None;
+            }
+            let host = hosts.into_iter().next()?;
+            Some((client, host))
+        };
+
+        let mut pair_result: Option<(Option<MoonlightClientIdentity>, ParsedIniHost)> = None;
+        let mut proc_exited = false;
+        loop {
+            if let Some(found) = read_paired() {
+                pair_result = Some(found);
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let step = (deadline - now).min(Duration::from_millis(150));
+            tokio::select! {
+                exit_res = pair_proc.wait_exit() => {
+                    proc_exited = true;
+                    match exit_res {
+                        Ok(0) => {
+                            pair_result = read_paired();
+                            break;
+                        }
+                        Ok(code) => {
+                            let err = StreamError::Internal(format!(
+                                "moonlight pair exited with non-zero code {code}"
+                            ));
+                            self.mark_error(&host_id, err.to_string()).await;
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            let _ = pair_proc.kill_by_pid().await;
+                            self.mark_error(&host_id, err.to_string()).await;
+                            return Err(err);
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(step) => {}
+            }
+        }
+
+        if !proc_exited {
+            let _ = pair_proc.kill_by_pid().await;
+        }
+
+        let Some((parsed_client, parsed_host)) = pair_result else {
+            let err = StreamError::Timeout(
+                "moonlight pair did not persist paired host certificate after Sunshine accepted PIN"
+                    .into(),
+            );
+            self.mark_error(&host_id, err.to_string()).await;
+            return Err(err);
+        };
 
         let record = PairedHostRecord {
             host_id: host_id.clone(),
@@ -2216,5 +2248,75 @@ mod tests {
         let summary = mgr.stream_summary("mac-mini-m4").await;
         assert_eq!(summary.state, LocalStreamState::Error);
         assert!(summary.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn pair_succeeds_and_kills_exact_pid_when_moonlight_gui_lingers_after_ini_flush() {
+        struct LingeringPairRunner {
+            killed: Arc<StdMutex<Vec<u32>>>,
+        }
+        impl MoonlightProcessBackend for LingeringPairRunner {
+            fn locate_and_version(&self) -> Option<(PathBuf, String)> {
+                Some((PathBuf::from("Moonlight.exe"), "6.2.0".into()))
+            }
+            fn spawn_pair(
+                &self,
+                _exe: &Path,
+                cwd: &Path,
+                target_ip: IpAddr,
+                _pin: &PairPin,
+            ) -> Result<Box<dyn SpawnedProcess>, StreamError> {
+                let ini_path = cwd
+                    .join("Moonlight Game Streaming Project")
+                    .join("Moonlight.ini");
+                let ini = format!(
+                    "[General]\ncertificate=\"@ByteArray(CLICERT)\"\nkey=\"@ByteArray(CLIKEY)\"\nuniqueid=deadbeef01234567\nmdns=false\n\n[hosts]\nsize=1\n1\\hostname=mac-mini-m4\n1\\uuid=BBE9347E-769F-4E2C-1A05-443251F05E7A\n1\\mac=AA:BB:CC:DD:EE:FF\n1\\localaddress={target_ip}\n1\\localport=47989\n1\\manualaddress={target_ip}\n1\\manualport=47989\n1\\srvcert=\"@ByteArray(SRVCERT)\"\n1\\nvidiasw=false\n"
+                );
+                std::fs::write(ini_path, ini).unwrap();
+                // 模拟 moonlight-qt 6.2.0 写盘后停留 GUI 不退出（exit_immediately = false）。
+                Ok(Box::new(MockProc {
+                    pid: 7777,
+                    exit_immediately: false,
+                    killed_pids: self.killed.clone(),
+                    notify: Arc::new(Notify::new()),
+                }))
+            }
+            fn spawn_stream(
+                &self,
+                _exe: &Path,
+                _cwd: &Path,
+                _target_ip: IpAddr,
+                _opts: &StreamLaunchOpts,
+            ) -> Result<Box<dyn SpawnedProcess>, StreamError> {
+                unreachable!()
+            }
+            fn place_window(
+                &self,
+                _pid: u32,
+                _device_name: &str,
+                _borderless: bool,
+            ) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+
+        let dir = TempDir::new("pair-linger");
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let killed = Arc::new(StdMutex::new(Vec::new()));
+        let runner = Arc::new(LingeringPairRunner {
+            killed: killed.clone(),
+        });
+        let mgr = StreamManager::new(dir.0.clone(), "CKROG14AIR".into(), remote, runner, None);
+
+        let res = mgr
+            .pair(LocalStreamPairParams {
+                host_id: "mac-mini-m4".into(),
+                timeout_s: Some(15),
+            })
+            .await
+            .expect("lingering GUI pair must succeed once INI flushes");
+        assert!(res.paired);
+        assert!(mgr.is_paired("mac-mini-m4").await);
+        assert_eq!(killed.lock().unwrap().as_slice(), &[7777]);
     }
 }
