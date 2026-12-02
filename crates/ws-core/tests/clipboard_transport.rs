@@ -199,7 +199,7 @@ async fn clipboard_payload_roundtrip_mac_source_ack_once() {
     server.shutdown().await;
 }
 
-/// 流控回归：64 KiB 初始连接窗口（serve 侧 receive_window）下 >64KiB 双向正文
+/// 流控回归：64 KiB 单流窗口（serve 侧 stream_receive_window）下 >64KiB 双向正文
 /// 仍须完整通过滑动窗口，验证限速配置未截断大体量传输。
 #[tokio::test]
 async fn clipboard_large_payload_crosses_64k_window_both_directions() {

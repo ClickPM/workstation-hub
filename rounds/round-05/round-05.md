@@ -63,6 +63,11 @@
   6. `[P3]` `crates/ws-core/src/server.rs:1427-1431` 控制连接连接级 `receive_window` 为 64 KiB 与单流相同，Stream 0 积压可能饿死 Stream 2 续租 → **采纳** → 将控制连接 `receive_window` 调为 `512 * 1024`（8× 单流窗口，匹配 `send_window`）。
   7. `[P3]` `crates/ws-agent/src/clipboard.rs:528-570` Windows 入向在截止时刻附近提交后可能因外层 `timeout_at` 丢失 `recent` 与 `0x00` 确认 → **记 BACKLOG** → 窄窗口低概率项，已登记 `rounds/BACKLOG.md`。
   8. `[P3]` `crates/ws-daemon/src/clipboard.rs:206-210` 8 个保留会话上限映射为 `ticket_expired` 与 `02` 不一致 → **采纳** → 改为 `ErrorCode::Internal`。
+- **第 3 轮**（`f2e9406..f256c12`，`--scope since --base f2e9406`，Mac mini 隔离副本 `/tmp/ws-r5-review-r3/repo`，`agy --model claude-opus-5-5-high --sandbox --disable-slash-commands`，记录 `20261202-152022-79745-review.out.md`，退出码 `0`，审查前后 `HEAD` 均为 `f256c12`、`git status --porcelain` 均为空）：**`findings: 4（high 0 / P2 1 / P3 3）`**
+  1. `[P2]` `rounds/round-05/round-05.md:57-65` 第 2 轮整改提交 `f256c12` 缺 Windows 侧 clippy / test 实测命令与输出 → **采纳** → 补跑 ROG `scripts/validate.sh`（7/7 通过，308 passed）并把命令与输出回填「本轮实测」。
+  2. `[P3]` `crates/ws-agent/src/clipboard/tests.rs:186-188` SPKI 变更用例最后一条用 `&peer_a` + `&lease_a`，就算漏掉 `lease.lock_live()` 仍会被 `peer == peer_b` 过滤 → **采纳** → 改为 `&peer_b` + `&lease_a`，确保真正验证租约失效门禁。
+  3. `[P3]` `crates/ws-agent/src/clipboard/tests.rs:446-471` 超大 DIB 用例在系统序号为 `0`（如 CI Session 0）时会白过，且未覆盖 `process_inbound()` 入口 → **采纳** → 为 `ClipboardPort` 增加 `#[cfg(test)] new_mock` 与非零序号断言（同步修复 CI Windows runner 序号为 `0` 的失败），并补充直接调用 `coord.process_inbound(...)` 断言 `pulls == 0`。
+  4. `[P3]` `crates/ws-core/tests/clipboard_transport.rs:202-203`、`crates/ws-agent/src/clipboard/tests.rs:1` 两处注释与实现不符 → **采纳** → 更新为「64 KiB 单流窗口（serve 侧 stream_receive_window）」与真实协调器测试说明。
 
 ## 本轮实测
 
@@ -75,6 +80,9 @@
 - **2026-12-03 合入最新 `origin/main`（含 R4 `0ab4fc4`）后复测**：
   - Windows（`CARGO_TARGET_DIR='D:\target-r5' bash scripts/validate.sh`，日志 `D:\target-r5\validate-postmerge.log`）：7 步全绿（fmt / clippy `-D warnings` / `cargo test --workspace --locked` 共 306 passed, 0 failed / `cargo deny check` / `unsafe` 位置门 / `forbid(unsafe_code)` 门 / 画板索引一致性）。
   - Mac mini 隔离副本（`/tmp/ws-r5-mac-check/repo`，`CARGO_TARGET_DIR=/tmp/ws-r5-mac-target`）：`cargo clippy -p ws-daemon --all-targets --locked -- -D warnings` 通过，`cargo test -p ws-daemon --all-targets --locked` 通过（lib 204 passed + dispatch 16 passed，共 220 passed, 0 failed）。`17445` 无监听，生产 `7443` PID `1257` 未受影响。
+- **2026-12-03 第 2 / 3 轮整改后双端全量复测**：
+  - Mac mini 隔离副本（第 2 轮整改、`CARGO_TARGET_DIR=/tmp/ws-r5-mac-target`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过，`cargo test --workspace --locked` 全通过（`ws-agent` 50+1、`ws-cli` 8、`ws-core` 8+4+34+1+46+25、`ws-daemon` 12+204+16、`ws-proto` 6+76，共 491 passed, 0 failed）。
+  - ROG Windows（第 3 轮整改后，`CARGO_TARGET_DIR='D:\target-r5' bash scripts/validate.sh`，日志 `D:\target-r5\validate-r3fix.log`）：7 步全绿（fmt / clippy `-D warnings` / `cargo test --workspace --locked` 共 308 passed, 0 failed，含重写后的 4 条协调器真实入口单测与 `ws-cli` 元数据输出单测 / `cargo deny check` / `unsafe` 位置门 / `forbid(unsafe_code)` 门 / 画板索引一致性）。
 
 ## 现场批次
 

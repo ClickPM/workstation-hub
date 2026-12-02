@@ -51,6 +51,8 @@ pub struct ClipboardPort {
     changes: watch::Receiver<u32>,
     /// 写入侧共享状态。
     pub state: Arc<StdMutex<WinWriteState>>,
+    #[cfg(test)]
+    test_seq: Option<Arc<std::sync::atomic::AtomicU32>>,
 }
 
 impl ClipboardPort {
@@ -63,6 +65,19 @@ impl ClipboardPort {
             hwnd_raw,
             changes,
             state,
+            #[cfg(test)]
+            test_seq: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_mock(seq: Arc<std::sync::atomic::AtomicU32>) -> Self {
+        let (_tx, changes) = watch::channel(seq.load(std::sync::atomic::Ordering::Relaxed));
+        Self {
+            hwnd_raw: 0,
+            changes,
+            state: Default::default(),
+            test_seq: Some(seq),
         }
     }
 
@@ -73,6 +88,10 @@ impl ClipboardPort {
 
     /// 当前系统剪贴板序列号（不读取任何内容）。
     pub fn sequence(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(ref seq) = self.test_seq {
+            return seq.load(std::sync::atomic::Ordering::Relaxed);
+        }
         imp::sequence_number()
     }
 

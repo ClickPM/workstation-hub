@@ -1,4 +1,4 @@
-//! 协调器纯状态测试：租约取消语义、recent 有界最新在前；绝不触碰真实剪贴板。
+//! 协调器状态与调度测试（含真实 HostRegistry、QUIC 夹具与 mock 剪贴板序号）；绝不触碰真实系统剪贴板。
 
 use super::*;
 
@@ -183,8 +183,8 @@ async fn clipboard_peer_tagged_recent_hidden_on_spki_change() {
     assert!(snap_b.items[0].recent.is_empty());
     let (row_b, _) = coord.snapshot_row("mac").await;
     assert!(row_b.expect("row").recent.is_empty());
-    // 失效租约再写也不复活。
-    coord.record_entry("mac", &peer_a, &lease_a, test_entry(2));
+    // 用当前 pinned 身份（peer_b）配已失效租约（lease_a）再写，仍被 lease.lock_live() 拦截。
+    coord.record_entry("mac", &peer_b, &lease_a, test_entry(2));
     assert!(coord.snapshot(Some("mac")).await.items[0].recent.is_empty());
 
     reg.shutdown().await;
@@ -198,8 +198,7 @@ mod coord_dispatch_tests {
     use crate::paths::AgentPaths;
     use crate::registry::RegistryConfig;
     use std::net::{Ipv4Addr, SocketAddr};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::watch;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use ws_core::channel::{ChannelParams, ManualEnvironment};
     use ws_core::identity::Identity;
     use ws_core::server::{PeerInfo, ServerConfig, ServiceHandler, serve};
@@ -241,6 +240,7 @@ mod coord_dispatch_tests {
         Arc<HostRegistry>,
         Arc<ClipboardCoordinator>,
         ClipboardPort,
+        Arc<AtomicU32>,
         HostId,
         ClipboardRoute,
         Arc<PullCounterHandler>,
@@ -328,10 +328,10 @@ mod coord_dispatch_tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        let (_tx, rx) = watch::channel(1u32);
-        let port = ClipboardPort::new(0, rx, Default::default());
+        let seq = Arc::new(AtomicU32::new(100));
+        let port = ClipboardPort::new_mock(seq.clone());
         let coord = ClipboardCoordinator::new(reg.clone(), Some(port.clone()));
-        (root, reg, coord, port, peer_id, route, handler, srv)
+        (root, reg, coord, port, seq, peer_id, route, handler, srv)
     }
 
     fn text_offer(seq: u64) -> ClipOffer {
@@ -349,12 +349,11 @@ mod coord_dispatch_tests {
 
     #[tokio::test]
     async fn clipboard_delayed_offer_baseline_not_resampled() {
-        let (root, reg, coord, port, peer_id, route, handler, srv) =
+        let (root, reg, coord, port, seq, peer_id, route, handler, srv) =
             setup_live_clipboard_coord("baseline").await;
-        let current_seq = port.sequence();
-        assert_ne!(current_seq, 0);
+        assert_eq!(port.sequence(), 100);
 
-        // 1. offer() 必须在入队瞬间捕获当前 OS 序号并写入 Job。
+        // 1. offer() 必须在入队瞬间捕获当前序号（100）写入 Job。
         coord.offer(
             "mac".into(),
             peer_id,
@@ -364,23 +363,13 @@ mod coord_dispatch_tests {
         );
         let mut rx = coord.jobs_rx.lock().expect("jobs rx").take().unwrap();
         let Job::Inbound(queued) = rx.try_recv().expect("offer must be queued");
-        assert_eq!(queued.expected_os_seq, current_seq);
+        assert_eq!(queued.expected_os_seq, 100);
 
-        // 2. 携带过时基线序号调用 process_inbound：绝不重新采样，必须在发 ClipboardPull 前退出。
+        // 2. 本机序号推进到 101 后把同一 queued Job 交给 process_inbound：
+        //    绝不重新采样，必须在发 ClipboardPull 前退出。
+        seq.store(101, Ordering::Relaxed);
         let (notify_tx, mut notify_rx) = mpsc::channel(4);
-        coord
-            .process_inbound(
-                OfferJob {
-                    host_id: "mac".into(),
-                    peer: peer_id,
-                    session: route.session_id,
-                    instance: route.instance_id,
-                    offer: text_offer(2),
-                    expected_os_seq: current_seq.wrapping_sub(1),
-                },
-                &notify_tx,
-            )
-            .await;
+        coord.process_inbound(*queued, &notify_tx).await;
         assert_eq!(handler.pulls.load(Ordering::SeqCst), 0);
         assert!(notify_rx.try_recv().is_err());
 
@@ -391,9 +380,10 @@ mod coord_dispatch_tests {
 
     #[tokio::test]
     async fn clipboard_offer_proof_exact_session_instance() {
-        let (root, reg, coord, port, peer_id, route, handler, srv) =
+        let (root, reg, coord, port, _seq, peer_id, route, handler, srv) =
             setup_live_clipboard_coord("proof").await;
         let current_seq = port.sequence();
+        assert_eq!(current_seq, 100);
         let (notify_tx, mut notify_rx) = mpsc::channel(4);
 
         let wrong_session = SessionId::from({
@@ -444,8 +434,9 @@ mod coord_dispatch_tests {
 
     #[tokio::test]
     async fn clipboard_oversized_dib_offer_rejected_before_pull() {
-        let (root, reg, coord, _port, peer_id, route, handler, srv) =
+        let (root, reg, coord, port, _seq, peer_id, route, handler, srv) =
             setup_live_clipboard_coord("dibcap").await;
+        assert_ne!(port.sequence(), 0);
         let big_image = ClipOffer {
             offer_id: OfferId::from([0x55; 16]),
             origin: ClipboardOrigin::Macos,
@@ -461,14 +452,30 @@ mod coord_dispatch_tests {
             peer_id,
             route.session_id,
             route.instance_id,
-            big_image,
+            big_image.clone(),
         );
         let mut rx = coord.jobs_rx.lock().expect("jobs rx").take().unwrap();
         assert!(
             rx.try_recv().is_err(),
             "oversized DIB offer must be dropped before enqueue"
         );
+
+        let (notify_tx, mut notify_rx) = mpsc::channel(4);
+        coord
+            .process_inbound(
+                OfferJob {
+                    host_id: "mac".into(),
+                    peer: peer_id,
+                    session: route.session_id,
+                    instance: route.instance_id,
+                    offer: big_image,
+                    expected_os_seq: port.sequence(),
+                },
+                &notify_tx,
+            )
+            .await;
         assert_eq!(handler.pulls.load(Ordering::SeqCst), 0);
+        assert!(notify_rx.try_recv().is_err());
 
         reg.shutdown().await;
         srv.shutdown().await;
