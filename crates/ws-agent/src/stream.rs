@@ -1242,10 +1242,11 @@ impl StreamManager {
         if !self.is_pairing_gen_valid(&host_id, pair_gen).await
             || !self.remote.host_exists(&host_id).await
         {
+            let msg = format!("pairing cancelled or host '{host_id}' removed");
             self.clear_pair_tracking_if_gen(&host_id, pair_gen).await;
-            return Err(StreamError::Internal(format!(
-                "pairing cancelled or host '{host_id}' removed"
-            )));
+            self.mark_error_if_gen(&host_id, pair_gen, msg.clone())
+                .await;
+            return Err(StreamError::Internal(msg));
         }
 
         // 规则 8：PIN 仅封装在 PairPin 中，绝不写入日志或错误文本。
@@ -1336,12 +1337,13 @@ impl StreamManager {
         // 若在 pair_begin 期间已被 stop_local_only 取消或主机被移除，立即清理并不等待 INI 落盘。
         let still_pairing_after_rpc = self.is_pairing_gen_valid(&host_id, pair_gen).await;
         if !still_pairing_after_rpc || !self.remote.host_exists(&host_id).await {
+            let msg = format!("pairing cancelled or host '{host_id}' removed");
             let _ = self.remote.pair_cancel(&host_id).await;
             self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen)
                 .await;
-            return Err(StreamError::Internal(format!(
-                "pairing cancelled or host '{host_id}' removed"
-            )));
+            self.mark_error_if_gen(&host_id, pair_gen, msg.clone())
+                .await;
+            return Err(StreamError::Internal(msg));
         }
 
         // 实测（E5 / ROG↔130）：moonlight-qt 6.2.0 的 `pair` 在 Sunshine 接受 PIN 并把
@@ -1465,10 +1467,11 @@ impl StreamManager {
 
         let Some(next_persisted) = next_persisted else {
             drop(_persist_guard);
+            let msg = format!("pairing cancelled or host '{host_id}' removed before persisting");
             let _ = self.remote.pair_cancel(&host_id).await;
-            return Err(StreamError::Internal(format!(
-                "pairing cancelled or host '{host_id}' removed before persisting"
-            )));
+            self.mark_error_if_gen(&host_id, pair_gen, msg.clone())
+                .await;
+            return Err(StreamError::Internal(msg));
         };
 
         if let Err(err) = self.save_persisted_async(next_persisted.clone()).await {
@@ -1501,10 +1504,11 @@ impl StreamManager {
         if let Some(prev_snapshot) = rollback_snapshot {
             let _ = self.save_persisted_async(prev_snapshot).await;
             drop(_persist_guard);
+            let msg = format!("pairing cancelled or host '{host_id}' removed during persist");
             let _ = self.remote.pair_cancel(&host_id).await;
-            return Err(StreamError::Internal(format!(
-                "pairing cancelled or host '{host_id}' removed during persist"
-            )));
+            self.mark_error_if_gen(&host_id, pair_gen, msg.clone())
+                .await;
+            return Err(StreamError::Internal(msg));
         }
         drop(_persist_guard);
         self.emit_change(&host_id);
@@ -1868,9 +1872,12 @@ impl StreamManager {
                 .get(host_id)
                 .is_some_and(|s| s.generation == generation);
         if !still_valid_before_spawn {
-            return Err(StreamError::Internal(format!(
+            let msg = format!(
                 "stream launch for '{host_id}' was superseded or host removed before spawn"
-            )));
+            );
+            self.mark_error_if_gen(host_id, generation, msg.clone())
+                .await;
+            return Err(StreamError::Internal(msg));
         }
 
         let proc_box = match self.runner.spawn_stream(&exe, &host_cwd, target_ip, &opts) {
@@ -3603,5 +3610,164 @@ mod tests {
             mgr3.stream_summary("mac-mini-m4").await.state,
             LocalStreamState::Idle
         );
+    }
+
+    #[tokio::test]
+    async fn host_removed_without_stop_does_not_leave_pairing_or_starting_stuck() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct FlippingHostRemote {
+            inner: Arc<MockRemote>,
+            exists: Arc<AtomicBool>,
+            flip_false_on_pair_begin: Arc<AtomicBool>,
+            flip_false_after_n_exists: Arc<AtomicUsize>,
+            exists_calls: Arc<AtomicUsize>,
+        }
+        impl StreamRemoteBackend for FlippingHostRemote {
+            fn host_exists(&self, host_id: &str) -> BoxFuture<'_, bool> {
+                let n = self.exists_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let threshold = self.flip_false_after_n_exists.load(Ordering::SeqCst);
+                if threshold > 0 && n >= threshold {
+                    self.exists.store(false, Ordering::SeqCst);
+                }
+                let ok = host_id == "mac-mini-m4" && self.exists.load(Ordering::SeqCst);
+                Box::pin(async move { ok })
+            }
+            fn host_os(&self, host_id: &str) -> BoxFuture<'_, Option<LocalOs>> {
+                self.inner.host_os(host_id)
+            }
+            fn active_endpoint(
+                &self,
+                host_id: &str,
+            ) -> BoxFuture<'_, Option<(String, SocketAddr)>> {
+                self.inner.active_endpoint(host_id)
+            }
+            fn pair_begin(
+                &self,
+                host_id: &str,
+                pin: PairPin,
+                client_name: String,
+                timeout_s: u32,
+            ) -> BoxFuture<'_, Result<(), StreamError>> {
+                if self.flip_false_on_pair_begin.load(Ordering::SeqCst) {
+                    // 模拟 hosts.toml 热重载移除主机：host_exists 变为 false，但未调用 stop_local_only。
+                    self.exists.store(false, Ordering::SeqCst);
+                }
+                self.inner.pair_begin(host_id, pin, client_name, timeout_s)
+            }
+            fn pair_cancel(&self, host_id: &str) -> BoxFuture<'_, Result<(), StreamError>> {
+                self.inner.pair_cancel(host_id)
+            }
+            fn end_session(&self, host_id: &str) -> BoxFuture<'_, Result<(), StreamError>> {
+                self.inner.end_session(host_id)
+            }
+            fn ensure_capture_target(
+                &self,
+                host_id: &str,
+                target: CaptureTarget,
+            ) -> BoxFuture<'_, Result<EnsureCaptureTargetResult, StreamError>> {
+                self.inner.ensure_capture_target(host_id, target)
+            }
+            fn requires_virtual_capture(&self, host_id: &str) -> BoxFuture<'_, bool> {
+                self.inner.requires_virtual_capture(host_id)
+            }
+            fn monitor_device_name(&self, monitor_id: &str) -> BoxFuture<'_, Option<String>> {
+                self.inner.monitor_device_name(monitor_id)
+            }
+        }
+
+        let dir = TempDir::new("r3-host-removed");
+        let base_remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let exists = Arc::new(AtomicBool::new(true));
+        let flip_on_pair_begin = Arc::new(AtomicBool::new(true));
+        let flip_after_n = Arc::new(AtomicUsize::new(0));
+        let exists_calls = Arc::new(AtomicUsize::new(0));
+        let runner = MockRunner::new();
+        let mgr = StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            Arc::new(FlippingHostRemote {
+                inner: base_remote.clone(),
+                exists: exists.clone(),
+                flip_false_on_pair_begin: flip_on_pair_begin.clone(),
+                flip_false_after_n_exists: flip_after_n.clone(),
+                exists_calls: exists_calls.clone(),
+            }),
+            runner.clone(),
+            None,
+        );
+
+        // 1. pair 期间 host_exists 翻转为 false（无 stop_local_only）：
+        //    必须杀掉 pair_proc、调用 pair_cancel、把状态从 Pairing 复位为 Error（is_streaming == false）。
+        let pair_err = mgr
+            .pair(LocalStreamPairParams {
+                host_id: "mac-mini-m4".into(),
+                timeout_s: Some(15),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(pair_err.error_code(), ErrorCode::Internal);
+        assert!(!mgr.is_streaming("mac-mini-m4").await);
+        assert_eq!(
+            mgr.stream_summary("mac-mini-m4").await.state,
+            LocalStreamState::Error
+        );
+        assert_eq!(runner.killed_pids.lock().unwrap().len(), 1);
+        assert!(!mgr.is_paired("mac-mini-m4").await);
+
+        // 重新加入主机后，再次 pair 必须成功（证明未卡在 Pairing）。
+        flip_on_pair_begin.store(false, Ordering::SeqCst);
+        exists.store(true, Ordering::SeqCst);
+        let paired = mgr
+            .pair(LocalStreamPairParams {
+                host_id: "mac-mini-m4".into(),
+                timeout_s: Some(15),
+            })
+            .await
+            .expect("re-added host pair must succeed");
+        assert!(paired.paired);
+
+        // 2. start -> launch_on_endpoint 的 prepare_host_dir 之后、spawn_stream 之前
+        //    （第 3 次 host_exists 调用：1=start(), 2=launch_on_endpoint() 入口, 3=still_valid_before_spawn）
+        //    host_exists 翻转为 false（无 stop_local_only）：
+        //    必须把状态从 Starting 复位为 Error（is_streaming == false），且不启动 moonlight。
+        exists_calls.store(0, Ordering::SeqCst);
+        flip_after_n.store(3, Ordering::SeqCst);
+        let start_err = mgr
+            .start(LocalStreamStartParams {
+                host_id: "mac-mini-m4".into(),
+                display_mode: Some(LocalStreamDisplayMode::Windowed),
+                resolution: Some("1920x1080".into()),
+                fps: Some(60),
+                bitrate_kbps: None,
+                absolute_mouse: None,
+                monitor_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(start_err.error_code(), ErrorCode::Internal);
+        assert!(!mgr.is_streaming("mac-mini-m4").await);
+        assert_eq!(
+            mgr.stream_summary("mac-mini-m4").await.state,
+            LocalStreamState::Error
+        );
+
+        // 重新加入主机后，再次 start 必须成功（证明未卡在 Starting）。
+        flip_after_n.store(0, Ordering::SeqCst);
+        exists.store(true, Ordering::SeqCst);
+        let started = mgr
+            .start(LocalStreamStartParams {
+                host_id: "mac-mini-m4".into(),
+                display_mode: Some(LocalStreamDisplayMode::Windowed),
+                resolution: Some("1920x1080".into()),
+                fps: Some(60),
+                bitrate_kbps: None,
+                absolute_mouse: None,
+                monitor_id: None,
+            })
+            .await
+            .expect("re-added host start must succeed");
+        assert_eq!(started.state, LocalStreamState::Streaming);
+        mgr.shutdown().await;
     }
 }
