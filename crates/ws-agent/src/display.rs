@@ -218,7 +218,7 @@ impl RemoteDisplayBackend for RegistryRemoteDisplay {
         Box::pin(async move {
             let handle = self
                 .registry
-                .channel_handle(&host_id)
+                .active_channel_handle(&host_id)
                 .await
                 .ok_or_else(|| DisplayError::NotFound(format!("host '{host_id}' unavailable")))?;
             let res = handle
@@ -248,7 +248,7 @@ impl RemoteDisplayBackend for RegistryRemoteDisplay {
         Box::pin(async move {
             let handle = self
                 .registry
-                .channel_handle(&host_id)
+                .active_channel_handle(&host_id)
                 .await
                 .ok_or_else(|| DisplayError::NotFound(format!("host '{host_id}' unavailable")))?;
             let res = handle
@@ -279,7 +279,7 @@ impl RemoteDisplayBackend for RegistryRemoteDisplay {
         Box::pin(async move {
             let handle = self
                 .registry
-                .channel_handle(&host_id)
+                .active_channel_handle(&host_id)
                 .await
                 .ok_or_else(|| DisplayError::NotFound(format!("host '{host_id}' unavailable")))?;
             let res = handle
@@ -304,7 +304,7 @@ impl RemoteDisplayBackend for RegistryRemoteDisplay {
         Box::pin(async move {
             let handle = self
                 .registry
-                .channel_handle(&host_id)
+                .active_channel_handle(&host_id)
                 .await
                 .ok_or_else(|| DisplayError::NotFound(format!("host '{host_id}' unavailable")))?;
             let res = handle
@@ -1422,5 +1422,102 @@ mod tests {
             let vcp = ddc_task.await.expect("ddc join").expect("ddc ok");
             assert_eq!(vcp.value, 16);
         });
+    }
+
+    #[tokio::test]
+    async fn displays_snapshot_short_circuits_non_active_remote_hosts_immediately() {
+        use crate::check::CheckOptions;
+        use crate::paths::AgentPaths;
+        use crate::registry::RegistryConfig;
+        use ws_core::channel::{ChannelParams, ManualEnvironment};
+        use ws_core::identity::Identity;
+        use ws_proto::config::hosts::{EndpointConfig, HostConfig, LinkKind, Os};
+        use ws_proto::wire::Capability;
+
+        let root = std::env::temp_dir().join(format!(
+            "wsh-display-offline-snap-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let identity = Identity::generate().unwrap();
+        let env = Arc::new(ManualEnvironment::new());
+        let registry = Arc::new(
+            HostRegistry::load_and_start(RegistryConfig {
+                paths,
+                identity: identity.clone(),
+                env,
+                channel_params: ChannelParams::default(),
+                capabilities: vec![Capability::Ddc],
+                check_options: CheckOptions::default(),
+                self_write_suppressor: None,
+                notifications: None,
+            })
+            .await
+            .unwrap(),
+        );
+
+        for (id, port, hex_byte) in [
+            ("mac-mini-m4", 19991u16, "aa"),
+            ("arch-130", 19992u16, "bb"),
+        ] {
+            registry
+                .upsert_trusted_host(HostConfig {
+                    id: id.into(),
+                    label: id.into(),
+                    os: Os::Macos,
+                    enabled: true,
+                    pinned_spki_sha256: hex_byte.repeat(32).parse().unwrap(),
+                    ssh_bootstrap_target: id.into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "lan".into(),
+                        priority: 1,
+                        addr: format!("127.0.0.1:{port}").parse().unwrap(),
+                        kind_hint: LinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                })
+                .await
+                .unwrap();
+        }
+
+        // 离线主机在 registry 中已有 Connecting 状态的 ChannelHandle，但 active_channel_handle 必须返回 None。
+        for id in ["mac-mini-m4", "arch-130"] {
+            assert!(
+                registry.channel_handle(id).await.is_some(),
+                "channel_handle should still expose Connecting handle for {id}"
+            );
+            assert!(
+                registry.active_channel_handle(id).await.is_none(),
+                "active_channel_handle must return None while {id} is not Active"
+            );
+        }
+
+        let coord = DisplayCoordinator::new(
+            DisplayCoordinatorConfig::new(
+                identity.host_id().to_string(),
+                DisplaysFile { monitors: vec![] },
+            ),
+            Arc::new(MockLocalDdc::new(Ok((0, 0)))),
+            Arc::new(RegistryRemoteDisplay::new(registry.clone())),
+        );
+
+        let started = Instant::now();
+        let snap = coord.displays_snapshot().await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "displays_snapshot with 2 non-Active hosts must short-circuit immediately, took {elapsed:?}"
+        );
+        assert!(
+            snap.items.iter().all(|d| d.host_id == MASTER_HOST_ID),
+            "offline remote hosts should be skipped while preserving local displays: {:?}",
+            snap.items
+        );
+
+        registry.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

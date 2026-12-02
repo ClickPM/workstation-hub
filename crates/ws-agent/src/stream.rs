@@ -820,7 +820,7 @@ impl StreamRemoteBackend for RegistryStreamRemote {
         Box::pin(async move {
             let handle = self
                 .registry
-                .channel_handle(&id)
+                .active_channel_handle(&id)
                 .await
                 .ok_or_else(|| StreamError::NotReachable(id.clone()))?;
             let res = handle
@@ -848,7 +848,7 @@ impl StreamRemoteBackend for RegistryStreamRemote {
         Box::pin(async move {
             let handle = self
                 .registry
-                .channel_handle(&id)
+                .active_channel_handle(&id)
                 .await
                 .ok_or_else(|| StreamError::NotReachable(id.clone()))?;
             let res = handle
@@ -872,7 +872,7 @@ impl StreamRemoteBackend for RegistryStreamRemote {
         Box::pin(async move {
             let handle = self
                 .registry
-                .channel_handle(&id)
+                .active_channel_handle(&id)
                 .await
                 .ok_or_else(|| StreamError::NotReachable(id.clone()))?;
             let res = handle
@@ -900,7 +900,7 @@ impl StreamRemoteBackend for RegistryStreamRemote {
         Box::pin(async move {
             let handle = self
                 .registry
-                .channel_handle(&id)
+                .active_channel_handle(&id)
                 .await
                 .ok_or_else(|| StreamError::NotReachable(id.clone()))?;
             let res = handle

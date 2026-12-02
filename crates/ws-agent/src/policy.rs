@@ -132,7 +132,7 @@ impl PolicyExecutor for LivePolicyExecutor {
     ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
         let host_id = host_id.to_owned();
         Box::pin(async move {
-            let Some(handle) = self.registry.channel_handle(&host_id).await else {
+            let Some(handle) = self.registry.active_channel_handle(&host_id).await else {
                 return Err(PolicyExecError::Failed(format!(
                     "host '{host_id}' has no active channel"
                 )));
@@ -160,7 +160,7 @@ impl PolicyExecutor for LivePolicyExecutor {
     ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
         let host_id = host_id.to_owned();
         Box::pin(async move {
-            let Some(handle) = self.registry.channel_handle(&host_id).await else {
+            let Some(handle) = self.registry.active_channel_handle(&host_id).await else {
                 return Ok(());
             };
             handle

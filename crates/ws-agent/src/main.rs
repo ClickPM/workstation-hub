@@ -438,7 +438,7 @@ mod daemon {
         }
 
         async fn refresh_host_metadata(&self, host_id: &str) {
-            let Some(handle) = self.registry.channel_handle(host_id).await else {
+            let Some(handle) = self.registry.active_channel_handle(host_id).await else {
                 return;
             };
             let mut os_version: Option<String> = None;
@@ -3134,7 +3134,7 @@ hpd_on_switch_away = "kept"
                     DisplaysFile::from_toml_str(&displays_toml).unwrap(),
                 ),
                 Arc::new(StaticLocalDdc),
-                Arc::new(EmptyRemoteDisplay),
+                Arc::new(RegistryRemoteDisplay::new(registry.clone())),
             ));
             let policy = Arc::new(
                 PolicyEngine::load(
@@ -3179,8 +3179,15 @@ hpd_on_switch_away = "kept"
                 host_meta: Arc::new(StdMutex::new(HashMap::new())),
             });
 
-            // 1. 快照携带 agent 的 hostname / os_version / outlets 与显示器的 label / inputs。
+            // 1. 快照携带 agent 的 hostname / os_version / outlets 与显示器的 label / inputs，
+            //    且在远端主机处于非 Active（Connecting）状态时立即返回不阻塞 10s RPC 超时。
+            let snap_started = std::time::Instant::now();
             let snap = service.snapshot().await;
+            let snap_elapsed = snap_started.elapsed();
+            assert!(
+                snap_elapsed < Duration::from_millis(500),
+                "AgentLocalService::snapshot with non-Active host must complete immediately, took {snap_elapsed:?}"
+            );
             let health: SnapshotHealth = decode_raw(&snap.health).unwrap();
             let agent_entry = health.items.iter().find(|e| e.id == "agent").unwrap();
             assert_eq!(agent_entry.hostname.as_deref(), Some("CKROG14AIR"));

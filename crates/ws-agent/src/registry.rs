@@ -269,10 +269,22 @@ impl HostRegistry {
         st.file.hosts.iter().find(|h| h.id == host_id).cloned()
     }
 
-    /// 获取指定主机的活跃 [`ChannelHandle`]（供显示器协调器与策略引擎发 RPC）。
+    /// 获取指定主机的 [`ChannelHandle`]（含尚未进入 Active 的连接，供测试与状态订阅使用）。
     pub async fn channel_handle(&self, host_id: &str) -> Option<ChannelHandle> {
         let st = self.state.lock().await;
         st.actors.get(host_id).and_then(|e| e.handle.clone())
+    }
+
+    /// 获取指定主机当前处于 [`ChannelState::Active`] 的 [`ChannelHandle`]（供业务 RPC 调用）；
+    /// 主机未配置、未启用或通道尚未进入 Active 时立即返回 `None`，避免阻塞等待 RPC 超时。
+    pub async fn active_channel_handle(&self, host_id: &str) -> Option<ChannelHandle> {
+        let st = self.state.lock().await;
+        let handle = st.actors.get(host_id)?.handle.as_ref()?;
+        if handle.status().borrow().state == ChannelState::Active {
+            Some(handle.clone())
+        } else {
+            None
+        }
     }
 
     /// 返回指定主机当前 Active 端点的 `(endpoint_id, addr)`；未处于 Active 时返回 `None`。
