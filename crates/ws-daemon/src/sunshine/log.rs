@@ -234,18 +234,36 @@ pub fn selected_displays(run: &str) -> Vec<u32> {
         .collect()
 }
 
-/// 最近一次 `Configuring selected display (N) to stream` 选择及其之后的日志切片。
-fn last_selected_display(run: &str) -> Option<(u32, &str)> {
+struct LastSelection<'a> {
+    id: u32,
+    after: &'a str,
+    prev: Option<(u32, &'a str)>,
+}
+
+/// 最近一次 `Configuring selected display (N) to stream` 选择及其之后的日志切片，
+/// 以及（若存在）前一次选择的编号与两次选择之间的日志切片。
+fn last_selected_display(run: &str) -> Option<LastSelection<'_>> {
     let mut offset = 0usize;
-    let mut latest = None;
+    let mut prev: Option<(u32, usize)> = None;
+    let mut latest: Option<(u32, usize, usize)> = None;
     for chunk in run.split_inclusive('\n') {
+        let line_start = offset;
         let line = chunk.trim_end_matches(['\r', '\n']);
         offset += chunk.len();
         if let Some(id) = parse_selected_display_line(line) {
-            latest = Some((id, &run[offset..]));
+            if let Some((prev_id, _, prev_end)) = latest {
+                prev = Some((prev_id, prev_end));
+            }
+            latest = Some((id, line_start, offset));
         }
     }
-    latest
+    let (id, last_start, last_end) = latest?;
+    let prev = prev.map(|(prev_id, prev_end)| (prev_id, &run[prev_end..last_start]));
+    Some(LastSelection {
+        id,
+        after: &run[last_end..],
+        prev,
+    })
 }
 
 fn has_capture_failure(run: &str) -> bool {
@@ -259,11 +277,11 @@ pub fn confirm_selected_display(run: &str, id: u32) -> Result<(), ConfirmError> 
     if !startup_complete(run) {
         return Err(ConfirmError::NotStarted);
     }
-    let Some((last_id, after_last)) = last_selected_display(run) else {
+    let Some(last) = last_selected_display(run) else {
         return Err(ConfirmError::NoSelection);
     };
-    if last_id != id {
-        return Err(ConfirmError::OtherSelected(last_id));
+    if last.id != id {
+        return Err(ConfirmError::OtherSelected(last.id));
     }
     if !available_display_names(run)
         .iter()
@@ -271,7 +289,14 @@ pub fn confirm_selected_display(run: &str, id: u32) -> Result<(), ConfirmError> 
     {
         return Err(ConfirmError::NotEnumerated);
     }
-    if has_capture_failure(after_last) {
+    if has_capture_failure(last.after) {
+        return Err(ConfirmError::CaptureFailed);
+    }
+    if last.after.trim().is_empty()
+        && let Some((prev_id, between)) = last.prev
+        && prev_id == id
+        && has_capture_failure(between)
+    {
         return Err(ConfirmError::CaptureFailed);
     }
     Ok(())
@@ -370,6 +395,33 @@ mod tests {
         assert_eq!(
             confirm_selected_display(&latest_failed, 3),
             Err(ConfirmError::CaptureFailed)
+        );
+    }
+
+    // (review-5 #2) 同屏「选择 → 捕获失败 → 再次选择」且重试尚无结果时必须返回未确认；
+    // 再次选择后出现成功标记时仍应确认。
+    #[test]
+    fn same_display_retry_after_failure_stays_unconfirmed_until_result() {
+        let retry_pending = "[2026-12-01 00:47:10.000]: Info: Sunshine version: 2026.1128.53041 commit: abc\n\
+            [2026-12-01 00:47:10.001]: Info: Currently available display devices:\n\
+            [\n  {\n    \"display_name\": \"3\"\n  }\n]\n\
+            [2026-12-01 00:47:10.002]: Info: Starting main loop\n\
+            [2026-12-01 00:47:16.100]: Info: Configuring selected display (3) to stream\n\
+            [2026-12-01 00:47:16.200]: Error: Video setup failed.\n\
+            [2026-12-01 00:47:17.100]: Info: Configuring selected display (3) to stream\n";
+        assert_eq!(
+            confirm_selected_display(retry_pending, 3),
+            Err(ConfirmError::CaptureFailed),
+            "same-display retry with empty tail after prior failure must stay unconfirmed"
+        );
+
+        let retry_succeeded = format!(
+            "{retry_pending}[2026-12-01 00:47:17.200]: Info: SCCapture stream configured: 3840x2160 @ 60 fps\n"
+        );
+        assert_eq!(
+            confirm_selected_display(&retry_succeeded, 3),
+            Ok(()),
+            "same-display retry with success marker after selection must confirm"
         );
     }
 
