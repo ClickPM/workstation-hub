@@ -73,6 +73,8 @@ pub enum PolicyExecError {
 /// 异步 Future 别名。
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+type TriggerObserver = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// 策略动作执行后端抽象（生产环境接线 `HostRegistry` + `DisplayCoordinator`，单测可注入 mock）。
 pub trait PolicyExecutor: Send + Sync {
     /// 执行显示器 DDC 切换动作。
@@ -227,6 +229,7 @@ pub struct PolicyEngine {
     executor: Arc<dyn PolicyExecutor>,
     state: Arc<TokioMutex<PolicyState>>,
     config_lock: TokioMutex<()>,
+    on_trigger: Option<TriggerObserver>,
 }
 
 impl PolicyEngine {
@@ -245,6 +248,7 @@ impl PolicyEngine {
                 last_lid_open: None,
             })),
             config_lock: TokioMutex::new(()),
+            on_trigger: None,
         })
     }
 
@@ -266,7 +270,14 @@ impl PolicyEngine {
                 last_lid_open: None,
             })),
             config_lock: TokioMutex::new(()),
+            on_trigger: None,
         }
+    }
+
+    /// 注册规则触发观察者；参数仅为已配置规则 id，回调在动作开始前触发。
+    pub fn with_trigger_observer(mut self, observer: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        self.on_trigger = Some(observer);
+        self
     }
 
     /// 重新加载并校验 `policies.toml`（`policy.reload`）；失败时保留原有规则不破坏运行态。
@@ -556,6 +567,7 @@ impl PolicyEngine {
     async fn schedule_debounced_display_off(&self, rule: Rule, delay: Duration) {
         let state_ref = self.state.clone();
         let executor = self.executor.clone();
+        let on_trigger = self.on_trigger.clone();
         let rule_id = rule.id.clone();
 
         let mut st = self.state.lock().await;
@@ -577,6 +589,9 @@ impl PolicyEngine {
                 }
             };
             if should_run {
+                if let Some(observer) = &on_trigger {
+                    observer(&timer_rule.id);
+                }
                 run_actions(&state_ref, executor.as_ref(), &timer_rule).await;
             }
         });
@@ -598,6 +613,9 @@ impl PolicyEngine {
             }
         };
         if should_run {
+            if let Some(observer) = &self.on_trigger {
+                observer(&rule.id);
+            }
             run_actions(&self.state, self.executor.as_ref(), rule).await;
         }
     }

@@ -665,6 +665,7 @@ fn local_messages_roundtrip() {
             health: raw.clone(),
             clipboard: None,
             policies: None,
+            events: None,
         }),
         LocalMessage::StateDelta(StateDelta {
             seq: 2,
@@ -1817,6 +1818,7 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
         .unwrap(),
         clipboard: None,
         policies: None,
+        events: None,
     };
     let frame = encode_frame(&LocalMessage::StateSnapshot(snap.clone())).unwrap();
     let decoded: LocalMessage = decode_payload(&frame[4..]).unwrap();
@@ -2049,11 +2051,75 @@ fn old_snapshot_without_clipboard_decodes_and_none_is_absent() {
         health: raw,
         clipboard: None,
         policies: None,
+        events: None,
     };
     let bytes = cbor(&snap);
     assert!(!cbor_has_key(&bytes, "clipboard"));
     let decoded: StateSnapshot = decode_cbor(&bytes);
     assert_eq!(decoded, snap);
+}
+
+#[test]
+fn local_events_snapshot_and_delta_roundtrip_absent_compatible() {
+    let entry = LocalEventEntry {
+        id: 7,
+        timestamp_ms: 1_700_000_000_123,
+        kind: LocalEventKind::ClipboardReceived,
+        host_id: Some("mac-mini-m4".into()),
+        rule_id: None,
+        clipboard_kind: Some(ClipboardKind::Text),
+        total_bytes: Some(42),
+    };
+    let events_raw = encode_raw(&SnapshotEvents {
+        items: vec![entry.clone()],
+    })
+    .unwrap();
+    let raw = empty_raw();
+    let snap = StateSnapshot {
+        seq: 3,
+        hosts: raw.clone(),
+        channels: raw.clone(),
+        displays: raw.clone(),
+        transfers: raw.clone(),
+        health: raw,
+        clipboard: None,
+        policies: None,
+        events: Some(events_raw),
+    };
+    let bytes = cbor(&snap);
+    assert!(cbor_has_key(&bytes, "events"));
+    assert_eq!(decode_cbor::<StateSnapshot>(&bytes), snap);
+
+    let absent = StateSnapshot {
+        events: None,
+        ..snap.clone()
+    };
+    let absent_bytes = cbor(&absent);
+    assert!(!cbor_has_key(&absent_bytes, "events"));
+    assert_eq!(decode_cbor::<StateSnapshot>(&absent_bytes), absent);
+
+    let delta = StateDelta {
+        seq: 8,
+        ops: vec![
+            DeltaOp {
+                topic: Topic::Events,
+                op: DeltaOpKind::Upsert,
+                key: entry.id.to_string(),
+                value: Some(encode_raw(&entry).unwrap()),
+            },
+            DeltaOp {
+                topic: Topic::Events,
+                op: DeltaOpKind::Remove,
+                key: "1".into(),
+                value: None,
+            },
+        ],
+    };
+    let frame = encode_frame(&LocalMessage::StateDelta(delta.clone())).unwrap();
+    assert_eq!(
+        decode_payload::<LocalMessage>(&frame[4..]).unwrap(),
+        LocalMessage::StateDelta(delta)
+    );
 }
 
 #[test]
@@ -2429,6 +2495,7 @@ fn local_r4_snapshot_extensions_and_r3_compat() {
         .unwrap(),
         clipboard: None,
         policies: None,
+        events: None,
     };
     let frame = encode_frame(&LocalMessage::StateSnapshot(snap.clone())).unwrap();
     let decoded: LocalMessage = decode_payload(&frame[4..]).unwrap();

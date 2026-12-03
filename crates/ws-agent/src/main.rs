@@ -70,10 +70,10 @@ fn parse_args(args: &[String]) -> Result<AgentCli, String> {
 #[cfg(windows)]
 mod daemon {
     use super::AgentCli;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::sync::Arc;
     use std::sync::Mutex as StdMutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::sync::mpsc;
     use ws_agent::bootstrap::{BootstrapManager, BootstrapOptions, build_onsite_checklist};
     use ws_agent::check::CheckOptions;
@@ -108,17 +108,18 @@ mod daemon {
         LocalChannelSnapshot, LocalChannelState, LocalCheckStatus,
         LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams, LocalDisplayListResult,
         LocalDisplayReadVcpParams, LocalDisplaySetVcpParams, LocalDisplaySetVcpResult,
-        LocalDisplayState, LocalHealthEntry, LocalHostPrivacyStatusParams,
-        LocalHostPrivacyStatusResult, LocalHostSummary, LocalHostsBootstrapParams,
-        LocalHostsBootstrapResult, LocalHostsCheckParams, LocalHostsCheckResult,
-        LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams,
-        LocalHostsRemoveResult, LocalLeaseState, LocalOs, LocalOutlets, LocalPolicyListResult,
-        LocalPolicyReloadResult, LocalPolicyRuleSummary, LocalPolicySetEnabledParams,
-        LocalStreamPairParams, LocalStreamPairResult, LocalStreamStartParams,
-        LocalStreamStartResult, LocalStreamStopParams, LocalStreamStopResult, LocalSunshineSummary,
-        LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult, SnapshotChannels,
-        SnapshotDisplays, SnapshotHealth, SnapshotHosts, SnapshotPolicies, SnapshotTransfers,
-        StateDelta, StateSnapshot, Topic, encode_raw,
+        LocalDisplayState, LocalEventEntry, LocalEventKind, LocalHealthEntry,
+        LocalHostPrivacyStatusParams, LocalHostPrivacyStatusResult, LocalHostSummary,
+        LocalHostsBootstrapParams, LocalHostsBootstrapResult, LocalHostsCheckParams,
+        LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult,
+        LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLeaseState, LocalOs, LocalOutlets,
+        LocalPolicyListResult, LocalPolicyReloadResult, LocalPolicyRuleSummary,
+        LocalPolicySetEnabledParams, LocalStreamPairParams, LocalStreamPairResult,
+        LocalStreamStartParams, LocalStreamStartResult, LocalStreamStopParams,
+        LocalStreamStopResult, LocalSunshineSummary, LocalTrustListResult, LocalTrustRemoveParams,
+        LocalTrustRemoveResult, SnapshotChannels, SnapshotDisplays, SnapshotEvents, SnapshotHealth,
+        SnapshotHosts, SnapshotPolicies, SnapshotTransfers, StateDelta, StateSnapshot, Topic,
+        encode_raw,
     };
     use ws_proto::local::{
         LocalClipboardCancelParams, LocalClipboardCancelResult, LocalClipboardSettingsParams,
@@ -127,8 +128,8 @@ mod daemon {
     use ws_proto::wire::Capability;
     use ws_proto::wire::event::{EventBody, HealthStatus};
     use ws_proto::wire::rpc::{
-        Delivery, EnsureCaptureTargetResult, HostInfoParams, RpcCall, RpcResult, SunshineStatus,
-        SunshineStatusParams, VcpValue, WireError,
+        ClipboardKind, Delivery, EnsureCaptureTargetResult, HostInfoParams, RpcCall, RpcResult,
+        SunshineStatus, SunshineStatusParams, VcpValue, WireError,
     };
 
     fn wire_err(code: ErrorCode, msg: impl Into<String>) -> WireError {
@@ -279,14 +280,128 @@ mod daemon {
         false
     }
 
+    struct LocalStateFeedInner {
+        seq: u64,
+        events: VecDeque<LocalEventEntry>,
+    }
+
+    /// 本地状态发布的唯一序列化点：所有 delta seq 与 events 保留环都在同一短锁内推进。
+    struct LocalStateFeed {
+        broadcaster: StateBroadcaster,
+        inner: StdMutex<LocalStateFeedInner>,
+    }
+
+    impl LocalStateFeed {
+        fn new(broadcaster: StateBroadcaster) -> Self {
+            Self {
+                broadcaster,
+                inner: StdMutex::new(LocalStateFeedInner {
+                    seq: 1,
+                    events: VecDeque::with_capacity(64),
+                }),
+            }
+        }
+
+        fn emit(&self, ops: Vec<DeltaOp>) {
+            if ops.is_empty() {
+                return;
+            }
+            let mut state = self.inner.lock().expect("local state feed");
+            state.seq += 1;
+            self.broadcaster.broadcast_delta(StateDelta {
+                seq: state.seq,
+                ops,
+            });
+        }
+
+        fn seq(&self) -> u64 {
+            self.inner.lock().expect("local state feed").seq
+        }
+
+        fn events(&self) -> SnapshotEvents {
+            let state = self.inner.lock().expect("local state feed");
+            SnapshotEvents {
+                items: state.events.iter().cloned().collect(),
+            }
+        }
+
+        fn record(
+            &self,
+            kind: LocalEventKind,
+            host_id: Option<&str>,
+            rule_id: Option<&str>,
+            clip: Option<(ClipboardKind, u64)>,
+        ) {
+            let mut state = self.inner.lock().expect("local state feed");
+            let id = state.seq + 1;
+            let timestamp_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let entry = LocalEventEntry {
+                id,
+                timestamp_ms,
+                kind,
+                host_id: host_id.and_then(event_subject),
+                rule_id: rule_id.and_then(event_subject),
+                clipboard_kind: clip.map(|(kind, _)| kind),
+                total_bytes: clip.map(|(_, total)| total),
+            };
+            let evicted = if state.events.len() == 64 {
+                state.events.pop_back()
+            } else {
+                None
+            };
+            state.events.push_front(entry.clone());
+            let mut ops = Vec::with_capacity(2);
+            if let Ok(value) = encode_raw(&entry) {
+                ops.push(DeltaOp {
+                    topic: Topic::Events,
+                    op: DeltaOpKind::Upsert,
+                    key: id.to_string(),
+                    value: Some(value),
+                });
+            }
+            if let Some(evicted) = evicted {
+                ops.push(DeltaOp {
+                    topic: Topic::Events,
+                    op: DeltaOpKind::Remove,
+                    key: evicted.id.to_string(),
+                    value: None,
+                });
+            }
+            state.seq = id;
+            if !ops.is_empty() {
+                self.broadcaster
+                    .broadcast_delta(StateDelta { seq: id, ops });
+            }
+        }
+    }
+
+    fn event_subject(id: &str) -> Option<String> {
+        let bytes = id.as_bytes();
+        if bytes.is_empty() || bytes.len() > 64 {
+            return None;
+        }
+        if bytes.iter().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_uppercase()
+                || b.is_ascii_digit()
+                || matches!(*b, b'_' | b'.' | b'-')
+        }) {
+            Some(id.to_owned())
+        } else {
+            None
+        }
+    }
+
     struct AgentLocalService {
         registry: Arc<HostRegistry>,
         display: Arc<DisplayCoordinator>,
         policy: Arc<PolicyEngine>,
         bootstrap: Arc<BootstrapManager>,
         stream: Arc<StreamManager>,
-        broadcaster: StateBroadcaster,
-        seq: Arc<AtomicU64>,
+        feed: Arc<LocalStateFeed>,
         health: Arc<StdMutex<HealthTracker>>,
         clipboard: Arc<ClipboardCoordinator>,
         host_meta: Arc<StdMutex<HashMap<String, CachedHostMeta>>>,
@@ -295,34 +410,22 @@ mod daemon {
     }
 
     impl AgentLocalService {
-        fn next_seq(&self) -> u64 {
-            self.seq.fetch_add(1, Ordering::Relaxed) + 1
-        }
-
         fn emit_topic_upsert(&self, topic: Topic, key: String, value: Option<ws_proto::RawCbor>) {
-            let seq = self.next_seq();
-            self.broadcaster.broadcast_delta(StateDelta {
-                seq,
-                ops: vec![DeltaOp {
-                    topic,
-                    op: DeltaOpKind::Upsert,
-                    key,
-                    value,
-                }],
-            });
+            self.emit_ops(vec![DeltaOp {
+                topic,
+                op: DeltaOpKind::Upsert,
+                key,
+                value,
+            }]);
         }
 
         fn emit_topic_remove(&self, topic: Topic, key: String) {
-            let seq = self.next_seq();
-            self.broadcaster.broadcast_delta(StateDelta {
-                seq,
-                ops: vec![DeltaOp {
-                    topic,
-                    op: DeltaOpKind::Remove,
-                    key,
-                    value: None,
-                }],
-            });
+            self.emit_ops(vec![DeltaOp {
+                topic,
+                op: DeltaOpKind::Remove,
+                key,
+                value: None,
+            }]);
         }
 
         fn display_delta_key(d: &LocalDisplayState) -> String {
@@ -336,11 +439,7 @@ mod daemon {
         }
 
         fn emit_ops(&self, ops: Vec<DeltaOp>) {
-            if ops.is_empty() {
-                return;
-            }
-            let seq = self.next_seq();
-            self.broadcaster.broadcast_delta(StateDelta { seq, ops });
+            self.feed.emit(ops);
         }
 
         fn health_entry_for(&self, id: &str) -> LocalHealthEntry {
@@ -703,6 +802,10 @@ mod daemon {
                 }
             }
             self.emit_ops(ops);
+            if host_present {
+                self.feed
+                    .record(LocalEventKind::HostAdded, Some(host_id), None, None);
+            }
         }
 
         async fn stop_stream_if_host_unavailable(&self, host_id: &str) {
@@ -923,6 +1026,16 @@ mod daemon {
                         });
                     }
                     self.emit_ops(ops);
+                    self.feed.record(
+                        if active {
+                            LocalEventKind::ChannelOnline
+                        } else {
+                            LocalEventKind::ChannelOffline
+                        },
+                        Some(&host_id),
+                        None,
+                        None,
+                    );
                     // 信道状态翻转影响 negotiated clipboard 路由与 supported。
                     self.emit_clipboard_upsert(&host_id).await;
                     if active {
@@ -957,6 +1070,8 @@ mod daemon {
                         });
                     }
                     self.emit_ops(ops);
+                    self.feed
+                        .record(LocalEventKind::ChannelSwitched, Some(&host_id), None, None);
                     if let Some(addr) = self.registry.endpoint_addr(&host_id, &endpoint_id).await {
                         self.stream
                             .on_active_endpoint_changed(&host_id, endpoint_id, addr)
@@ -970,6 +1085,8 @@ mod daemon {
                     if let Ok(raw) = encode_raw(&entry) {
                         self.emit_topic_upsert(Topic::Health, "agent".into(), Some(raw));
                     }
+                    self.feed
+                        .record(LocalEventKind::ConfigRejected, None, None, None);
                 }
                 RegistryNotification::ClipboardOffer {
                     host_id,
@@ -996,6 +1113,12 @@ mod daemon {
                             }
                         }
                         EventBody::DisplayChanged(_) => {
+                            self.feed.record(
+                                LocalEventKind::DisplayChanged,
+                                Some(&host_id),
+                                None,
+                                None,
+                            );
                             self.display.invalidate_host_cache(&host_id).await;
                             if let Ok(listed) = self.refresh_displays(None, true).await {
                                 self.notify_stream_owners_from_displays(&listed.displays)
@@ -1086,7 +1209,7 @@ mod daemon {
     impl SnapshotProvider for AgentLocalService {
         fn snapshot(&self) -> BoxFuture<'_, StateSnapshot> {
             Box::pin(async move {
-                let seq = self.seq.load(Ordering::Relaxed);
+                let seq = self.feed.seq();
                 let hosts = self.decorated_hosts_snapshot().await;
                 let channels = self.decorated_channel_snapshots().await;
                 let displays = SnapshotDisplays {
@@ -1108,6 +1231,7 @@ mod daemon {
                 let policies = SnapshotPolicies {
                     items: policy_rules,
                 };
+                let events = self.feed.events();
 
                 StateSnapshot {
                     seq,
@@ -1118,6 +1242,7 @@ mod daemon {
                     health: encode_raw(&health).expect("encode health snapshot"),
                     clipboard: Some(encode_raw(&clipboard).expect("encode clipboard snapshot")),
                     policies: Some(encode_raw(&policies).expect("encode policies snapshot")),
+                    events: Some(encode_raw(&events).expect("encode events snapshot")),
                 }
             })
         }
@@ -1745,6 +1870,7 @@ mod daemon {
         let env = Arc::new(Win32NetEnvironment::new());
         let suppressor = SelfWriteSuppressor::default();
         let broadcaster = StateBroadcaster::new();
+        let feed = Arc::new(LocalStateFeed::new(broadcaster.clone()));
         let (reg_notify_tx, mut reg_notify_rx) = mpsc::channel::<RegistryNotification>(128);
 
         // 感知先于注册表启动：剪贴板能力宣告取决于 ClipboardPort 是否可用。
@@ -1790,11 +1916,14 @@ mod daemon {
             Arc::new(RegistryRemoteDisplay::new(registry.clone())),
         ));
 
+        let policy_feed = feed.clone();
         let policy = match PolicyEngine::load(
             paths.clone(),
             Arc::new(LivePolicyExecutor::new(registry.clone(), display.clone())),
         ) {
-            Ok(p) => Arc::new(p),
+            Ok(p) => Arc::new(p.with_trigger_observer(Arc::new(move |id| {
+                policy_feed.record(LocalEventKind::PolicyTriggered, None, Some(id), None);
+            }))),
             Err(err) => {
                 eprintln!("ws-agent: failed to load policies.toml: {err}");
                 registry.shutdown().await;
@@ -1829,7 +1958,6 @@ mod daemon {
             }
         };
 
-        let seq = Arc::new(AtomicU64::new(1));
         let host_name = local_hostname();
         let os_ver = local_os_version();
         let initial_outlets = tokio::task::spawn_blocking(probe_local_outlets)
@@ -1848,7 +1976,26 @@ mod daemon {
             remote_health: HashMap::new(),
         }));
 
-        let clipboard = ClipboardCoordinator::new(registry.clone(), clipboard_port);
+        let clipboard_feed = feed.clone();
+        let clipboard = ClipboardCoordinator::new_with_transfer_observer(
+            registry.clone(),
+            clipboard_port,
+            Some(Arc::new(move |host_id, entry| {
+                let kind = match entry.direction {
+                    ws_proto::local::ClipboardDirection::Incoming => {
+                        LocalEventKind::ClipboardReceived
+                    }
+                    ws_proto::local::ClipboardDirection::Outgoing => LocalEventKind::ClipboardSent,
+                    _ => return,
+                };
+                clipboard_feed.record(
+                    kind,
+                    Some(host_id),
+                    None,
+                    Some((entry.kind, entry.total_bytes)),
+                );
+            })),
+        );
         let (stream_notify_tx, mut stream_notify_rx) = mpsc::channel::<String>(64);
         let stream = Arc::new(StreamManager::new(
             paths.moonlight_dir(),
@@ -1866,8 +2013,7 @@ mod daemon {
             policy: policy.clone(),
             bootstrap,
             stream: stream.clone(),
-            broadcaster: broadcaster.clone(),
-            seq: seq.clone(),
+            feed: feed.clone(),
             health: health.clone(),
             clipboard: clipboard.clone(),
             host_meta: Arc::new(StdMutex::new(HashMap::new())),
@@ -2037,7 +2183,7 @@ mod daemon {
     #[cfg(test)]
     mod delta_tests {
         use super::*;
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::sync::watch;
@@ -2335,8 +2481,7 @@ hpd_on_switch_away = "kept"
                 policy,
                 bootstrap,
                 stream,
-                broadcaster: broadcaster.clone(),
-                seq: Arc::new(AtomicU64::new(1)),
+                feed: Arc::new(LocalStateFeed::new(broadcaster.clone())),
                 health: Arc::new(StdMutex::new(HealthTracker {
                     agent_alert: None,
                     local_hostname: "TEST-MASTER".into(),
@@ -2402,6 +2547,154 @@ hpd_on_switch_away = "kept"
             assert!(matches!(snap, LocalMessage::StateSnapshot(_)));
 
             (service, client, shutdown_tx, root)
+        }
+
+        async fn subscribe_events_client(
+            service: Arc<AgentLocalService>,
+            shutdown_tx: &watch::Sender<bool>,
+        ) -> tokio::io::DuplexStream {
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let broadcaster = service.feed.broadcaster.clone();
+            tokio::spawn(serve_connection(
+                server,
+                service,
+                broadcaster,
+                LocalIpcConfig::default(),
+                shutdown_tx.subscribe(),
+            ));
+            let hello = encode_frame(&LocalMessage::LocalHello(LocalHello {
+                api_revision: API_REVISION,
+                client_kind: ClientKind::Ui,
+                pid: std::process::id(),
+            }))
+            .unwrap();
+            client.write_all(&hello).await.unwrap();
+            let sub_req = encode_frame(&LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from([91u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::StateSubscribe,
+                params: Some(
+                    encode_raw(&Subscribe {
+                        topics: vec![Topic::Events],
+                    })
+                    .unwrap(),
+                ),
+            }))
+            .unwrap();
+            client.write_all(&sub_req).await.unwrap();
+            let first = read_msg_timeout(&mut client, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(matches!(first, LocalMessage::Response(_)));
+            let snap = read_msg_timeout(&mut client, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(matches!(snap, LocalMessage::StateSnapshot(_)));
+            client
+        }
+
+        #[tokio::test]
+        async fn r5_events_delta_retention_eviction_sanitization_and_snapshot_resubscribe() {
+            let (service, mut _state_client, shutdown_tx, root) = build_test_service().await;
+            let mut client = subscribe_events_client(service.clone(), &shutdown_tx).await;
+
+            let mut deltas = Vec::new();
+            for i in 0..65u64 {
+                let host_id = if i == 10 { "BAD\nUNTRUSTED" } else { "mac" };
+                service
+                    .feed
+                    .record(LocalEventKind::ChannelOnline, Some(host_id), None, None);
+                deltas.push(recv_delta(&mut client).await);
+            }
+
+            let first_id: u64 = deltas[0].ops[0]
+                .key
+                .parse()
+                .expect("event delta key must be decimal id");
+            for (i, delta) in deltas.iter().enumerate().take(64) {
+                assert_eq!(
+                    delta.ops.len(),
+                    1,
+                    "pre-eviction delta {i} must only upsert"
+                );
+                assert_eq!(delta.ops[0].topic, Topic::Events);
+                assert_eq!(delta.ops[0].op, DeltaOpKind::Upsert);
+            }
+            let eviction = &deltas[64];
+            assert!(
+                eviction.ops.iter().any(|op| op.topic == Topic::Events
+                    && op.op == DeltaOpKind::Upsert
+                    && op.key == (first_id + 64).to_string()
+                    && op.value.is_some()),
+                "65th event delta must upsert the new id: {eviction:?}"
+            );
+            assert!(
+                eviction.ops.iter().any(|op| op.topic == Topic::Events
+                    && op.op == DeltaOpKind::Remove
+                    && op.key == first_id.to_string()
+                    && op.value.is_none()),
+                "65th event delta must evict the oldest id in the same delta: {eviction:?}"
+            );
+
+            let snap = service.snapshot().await;
+            let retained: SnapshotEvents =
+                decode_raw(&snap.events.expect("snapshot must include retained events")).unwrap();
+            assert_eq!(retained.items.len(), 64);
+            assert_eq!(retained.items[0].id, first_id + 64, "newest id first");
+            assert_eq!(retained.items[63].id, first_id + 1, "oldest id evicted");
+            assert!(retained.items.iter().all(|item| item.id != first_id));
+            let invalid = retained
+                .items
+                .iter()
+                .find(|item| item.id == first_id + 10)
+                .expect("sanitized invalid-host event itself must remain");
+            assert_eq!(invalid.host_id, None);
+            assert!(
+                retained
+                    .items
+                    .iter()
+                    .all(|item| item.clipboard_kind.is_none() && item.total_bytes.is_none()),
+                "channel events must not invent clipboard-only fields"
+            );
+
+            // 重新订阅同一主题必须收到内存中保留的同一份最新 64 条历史。
+            let resub = encode_frame(&LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from([92u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::StateSubscribe,
+                params: Some(
+                    encode_raw(&Subscribe {
+                        topics: vec![Topic::Events],
+                    })
+                    .unwrap(),
+                ),
+            }))
+            .unwrap();
+            client.write_all(&resub).await.unwrap();
+            let response = read_msg_timeout(&mut client, Duration::from_secs(2))
+                .await
+                .expect("expected re-subscribe response");
+            assert!(matches!(response, LocalMessage::Response(_)));
+            let snapshot_msg = read_msg_timeout(&mut client, Duration::from_secs(2))
+                .await
+                .expect("expected re-subscribe snapshot");
+            let LocalMessage::StateSnapshot(resnapshot) = snapshot_msg else {
+                panic!("expected re-subscribe StateSnapshot, got {snapshot_msg:?}");
+            };
+            let retained_after: SnapshotEvents = decode_raw(
+                &resnapshot
+                    .events
+                    .expect("re-subscribe snapshot must include events"),
+            )
+            .unwrap();
+            let before_ids: Vec<u64> = retained.items.iter().map(|item| item.id).collect();
+            let after_ids: Vec<u64> = retained_after.items.iter().map(|item| item.id).collect();
+            assert_eq!(after_ids, before_ids);
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
         }
 
         #[tokio::test]
@@ -3938,8 +4231,7 @@ hpd_on_switch_away = "kept"
                 policy,
                 bootstrap,
                 stream,
-                broadcaster: StateBroadcaster::new(),
-                seq: Arc::new(AtomicU64::new(1)),
+                feed: Arc::new(LocalStateFeed::new(StateBroadcaster::new())),
                 health: Arc::new(StdMutex::new(HealthTracker {
                     agent_alert: None,
                     local_hostname: "CKROG14AIR".into(),
@@ -4573,8 +4865,7 @@ hpd_on_switch_away = "kept"
                 policy,
                 bootstrap,
                 stream,
-                broadcaster: broadcaster.clone(),
-                seq: Arc::new(AtomicU64::new(1)),
+                feed: Arc::new(LocalStateFeed::new(broadcaster.clone())),
                 health: Arc::new(StdMutex::new(HealthTracker {
                     agent_alert: None,
                     local_hostname: "CKROG14AIR".into(),

@@ -87,6 +87,8 @@ enum Job {
     Inbound(Box<OfferJob>),
 }
 
+type TransferObserver = Arc<dyn Fn(&str, &LocalClipboardEntry) + Send + Sync>;
+
 /// 当前任务租约的 RAII 清理：无论完成 / 超时 / 取消 / abort 路径退出，
 /// `active` 都被清空，绝不把失效任务留给下一次判定。
 struct ActiveGuard<'a> {
@@ -117,11 +119,21 @@ pub struct ClipboardCoordinator {
     active: StdMutex<Option<(String, ClipboardLease)>>,
     jobs_tx: mpsc::Sender<Job>,
     jobs_rx: StdMutex<Option<mpsc::Receiver<Job>>>,
+    on_transfer: Option<TransferObserver>,
 }
 
 impl ClipboardCoordinator {
     /// 构造协调器；`port` 为 `None` 时全部主机 `supported=false` 且不读取本机剪贴板。
     pub fn new(registry: Arc<HostRegistry>, port: Option<ClipboardPort>) -> Arc<Self> {
+        Self::new_with_transfer_observer(registry, port, None)
+    }
+
+    /// 构造协调器并可选观察已完成传输元数据；观察者不得接触正文、哈希或票据。
+    pub fn new_with_transfer_observer(
+        registry: Arc<HostRegistry>,
+        port: Option<ClipboardPort>,
+        observer: Option<TransferObserver>,
+    ) -> Arc<Self> {
         let (jobs_tx, jobs_rx) = mpsc::channel(JOB_QUEUE_LEN);
         Arc::new(Self {
             registry,
@@ -134,6 +146,7 @@ impl ClipboardCoordinator {
             active: StdMutex::new(None),
             jobs_tx,
             jobs_rx: StdMutex::new(Some(jobs_rx)),
+            on_transfer: observer,
         })
     }
 
@@ -307,6 +320,9 @@ impl ClipboardCoordinator {
             .or_insert_with(|| (*peer, VecDeque::new()));
         if entry_slot.0 != *peer {
             *entry_slot = (*peer, VecDeque::new());
+        }
+        if let Some(observer) = &self.on_transfer {
+            observer(host_id, &entry);
         }
         push_recent(&mut entry_slot.1, entry);
     }

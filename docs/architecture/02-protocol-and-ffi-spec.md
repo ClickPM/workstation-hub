@@ -422,7 +422,7 @@ added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
 | `clipboard.settings` | `{ host_id, enabled?, text?, image? }` | `LocalClipboardState` | 按单台主机原子修改并持久化设置；`enabled?` / `text?` / `image?` 至少出现一个，全部省略回 `invalid_params`；主机不支持或范围不允许回 `not_supported` |
 | `clipboard.cancel` | `{ host_id }` | `{ cancelled }` | 停止该主机当前在途的剪贴板正文传输 |
 | `clipboard.pull` | — | — | 仅保留给 R6 文件按需拉取；R5 返回 `not_supported`。文本 / 图片正文按票据自动传输，不经本地 `clipboard.pull` |
-| `state.subscribe` | `{ topics: [hosts\|channels\|displays\|transfers\|clipboard\|health\|policies] }` | `{ subscribed: [Topic] }` | 成功后立即推送首份 `state_snapshot`，随后推送所订主题的 `state_delta` |
+| `state.subscribe` | `{ topics: [hosts\|channels\|displays\|transfers\|clipboard\|health\|policies\|events] }` | `{ subscribed: [Topic] }` | 成功后立即推送首份 `state_snapshot`，随后推送所订主题的 `state_delta` |
 
 D1 按显示器的 `edid_hash` 跟踪已知视频源变化；只在引起本地串流挂起的同一块屏切回 `master-windows` 时恢复。主机移除或禁用时只停止本地进程，不结束远端会话。
 
@@ -430,7 +430,7 @@ D1 按显示器的 `edid_hash` 跟踪已知视频源变化；只在引起本地�
 
 - **剪贴板本地状态类型**：`LocalClipboardState = {host_id, enabled, text, image, supported, recent:[LocalClipboardEntry]}`；`LocalClipboardEntry = {kind:text|image, direction:incoming|outgoing, timestamp_ms:u64, total_bytes:u64, hash_prefix?}`。`timestamp_ms` 为 Unix 毫秒；`hash_prefix` 为 8 位小写十六进制；`recent` 按时间新到旧排序、每台主机最多 8 条，只记录成功完成的传输，绝不记录被敏感格式过滤而压制的条目。
 - **订阅语义（保证不静默丢状态）**：
-  - 先推送 `state_snapshot { seq, hosts, channels, displays, transfers, clipboard?, health, policies? }`，各节载荷结构如下（均由 `ws-proto::local` 定义）：
+  - 先推送 `state_snapshot { seq, hosts, channels, displays, transfers, clipboard?, health, policies?, events? }`，各节载荷结构如下（均由 `ws-proto::local` 定义）：
     - `hosts`：`{ items: [LocalHostSummary] }`（含 R4 可选字段 `os_version?` / `sunshine?` / `stream?`）；对应 `state_delta` 为 `topic = "hosts"`、`key = host.id`、`value = LocalHostSummary`（`remove` 时省略 `value`）；
     - `channels`：`{ items: [LocalChannelSnapshot] }`，其中 `LocalChannelSnapshot = { host_id, state, active_endpoint_id?, standby_endpoint_id?, forced_endpoint_id?, active_kind?, rtt_ms? }`；对应 `state_delta` 为 `topic = "channels"`、`key = host_id`、`value = LocalChannelSnapshot`；
     - `displays`：`{ items: [LocalDisplayState] }`（含 R4 可选字段 `label?` / `inputs?`）；对应 `state_delta` 为 `topic = "displays"`、`key = "<host_id>:<edid_hash_or_connector>"`、`value = LocalDisplayState`。主机枚举成功后，旧键若不在新列表中（包括成功返回空列表）则发送 `remove`；本地配置删除或禁用主机也移除其键。暂时无法枚举某主机不是拔屏证据，不据此发送 `remove`；
@@ -438,6 +438,7 @@ D1 按显示器的 `edid_hash` 跟踪已知视频源变化；只在引起本地�
     - `clipboard`：`{ items: [LocalClipboardState] }`，为可选节；对应 `state_delta` 为 `topic = "clipboard"`、`key = host_id`、`value = LocalClipboardState`，主机移除时发送 `remove`。旧版快照可以没有这一节；旧版读取方遇到它时按未知 key 忽略，新版读取方把缺失视为空；
     - `health`：`{ items: [LocalHealthEntry] }`，其中 `LocalHealthEntry = { id, status: healthy\|degraded\|down, message?, lease?: none\|active\|expired, hostname?, os_version?, outlets?: { tb, wired, wifi } }`（`id` 为 `"agent"` 或 `<host_id>`；`hostname` / `os_version` / `outlets` 仅在 `id = "agent"` 时填充，供 `ws-ui` 展示本机名、系统版本与实时出口网卡状态）；对应 `state_delta` 为 `topic = "health"`、`key = id`、`value = LocalHealthEntry`；
     - `policies`：`{ items: [LocalPolicyRuleSummary] }`，为可选节；对应 `state_delta` 为 `topic = "policies"`、`key = rule id`、`value = LocalPolicyRuleSummary`，重载后删除的规则发送 `remove`。旧版快照可以没有这一节；旧版读取方遇到它时按未知 key 忽略，新版读取方把缺失视为空；
+    - `events`：`{ items: [LocalEventEntry] }`，为可选节；`LocalEventEntry = { id: u64, timestamp_ms: u64, kind, host_id?, rule_id?, clipboard_kind?: text\|image, total_bytes?: u64 }`，`kind` 取 `channel_online\|channel_offline\|channel_switched\|display_changed\|clipboard_received\|clipboard_sent\|policy_triggered\|host_added\|config_rejected`。事件 `id` 由 agent 分配、非零且递增；快照按新到旧排序，最多 64 条，仅存于 agent 内存并可在 UI 重连后重放。对应 `state_delta` 为 `topic = "events"`、`key = 十进制 id`、`value = LocalEventEntry`；容量淘汰时同一 delta 先携带新事件 upsert，再携带被淘汰 id 的 remove。旧版快照可以没有这一节；旧版读取方遇到它时按未知 key 忽略，新版读取方把缺失视为空。`host_id` / `rule_id` 只能来自已配置 id，且仅当为 1–64 字节的安全可打印 ASCII（`[a-zA-Z0-9_.-]`）时展示；事件不得包含远端 SSH/stdout、错误文本、不受控日志名称、剪贴板正文、哈希或票据。`clipboard_kind` 与 `total_bytes` 只能来自实际完成且已记录的传输；敏感或失败条目绝不出现；
   - 之后推送 `state_delta { seq, ops }`，每条 op 为 `{ topic, op: upsert|remove, key, value? }`；
   - 每个订阅者有一个有界队列（256）。溢出时丢弃积压的增量，发送 `resync_required`，然后重发快照；
   - 传输进度按传输合并，最多每秒推送 10 次。

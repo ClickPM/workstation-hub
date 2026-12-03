@@ -1035,6 +1035,7 @@ mod tests {
                     health: encode_raw(&SnapshotHealth { items: vec![] }).unwrap(),
                     clipboard: None,
                     policies: None,
+                    events: None,
                 }
             })
         }
@@ -1391,6 +1392,7 @@ mod tests {
                         health: empty,
                         clipboard: None,
                         policies: None,
+                        events: None,
                     }
                 })
             }

@@ -114,6 +114,8 @@ wire_enum! {
         Health = "health",
         /// 策略规则状态。
         Policies = "policies",
+        /// 脱敏事件流。
+        Events = "events",
     }
 }
 
@@ -165,6 +167,8 @@ wire_struct! {
             clipboard: Option<RawCbor> = "clipboard",
             /// policies 可选节；旧快照可省略。
             policies: Option<RawCbor> = "policies",
+            /// events 可选节；旧快照可省略。
+            events: Option<RawCbor> = "events",
         }
     }
 }
@@ -1332,6 +1336,65 @@ wire_struct! {
         req {
             /// 策略规则列表。
             items: Vec<LocalPolicyRuleSummary> = "items",
+        }
+        opt {}
+    }
+}
+
+wire_enum! {
+    /// 脱敏事件类别。
+    pub enum LocalEventKind {
+        /// 主机信道上线。
+        ChannelOnline = "channel_online",
+        /// 主机信道离线。
+        ChannelOffline = "channel_offline",
+        /// 主机 Active 端点切换。
+        ChannelSwitched = "channel_switched",
+        /// 显示器状态变化。
+        DisplayChanged = "display_changed",
+        /// 完成接收剪贴板内容。
+        ClipboardReceived = "clipboard_received",
+        /// 完成发送剪贴板内容。
+        ClipboardSent = "clipboard_sent",
+        /// 策略规则被触发。
+        PolicyTriggered = "policy_triggered",
+        /// 主机被添加。
+        HostAdded = "host_added",
+        /// 配置被拒绝或回滚。
+        ConfigRejected = "config_rejected",
+    }
+}
+
+wire_struct! {
+    /// 一条有界、脱敏的本地事件；绝不包含正文、错误文本、票据或哈希。
+    pub struct LocalEventEntry {
+        req {
+            /// agent 分配的递增非零事件 id。
+            id: u64 = "id",
+            /// Unix 毫秒时间戳。
+            timestamp_ms: u64 = "timestamp_ms",
+            /// 事件类别。
+            kind: LocalEventKind = "kind",
+        }
+        opt {
+            /// 相关已配置主机 id（经安全字符校验）。
+            host_id: Option<String> = "host_id",
+            /// 相关已配置策略规则 id（经安全字符校验）。
+            rule_id: Option<String> = "rule_id",
+            /// 已完成剪贴板传输的内容类别。
+            clipboard_kind: Option<ClipboardKind> = "clipboard_kind",
+            /// 已完成剪贴板传输字节数。
+            total_bytes: Option<u64> = "total_bytes",
+        }
+    }
+}
+
+wire_struct! {
+    /// 状态快照的 events 节；按新到旧排序，最多 64 条。
+    pub struct SnapshotEvents {
+        req {
+            /// 脱敏事件列表。
+            items: Vec<LocalEventEntry> = "items",
         }
         opt {}
     }
