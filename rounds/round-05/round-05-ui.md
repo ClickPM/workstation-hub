@@ -49,4 +49,6 @@
 - 批次 2 整改返修（串流配对/停止/退出锁序与便携 INI 清理，ROG）：`cargo fmt --all` 通过；`cargo test -p ws-agent --locked stream` lib 12/12 通过且 main 命中 1/1 通过；`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过；`git diff --check` 通过。剪贴板与 atomic 文件未改动，未重复对应测试。
 - 批次 3（BACKLOG P1 #4 显示器删除 delta，ROG）：`cargo fmt --all` 通过；`cargo test -p ws-agent --locked --bin ws-agent delta_tests` 10/10 通过；`cargo clippy -p ws-agent --bin ws-agent --tests --locked -- -D warnings` 通过；`git diff --check` 通过。
 
+- 批次 4（策略启停与实时隐私/现场清单，隔离工作树）：ROG `cargo fmt --all` 通过；`cargo test -p ws-proto --locked --test protocol` 78/78 通过；`cargo test -p ws-agent --locked policy` lib 7/7 通过且 main 命中 1/1 通过；补充 `cargo test -p ws-agent --locked --bin ws-agent delta_tests` 11/11 通过；`cargo clippy -p ws-agent -p ws-proto --all-targets --locked -- -D warnings` 通过；`git diff --check` 通过。Mac mini 隔离 `/tmp/ws-r5-ui-1796260635-r5batch` 已按 HEAD archive + 当前 diff 重建并复用 target，`cargo test -p ws-daemon --lib --locked rpc::host` 3/3 通过。整改返修（隐私同会话校验、同配置 reload 不取消防抖、动作间禁用复查）：`cargo fmt --all` 通过；`cargo test -p ws-agent --locked policy` lib 8/8 通过且 main 命中 1/1 通过；`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过；`git diff --check` 通过。未标记完成或审查完成。
+
 待记录。单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。

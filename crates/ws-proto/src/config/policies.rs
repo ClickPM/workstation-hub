@@ -68,6 +68,9 @@ pub struct Rule {
     pub id: String,
     /// 触发器。
     pub trigger: Trigger,
+    /// 是否启用；省略时普通规则默认为启用，含 `display_sleep` 的规则默认禁用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     /// USB 触发器的 VID/PID 匹配文本。
     #[serde(default)]
     pub match_vid_pid: Option<String>,
@@ -87,10 +90,27 @@ pub struct PoliciesFile {
     pub rules: Vec<Rule>,
 }
 
+impl Rule {
+    /// 计算规则有效启用状态：普通规则缺省启用；任何含 `display_sleep` 动作的规则缺省禁用。
+    pub fn effective_enabled(&self) -> bool {
+        self.enabled.unwrap_or_else(|| {
+            !self
+                .actions
+                .iter()
+                .any(|action| matches!(action, Action::DisplaySleep { .. }))
+        })
+    }
+}
+
 impl PoliciesFile {
     /// 解析并校验 TOML 文本。
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
         parse_and_validate(input, Self::validate)
+    }
+
+    /// 序列化为 TOML 文本。
+    pub fn to_toml_string(&self) -> Result<String, toml::ser::Error> {
+        toml::to_string_pretty(self)
     }
 
     pub(crate) fn validate(&self) -> Vec<ConfigError> {

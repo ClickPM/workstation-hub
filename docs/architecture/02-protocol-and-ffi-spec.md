@@ -76,7 +76,7 @@
 | 方法 | params | result |
 |---|---|---|
 | `host.info` | `{}` | `{ os, os_version, arch, hostname, sunshine }`；`sunshine` 可省略 |
-| `host.privacy_status` | `{}` | `{ mac?, linux? }`；mac 子项为 `sunshine_screen_recording` / `sunshine_accessibility` / `sunshine_system_audio` / `clipboard_access_policy`，Linux 子项为 `i2c_permission` / `gsd_power_suspend_user` / `gsd_power_suspend_gdm` / `gdm_autologin_enabled` / `sunshine_setcap`；查不到的分项省略 |
+| `host.privacy_status` | `{}` | `{ mac?, linux?, allow_remote_display_sleep? }`；mac 子项为 `sunshine_screen_recording` / `sunshine_accessibility` / `sunshine_system_audio` / `clipboard_access_policy`，Linux 子项为 `i2c_permission` / `gsd_power_suspend_user` / `gsd_power_suspend_gdm` / `gdm_autologin_enabled` / `sunshine_setcap`；查不到的分项省略 |
 | `host.network_interfaces` | `{}` | `{ interfaces: [{ name, addrs, kind: bridge\|wired\|wifi\|usb_ethernet\|thunderbolt\|virtual\|other, bridge_members, listening? }] }` |
 | `display.list` | `{}` | `{ displays: [{ edid_hash?, uuid?, connector?, hpd, ddc_capable, is_virtual }] }` |
 | `display.read_vcp` | `{ edid_hash, code }` | `{ value, max }` |
@@ -97,6 +97,7 @@
 - `host.privacy_status` 的 `mac`：
   - `sunshine_screen_recording` / `sunshine_accessibility` / `sunshine_system_audio` 取 `granted | denied | not_determined | on_use`，来自 Sunshine 的 `/api/permissions`；`on_use` 表示首次使用时才由系统询问。
   - `clipboard_access_policy` 取 `default | ask | always_allow | always_deny`，即本进程的 `NSPasteboard.accessBehavior`。
+- `host.privacy_status` 的 `allow_remote_display_sleep`：可选布尔值，表示 macOS / Linux daemon 当前已加载的 `[power].allow_remote_display_sleep` 设置；省略或查询超时一律不得当作已授权。它只报告设置，绝不修改设置，也不执行任何电源动作。
 - `host.privacy_status` 的 `linux`（均为布尔）：
   - `i2c_permission`：当前进程能以读写方式打开至少一个 `/dev/i2c-*`（组成员或 uaccess ACL 均可）。
   - `gsd_power_suspend_user` / `gsd_power_suspend_gdm`：当前用户 / `gdm` 用户一侧，`org.gnome.settings-daemon.plugins.power` 的 `sleep-inactive-ac-type` 或 `sleep-inactive-battery-type` 任一不为 `nothing` 即为 true。
@@ -113,7 +114,7 @@
 - `seq` 为来源端当前会话/进程生命周期内单调递增、非零序号；重放不得重复写入。文本只接受 `kind=text, mimes=["text/plain;charset=utf-8"]`、规范 UTF-8、无 NUL、`1..=1048576` 字节；图片只接受 `kind=image, mimes=["image/png"]`、`1..=15728640` 编码字节；`image={w,h}` 非零且单边不得超过 16384，实际 PNG 头部尺寸必须完全一致，且像素数不得超过 100000000、目标本机配置及解码资源上限。二者 `entries=[]`，文本省略 `image`；不支持多 MIME / 文件。公告只带元数据，不携带正文或摘要。
 - `wsh-data/1` 与当前 Active 相同目标地址／本机出口，独立 mTLS 连接。Windows 始终发起双向流，先写固定 `TicketHeader = offer_id[16] || ticket[32]`（原始字节，无长度前缀）。daemon 验证身份、方向、offer/当前会话与票据 TTL，并原子兑换（一次；检查失败不得消耗其他身份的票据）。然后来源端写若干 `Chunk = len:u32be || blake3[32] || raw[len]`，每片 `1..=262144`、累计恰等于 `total_bytes` 后 FIN，不允许额外字节，不压缩。接收端须验证所有分片、内容类型、会话仍授权、剪贴板未被更新的写入前置条件，才写 OS（macOS 公开 `NSPasteboard` API 不支持以 `changeCount` 为条件的原子替换，且禁止使用私有 API；macOS daemon 在主线程临写前复核 `changeCount` 并执行最佳努力 `clearContents` + `writeObjects`，并发本机复制下不宣称原子性、亦不保证 `clearContents` 后写失败时保留原内容——所有者 2026-12-03 裁定接受）；成功才写单字节 `0x00` 后 FIN，失败停止/复位，不发成功确认。两向各限一个在途正文，连接/帧/传输均有截止时间；R5 一次传输用一条按需连接，完成即关闭，不续传（文件的连接复用/offset 留 R6）。数据连接或授权失效不重发正文。控制帧格式与 1 MiB 上限不变。
 - 三层防回环：认证源序号去重；本机窗口 / OS 变更序号和私有来源标记（`dev.workstationhub.clipboard.origin`）；对实际剪贴板表示的 `(MIME, 长度, BLAKE3)` 做有界近期写入去重（不做像素哈希）。不转发远端入站内容。任一敏感格式先拒绝再读正文；不把剪贴板内容、票据写入日志、诊断或磁盘。关闭设置或身份撤销时取消在途并拒绝晚到写入。
-- `host.privacy_status` 的报告形状与取值不变；macOS 只在 `clipboard_access_policy = always_allow` 时读取剪贴板正文，避免无头会话触发系统授权弹窗。
+- `host.privacy_status` 的剪贴板专项字段报告形状与取值不变；macOS 只在 `clipboard_access_policy = always_allow` 时读取剪贴板正文，避免无头会话触发系统授权弹窗。
 - 平台转换资源上限：Windows 侧 DIB 解码内存预算 32 MiB（`MAX_DIB_BYTES`），CF_DIBV5 输出按 `124 + w*h*4` 精确分配、超限在分配前拒绝；macOS 侧 TIFF 输入编码不超过 4 MiB、解码像素不超过 2,097,152、位深 ≥16 按元数据在转换前拒绝，转换输出不超过 8 MiB。macOS 平台的 PNG 采样及入向正文上限均为 8 MiB（`MAX_MAC_PNG_BYTES`，线协议上限 15 MiB 不变）；入向按 offer 的 `total_bytes` 拒绝超限项，不出票、不接收正文。收到正文后将其原缓冲移交 `NSData`，避免 Rust 到 AppKit 再复制整份内容；序号偏离时先丢弃旧缓存正文再采样新内容。
 - 错误映射：同步关闭、平台不支持或超出 R5 范围（含文件）用 `not_supported`；类型、尺寸或元数据不合法用 `invalid_params`；offer 缺失 / 过期、票据已消费或过期用 `ticket_expired`；超时用 `timeout`，其余未分类失败用 `internal`。
 
@@ -305,6 +306,7 @@ actions = [{ type = "ddc_switch", monitor_id = "main-4k", target_host = "master-
 [[rules]]
 id = "master-sleep-save-display"
 trigger = "master_display_off"      # GUID_CONSOLE_DISPLAY_STATE = 0（忽略注册时的首次回调）
+enabled = false                     # display_sleep 规则默认禁用；确认物理环境后可显式启用
 coalesce_ms = 1200
 actions = [
   { host = "mac-mini-m4", type = "display_sleep" },   # 需服务端 power.allow_remote_display_sleep = true
@@ -320,6 +322,8 @@ id = "custom-example"
 trigger = "master_session_locked"
 actions = [{ host = "arch-130", type = "custom_hook", name = "pause-jobs", delivery = "at_most_once" }]
 ```
+
+规则字段 `enabled?` 省略时：普通既有规则默认 `true`；凡 `actions` 中含任一 `display_sleep` 的规则（包括混合动作规则）默认 `false`。`display_sleep` 的物理含义是“熄屏不锁屏”：只有远端物理环境中的用户明确接受该取舍，并在服务端 `[power].allow_remote_display_sleep` 显式 opt-in 后才可启用；本地 UI 不能修改该服务端设置。
 
 ### 3.4 `daemon.toml`（服务端，mac `~/Library/Application Support/WorkstationHub/`，linux `$XDG_CONFIG_HOME/workstation-hub/`）
 路径与 01 § 五第 6 条的密钥目录相同；未设 `XDG_CONFIG_HOME` 或其值不是绝对路径时为 `~/.config/workstation-hub/`。`[network]` 是唯一必填节，所以文件不存在、解析失败或校验失败时 daemon 都拒绝启动，不回退为缺省配置。
@@ -403,7 +407,9 @@ added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
 | `display.read_vcp` | `{ host_id, edid_hash, code }` | `{ value, max }` | 读取指定主机上指定显示器的 VCP 值（本机走本地 DDC，远端转线协议 `display.read_vcp`） |
 | `display.set_vcp` | `{ edid_hash, code, value, host_id?, switch_cooldown_s?, force_resync? }` | `{ confirmed, active_video_owner?, readback_value? }` | 省略 `host_id` 按推导出的当前视频源路由；`force_resync = true` 时先重探测再切；`confirmed` 表示 3 s 内 `active_only` 读回确认生效 |
 | `display.ensure_capture_target` | `{ host_id, target: physical\|virtual }` | `{ target, display_id }` | 转发至目标主机的 `display.ensure_capture_target` |
-| `policy.list` | `{}` | `{ rules: [{ id, trigger, actions_count, match_vid_pid?, coalesce_ms?, last_triggered_at? }] }` | 列出已加载的 `policies.toml` 规则及最近触发时间（RFC 3339） |
+| `host.privacy_status` | `{ host_id }` | `{ host_id, privacy?, onsite_checklist: [string] }` | 目标必须是现有注册主机；通过已认证 Active 信道查询 § 1.5 同形 `privacy`，不可达、未实现或实时启用状态无效时省略 `privacy`（未知，不视为已授权）；身份变化导致配置不一致时返回 `invalid_params` 供重试。`onsite_checklist` 按服务端检测结果生成待处理项；重新检测不修改主机或 OS 配置。主机不支持/不可达时依然返回检测项，不伪造已授权 |
+| `policy.list` | `{}` | `{ rules: [LocalPolicyRuleSummary] }` | 列出已加载的 `policies.toml` 规则及最近触发时间（RFC 3339）；`LocalPolicyRuleSummary = { id, trigger, actions_count, match_vid_pid?, coalesce_ms?, last_triggered_at?, enabled?: bool, actions?: [ddc_switch\|display_sleep\|display_wake\|custom_hook] }`，R5 实现返回 `enabled` / `actions`，旧 agent 可省略 |
+| `policy.set_enabled` | `{ id, enabled }` | `LocalPolicyRuleSummary` | 不存在的规则返回 `invalid_params`；原子更新既有 `policies.toml` 并热生效；失败保留原状态；同值幂等。启用任何 `display_sleep` 规则前必须实时验证所有熄屏目标的 `allow_remote_display_sleep = true`，未知或未授权返回 `not_supported`，禁用不需要远端连接。此操作不执行动作，也不替远端授权。禁用会阻止尚未开始的防抖 / 已选择执行；已经开始的 RPC 不回滚 |
 | `policy.reload` | `{}` | `{ rules_loaded }` | 重新加载并校验 `policies.toml`；校验失败保留旧规则并返回错误 |
 | `trust.list` | `{}` | `{ clients: [{ spki_sha256, label, added_at }] }` | **仅本地可用**（agent 侧与 daemon 侧同形）；`added_at` 为 RFC 3339 文本 |
 | `trust.add_client` | `{ spki_sha256, label }` | `{ created }` | **仅本地可用**（daemon 侧写入语义见 § 3.4「信任库」；agent 侧返回 `not_supported`）：`spki_sha256` 先去首尾空白、转小写，须为 64 位十六进制；`label` 去首尾空白后不得为空，不超过 128 字节，不含控制字符；不合法回 `invalid_params`。同一 SPKI 已存在时只更新 `label`，`created = false` |
@@ -416,7 +422,7 @@ added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
 | `clipboard.settings` | `{ host_id, enabled?, text?, image? }` | `LocalClipboardState` | 按单台主机原子修改并持久化设置；`enabled?` / `text?` / `image?` 至少出现一个，全部省略回 `invalid_params`；主机不支持或范围不允许回 `not_supported` |
 | `clipboard.cancel` | `{ host_id }` | `{ cancelled }` | 停止该主机当前在途的剪贴板正文传输 |
 | `clipboard.pull` | — | — | 仅保留给 R6 文件按需拉取；R5 返回 `not_supported`。文本 / 图片正文按票据自动传输，不经本地 `clipboard.pull` |
-| `state.subscribe` | `{ topics: [hosts\|channels\|displays\|transfers\|clipboard\|health] }` | `{ subscribed: [Topic] }` | 成功后立即推送首份 `state_snapshot`，随后推送所订主题的 `state_delta` |
+| `state.subscribe` | `{ topics: [hosts\|channels\|displays\|transfers\|clipboard\|health\|policies] }` | `{ subscribed: [Topic] }` | 成功后立即推送首份 `state_snapshot`，随后推送所订主题的 `state_delta` |
 
 D1 按显示器的 `edid_hash` 跟踪已知视频源变化；只在引起本地串流挂起的同一块屏切回 `master-windows` 时恢复。主机移除或禁用时只停止本地进程，不结束远端会话。
 
@@ -424,13 +430,14 @@ D1 按显示器的 `edid_hash` 跟踪已知视频源变化；只在引起本地�
 
 - **剪贴板本地状态类型**：`LocalClipboardState = {host_id, enabled, text, image, supported, recent:[LocalClipboardEntry]}`；`LocalClipboardEntry = {kind:text|image, direction:incoming|outgoing, timestamp_ms:u64, total_bytes:u64, hash_prefix?}`。`timestamp_ms` 为 Unix 毫秒；`hash_prefix` 为 8 位小写十六进制；`recent` 按时间新到旧排序、每台主机最多 8 条，只记录成功完成的传输，绝不记录被敏感格式过滤而压制的条目。
 - **订阅语义（保证不静默丢状态）**：
-  - 先推送 `state_snapshot { seq, hosts, channels, displays, transfers, clipboard?, health }`，各节载荷结构如下（均由 `ws-proto::local` 定义）：
+  - 先推送 `state_snapshot { seq, hosts, channels, displays, transfers, clipboard?, health, policies? }`，各节载荷结构如下（均由 `ws-proto::local` 定义）：
     - `hosts`：`{ items: [LocalHostSummary] }`（含 R4 可选字段 `os_version?` / `sunshine?` / `stream?`）；对应 `state_delta` 为 `topic = "hosts"`、`key = host.id`、`value = LocalHostSummary`（`remove` 时省略 `value`）；
     - `channels`：`{ items: [LocalChannelSnapshot] }`，其中 `LocalChannelSnapshot = { host_id, state, active_endpoint_id?, standby_endpoint_id?, forced_endpoint_id?, active_kind?, rtt_ms? }`；对应 `state_delta` 为 `topic = "channels"`、`key = host_id`、`value = LocalChannelSnapshot`；
     - `displays`：`{ items: [LocalDisplayState] }`（含 R4 可选字段 `label?` / `inputs?`）；对应 `state_delta` 为 `topic = "displays"`、`key = "<host_id>:<edid_hash_or_connector>"`、`value = LocalDisplayState`。主机枚举成功后，旧键若不在新列表中（包括成功返回空列表）则发送 `remove`；本地配置删除或禁用主机也移除其键。暂时无法枚举某主机不是拔屏证据，不据此发送 `remove`；
     - `transfers`：`{ items: [LocalTransferSummary] }`，其中 `LocalTransferSummary = { transfer_id, host_id, direction, bytes_done, total_bytes, status }`（R3 / R4 恒为空列表 `[]`；R5 剪贴板可填充有界进度元数据，但正文绝不进入 `transfers`，也不包含票据或原始敏感格式）；对应 `state_delta` 为 `topic = "transfers"`、`key = transfer_id`、`value = LocalTransferSummary`；
     - `clipboard`：`{ items: [LocalClipboardState] }`，为可选节；对应 `state_delta` 为 `topic = "clipboard"`、`key = host_id`、`value = LocalClipboardState`，主机移除时发送 `remove`。旧版快照可以没有这一节；旧版读取方遇到它时按未知 key 忽略，新版读取方把缺失视为空；
     - `health`：`{ items: [LocalHealthEntry] }`，其中 `LocalHealthEntry = { id, status: healthy\|degraded\|down, message?, lease?: none\|active\|expired, hostname?, os_version?, outlets?: { tb, wired, wifi } }`（`id` 为 `"agent"` 或 `<host_id>`；`hostname` / `os_version` / `outlets` 仅在 `id = "agent"` 时填充，供 `ws-ui` 展示本机名、系统版本与实时出口网卡状态）；对应 `state_delta` 为 `topic = "health"`、`key = id`、`value = LocalHealthEntry`；
+    - `policies`：`{ items: [LocalPolicyRuleSummary] }`，为可选节；对应 `state_delta` 为 `topic = "policies"`、`key = rule id`、`value = LocalPolicyRuleSummary`，重载后删除的规则发送 `remove`。旧版快照可以没有这一节；旧版读取方遇到它时按未知 key 忽略，新版读取方把缺失视为空；
   - 之后推送 `state_delta { seq, ops }`，每条 op 为 `{ topic, op: upsert|remove, key, value? }`；
   - 每个订阅者有一个有界队列（256）。溢出时丢弃积压的增量，发送 `resync_required`，然后重发快照；
   - 传输进度按传输合并，最多每秒推送 10 次。

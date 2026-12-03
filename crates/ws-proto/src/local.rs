@@ -4,7 +4,9 @@ use crate::codec::{RawCbor, decode_single};
 use crate::wire::event::HealthStatus;
 use crate::wire::ids::{EdidHash, RequestId};
 use crate::wire::message::{EnvelopePayload, encode_envelope, scan_type};
-use crate::wire::rpc::{CaptureBackend, CaptureTarget, ClipboardKind, Delivery, WireError};
+use crate::wire::rpc::{
+    CaptureBackend, CaptureTarget, ClipboardKind, Delivery, HostPrivacyStatusResult, WireError,
+};
 use minicbor::{Decode, Decoder, Encode, Encoder, decode, encode};
 
 /// 将任意 `ws-local` 载荷类型编码为 `RawCbor`。
@@ -46,6 +48,8 @@ wire_enum! {
         HostsRemove = "hosts.remove",
         /// 检查主机连通性。
         HostsCheck = "hosts.check",
+        /// 查询主机隐私与权限状态。
+        HostPrivacyStatus = "host.privacy_status",
         /// SSH 引导主机。
         HostsBootstrap = "hosts.bootstrap",
         /// 取消 SSH 引导。
@@ -78,6 +82,8 @@ wire_enum! {
         PolicyList = "policy.list",
         /// 重载策略。
         PolicyReload = "policy.reload",
+        /// 启用或禁用策略规则。
+        PolicySetEnabled = "policy.set_enabled",
         /// 列出信任库。
         TrustList = "trust.list",
         /// 添加受信客户端。
@@ -106,6 +112,8 @@ wire_enum! {
         Clipboard = "clipboard",
         /// 健康状态。
         Health = "health",
+        /// 策略规则状态。
+        Policies = "policies",
     }
 }
 
@@ -155,6 +163,8 @@ wire_struct! {
         opt {
             /// clipboard 可选节；旧快照可省略。
             clipboard: Option<RawCbor> = "clipboard",
+            /// policies 可选节；旧快照可省略。
+            policies: Option<RawCbor> = "policies",
         }
     }
 }
@@ -1231,10 +1241,51 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// `host.privacy_status` 参数。
+    pub struct LocalHostPrivacyStatusParams {
+        req {
+            /// 目标主机 id。
+            host_id: String = "host_id",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `host.privacy_status` 本地查询结果；`privacy=None` 表示未知而非已授权。
+    pub struct LocalHostPrivacyStatusResult {
+        req {
+            /// 目标主机 id。
+            host_id: String = "host_id",
+            /// 按当前检测结果生成的现场待处理项。
+            onsite_checklist: Vec<String> = "onsite_checklist",
+        }
+        opt {
+            /// 远端经已认证 Active 信道报告的隐私状态。
+            privacy: Option<HostPrivacyStatusResult> = "privacy",
+        }
+    }
+}
+
+wire_struct! {
     /// `policy.list` 空参数。
     pub struct LocalPolicyListParams {
         req {}
         opt {}
+    }
+}
+
+wire_enum! {
+    /// 策略动作类别摘要（不泄露 hook 名或命令细节）。
+    pub enum LocalPolicyActionKind {
+        /// DDC 输入切换。
+        DdcSwitch = "ddc_switch",
+        /// 远端熄屏。
+        DisplaySleep = "display_sleep",
+        /// 远端唤醒。
+        DisplayWake = "display_wake",
+        /// 自定义 hook。
+        CustomHook = "custom_hook",
     }
 }
 
@@ -1256,6 +1307,10 @@ wire_struct! {
             coalesce_ms: Option<u64> = "coalesce_ms",
             /// 最近触发时间（RFC 3339）。
             last_triggered_at: Option<String> = "last_triggered_at",
+            /// 当前有效启用状态。
+            enabled: Option<bool> = "enabled",
+            /// 动作类别列表。
+            actions: Option<Vec<LocalPolicyActionKind>> = "actions",
         }
     }
 }
@@ -1266,6 +1321,30 @@ wire_struct! {
         req {
             /// 规则列表。
             rules: Vec<LocalPolicyRuleSummary> = "rules",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// 状态快照的 policies 节。
+    pub struct SnapshotPolicies {
+        req {
+            /// 策略规则列表。
+            items: Vec<LocalPolicyRuleSummary> = "items",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `policy.set_enabled` 参数。
+    pub struct LocalPolicySetEnabledParams {
+        req {
+            /// 规则 id。
+            id: String = "id",
+            /// 目标启用状态。
+            enabled: bool = "enabled",
         }
         opt {}
     }

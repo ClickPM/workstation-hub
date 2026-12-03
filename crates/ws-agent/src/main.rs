@@ -75,7 +75,7 @@ mod daemon {
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::sync::mpsc;
-    use ws_agent::bootstrap::{BootstrapManager, BootstrapOptions};
+    use ws_agent::bootstrap::{BootstrapManager, BootstrapOptions, build_onsite_checklist};
     use ws_agent::check::CheckOptions;
     use ws_agent::clipboard::ClipboardCoordinator;
     use ws_agent::display::{
@@ -108,15 +108,17 @@ mod daemon {
         LocalChannelSnapshot, LocalChannelState, LocalCheckStatus,
         LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams, LocalDisplayListResult,
         LocalDisplayReadVcpParams, LocalDisplaySetVcpParams, LocalDisplaySetVcpResult,
-        LocalDisplayState, LocalHealthEntry, LocalHostSummary, LocalHostsBootstrapParams,
+        LocalDisplayState, LocalHealthEntry, LocalHostPrivacyStatusParams,
+        LocalHostPrivacyStatusResult, LocalHostSummary, LocalHostsBootstrapParams,
         LocalHostsBootstrapResult, LocalHostsCheckParams, LocalHostsCheckResult,
         LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams,
-        LocalHostsRemoveResult, LocalLeaseState, LocalOutlets, LocalPolicyListResult,
-        LocalPolicyReloadResult, LocalStreamPairParams, LocalStreamPairResult,
-        LocalStreamStartParams, LocalStreamStartResult, LocalStreamStopParams,
-        LocalStreamStopResult, LocalSunshineSummary, LocalTrustListResult, LocalTrustRemoveParams,
-        LocalTrustRemoveResult, SnapshotChannels, SnapshotDisplays, SnapshotHealth, SnapshotHosts,
-        SnapshotTransfers, StateDelta, StateSnapshot, Topic, encode_raw,
+        LocalHostsRemoveResult, LocalLeaseState, LocalOs, LocalOutlets, LocalPolicyListResult,
+        LocalPolicyReloadResult, LocalPolicyRuleSummary, LocalPolicySetEnabledParams,
+        LocalStreamPairParams, LocalStreamPairResult, LocalStreamStartParams,
+        LocalStreamStartResult, LocalStreamStopParams, LocalStreamStopResult, LocalSunshineSummary,
+        LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult, SnapshotChannels,
+        SnapshotDisplays, SnapshotHealth, SnapshotHosts, SnapshotPolicies, SnapshotTransfers,
+        StateDelta, StateSnapshot, Topic, encode_raw,
     };
     use ws_proto::local::{
         LocalClipboardCancelParams, LocalClipboardCancelResult, LocalClipboardSettingsParams,
@@ -289,6 +291,7 @@ mod daemon {
         clipboard: Arc<ClipboardCoordinator>,
         host_meta: Arc<StdMutex<HashMap<String, CachedHostMeta>>>,
         display_keys: tokio::sync::Mutex<HashMap<String, HashSet<String>>>,
+        policy_keys: tokio::sync::Mutex<HashSet<String>>,
     }
 
     impl AgentLocalService {
@@ -1096,6 +1099,15 @@ mod daemon {
                 let transfers = SnapshotTransfers { items: Vec::new() };
                 let health = self.build_health_snapshot();
                 let clipboard = self.clipboard.snapshot(None).await;
+                let policy_rules = {
+                    let mut keys = self.policy_keys.lock().await;
+                    let rules = self.policy.list_rules().await.rules;
+                    keys.extend(rules.iter().map(|rule| rule.id.clone()));
+                    rules
+                };
+                let policies = SnapshotPolicies {
+                    items: policy_rules,
+                };
 
                 StateSnapshot {
                     seq,
@@ -1105,6 +1117,7 @@ mod daemon {
                     transfers: encode_raw(&transfers).expect("encode transfers snapshot"),
                     health: encode_raw(&health).expect("encode health snapshot"),
                     clipboard: Some(encode_raw(&clipboard).expect("encode clipboard snapshot")),
+                    policies: Some(encode_raw(&policies).expect("encode policies snapshot")),
                 }
             })
         }
@@ -1405,12 +1418,101 @@ mod daemon {
             Box::pin(async move { Ok(self.policy.list_rules().await) })
         }
 
+        fn host_privacy_status(
+            &self,
+            params: LocalHostPrivacyStatusParams,
+        ) -> BoxFuture<'_, Result<LocalHostPrivacyStatusResult, WireError>> {
+            Box::pin(async move {
+                let initial = self
+                    .registry
+                    .get_host_config(&params.host_id)
+                    .await
+                    .ok_or_else(|| wire_err(ErrorCode::InvalidParams, "host not found"))?;
+                let privacy = self.registry.fetch_privacy_status(&params.host_id).await;
+                let current = self
+                    .registry
+                    .get_host_config(&params.host_id)
+                    .await
+                    .ok_or_else(|| {
+                        wire_err(
+                            ErrorCode::InvalidParams,
+                            "host configuration changed; retry",
+                        )
+                    })?;
+                if current.pinned_spki_sha256 != initial.pinned_spki_sha256
+                    || current.os != initial.os
+                {
+                    return Err(wire_err(
+                        ErrorCode::InvalidParams,
+                        "host configuration changed; retry",
+                    ));
+                }
+                let privacy = privacy.filter(|_| current.enabled);
+                let onsite_checklist =
+                    build_onsite_checklist(LocalOs::from(initial.os), privacy.as_ref(), &[]);
+                Ok(LocalHostPrivacyStatusResult {
+                    host_id: params.host_id,
+                    onsite_checklist,
+                    privacy,
+                })
+            })
+        }
+
+        fn policy_set_enabled(
+            &self,
+            params: LocalPolicySetEnabledParams,
+        ) -> BoxFuture<'_, Result<LocalPolicyRuleSummary, WireError>> {
+            Box::pin(async move {
+                let mut keys = self.policy_keys.lock().await;
+                let summary = self
+                    .policy
+                    .set_enabled(&params.id, params.enabled)
+                    .await
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
+                if let Ok(raw) = encode_raw(&summary) {
+                    keys.insert(summary.id.clone());
+                    self.emit_ops(vec![DeltaOp {
+                        topic: Topic::Policies,
+                        op: DeltaOpKind::Upsert,
+                        key: summary.id.clone(),
+                        value: Some(raw),
+                    }]);
+                }
+                Ok(summary)
+            })
+        }
+
         fn policy_reload(&self) -> BoxFuture<'_, Result<LocalPolicyReloadResult, WireError>> {
             Box::pin(async move {
-                self.policy
+                let mut keys = self.policy_keys.lock().await;
+                let res = self
+                    .policy
                     .reload_from_disk()
                     .await
-                    .map_err(|e| wire_err(e.error_code(), e.to_string()))
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
+                let rules = self.policy.list_rules().await.rules;
+                let mut fresh = HashSet::new();
+                let mut ops = Vec::new();
+                for rule in &rules {
+                    fresh.insert(rule.id.clone());
+                    if let Ok(raw) = encode_raw(rule) {
+                        ops.push(DeltaOp {
+                            topic: Topic::Policies,
+                            op: DeltaOpKind::Upsert,
+                            key: rule.id.clone(),
+                            value: Some(raw),
+                        });
+                    }
+                }
+                ops.extend(keys.difference(&fresh).map(|id| DeltaOp {
+                    topic: Topic::Policies,
+                    op: DeltaOpKind::Remove,
+                    key: id.clone(),
+                    value: None,
+                }));
+                *keys = fresh;
+                self.emit_ops(ops);
+                Ok(res)
             })
         }
 
@@ -1770,6 +1872,7 @@ mod daemon {
             clipboard: clipboard.clone(),
             host_meta: Arc::new(StdMutex::new(HashMap::new())),
             display_keys: Default::default(),
+            policy_keys: Default::default(),
         });
 
         let pipe_name = match cli.pipe_suffix {
@@ -1838,7 +1941,6 @@ mod daemon {
 
         // 配置文件热监视任务（零轮询 ReadDirectoryChangesW 事件驱动）。
         let watch_service = service.clone();
-        let watch_policy = policy.clone();
         let watch_paths = paths.clone();
         let watch_task = tokio::spawn(async move {
             while let Some(ev) = watch_rx.recv().await {
@@ -1847,8 +1949,8 @@ mod daemon {
                     let outcome = watch_service.registry.reload_from_disk().await;
                     watch_service.handle_hosts_reload_outcome(outcome).await;
                 } else if lower == "policies.toml" {
-                    if let Err(err) = watch_policy.reload_from_disk().await {
-                        tracing::warn!(error = %err, "policies.toml hot reload rejected; keeping previous rules");
+                    if let Err(err) = watch_service.policy_reload().await {
+                        tracing::warn!(error = %err.message, "policies.toml hot reload rejected; keeping previous rules");
                     }
                 } else if lower == "displays.toml" {
                     let disp_path = watch_paths.displays_toml();
@@ -1952,8 +2054,8 @@ mod daemon {
         };
         use ws_proto::local::{
             ClientKind, LocalBootstrapStatus, LocalChannelSnapshot, LocalDisplayState, LocalHello,
-            LocalHostSummary, LocalMessage, LocalMethod, LocalRequest, LocalVcpReadback, Subscribe,
-            decode_raw,
+            LocalHostSummary, LocalMessage, LocalMethod, LocalRequest, LocalResponse,
+            LocalVcpReadback, Subscribe, decode_raw,
         };
         use ws_proto::version::API_REVISION;
         use ws_proto::wire::event::{DisplayChanged, Event, EventBody, HealthChanged};
@@ -2089,6 +2191,37 @@ mod daemon {
             }
         }
 
+        async fn local_request_collect(
+            client: &mut tokio::io::DuplexStream,
+            id_byte: u8,
+            method: LocalMethod,
+            params: ws_proto::RawCbor,
+        ) -> (LocalResponse, Vec<StateDelta>) {
+            let request_id = RequestId::from([id_byte; 16]);
+            let frame = encode_frame(&LocalMessage::Request(LocalRequest {
+                request_id,
+                delivery: Delivery::AtLeastOnce,
+                method,
+                params: Some(params),
+            }))
+            .unwrap();
+            client.write_all(&frame).await.unwrap();
+            let mut deltas = Vec::new();
+            for _ in 0..12 {
+                match read_msg_timeout(client, Duration::from_secs(2))
+                    .await
+                    .expect("expected response or delta")
+                {
+                    LocalMessage::StateDelta(delta) => deltas.push(delta),
+                    LocalMessage::Response(response) if response.request_id == request_id => {
+                        return (response, deltas);
+                    }
+                    other => panic!("unexpected local frame while waiting for response: {other:?}"),
+                }
+            }
+            panic!("timed out waiting for matching local response")
+        }
+
         async fn build_test_service() -> (
             Arc<AgentLocalService>,
             tokio::io::DuplexStream,
@@ -2218,6 +2351,7 @@ hpd_on_switch_away = "kept"
                 })),
                 host_meta: Arc::new(StdMutex::new(HashMap::new())),
                 display_keys: Default::default(),
+                policy_keys: Default::default(),
             });
 
             let (mut client, server) = tokio::io::duplex(64 * 1024);
@@ -2249,6 +2383,7 @@ hpd_on_switch_away = "kept"
                             Topic::Channels,
                             Topic::Displays,
                             Topic::Health,
+                            Topic::Policies,
                         ],
                     })
                     .unwrap(),
@@ -2375,6 +2510,123 @@ hpd_on_switch_away = "kept"
             assert_eq!(host_display_removes.len(), 1);
             assert_eq!(host_display_removes[0].key, mac_key);
             assert!(host_display_removes[0].value.is_none());
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn r5_policy_enabled_delta_snapshot_reload_remove_and_offline_privacy_unknown() {
+            let (service, mut client, shutdown_tx, root) = build_test_service().await;
+            let paths = AgentPaths::from_root(&root);
+            std::fs::write(
+                paths.policies_toml(),
+                r#"
+[[rules]]
+id = "toggle-test"
+trigger = "master_session_locked"
+actions = [{ host = "mac", type = "display_wake" }]
+"#,
+            )
+            .unwrap();
+
+            let loaded = service.policy_reload().await.unwrap();
+            assert_eq!(loaded.rules_loaded, 1);
+            let initial_delta = recv_delta(&mut client).await;
+            assert!(
+                initial_delta
+                    .ops
+                    .iter()
+                    .any(|op| op.topic == Topic::Policies
+                        && op.op == DeltaOpKind::Upsert
+                        && op.key == "toggle-test")
+            );
+
+            let (response, mut deltas) = local_request_collect(
+                &mut client,
+                41,
+                LocalMethod::PolicySetEnabled,
+                encode_raw(&LocalPolicySetEnabledParams {
+                    id: "toggle-test".into(),
+                    enabled: false,
+                })
+                .unwrap(),
+            )
+            .await;
+            let raw = response.outcome.expect("policy.set_enabled must succeed");
+            let summary: LocalPolicyRuleSummary = decode_raw(&raw).unwrap();
+            assert_eq!(summary.id, "toggle-test");
+            assert_eq!(summary.enabled, Some(false));
+            assert_eq!(
+                summary.actions,
+                Some(vec![ws_proto::local::LocalPolicyActionKind::DisplayWake])
+            );
+            while let Some(LocalMessage::StateDelta(delta)) =
+                read_msg_timeout(&mut client, Duration::from_millis(40)).await
+            {
+                deltas.push(delta);
+            }
+            let set_op = deltas
+                .iter()
+                .flat_map(|delta| delta.ops.iter())
+                .find(|op| op.topic == Topic::Policies && op.key == "toggle-test")
+                .expect("policy.set_enabled must publish policies upsert");
+            assert_eq!(set_op.op, DeltaOpKind::Upsert);
+            let published: LocalPolicyRuleSummary =
+                decode_raw(set_op.value.as_ref().unwrap()).unwrap();
+            assert_eq!(published.enabled, Some(false));
+
+            // 新快照必须携带与刚发布增量一致的 enabled=false 状态。
+            let snap = service.snapshot().await;
+            let policies_raw = snap
+                .policies
+                .expect("snapshot must include policies section");
+            let policies: SnapshotPolicies = decode_raw(&policies_raw).unwrap();
+            let stored = policies
+                .items
+                .iter()
+                .find(|rule| rule.id == "toggle-test")
+                .expect("snapshot must contain toggled rule");
+            assert_eq!(stored.enabled, Some(false));
+
+            // 重载删除规则时必须精确发送 remove；空 policies.toml 是合法空表。
+            std::fs::write(paths.policies_toml(), "").unwrap();
+            let reloaded = service.policy_reload().await.unwrap();
+            assert_eq!(reloaded.rules_loaded, 0);
+            let removal_delta = recv_delta(&mut client).await;
+            assert!(
+                removal_delta
+                    .ops
+                    .iter()
+                    .any(|op| op.topic == Topic::Policies
+                        && op.op == DeltaOpKind::Remove
+                        && op.key == "toggle-test"
+                        && op.value.is_none())
+            );
+
+            // 离线主机通过同一方法返回 checklist，但 privacy 必须省略：未知绝不能当作已授权。
+            let (privacy_response, _) = local_request_collect(
+                &mut client,
+                42,
+                LocalMethod::HostPrivacyStatus,
+                encode_raw(&LocalHostPrivacyStatusParams {
+                    host_id: "mac".into(),
+                })
+                .unwrap(),
+            )
+            .await;
+            let privacy_raw = privacy_response
+                .outcome
+                .expect("offline registered host privacy query must still return checklist");
+            let privacy: LocalHostPrivacyStatusResult = decode_raw(&privacy_raw).unwrap();
+            assert_eq!(privacy.host_id, "mac");
+            assert!(
+                privacy.privacy.is_none(),
+                "offline privacy must be unknown, not authorized"
+            );
+            assert!(!privacy.onsite_checklist.is_empty());
 
             let _ = shutdown_tx.send(true);
             service.policy.shutdown().await;
@@ -3702,6 +3954,7 @@ hpd_on_switch_away = "kept"
                 })),
                 host_meta: Arc::new(StdMutex::new(HashMap::new())),
                 display_keys: Default::default(),
+                policy_keys: Default::default(),
             });
 
             // 1. 快照携带 agent 的 hostname / os_version / outlets 与显示器的 label / inputs，
@@ -4336,6 +4589,7 @@ hpd_on_switch_away = "kept"
                 })),
                 host_meta: Arc::new(StdMutex::new(meta_map)),
                 display_keys: Default::default(),
+                policy_keys: Default::default(),
             });
 
             let (mut client, server) = tokio::io::duplex(64 * 1024);

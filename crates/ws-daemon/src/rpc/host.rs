@@ -179,6 +179,7 @@ pub async fn privacy_status<H: SunshineHost>(s: &Sunshine<H>) -> HostPrivacyStat
         HostPrivacyStatusResult {
             mac: Some(mac_privacy_out(&inner)),
             linux: None,
+            allow_remote_display_sleep: None,
         }
     }
     #[cfg(target_os = "linux")]
@@ -204,7 +205,11 @@ async fn linux_privacy_with(
     let linux = tokio::task::spawn_blocking(move || linux_privacy_out(&probe()))
         .await
         .ok();
-    HostPrivacyStatusResult { mac: None, linux }
+    HostPrivacyStatusResult {
+        mac: None,
+        linux,
+        allow_remote_display_sleep: None,
+    }
 }
 
 #[cfg(test)]

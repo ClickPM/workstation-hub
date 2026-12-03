@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 use ws_core::HostId;
@@ -38,7 +39,9 @@ use ws_proto::local::{
 };
 use ws_proto::wire::Capability;
 use ws_proto::wire::ids::{InstanceId, SessionId};
-use ws_proto::wire::rpc::ClipOffer;
+use ws_proto::wire::rpc::{
+    ClipOffer, Delivery, HostPrivacyStatusParams, HostPrivacyStatusResult, RpcCall, RpcResult,
+};
 
 /// 注册表网络环境抽象（同时支持 Windows 实机 [`Win32NetEnvironment`] 与跨平台测试 [`ManualEnvironment`]）。
 pub trait RegistryEnvironment: NetEnvironment {
@@ -340,6 +343,59 @@ impl HostRegistry {
     pub async fn channel_handle(&self, host_id: &str) -> Option<ChannelHandle> {
         let st = self.state.lock().await;
         st.actors.get(host_id).and_then(|e| e.handle.clone())
+    }
+
+    /// 经当前已认证 Active 信道读取主机隐私状态；身份、启用状态或 Active 状态变化时返回未知。
+    pub async fn fetch_privacy_status(&self, host_id: &str) -> Option<HostPrivacyStatusResult> {
+        let (pin, handle, observed_status, session_id) = {
+            let st = self.state.lock().await;
+            let entry = st.actors.get(host_id)?;
+            if !entry.config.enabled {
+                return None;
+            }
+            let handle = entry.handle.as_ref()?;
+            let status = handle.status();
+            let session_id = {
+                let observed = status.borrow();
+                if observed.state != ChannelState::Active {
+                    return None;
+                }
+                observed.session_id?
+            };
+            (
+                entry.config.pinned_spki_sha256,
+                handle.clone(),
+                status,
+                session_id,
+            )
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            handle.call(
+                RpcCall::HostPrivacyStatus(HostPrivacyStatusParams {}),
+                Delivery::AtLeastOnce,
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let RpcResult::HostPrivacyStatus(privacy) = result else {
+            return None;
+        };
+        let st = self.state.lock().await;
+        let entry = st.actors.get(host_id)?;
+        if !entry.config.enabled || entry.config.pinned_spki_sha256 != pin {
+            return None;
+        }
+        let current_status = entry.handle.as_ref()?.status();
+        let current = current_status.borrow();
+        if !current_status.same_channel(&observed_status)
+            || current.state != ChannelState::Active
+            || current.session_id != Some(session_id)
+        {
+            return None;
+        }
+        Some(privacy)
     }
 
     /// 获取指定主机当前处于 [`ChannelState::Active`] 的 [`ChannelHandle`]（供业务 RPC 调用）；
@@ -1223,7 +1279,7 @@ fn build_channel_snapshot(
     }
 }
 
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(windows)]
     {
         crate::win32::atomic::atomic_write_with_backup(path, bytes).map_err(|e| e.to_string())

@@ -29,14 +29,16 @@ use ws_proto::local::{
     LocalClipboardSettingsParams, LocalClipboardState, LocalClipboardStatusParams,
     LocalClipboardStatusResult, LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams,
     LocalDisplayListResult, LocalDisplayReadVcpParams, LocalDisplaySetVcpParams,
-    LocalDisplaySetVcpResult, LocalHello, LocalHostsBootstrapParams, LocalHostsBootstrapResult,
+    LocalDisplaySetVcpResult, LocalHello, LocalHostPrivacyStatusParams,
+    LocalHostPrivacyStatusResult, LocalHostsBootstrapParams, LocalHostsBootstrapResult,
     LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams,
     LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult, LocalMessage, LocalMethod,
-    LocalPolicyListResult, LocalPolicyReloadResult, LocalRequest, LocalResponse,
-    LocalStreamPairParams, LocalStreamPairResult, LocalStreamStartParams, LocalStreamStartResult,
-    LocalStreamStopParams, LocalStreamStopResult, LocalSubscribeResult, LocalTrustListResult,
-    LocalTrustRemoveParams, LocalTrustRemoveResult, ResyncRequired, SUBSCRIBER_QUEUE_LEN,
-    StateDelta, StateSnapshot, Subscribe, Topic, decode_raw, encode_raw,
+    LocalPolicyListResult, LocalPolicyReloadResult, LocalPolicyRuleSummary,
+    LocalPolicySetEnabledParams, LocalRequest, LocalResponse, LocalStreamPairParams,
+    LocalStreamPairResult, LocalStreamStartParams, LocalStreamStartResult, LocalStreamStopParams,
+    LocalStreamStopResult, LocalSubscribeResult, LocalTrustListResult, LocalTrustRemoveParams,
+    LocalTrustRemoveResult, ResyncRequired, SUBSCRIBER_QUEUE_LEN, StateDelta, StateSnapshot,
+    Subscribe, Topic, decode_raw, encode_raw,
 };
 use ws_proto::version::API_REVISION;
 use ws_proto::wire::rpc::{EnsureCaptureTargetResult, VcpValue, WireError};
@@ -164,6 +166,30 @@ pub trait LocalService: SnapshotProvider {
     fn policy_list(&self) -> BoxFuture<'_, Result<LocalPolicyListResult, WireError>>;
     /// `policy.reload`。
     fn policy_reload(&self) -> BoxFuture<'_, Result<LocalPolicyReloadResult, WireError>>;
+    /// `host.privacy_status`（默认未接线）。
+    fn host_privacy_status(
+        &self,
+        _params: LocalHostPrivacyStatusParams,
+    ) -> BoxFuture<'_, Result<LocalHostPrivacyStatusResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "host.privacy_status not wired",
+            ))
+        })
+    }
+    /// `policy.set_enabled`（默认未接线）。
+    fn policy_set_enabled(
+        &self,
+        _params: LocalPolicySetEnabledParams,
+    ) -> BoxFuture<'_, Result<LocalPolicyRuleSummary, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "policy.set_enabled not wired",
+            ))
+        })
+    }
     /// `trust.list`。
     fn trust_list(&self) -> BoxFuture<'_, Result<LocalTrustListResult, WireError>>;
     /// `trust.remove`。
@@ -280,6 +306,13 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
                 Err(e) => Err(e),
             }
         }
+        LocalMethod::HostPrivacyStatus => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .host_privacy_status(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
         LocalMethod::HostsBootstrap => match decode_required_params(req.params.as_ref()) {
             Ok(p) => service
                 .hosts_bootstrap(p)
@@ -352,6 +385,13 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
             .policy_reload()
             .await
             .and_then(|r| encode_result(&r)),
+        LocalMethod::PolicySetEnabled => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .policy_set_enabled(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
         LocalMethod::TrustList => service.trust_list().await.and_then(|r| encode_result(&r)),
         LocalMethod::TrustRemove => match decode_required_params(req.params.as_ref()) {
             Ok(p) => service
@@ -994,6 +1034,7 @@ mod tests {
                     transfers: encode_raw(&SnapshotTransfers { items: vec![] }).unwrap(),
                     health: encode_raw(&SnapshotHealth { items: vec![] }).unwrap(),
                     clipboard: None,
+                    policies: None,
                 }
             })
         }
@@ -1349,6 +1390,7 @@ mod tests {
                         transfers: empty.clone(),
                         health: empty,
                         clipboard: None,
+                        policies: None,
                     }
                 })
             }

@@ -664,6 +664,7 @@ fn local_messages_roundtrip() {
             transfers: raw.clone(),
             health: raw.clone(),
             clipboard: None,
+            policies: None,
         }),
         LocalMessage::StateDelta(StateDelta {
             seq: 2,
@@ -809,12 +810,14 @@ fn host_privacy_status_roundtrip() {
             gdm_autologin_enabled: Some(false),
             sunshine_setcap: Some(true),
         }),
+        allow_remote_display_sleep: Some(false),
     };
     let bytes = cbor(&result);
     let decoded: HostPrivacyStatusResult = decode_cbor(&bytes);
     assert_eq!(decoded, result);
     assert!(cbor_has_key(&bytes, "mac"));
     assert!(cbor_has_key(&bytes, "linux"));
+    assert!(cbor_has_key(&bytes, "allow_remote_display_sleep"));
     assert!(cbor_has_key(&bytes, "gsd_power_suspend_user"));
     assert!(cbor_has_key(&bytes, "gsd_power_suspend_gdm"));
     assert!(!cbor_has_key(&bytes, "gsd_power_suspend_enabled"));
@@ -1721,6 +1724,11 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
             match_vid_pid: Some("VID_1A86&PID_8091".into()),
             coalesce_ms: Some(1200),
             last_triggered_at: Some("2026-12-02T16:00:00Z".into()),
+            enabled: Some(false),
+            actions: Some(vec![
+                LocalPolicyActionKind::DisplaySleep,
+                LocalPolicyActionKind::DisplayWake,
+            ]),
         }],
     });
     rt(&LocalPolicyReloadParams {});
@@ -1751,7 +1759,24 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
             Topic::Transfers,
             Topic::Health,
             Topic::Clipboard,
+            Topic::Policies,
         ],
+    });
+    rt(&LocalHostPrivacyStatusParams {
+        host_id: "mac-mini-m4".into(),
+    });
+    rt(&LocalHostPrivacyStatusResult {
+        host_id: "mac-mini-m4".into(),
+        onsite_checklist: vec!["确认熄屏不锁屏".into()],
+        privacy: Some(HostPrivacyStatusResult {
+            mac: None,
+            linux: None,
+            allow_remote_display_sleep: Some(true),
+        }),
+    });
+    rt(&LocalPolicySetEnabledParams {
+        id: "master-sleep-save-display".into(),
+        enabled: true,
     });
 
     // state_snapshot 五节与 state_delta 组合往返。
@@ -1791,6 +1816,7 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
         })
         .unwrap(),
         clipboard: None,
+        policies: None,
     };
     let frame = encode_frame(&LocalMessage::StateSnapshot(snap.clone())).unwrap();
     let decoded: LocalMessage = decode_payload(&frame[4..]).unwrap();
@@ -1925,6 +1951,93 @@ fn clipboard_host_and_daemon_config_validation() {
 }
 
 #[test]
+fn policy_rule_enabled_defaults_and_roundtrip_are_exact() {
+    let ordinary = r#"
+[[rules]]
+id = "wake"
+trigger = "master_session_unlocked"
+actions = [{ host = "mac", type = "display_wake" }]
+"#;
+    let ordinary = PoliciesFile::from_toml_str(ordinary).unwrap();
+    assert_eq!(ordinary.rules[0].enabled, None);
+    assert!(ordinary.rules[0].effective_enabled());
+    let sleep = r#"
+[[rules]]
+id = "sleep"
+trigger = "master_display_off"
+actions = [{ host = "mac", type = "display_sleep" }]
+"#;
+    let sleep = PoliciesFile::from_toml_str(sleep).unwrap();
+    assert!(!sleep.rules[0].effective_enabled());
+    let explicit_true = sleep.to_toml_string().unwrap().replace(
+        "trigger = \"master_display_off\"",
+        "trigger = \"master_display_off\"\nenabled = true",
+    );
+    let parsed_true = PoliciesFile::from_toml_str(&explicit_true).unwrap();
+    assert_eq!(parsed_true.rules[0].enabled, Some(true));
+    assert!(parsed_true.rules[0].effective_enabled());
+    let explicit_false = explicit_true.replace("enabled = true", "enabled = false");
+    let parsed_false = PoliciesFile::from_toml_str(&explicit_false).unwrap();
+    assert_eq!(parsed_false.rules[0].enabled, Some(false));
+    assert!(!parsed_false.rules[0].effective_enabled());
+}
+
+#[test]
+fn optional_policy_and_privacy_fields_preserve_absent_true_false() {
+    let absent = HostPrivacyStatusResult {
+        mac: None,
+        linux: None,
+        allow_remote_display_sleep: None,
+    };
+    let absent_bytes = cbor(&absent);
+    assert!(!cbor_has_key(&absent_bytes, "allow_remote_display_sleep"));
+    assert_eq!(
+        decode_cbor::<HostPrivacyStatusResult>(&absent_bytes),
+        absent
+    );
+    for value in [true, false] {
+        let present = HostPrivacyStatusResult {
+            mac: None,
+            linux: None,
+            allow_remote_display_sleep: Some(value),
+        };
+        let decoded: HostPrivacyStatusResult = decode_cbor(&cbor(&present));
+        assert_eq!(decoded.allow_remote_display_sleep, Some(value));
+    }
+
+    let summary_absent = LocalPolicyRuleSummary {
+        id: "r".into(),
+        trigger: "master_display_off".into(),
+        actions_count: 1,
+        match_vid_pid: None,
+        coalesce_ms: None,
+        last_triggered_at: None,
+        enabled: None,
+        actions: None,
+    };
+    let bytes = cbor(&summary_absent);
+    assert!(!cbor_has_key(&bytes, "enabled"));
+    assert!(!cbor_has_key(&bytes, "actions"));
+    assert_eq!(
+        decode_cbor::<LocalPolicyRuleSummary>(&bytes),
+        summary_absent
+    );
+    for value in [true, false] {
+        let present = LocalPolicyRuleSummary {
+            enabled: Some(value),
+            actions: Some(vec![LocalPolicyActionKind::DisplaySleep]),
+            ..summary_absent.clone()
+        };
+        let decoded: LocalPolicyRuleSummary = decode_cbor(&cbor(&present));
+        assert_eq!(decoded.enabled, Some(value));
+        assert_eq!(
+            decoded.actions,
+            Some(vec![LocalPolicyActionKind::DisplaySleep])
+        );
+    }
+}
+
+#[test]
 fn old_snapshot_without_clipboard_decodes_and_none_is_absent() {
     let raw = empty_raw();
     let snap = StateSnapshot {
@@ -1935,6 +2048,7 @@ fn old_snapshot_without_clipboard_decodes_and_none_is_absent() {
         transfers: raw.clone(),
         health: raw,
         clipboard: None,
+        policies: None,
     };
     let bytes = cbor(&snap);
     assert!(!cbor_has_key(&bytes, "clipboard"));
@@ -2314,6 +2428,7 @@ fn local_r4_snapshot_extensions_and_r3_compat() {
         })
         .unwrap(),
         clipboard: None,
+        policies: None,
     };
     let frame = encode_frame(&LocalMessage::StateSnapshot(snap.clone())).unwrap();
     let decoded: LocalMessage = decode_payload(&frame[4..]).unwrap();
