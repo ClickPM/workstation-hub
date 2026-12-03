@@ -73,6 +73,10 @@ mark_dirty :: proc(frames := 2) {
 
 draw_board :: proc() {
     old_page := app.overlay.page
+    if !app.use_mock && app.overlay.page == .Ssh && ipc.live_open_bootstrapped_endpoints(&app.live) {
+        ui.reset_endpoint_draft(&app.overlay)
+        ui.open_overlay(&app.overlay,.Endpoints)
+    }
     state := ui.mock_snapshot(&app.mock,string(cstring(&app.overlay.endpoint_address[0])),app.overlay.via_choice,app.overlay.bind_choice) if app.use_mock else ipc.live_client_snapshot(&app.live)
     view := ui.Board_View{
         appearance = app.appearance,
@@ -83,9 +87,21 @@ draw_board :: proc() {
         overlay = &app.overlay,
     }
     ui.draw(state, view, handle_ui_intent)
+    if !app.use_mock {
+        ipc.live_update_policy_preflight(&app.live, state.nav == .Overview && state.has_policies && app.overlay.page == .None)
+    }
     if !app.use_mock && old_page != .Settings && app.overlay.page == .Settings {
         ipc.live_request_clipboard_privacy(&app.live)
         mark_dirty()
+    }
+    if !app.use_mock && old_page == .Ssh && app.overlay.page == .None {
+        ipc.live_client_handle_intent(&app.live,{kind=.Bootstrap_Cancel})
+        ipc.live_bootstrap_dialog_closed(&app.live)
+    }
+    if !app.use_mock && old_page == .Endpoints && app.overlay.page != .Endpoints {
+        ipc.live_close_endpoints(&app.live)
+        ui.reset_endpoint_draft(&app.overlay)
+        if app.overlay.page == .None do ipc.live_bootstrap_dialog_closed(&app.live)
     }
 }
 
@@ -99,8 +115,22 @@ handle_ui_intent :: proc(intent: ui.Intent) {
     case .Edit_Endpoints:
         if app.use_mock {
             ui.open_overlay(&app.overlay, .Endpoints)
+        } else if ipc.live_open_endpoints(&app.live) {
+            ui.open_overlay(&app.overlay, .Endpoints)
+        }
+    case .Quick_Action:
+        if app.use_mock {
+            ui.mock_apply(&app.mock, intent)
+        } else if intent.quick_action.kind == .Checklist {
+            if !ipc.live_open_endpoints(&app.live,intent.quick_action.host_index) do ui.open_overlay(&app.overlay,.Switcher)
         } else {
             ipc.live_client_handle_intent(&app.live, intent)
+        }
+    case .Copy_Instructions:
+        if app.use_mock {
+            ui.mock_apply(&app.mock, intent)
+        } else if ipc.bootstrap_copy_command(intent.text) {
+            im.SetClipboardText(intent.text)
         }
     case:
         if app.use_mock {

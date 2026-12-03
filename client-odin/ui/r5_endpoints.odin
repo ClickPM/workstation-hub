@@ -55,10 +55,10 @@ draw_endpoint_rows :: proc(l: Board_Layout, x,y,w: f32) -> f32 {
         rr := rect(x,yy,w,sc(l,Endpoint_Row_H)); xs := endpoint_column_x(l,x)
         im.PushIDInt(i32(1000+idx))
         _ = press(l,"##endpoint-row",rr,nil,true)
-        if im.BeginDragDropSource({.SourceNoPreviewTooltip}) {
+        if l.state.onboarding.endpoint_editable && im.BeginDragDropSource({.SourceNoPreviewTooltip}) {
             payload := i32(idx); im.SetDragDropPayload("ws-endpoint-row",&payload,size_of(payload),{}); im.EndDragDropSource()
         }
-        if im.BeginDragDropTarget() {
+        if l.state.onboarding.endpoint_editable && im.BeginDragDropTarget() {
             payload := im.AcceptDragDropPayload("ws-endpoint-row",{})
             if payload != nil && payload.Data != nil && payload.DataSize == size_of(i32) && payload.Delivery {
                 from := int((^i32)(payload.Data)^); l.emit({kind=.Endpoints_Move,from_index=from,to_index=idx})
@@ -97,6 +97,16 @@ endpoint_choice_index :: proc(choice: int, count: int) -> int {
     return clamp(choice,0,count-1)
 }
 
+endpoint_choice_id :: proc(choices: []Endpoint_Choice_View, i: int) -> cstring {
+    if i < 0 || i >= len(choices) do return nil
+    return choices[i].id
+}
+
+endpoint_cstring_equal :: proc(a, b: cstring) -> bool {
+    if a == nil || b == nil do return a == b
+    return string(a) == string(b)
+}
+
 draw_endpoint_choice :: proc(l: Board_Layout, o: ^Overlay_View, pos: im.Vec2, width: f32, label: cstring, choices: []Endpoint_Choice_View, choice: ^int, tag: cstring) {
     if len(choices) == 0 {
         rr := rect(pos.x,pos.y,width,sc(l,Endpoint_Control_Size)); d := im.GetWindowDrawList()
@@ -129,6 +139,18 @@ draw_endpoint_draft :: proc(l: Board_Layout, o: ^Overlay_View, x,y,w: f32) {
     text_clip(l,fr,{fr.max.x-sc(l,Endpoint_Port_Suffix_Right),center_y(fr)-sc(l,Endpoint_Text_Y)},l.colors.faint,":7443",Small_Font_Size,l.view.mono_font)
 
     draft := l.state.onboarding.draft
+    combo_y := center_y(rr)-sc(l,Endpoint_Control_Half)
+    draw_endpoint_choice(l,o,{xs[2]+sc(l,Endpoint_Table_Pad),combo_y},sc(l,Endpoint_Combo_Via_W),"##via",l.state.onboarding.via_choices,&o.via_choice,"##via")
+    draw_endpoint_choice(l,o,{xs[3]+sc(l,Endpoint_Table_Pad),combo_y},sc(l,Endpoint_Combo_Bind_W),"##bind",l.state.onboarding.bind_choices,&o.bind_choice,"##bind")
+    via_id := endpoint_choice_id(l.state.onboarding.via_choices,o.via_choice)
+    bind_ip := endpoint_choice_id(l.state.onboarding.bind_choices,o.bind_choice)
+    if draft.checked_addr != nil {
+        current_addr := cstring(&o.endpoint_address[0])
+        if !endpoint_cstring_equal(draft.checked_addr,current_addr) || !endpoint_cstring_equal(draft.checked_via,via_id) || !endpoint_cstring_equal(draft.checked_bind,bind_ip) {
+            l.emit({kind=.Endpoints_Draft_Reset})
+            draft = {}
+        }
+    }
     if draft.has_link {
         draw_icon(l,d,{xs[1]+sc(l,Endpoint_Link_Icon_X),center_y(rr)},sc(l,Icon_Small_Size),l.colors.muted,link_icon(draft.link))
         lt := cstring("雷电") if draft.link == .Thunderbolt else (cstring("Wi‑Fi") if draft.link == .Wifi else cstring("有线"))
@@ -137,20 +159,18 @@ draw_endpoint_draft :: proc(l: Board_Layout, o: ^Overlay_View, x,y,w: f32) {
         draw_icon(l,d,{xs[1]+sc(l,Endpoint_Link_Icon_X),center_y(rr)},sc(l,Icon_Small_Size),l.colors.faint,.Network)
         text_clip(l,rr,{xs[1]+sc(l,Endpoint_Link_Text_X),center_y(rr)-sc(l,Endpoint_Text_Y)},l.colors.faint,"未知",Small_Font_Size)
     }
-    combo_y := center_y(rr)-sc(l,Endpoint_Control_Half)
-    draw_endpoint_choice(l,o,{xs[2]+sc(l,Endpoint_Table_Pad),combo_y},sc(l,Endpoint_Combo_Via_W),"##via",l.state.onboarding.via_choices,&o.via_choice,"##via")
-    draw_endpoint_choice(l,o,{xs[3]+sc(l,Endpoint_Table_Pad),combo_y},sc(l,Endpoint_Combo_Bind_W),"##bind",l.state.onboarding.bind_choices,&o.bind_choice,"##bind")
     if draft.reachable && draft.rtt != nil {
         draw_icon(l,d,{xs[4]+sc(l,Endpoint_RTT_Check_X),center_y(rr)},sc(l,Icon_Small_Size),l.colors.ok,.Check)
         text_clip(l,rr,{xs[4]+sc(l,Endpoint_RTT_Text_X),center_y(rr)-sc(l,Endpoint_Text_Y)},l.colors.ok,draft.rtt,Small_Font_Size,l.view.mono_font)
     } else do text_clip(l,rr,{xs[4]+sc(l,Endpoint_Table_Pad),center_y(rr)-sc(l,Endpoint_Text_Y)},l.colors.faint,"—",Small_Font_Size)
     aw := sc(l,Endpoint_Action_W); cancel := rect(rr.max.x-sc(l,Endpoint_Table_Pad)-aw,center_y(rr)-aw*0.5,aw,aw); accept := rect(cancel.min.x-sc(l,Endpoint_Action_Gap)-aw,cancel.min.y,aw,aw)
-    if onboard_button(l,"##endpoint-cancel",cancel,nil,.Close,false,true) do reset_endpoint_draft(o)
+    if onboard_button(l,"##endpoint-cancel",cancel,nil,.Close,false,true) {
+        l.emit({kind=.Endpoints_Draft_Reset})
+        reset_endpoint_draft(o)
+    }
     valid := len(endpoint_address_text(o)) > 0
-    via_id: cstring; bind_ip: cstring
-    if len(l.state.onboarding.via_choices) > 0 do via_id = l.state.onboarding.via_choices[o.via_choice].id
-    if len(l.state.onboarding.bind_choices) > 0 do bind_ip = l.state.onboarding.bind_choices[o.bind_choice].id
-    if (onboard_button(l,"##endpoint-accept",accept,nil,.Check,true,valid) || (submit && valid)) && valid {
+    can_accept := l.state.onboarding.endpoint_editable && valid
+    if onboard_button(l,"##endpoint-accept",accept,nil,.Check,true,can_accept) || (submit && can_accept) {
         l.emit({kind=.Endpoints_Add,text=cstring(&o.endpoint_address[0]),via_id=via_id,bind_ip=bind_ip})
         reset_endpoint_draft(o)
     }
@@ -170,10 +190,11 @@ draw_onsite :: proc(l: Board_Layout, x,y,w: f32) -> f32 {
     label_w := measure(nil,Body_Font_Size,"现场清单").x
     pr := rect(ix+label_w+sc(l,Endpoint_Onsite_Header_Gap),y+sc(l,Endpoint_Onsite_Progress_Y),sc(l,Endpoint_Onsite_Progress_W),sc(l,Endpoint_Onsite_Progress_H))
     fill(d,pr,l.colors.track,sc(l,Endpoint_Onsite_Progress_H*0.5))
-    fill(d,rect(pr.min.x,pr.min.y,(pr.max.x-pr.min.x)*f32(ready)/f32(max(1,len(rows))),pr.max.y-pr.min.y),l.colors.ok,sc(l,Endpoint_Onsite_Progress_H*0.5))
-    text_clip(l,card,{pr.max.x+sc(l,Endpoint_Small_Gap),y+sc(l,Endpoint_Onsite_Count_Y)},l.colors.muted,endpoint_count_text(ready,len(rows)),Small_Font_Size)
+    if l.state.onboarding.onsite_has_total do fill(d,rect(pr.min.x,pr.min.y,(pr.max.x-pr.min.x)*f32(ready)/f32(max(1,len(rows))),pr.max.y-pr.min.y),l.colors.ok,sc(l,Endpoint_Onsite_Progress_H*0.5))
+    count_text := endpoint_count_text(ready,len(rows)) if l.state.onboarding.onsite_has_total else cstring("—")
+    text_clip(l,card,{pr.max.x+sc(l,Endpoint_Small_Gap),y+sc(l,Endpoint_Onsite_Count_Y)},l.colors.muted,count_text,Small_Font_Size)
     ir := rect(card.max.x-sc(l,Endpoint_Onsite_Card_Pad+Endpoint_Control_Size),y+sc(l,Endpoint_Onsite_Recheck_Y),sc(l,Endpoint_Control_Size),sc(l,Endpoint_Control_Size))
-    if onboard_button(l,"##onsite-recheck",ir,nil,.Sync,false,true,"重新检查") do l.emit({kind=.Onsite_Recheck})
+    if onboard_button(l,"##onsite-recheck",ir,nil,.Sync,false,l.state.onboarding.onsite_available,"重新检查") do l.emit({kind=.Onsite_Recheck})
     yy := y+sc(l,Endpoint_Onsite_Header_H); colw := (iw-sc(l,Onboard_Gap*f32(cols-1)))/f32(cols)
     for row,idx in rows {
         cx := ix+f32(idx%cols)*(colw+sc(l,Onboard_Gap)); cy := yy+f32(idx/cols)*sc(l,Endpoint_Onsite_Row_H)
@@ -220,7 +241,10 @@ draw_endpoint_content :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) -> f32
     y += sc(l,Onboard_Title_H+Onboard_Gap)
     text_at(l,{x,y},l.colors.text,"端点",Body_Font_Size,l.view.strong_font)
     ar := rect(x+w-sc(l,Endpoint_Control_Size),y-sc(l,Endpoint_Tiny_Inset),sc(l,Endpoint_Control_Size),sc(l,Endpoint_Control_Size))
-    if onboard_button(l,"##endpoint-open-add",ar,nil,.Plus,false,true,"添加端点") { reset_endpoint_draft(o); o.endpoint_open=true; o.focus_endpoint=true }
+    if onboard_button(l,"##endpoint-open-add",ar,nil,.Plus,false,l.state.onboarding.endpoint_available,"添加端点") {
+        l.emit({kind=.Endpoints_Draft_Reset})
+        reset_endpoint_draft(o); o.endpoint_open=true; o.focus_endpoint=true
+    }
     y += sc(l,Endpoint_Section_H)
     table_w := max(w,sc(l,Endpoint_Table_Open_Min if o.endpoint_open else Endpoint_Table_Min))
     table_h := sc(l,Endpoint_Header_H)+f32(len(l.state.onboarding.endpoints))*sc(l,Endpoint_Row_H)+(sc(l,Endpoint_Draft_H) if o.endpoint_open else 0)

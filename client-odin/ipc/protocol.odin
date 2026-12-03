@@ -81,6 +81,8 @@ Endpoint_Summary :: struct {
 	id:               string,
 	priority:         u32,
 	addr:             string,
+	via_host:         string,
+	bind_local_ip:    string,
 	kind_hint:        Link_Kind,
 	has_runtime_kind: bool,
 	runtime_kind:     Link_Kind,
@@ -302,6 +304,8 @@ parse_delta_op_kind :: proc(s: string) -> Delta_Op_Kind {
 endpoint_summary_destroy :: proc(e: ^Endpoint_Summary) {
 	delete(e.id)
 	delete(e.addr)
+	delete(e.via_host)
+	delete(e.bind_local_ip)
 	e^ = {}
 }
 
@@ -573,6 +577,12 @@ decode_endpoint_summary :: proc(r: ^Cbor_Reader) -> (out: Endpoint_Summary, ok: 
 		case "addr":
 			v, vok := cbor_read_text(r); if !vok do return {}, false
 			delete(out.addr); out.addr = clone_str(v)
+		case "via_host":
+			v, vok := cbor_read_text(r); if !vok do return {}, false
+			delete(out.via_host); out.via_host = clone_str(v)
+		case "bind_local_ip":
+			v, vok := cbor_read_text(r); if !vok do return {}, false
+			delete(out.bind_local_ip); out.bind_local_ip = clone_str(v)
 		case "kind_hint":
 			v, vok := cbor_read_text(r); if !vok do return {}, false
 			out.kind_hint = parse_link_kind(v)

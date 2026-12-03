@@ -40,6 +40,9 @@ Live_Client :: struct {
 	selected_stream_mode: ui.Stream_Mode,
 	stream_mode_user_set: bool,
 	pending_pair:         Pending_Pair,
+	bootstrap:            Bootstrap_State,
+	endpoint_view:        Endpoint_View_Session,
+	policy_preflight_visible: bool,
 	dirty:                bool,
 	test_send_fn:         proc(ctx: rawptr, frame: []u8) -> bool,
 	test_send_ctx:        rawptr,
@@ -52,6 +55,7 @@ live_linux_no_display_entries := [?]ui.Nav{.Overview, .Stream}
 
 live_client_init :: proc(c: ^Live_Client, pipe_suffix: string = "", agent_exe: string = "") -> bool {
 	c^ = {}
+	c.bootstrap.step = -1
 	c.local_name = local_hostname()
 	c.selected_nav = .Display
 	c.selected_stream_mode = .Windowed
@@ -106,6 +110,8 @@ live_client_clear_state :: proc(c: ^Live_Client) {
 	c.pending_pair = {}
 	live_clear_r5(c)
 	live_clear_clipboard_privacy(c)
+	clear_bootstrap(&c.bootstrap)
+	live_close_endpoints(c)
 	c.dirty = true
 }
 
@@ -115,6 +121,7 @@ live_client_set_hidden :: proc(c: ^Live_Client, hidden: bool) {
 	}
 	c.tray_hidden = hidden
 	if hidden {
+		live_update_policy_preflight(c, false)
 		// Zero polling while hidden in tray: cancel reconnect timer if disconnected.
 		pipe_client_cancel_timer(&c.pipe)
 	} else if !c.connected && !c.pipe.timer_armed {
@@ -180,7 +187,9 @@ live_client_on_read_ready :: proc(c: ^Live_Client) {
 	}
 	if !pipe_client_poll_read(&c.pipe, live_on_frame_cb, c) {
 		live_client_handle_disconnect(c)
+		return
 	}
+	live_pump_bootstrap_pair(c)
 }
 
 live_client_on_timer_ready :: proc(c: ^Live_Client) {
@@ -226,7 +235,11 @@ live_client_handle_frame :: proc(c: ^Live_Client, payload: []u8) -> bool {
 		clear(&c.health)
 		live_clear_r5(c)
 		live_clear_clipboard_privacy(c)
+		live_invalidate_endpoint_evidence(c)
 		c.seq = 0
+		c.dirty = true
+	case "bootstrap_progress":
+		if !live_bootstrap_progress(c,payload) do return false
 		c.dirty = true
 	case "response":
 		resp, rok := decode_response_envelope(payload)
@@ -322,10 +335,17 @@ live_handle_clipboard_privacy_response :: proc(c: ^Live_Client, resp: Response_E
 
 @(private)
 live_handle_response :: proc(c: ^Live_Client, resp: Response_Envelope) {
+	if live_endpoint_check_response(c,resp) do return
+	if live_endpoint_onsite_response(c,resp) do return
+	if live_handle_policy_preflight_response(c,resp) do return
 	if !resp.ok && resp.method == "state.subscribe" && resp.err_code == "invalid_params" && !c.legacy_subscription_tried {
 		c.legacy_subscription_tried = true
 		frame, ok := encode_subscribe_frame(gen_request_id(), context.temp_allocator, true)
 		live_send_frame(c, frame, ok)
+		return
+	}
+	if resp.method == "hosts.bootstrap" {
+		live_handle_bootstrap_response(c,resp)
 		return
 	}
 	if resp.method == "host.privacy_status" {
@@ -338,7 +358,7 @@ live_handle_response :: proc(c: ^Live_Client, resp: Response_Envelope) {
 		delete(c.pending_pair.host_id)
 		c.pending_pair = {}
 
-		if resp.ok {
+		if resp.ok && !live_bootstrap_in_flight(c) {
 			pr, pok := decode_stream_pair_result(resp.result_raw)
 			if pok && pr.paired {
 				live_send_stream_start(c, host_id, mode)
@@ -420,6 +440,7 @@ live_apply_snapshot :: proc(c: ^Live_Client, payload: []u8) -> bool {
 
 	c.seq = new_seq
 	live_ensure_valid_selection(c)
+	live_reconcile_endpoint_view(c)
 	return true
 }
 
@@ -532,6 +553,7 @@ live_apply_delta :: proc(c: ^Live_Client, payload: []u8) -> bool {
 	}
 	c.seq = new_seq
 	live_ensure_valid_selection(c)
+	live_reconcile_endpoint_view(c)
 	return true
 }
 
@@ -780,7 +802,7 @@ live_request_clipboard_privacy :: proc(c: ^Live_Client) {
 		}
 		if count == 1 do target = host_id
 	}
-	if len(target) == 0 || !c.connected do return
+	if len(target) == 0 || !c.connected || live_bootstrap_in_flight(c) do return
 	target_host := find_host_summary(c,target)
 	if target_host == nil || !valid_spki_pin(target_host.pinned_spki_sha256) do return
 	req_id := gen_request_id()
@@ -796,7 +818,13 @@ live_client_handle_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 	if !c.initialized {
 		return
 	}
+	if live_bootstrap_in_flight(c) {
+		if intent.kind == .Bootstrap_Cancel do live_handle_bootstrap_intent(c,intent)
+		return
+	}
 	#partial switch intent.kind {
+	case .Bootstrap_Open, .Bootstrap_Start, .Bootstrap_Confirm, .Bootstrap_Reject, .Bootstrap_Cancel:
+		live_handle_bootstrap_intent(c,intent)
 	case .Start_Agent:
 		if !c.connected {
 			_ = launch_agent_exe(c.pipe.agent_exe)
@@ -841,6 +869,12 @@ live_client_handle_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 		if !c.connected do return
 		frame, ok := encode_hosts_check_frame(gen_request_id(), "", context.temp_allocator)
 		live_send_frame(c, frame, ok)
+	case .Endpoints_Test:
+		live_endpoint_test(c,intent)
+	case .Endpoints_Draft_Reset:
+		live_endpoint_draft_reset(c)
+	case .Onsite_Recheck:
+		live_request_onsite(c)
 	case .Select_Input:
 		if !c.connected do return
 		disp := find_configured_display(c)
@@ -1274,5 +1308,7 @@ live_client_snapshot :: proc(c: ^Live_Client) -> ui.Ui_State {
 
 	live_project_quick_actions(c,&s)
 	live_project_r5(c,&s)
+	live_project_bootstrap(c,&s)
+	live_project_endpoint_view(c,&s)
 	return s
 }

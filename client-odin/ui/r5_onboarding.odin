@@ -94,8 +94,16 @@ onboard_footer :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
     } else {
         sr := rect(r.max.x-sc(l,Onboard_Right_Pad+Onboard_Save_W),center_y(r)-sc(l,Onboard_Button_H*0.5),sc(l,Onboard_Save_W),sc(l,Onboard_Button_H))
         tr := rect(r.min.x+sc(l,Onboard_Right_Pad),sr.min.y,sc(l,Onboard_Test_W),sc(l,Onboard_Button_H))
-        if onboard_button(l,"##endpoint-save",sr,"保存",.Check,true,true) do l.emit({kind=.Endpoints_Save})
-        if onboard_button(l,"##endpoint-test",tr,"测试端点",.Sync,false,true) do l.emit({kind=.Endpoints_Test})
+        editable := l.state.onboarding.endpoint_editable
+        if onboard_button(l,"##endpoint-save",sr,"保存",.Check,true,editable,nil if editable else "暂不可保存") do l.emit({kind=.Endpoints_Save})
+        test_enabled := l.state.onboarding.endpoint_available && !l.state.onboarding.endpoint_checking && (!o.endpoint_open || len(endpoint_address_text(o)) > 0)
+        if onboard_button(l,"##endpoint-test",tr,"测试端点",.Sync,false,test_enabled) {
+            if o.endpoint_open {
+                l.emit({kind=.Endpoints_Test,text=cstring(&o.endpoint_address[0]),via_id=endpoint_choice_id(l.state.onboarding.via_choices,o.via_choice),bind_ip=endpoint_choice_id(l.state.onboarding.bind_choices,o.bind_choice)})
+            } else {
+                l.emit({kind=.Endpoints_Test})
+            }
+        }
     }
 }
 
@@ -144,7 +152,7 @@ draw_ssh_content :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) -> f32 {
     im.DrawList_AddLineH(d,first,last,cy0,l.colors.line,sc(l,Onboard_Step_Track_Stroke))
     for i in 0..<len(labels) {
         cx0 := x+(f32(i)+0.5)*pitch
-        complete := i < step; active := i == step
+        complete := i < step; active := i == step && l.state.onboarding.ssh.phase != .Complete
         if complete {
             im.DrawList_AddCircleFilled(d,{cx0,cy0},sc(l,Onboard_Step_D*0.5),l.colors.ok,0)
             draw_icon(l,d,{cx0,cy0},sc(l,Icon_Small_Size),l.colors.card,.Check)
@@ -199,12 +207,10 @@ draw_ssh_content :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) -> f32 {
     terminal_fg := l.colors.muted if l.view.appearance == .Light else l.colors.terminal_text
     fill(d,lr,terminal_bg,sc(l,Overlay_Field_Radius)); stroke(d,lr,l.colors.line,sc(l,Overlay_Field_Radius),sc(l,Hairline))
     yy := lr.min.y+sc(l,Onboard_Logs_Pad_Y)
-    if l.state.onboarding.ssh.phase == .Needs_Confirmation {
-        for line in l.state.onboarding.ssh.safe_lines {
-            if yy+sc(l,Onboard_Logs_Line_H) > lr.max.y do break
-            text_clip(l,lr,{lr.min.x+sc(l,Onboard_Logs_Pad_X),yy},terminal_fg,line,Small_Font_Size)
-            yy += sc(l,Onboard_Logs_Line_H)
-        }
+    for line in l.state.onboarding.ssh.safe_lines {
+        if yy+sc(l,Onboard_Logs_Line_H) > lr.max.y do break
+        text_clip(l,lr,{lr.min.x+sc(l,Onboard_Logs_Pad_X),yy},terminal_fg,line,Small_Font_Size)
+        yy += sc(l,Onboard_Logs_Line_H)
     }
     return lr.max.y
 }

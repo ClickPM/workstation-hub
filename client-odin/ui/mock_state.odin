@@ -196,13 +196,17 @@ mock_snapshot :: proc(m: ^Mock, endpoint_text: string, via_choice, bind_choice: 
     s.onboarding.host_name = "Arch Linux 130"
     s.onboarding.has_spki = m.trusted_arch
     s.onboarding.has_sunshine = m.trusted_arch
+    s.onboarding.endpoint_available = true
+    s.onboarding.endpoint_editable = true
+    s.onboarding.onsite_available = true
+    s.onboarding.onsite_has_total = true
     s.onboarding.ssh.phase = m.ssh_phase
     s.onboarding.ssh.step = 7 if m.ssh_phase == .Complete else (1 if m.ssh_phase == .Needs_Confirmation else 0)
     s.onboarding.ssh.fingerprint = "SHA256:[服务端主机密钥指纹]"
     s.onboarding.ssh.key_type = "ED25519"
     s.onboarding.ssh.key_command = "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"
     s.onboarding.ssh.title = "核对 130 的主机指纹"
-    s.onboarding.ssh.safe_lines = mock_ssh_lines[:]
+    s.onboarding.ssh.safe_lines = mock_ssh_lines[:] if m.ssh_phase == .Needs_Confirmation else nil
     for i in 0..<m.endpoint_count {
         ep := &m.endpoints[i]
         source := string(cstring(&ep.owned_address[0])) if ep.owned else string(ep.address)
@@ -313,7 +317,7 @@ mock_apply :: proc(m: ^Mock, i: Intent) {
             }
             m.endpoint_count += 1
         }
-    case .Endpoints_Test, .Endpoints_Save, .Onsite_Recheck, .Copy_Instructions:
+    case .Endpoints_Test, .Endpoints_Draft_Reset, .Endpoints_Save, .Onsite_Recheck, .Copy_Instructions:
     case .Set_Policy:
         if m.agent_connected && m.selected == .Mac {
             for row, idx in mock_policy_rows {

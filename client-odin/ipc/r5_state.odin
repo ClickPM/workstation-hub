@@ -22,7 +22,11 @@ Clipboard_Host_State :: struct {
 Policy_Trigger :: enum { Unknown, Usb_Arrived, Display_Off, Session_Unlocked, Session_Locked }
 Policy_Action :: enum { Ddc, Sleep, Wake, Hook }
 Policy_Actions :: distinct bit_set[Policy_Action]
+Policy_Enable_Preflight :: enum { Unknown, Pending, Denied, Allowed }
+
 Policy_State :: struct {
+	enable_preflight: Policy_Enable_Preflight,
+	enable_preflight_id: [16]u8,
 	id: string,
 	trigger: Policy_Trigger,
 	actions: Policy_Actions,
@@ -71,6 +75,7 @@ live_clear_r5 :: proc(c: ^Live_Client) {
 	c.has_clipboard_topic = false
 	c.has_policies_topic = false
 	c.has_events_topic = false
+	c.policy_preflight_visible = false
 }
 
 valid_hash_prefix :: proc(s: string) -> bool {
@@ -667,7 +672,7 @@ project_policies :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 			trigger_icon = policy_trigger_icon(p.trigger),
 			action_icon = action_icon,
 			enabled = p.has_enabled && p.enabled,
-			can_enable = p.has_enabled && p.known_actions && !sleep,
+			can_enable = p.has_enabled && p.known_actions && (!sleep || p.enable_preflight == .Allowed),
 			display_sleep = sleep,
 		}
 	}
@@ -749,6 +754,74 @@ find_policy :: proc(c: ^Live_Client, id: string) -> ^Policy_State {
 	return nil
 }
 
+live_update_policy_preflight :: proc(c: ^Live_Client, visible: bool) {
+	if !visible {
+		if c.policy_preflight_visible {
+			for &p in c.policies {
+				p.enable_preflight = .Unknown
+				p.enable_preflight_id = {}
+			}
+			c.policy_preflight_visible = false
+		}
+		return
+	}
+	if !c.connected || live_bootstrap_in_flight(c) do return
+	c.policy_preflight_visible = true
+	for p in c.policies {
+		if p.enable_preflight == .Pending do return
+	}
+	for &p in c.policies[:min(len(c.policies), ui.Policy_Max_Rows)] {
+		if !p.has_enabled || p.enabled || !p.known_actions || !(.Sleep in p.actions) || p.enable_preflight != .Unknown do continue
+		req_id := gen_request_id()
+		params := cbor_writer_init(context.temp_allocator)
+		defer cbor_writer_destroy(&params)
+		cbor_write_map(&params, 1)
+		cbor_write_text(&params, "id")
+		cbor_write_text(&params, p.id)
+		frame, ok := encode_local_request_frame(req_id, "at_least_once", "policy.check_enable", params.buf[:], context.temp_allocator)
+		p.enable_preflight = .Pending if ok else .Denied
+		p.enable_preflight_id = req_id
+		live_send_frame(c, frame, ok)
+		return
+	}
+}
+
+policy_preflight_result :: proc(raw: []u8, rule_id: string) -> bool {
+	r := cbor_reader_init(raw)
+	n, ok := cbor_read_map_len(&r)
+	if !ok do return false
+	have_id, have_allowed, allowed: bool
+	for _ in 0..<n {
+		key, key_ok := cbor_read_text(&r)
+		if !key_ok do return false
+		switch key {
+		case "id":
+			id, id_ok := cbor_read_text(&r)
+			if have_id || !id_ok || id != rule_id do return false
+			have_id = true
+		case "allowed":
+			value, value_ok := cbor_read_bool(&r)
+			if have_allowed || !value_ok do return false
+			have_allowed = true
+			allowed = value
+		case:
+			if !cbor_skip_item(&r) do return false
+		}
+	}
+	return have_id && have_allowed && allowed && r.pos == len(r.data)
+}
+
+live_handle_policy_preflight_response :: proc(c: ^Live_Client, resp: Response_Envelope) -> bool {
+	if resp.method != "policy.check_enable" do return false
+	for &p in c.policies {
+		if p.enable_preflight != .Pending || p.enable_preflight_id != resp.request_id do continue
+		p.enable_preflight = .Allowed if resp.ok && policy_preflight_result(resp.result_raw, p.id) else .Denied
+		p.enable_preflight_id = {}
+		break
+	}
+	return true
+}
+
 clipboard_write_host :: proc(c: ^Live_Client, settings_source: bool) -> ^Clipboard_Host_State {
 	row := settings_clipboard_host(c) if settings_source else selected_clipboard_host(c)
 	if row == nil || !row.supported || !configured_enabled_mac(c,row.host_id) do return nil
@@ -778,8 +851,10 @@ live_handle_r5_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 		id := string(intent.rule_id)
 		rule := find_policy(c,id)
 		if rule == nil || !rule.has_enabled do return
-		if intent.enabled && (.Sleep in rule.actions || !rule.known_actions) do return
+		sleep := .Sleep in rule.actions
+		if intent.enabled && (!rule.known_actions || (sleep && rule.enable_preflight != .Allowed)) do return
 		frame,ok := encode_policy_set_enabled_frame(gen_request_id(),id,intent.enabled,context.temp_allocator)
+		if ok && sleep && intent.enabled do rule.enable_preflight = .Denied
 		live_send_frame(c,frame,ok)
 	case:
 	}

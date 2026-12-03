@@ -110,9 +110,9 @@ Ssh_View :: struct { phase: Ssh_Phase, step: int, fingerprint, key_type, key_com
 Endpoint_Role_View :: enum { None, Active, Standby }
 Endpoint_Row_View :: struct { id, address, via, binding, rtt: cstring, link: Link, role: Endpoint_Role_View, has_link: bool }
 Endpoint_Choice_View :: struct { id, label: cstring }
-Endpoint_Draft_View :: struct { rtt: cstring, link: Link, reachable, has_link: bool }
+Endpoint_Draft_View :: struct { rtt, checked_addr, checked_via, checked_bind: cstring, link: Link, reachable, has_link: bool }
 Onsite_Row_View :: struct { title, command: cstring, ready: bool }
-Onboarding_View :: struct { ssh: Ssh_View, host_name: cstring, has_spki, has_sunshine: bool, endpoints: []Endpoint_Row_View, via_choices, bind_choices: []Endpoint_Choice_View, draft: Endpoint_Draft_View, onsite: []Onsite_Row_View }
+Onboarding_View :: struct { ssh: Ssh_View, host_name: cstring, has_spki, has_sunshine, endpoint_available, endpoint_editable, endpoint_checking, onsite_available, onsite_has_total: bool, endpoints: []Endpoint_Row_View, via_choices, bind_choices: []Endpoint_Choice_View, draft: Endpoint_Draft_View, onsite: []Onsite_Row_View }
 
 Ui_State :: struct {
     hosts: []Host_View,
@@ -169,6 +169,7 @@ Intent_Kind :: enum {
     Endpoints_Move,
     Endpoints_Add,
     Endpoints_Test,
+    Endpoints_Draft_Reset,
     Endpoints_Save,
     Onsite_Recheck,
     Copy_Instructions,
