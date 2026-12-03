@@ -501,7 +501,9 @@ mod daemon {
                         .display
                         .cached_owner_config_host_id(edid.as_str())
                         .await;
-                    self.stream.on_display_owner_changed(owner.as_deref()).await;
+                    self.stream
+                        .on_display_owner_changed(edid.as_str(), owner.as_deref())
+                        .await;
                 }
             }
         }
@@ -632,6 +634,23 @@ mod daemon {
             self.emit_ops(ops);
         }
 
+        async fn stop_stream_if_host_unavailable(&self, host_id: &str) {
+            if !self
+                .registry
+                .get_host_config(host_id)
+                .await
+                .is_some_and(|host| host.enabled)
+            {
+                let _ = self
+                    .stream
+                    .stop(LocalStreamStopParams {
+                        host_id: host_id.to_owned(),
+                        end_remote_session: Some(false),
+                    })
+                    .await;
+            }
+        }
+
         async fn handle_hosts_reload_outcome(&self, outcome: ReloadOutcome) {
             match outcome {
                 ReloadOutcome::Applied {
@@ -640,6 +659,9 @@ mod daemon {
                     removed,
                     ..
                 } => {
+                    for host_id in removed.iter().chain(&updated) {
+                        self.stop_stream_if_host_unavailable(host_id).await;
+                    }
                     let cleared_alert = {
                         let mut guard = self.health.lock().expect("health");
                         let was_some = guard.agent_alert.take().is_some();
@@ -939,7 +961,9 @@ mod daemon {
                                 self.emit_ops(ops);
                             }
                             let owner = self.display.cached_owner_config_host_id(&edid).await;
-                            self.stream.on_display_owner_changed(owner.as_deref()).await;
+                            self.stream
+                                .on_display_owner_changed(&edid, owner.as_deref())
+                                .await;
                         }
                         EventBody::ClipOffer(_) | EventBody::Unknown { .. } => {}
                     },
@@ -1065,6 +1089,9 @@ mod daemon {
                     .put_host(params)
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
+                if !res.host.enabled {
+                    self.stop_stream_if_host_unavailable(&res.host.id).await;
+                }
                 let is_active = res.host.enabled && res.host.state == LocalChannelState::Active;
                 let prev_active = {
                     let mut guard = self.health.lock().expect("health");
@@ -1147,6 +1174,7 @@ mod daemon {
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
                 if res.removed {
+                    self.stop_stream_if_host_unavailable(&id).await;
                     {
                         let mut guard = self.health.lock().expect("health");
                         guard.host_active.remove(&id);
@@ -1320,7 +1348,9 @@ mod daemon {
                     self.emit_ops(ops);
                 }
                 let owner = self.display.cached_owner_config_host_id(&edid).await;
-                self.stream.on_display_owner_changed(owner.as_deref()).await;
+                self.stream
+                    .on_display_owner_changed(&edid, owner.as_deref())
+                    .await;
                 Ok(res)
             })
         }
@@ -1869,6 +1899,7 @@ mod daemon {
     #[cfg(test)]
     mod delta_tests {
         use super::*;
+        use std::sync::atomic::AtomicUsize;
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::sync::watch;
@@ -1879,7 +1910,7 @@ mod daemon {
         use ws_agent::win32::ddc::{Win32DdcError, Win32Display};
         use ws_core::channel::{ChannelEvent, ManualEnvironment};
         use ws_core::identity::Identity;
-        use ws_proto::config::hosts::{EndpointConfig, HostConfig, LinkKind, Os};
+        use ws_proto::config::hosts::{EndpointConfig, HostConfig, HostsFile, LinkKind, Os};
         use ws_proto::frame::{
             MAX_CONTROL_FRAME_LEN, decode_payload, encode_frame, parse_frame_header,
         };
@@ -3261,7 +3292,9 @@ hpd_on_switch_away = "kept"
                 }
             }
 
-            struct FakeRemote;
+            struct FakeRemote {
+                end_session_calls: Arc<AtomicUsize>,
+            }
             impl StreamRemoteBackend for FakeRemote {
                 fn host_exists(&self, host_id: &str) -> ws_agent::stream::BoxFuture<'_, bool> {
                     let ok = host_id == "mac";
@@ -3281,7 +3314,7 @@ hpd_on_switch_away = "kept"
                     let ep = (host_id == "mac").then(|| {
                         (
                             "tb".into(),
-                            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 7443),
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 19991),
                         )
                     });
                     Box::pin(async move { ep })
@@ -3305,6 +3338,7 @@ hpd_on_switch_away = "kept"
                     &self,
                     _host_id: &str,
                 ) -> ws_agent::stream::BoxFuture<'_, Result<(), StreamError>> {
+                    self.end_session_calls.fetch_add(1, Ordering::Relaxed);
                     Box::pin(async { Ok(()) })
                 }
                 fn ensure_capture_target(
@@ -3368,7 +3402,7 @@ hpd_on_switch_away = "kept"
                     endpoints: vec![EndpointConfig {
                         id: "tb".into(),
                         priority: 1,
-                        addr: "10.0.0.2:7443".parse().unwrap(),
+                        addr: "127.0.0.1:19991".parse().unwrap(),
                         kind_hint: LinkKind::Usb4Tb,
                         via_host: None,
                         bind_local_ip: None,
@@ -3417,10 +3451,13 @@ hpd_on_switch_away = "kept"
                 env,
                 BootstrapOptions::default(),
             ));
+            let end_session_calls = Arc::new(AtomicUsize::new(0));
             let stream = Arc::new(StreamManager::new(
                 paths.moonlight_dir(),
                 "CKROG14AIR".into(),
-                Arc::new(FakeRemote),
+                Arc::new(FakeRemote {
+                    end_session_calls: end_session_calls.clone(),
+                }),
                 Arc::new(FakeRunner),
                 None,
             ));
@@ -3515,6 +3552,129 @@ hpd_on_switch_away = "kept"
                 Some(LocalStreamState::Streaming)
             );
 
+            // active=false 通知不走移除/禁用停止路径；disable/update/remove 三种权威路径均只停本地进程。
+            service
+                .handle_registry_notification(RegistryNotification::ChannelStateChanged {
+                    host_id: "mac".into(),
+                    active: false,
+                })
+                .await;
+            assert!(service.stream.is_streaming("mac").await);
+            let endpoint_spec = || ws_proto::local::LocalEndpointSpec {
+                id: "tb".into(),
+                priority: 1,
+                addr: "127.0.0.1:19991".into(),
+                kind_hint: ws_proto::local::LocalLinkKind::Usb4Tb,
+                via_host: None,
+                bind_local_ip: None,
+            };
+            let start_params = || LocalStreamStartParams {
+                host_id: "mac".into(),
+                display_mode: None,
+                resolution: None,
+                fps: None,
+                bitrate_kbps: None,
+                absolute_mouse: None,
+                monitor_id: None,
+            };
+            let host_config = |enabled| HostConfig {
+                id: "mac".into(),
+                label: "Mac mini M4".into(),
+                os: Os::Macos,
+                enabled,
+                pinned_spki_sha256: "33".repeat(32).parse().unwrap(),
+                ssh_bootstrap_target: "mac".into(),
+                endpoints: vec![EndpointConfig {
+                    id: "tb".into(),
+                    priority: 1,
+                    addr: "127.0.0.1:19991".parse().unwrap(),
+                    kind_hint: LinkKind::Usb4Tb,
+                    via_host: None,
+                    bind_local_ip: None,
+                }],
+                clipboard: Default::default(),
+            };
+            let write_hosts_file = |hosts: Vec<HostConfig>| {
+                std::fs::write(
+                    paths.hosts_toml(),
+                    HostsFile { hosts }.to_toml_string().unwrap(),
+                )
+                .unwrap();
+            };
+            service
+                .hosts_put(LocalHostsPutParams {
+                    id: "mac".into(),
+                    label: None,
+                    enabled: Some(false),
+                    endpoints: vec![endpoint_spec()],
+                })
+                .await
+                .unwrap();
+            assert!(!service.stream.is_streaming("mac").await);
+            service
+                .hosts_put(LocalHostsPutParams {
+                    id: "mac".into(),
+                    label: None,
+                    enabled: Some(true),
+                    endpoints: vec![endpoint_spec()],
+                })
+                .await
+                .unwrap();
+            service.stream_start(start_params()).await.unwrap();
+            write_hosts_file(vec![host_config(false)]);
+            let outcome = service.registry.reload_from_disk().await;
+            assert!(matches!(
+                &outcome,
+                ReloadOutcome::Applied {
+                    added,
+                    updated,
+                    removed,
+                    ..
+                } if added.is_empty() && updated == &vec!["mac".to_string()] && removed.is_empty()
+            ));
+            service.handle_hosts_reload_outcome(outcome).await;
+            assert!(!service.stream.is_streaming("mac").await);
+            write_hosts_file(vec![host_config(true)]);
+            let outcome = service.registry.reload_from_disk().await;
+            assert!(matches!(
+                &outcome,
+                ReloadOutcome::Applied {
+                    added,
+                    updated,
+                    removed,
+                    ..
+                } if added.is_empty() && updated == &vec!["mac".to_string()] && removed.is_empty()
+            ));
+            service.handle_hosts_reload_outcome(outcome).await;
+            service.stream_start(start_params()).await.unwrap();
+            write_hosts_file(vec![]);
+            let outcome = service.registry.reload_from_disk().await;
+            assert!(matches!(
+                &outcome,
+                ReloadOutcome::Applied {
+                    added,
+                    updated,
+                    removed,
+                    ..
+                } if added.is_empty() && updated.is_empty() && removed == &vec!["mac".to_string()]
+            ));
+            service.handle_hosts_reload_outcome(outcome).await;
+            assert!(!service.stream.is_streaming("mac").await);
+            write_hosts_file(vec![host_config(true)]);
+            let outcome = service.registry.reload_from_disk().await;
+            assert!(matches!(
+                &outcome,
+                ReloadOutcome::Applied {
+                    added,
+                    updated,
+                    removed,
+                    ..
+                } if added == &vec!["mac".to_string()] && updated.is_empty() && removed.is_empty()
+            ));
+            service.handle_hosts_reload_outcome(outcome).await;
+            service.stream_start(start_params()).await.unwrap();
+            assert_eq!(end_session_calls.load(Ordering::Relaxed), 0);
+
             // 未传 confirm_streaming=true 拒绝删除。
             let err = service
                 .hosts_remove(LocalHostsRemoveParams {
@@ -3535,6 +3695,7 @@ hpd_on_switch_away = "kept"
                 .unwrap();
             assert!(removed.removed);
             assert!(!service.stream.is_streaming("mac").await);
+            assert_eq!(end_session_calls.load(Ordering::Relaxed), 0);
 
             service.stream.shutdown().await;
             service.policy.shutdown().await;

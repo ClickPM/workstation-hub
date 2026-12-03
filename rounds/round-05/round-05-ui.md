@@ -1,0 +1,51 @@
+# Round 05 — 阶段二：ws-ui 完整界面与 Devin Review 收口
+
+> 状态：进行中　里程碑：M2　分支：`round-05-ui`　基线：`58243d5b5704fd9806c62096b85faf69cf2814a9`（含 PR #5 / #6）
+
+## 角色
+
+- 开发者：Devin Fusion（`gpt-6.2-sol (xhigh)` + `SWE-2.1 Medium`），所有者指定。
+- 审查者：独立只读 ChatGPT 会话，`ChatGPT 6.2 Sol XHigh`，非 Fusion 模式，所有者指定。本阶段采用独立会话与非 Fusion 执行模式，与开发者共享主模型，不宣称跨模型；执行器可用性与只读证据待验。
+
+## 目标与前置
+
+完成 PR #5 / #6 的 9 项缺陷及回归单测、BACKLOG P1 显示器移除增量、画板 01–06 的 R5 区域和 `ws-local` 接线。E7 结论与剪贴板后端验收记录见 [阶段一](round-05.md)，R4 的 01/02 区域与两阶段方法见 [R4](../round-04/round-04.md)。R6 的画板 07/08 已入库，但不进入本阶段。
+
+## 裁定门
+
+所有者确认 1–6 全部按推荐执行。
+
+1. PR #5 / #6 全部 9 项收口并补回归单测。
+2. 契约先行：`policy.set_enabled`、可选 `policies` 状态、原子落盘并热重载。Mac 熄屏规则默认关，需在 Mac 本机显式确认物理安全取舍并启用 `allow_remote_display_sleep`；权限缺失或未知不允许启用，UI 不代改远端配置。
+3. Agent 保留最近 64 条脱敏元数据，由可选 `events` 快照与增量推送。
+4. 剪贴板仅显示脱敏元数据，差异记入 `design/DIVERGENCE.md`。
+5. R6 和未画子页入口保留禁用占位；03 不显示文件拉取。05「添加端点」先补 `.dc.html`、重渲 PNG、更新索引，再纳入 2A。
+6. 2A 固定样例完成画板后打收口 SHA；2B 只改数据绑定与视图状态。接线后统一独立只读审查。
+
+## 交付物
+
+- `crates/ws-agent/`、`crates/ws-daemon/`：9 项修复与单测、显示器移除、策略/事件/引导进度/现场清单支撑；协议或配置语义先更新 `docs/architecture/02-protocol-and-ffi-spec.md` 再落代码。
+- `client-odin/ui/` 与 `client-odin/ipc/`：固定样例阶段与独立收口 SHA 待记、接线阶段与 UI diff 待记。保留 `theme.odin` 唯一样式来源。
+- 画板 05 修订与 `design/README.md`、`design/DIVERGENCE.md`、`ROUNDS.md`、`rounds/BACKLOG.md` 状态，待完成后更新。
+
+## 验收
+
+- ROG：`scripts/validate.sh` 7/7，`odin test client-odin/ipc`，普通与 `-Diagnostics` 0 警告且静态 CRT（`LIBCMT`），`--smoke-recovery` 10/10 并采样句柄和内存。
+- Mac mini：隔离源码/target 执行 `cargo clippy --workspace --all-targets --locked -- -D warnings` 与 `cargo test --workspace --locked`。
+- 双机仅隔离测试管道/端口：01–06 抓图、设置和策略持久化、端点热生效、SSH dry-run/取消、规则 7/8 负向检查。现场批次另记原生双向文本/图片、延迟渲染、敏感条目、峰值 RSS、托盘及跨 DPI；不把未做当通过。
+
+## 禁止
+
+仅 `D:/variFlight_work/ws-r5-ui`，ROG 仅 `D:/target-r5-ui`；Mac 不碰生产 `7443`、不从 `/` 或 `~` 遍历。不提权、不改生产状态或用户配置、不碰专有应用、不锁屏/睡眠/重启。任何方向不合并；推送和 Draft PR 等所有者另行授权。
+
+## 代码审查
+
+未发起；前两轮 `--scope branch`，第 3 轮起 `--scope since --base <上次已审 SHA>`。审查前后核对工作树与 HEAD 未变，逐项回填和复审，0 high 且采纳项复审收敛至 0 findings。执行器硬失败记录证据并停，不换模型。
+
+## 实测与现场批次
+
+- 批次 1（PR #6 剪贴板，隔离工作树）：ROG `cargo test -p ws-agent --locked clipboard` 33/33 通过、`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过、`git diff --check` 通过；Mac mini 隔离 `/tmp/ws-r5-ui-1796260635-r5batch` `cargo test -p ws-daemon --lib --locked clipboard` 18/18 通过。
+- 批次 2（PR #5 串流与剪贴板复审收紧，ROG）：`cargo fmt --all` 通过；`cargo test -p ws-agent --locked stream` lib 12/12 通过且 main 命中 1/1 通过；`cargo test -p ws-agent --locked clipboard` 33/33 通过；`cargo test -p ws-agent --locked win32::atomic` 4/4 通过；`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过；`git diff --check` 通过。
+- 批次 2 整改返修（串流配对/停止/退出锁序与便携 INI 清理，ROG）：`cargo fmt --all` 通过；`cargo test -p ws-agent --locked stream` lib 12/12 通过且 main 命中 1/1 通过；`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过；`git diff --check` 通过。剪贴板与 atomic 文件未改动，未重复对应测试。
+
+待记录。单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。

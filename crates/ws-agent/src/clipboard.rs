@@ -337,6 +337,7 @@ impl ClipboardCoordinator {
             return;
         };
         let mut changes = self.port.as_ref().map(|p| p.changes());
+        let mut last_captured = None;
         loop {
             if let Some(watch_rx) = changes.as_mut() {
                 tokio::select! {
@@ -351,7 +352,12 @@ impl ClipboardCoordinator {
                         }
                         // 以 watch 合并后的精确序号为准，绝不替换为"当前"序号。
                         let os_seq = *watch_rx.borrow_and_update();
-                        self.process_outbound(os_seq, &notify_tx).await;
+                        if last_captured != Some(os_seq)
+                            && let Some(effective_seq) =
+                                self.process_outbound(os_seq, &notify_tx).await
+                        {
+                            last_captured = Some(effective_seq);
+                        }
                     }
                 }
             } else {
@@ -591,10 +597,8 @@ impl ClipboardCoordinator {
         }
     }
 
-    async fn process_outbound(&self, os_seq: u32, notify: &mpsc::Sender<String>) {
-        let Some(port) = self.port.clone() else {
-            return;
-        };
+    async fn process_outbound(&self, os_seq: u32, notify: &mpsc::Sender<String>) -> Option<u32> {
+        let port = self.port.clone()?;
         // 先判定操作态：无合格主机 / 无 live 路由 / 租约失效时绝不读取内容。
         let hosts = self.registry.clipboard_hosts().await;
         let mut eligible = Vec::new();
@@ -618,12 +622,12 @@ impl ClipboardCoordinator {
             eligible.push((host, handle, route, lease));
         }
         if eligible.is_empty() {
-            return;
+            return None;
         }
         let allow_text = eligible.iter().any(|(h, _, _, _)| h.clipboard.text);
         let allow_image = eligible.iter().any(|(h, _, _, _)| h.clipboard.image);
         if os_seq == 0 || port.sequence() != os_seq {
-            return;
+            return None;
         }
         // 首次内容访问前启用崩溃转储抑制（单调，进程生命周期内不可逆）。
         crash::suppress_memory_dumps_for_clipboard();
@@ -649,8 +653,8 @@ impl ClipboardCoordinator {
             capture_port.capture(os_seq, allow_text, allow_image, permitted)
         })
         .await;
-        let Ok(Some(payload)) = captured else {
-            return;
+        let Ok(Some((payload, effective_seq))) = captured else {
+            return None;
         };
         // 逐台串行发送；正文在主机间共享只读引用，绝不克隆正文。
         for (host, handle, route, registry_lease) in eligible {
@@ -658,7 +662,7 @@ impl ClipboardCoordinator {
                 continue;
             }
             // 出站前再次确认当前序号未变（忙碌合并语义）。
-            if port.sequence() != os_seq {
+            if port.sequence() != effective_seq {
                 break;
             }
             let logical_seq = {
@@ -673,7 +677,7 @@ impl ClipboardCoordinator {
                     &handle,
                     &route,
                     &port,
-                    os_seq,
+                    effective_seq,
                     &payload,
                     logical_seq,
                     &registry_lease,
@@ -696,6 +700,7 @@ impl ClipboardCoordinator {
                 let _ = notify.send(host.id.clone()).await;
             }
         }
+        Some(effective_seq)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -705,7 +710,7 @@ impl ClipboardCoordinator {
         handle: &ChannelHandle,
         route: &ClipboardRoute,
         port: &ClipboardPort,
-        os_seq: u32,
+        effective_seq: u32,
         payload: &ClipPayload,
         logical_seq: u64,
         registry_lease: &ClipboardLease,
@@ -718,11 +723,14 @@ impl ClipboardCoordinator {
         let port2 = port.clone();
         let op = async {
             // 发送请求前复核：租约 live + 本机剪贴板序号未变 + 路由证明未变。
-            if !registry2.live() || !job2.live() || port2.sequence() != os_seq {
+            if !registry2.live() || !job2.live() || port2.sequence() != effective_seq {
                 return None;
             }
             let current = handle.clipboard_route().await?;
             if current.session_id != route_session || current.instance_id != route_instance {
+                return None;
+            }
+            if !registry2.live() || !job2.live() || port2.sequence() != effective_seq {
                 return None;
             }
             let offer = payload.offer(ClipboardOrigin::Windows, logical_seq);
@@ -737,7 +745,7 @@ impl ClipboardCoordinator {
             };
             // 取得 ticket 后复核；路由沿用刷新的 Active 路由（同 session/instance 下
             // 端点可能已切换，数据连接必须用刷新后的 options）。
-            if !registry2.live() || !job2.live() || port2.sequence() != os_seq {
+            if !registry2.live() || !job2.live() || port2.sequence() != effective_seq {
                 return None;
             }
             let refreshed = handle.clipboard_route().await?;
@@ -749,7 +757,7 @@ impl ClipboardCoordinator {
             if conn.close_reason().is_some()
                 || !registry2.live()
                 || !job2.live()
-                || port2.sequence() != os_seq
+                || port2.sequence() != effective_seq
             {
                 return None;
             }
@@ -765,7 +773,7 @@ impl ClipboardCoordinator {
                 || conn.close_reason().is_some()
                 || !registry2.live()
                 || !job2.live()
-                || port2.sequence() != os_seq
+                || port2.sequence() != effective_seq
             {
                 return None;
             }

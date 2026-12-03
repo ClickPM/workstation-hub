@@ -34,6 +34,7 @@
 3. 握手完成后交换 `Hello`：
    - **`ClientHello`**：`api_revision`、`api_min_revision`、`capabilities`、`resume: { session_id, last_event_seq }?`。续接既有会话（`resume`）时，`ClientHello.capabilities` 中是否声明 `clipboard` 必须与该会话建立时一致；若发生翻转，服务端主动关闭该连接。
    - **`ServerHello`**：`api_revision`、`api_min_revision`、`capabilities`（如 `ddc`、`power_display`、`clipboard`、`sunshine`、`virtual_display`）、`instance_id`、`session_id`、`resume_result: replayed | snapshot_required`
+   - macOS daemon 在剪贴板功能已启用且配置了唯一对端 SPKI 时宣告 `clipboard` 能力；启动时的信任库内容不参与能力宣告。mTLS 仍校验当前信任库；剪贴板 RPC、公告与数据传输还须校验已配置对端及实时会话授权。
 4. **任何自声明的 `host_id` 字段都不参与身份判定。** 版本协商规则：双方兼容当且仅当各自 `api_revision ≥ 对方 api_min_revision`；协商结果为双方 `api_revision` 的较小值。版本区间不兼容时，服务端发送 `hello_reject { code: "version_incompatible", api_revision, api_min_revision, message }` 代替 `server_hello`，在拒绝帧送达后（最长等 Hello 超时）主动关闭连接，不等对端关闭；`message` 必须写清双方区间并指出应升级哪一侧。
 
 ### 1.3 RPC 与事件目录
@@ -416,6 +417,10 @@ added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
 | `clipboard.cancel` | `{ host_id }` | `{ cancelled }` | 停止该主机当前在途的剪贴板正文传输 |
 | `clipboard.pull` | — | — | 仅保留给 R6 文件按需拉取；R5 返回 `not_supported`。文本 / 图片正文按票据自动传输，不经本地 `clipboard.pull` |
 | `state.subscribe` | `{ topics: [hosts\|channels\|displays\|transfers\|clipboard\|health] }` | `{ subscribed: [Topic] }` | 成功后立即推送首份 `state_snapshot`，随后推送所订主题的 `state_delta` |
+
+D1 按显示器的 `edid_hash` 跟踪已知视频源变化；只在引起本地串流挂起的同一块屏切回 `master-windows` 时恢复。主机移除或禁用时只停止本地进程，不结束远端会话。
+
+首份 Moonlight 客户端身份落盘前串行配对；已存在的共享身份不得被后续配对改写。便携 `Moonlight.ini` 仅供子进程运行临时使用，不生成明文备份；配对完成落盘、串流退出、停止或关闭 agent 时清理托管目录中的 INI 和旧版遗留的 INI 备份，不接触用户的 Moonlight 配置。
 
 - **剪贴板本地状态类型**：`LocalClipboardState = {host_id, enabled, text, image, supported, recent:[LocalClipboardEntry]}`；`LocalClipboardEntry = {kind:text|image, direction:incoming|outgoing, timestamp_ms:u64, total_bytes:u64, hash_prefix?}`。`timestamp_ms` 为 Unix 毫秒；`hash_prefix` 为 8 位小写十六进制；`recent` 按时间新到旧排序、每台主机最多 8 条，只记录成功完成的传输，绝不记录被敏感格式过滤而压制的条目。
 - **订阅语义（保证不静默丢状态）**：

@@ -322,19 +322,24 @@ pub fn parse_moonlight_ini(content: &str) -> (Option<MoonlightClientIdentity>, V
     (client, hosts)
 }
 
-/// 原子写入文件内容（Windows 使用 `win32::atomic::atomic_write_with_backup`；其他平台用临时文件+rename）。
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), StreamError> {
+/// 原子写入文件内容；`Moonlight.ini` 选择不生成明文备份，DPAPI 状态仍使用备份。
+fn atomic_write_bytes(path: &Path, bytes: &[u8], backup: bool) -> Result<(), StreamError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| StreamError::Internal(format!("create_dir_all failed: {e}")))?;
     }
     #[cfg(windows)]
     {
-        crate::win32::atomic::atomic_write_with_backup(path, bytes)
-            .map_err(|e| StreamError::Internal(format!("atomic write failed: {e}")))
+        if backup {
+            crate::win32::atomic::atomic_write_with_backup(path, bytes)
+        } else {
+            crate::win32::atomic::atomic_write_without_backup(path, bytes)
+        }
+        .map_err(|e| StreamError::Internal(format!("atomic write failed: {e}")))
     }
     #[cfg(not(windows))]
     {
+        let _ = backup;
         use std::io::Write;
         let tmp = path.with_extension(format!(
             "tmp.{}.{:016x}",
@@ -374,22 +379,55 @@ pub fn prepare_host_portable_dir(
     target_ip: IpAddr,
     target_port: u16,
 ) -> Result<PathBuf, StreamError> {
-    let host_dir = moonlight_dir
-        .join("hosts")
-        .join(sanitize_host_dir_name(host_id));
-    let ini_dir = host_dir.join("Moonlight Game Streaming Project");
-    std::fs::create_dir_all(&ini_dir)
+    let host_dir = host_portable_dir(moonlight_dir, host_id);
+    let ini_path = portable_ini_path(&host_dir);
+    std::fs::create_dir_all(ini_path.parent().unwrap())
         .map_err(|e| StreamError::Internal(format!("create portable dir failed: {e}")))?;
 
     let portable_marker = host_dir.join("portable.dat");
     if !portable_marker.exists() {
-        atomic_write_bytes(&portable_marker, b"1")?;
+        atomic_write_bytes(&portable_marker, b"1", true)?;
     }
 
-    let ini_path = ini_dir.join("Moonlight.ini");
     let ini_content = render_pinned_moonlight_ini(client, host, target_ip, target_port);
-    atomic_write_bytes(&ini_path, ini_content.as_bytes())?;
+    atomic_write_bytes(&ini_path, ini_content.as_bytes(), false)?;
     Ok(host_dir)
+}
+
+fn host_portable_dir(moonlight_dir: &Path, host_id: &str) -> PathBuf {
+    moonlight_dir
+        .join("hosts")
+        .join(sanitize_host_dir_name(host_id))
+}
+
+fn portable_ini_path(host_dir: &Path) -> PathBuf {
+    host_dir
+        .join("Moonlight Game Streaming Project")
+        .join("Moonlight.ini")
+}
+
+/// 仅移除 agent 托管便携 INI 及旧版 `.bak` 残留；两个路径都尽力删除，绝不读取或记录内容。
+fn remove_portable_ini(host_dir: &Path) -> Result<(), StreamError> {
+    let ini = portable_ini_path(host_dir);
+    let bak = crate::win32::atomic::backup_path_for(&ini);
+    let mut first_err = None;
+    for path in [ini, bak] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(StreamError::Internal(format!(
+                        "remove portable INI failed: {e}"
+                    )));
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn state_store_path(moonlight_dir: &Path) -> PathBuf {
@@ -437,7 +475,7 @@ fn save_persisted_state(
         .map_err(|e| StreamError::Internal(format!("DPAPI protect moonlight state failed: {e}")))?;
     #[cfg(not(windows))]
     let payload = json;
-    atomic_write_bytes(&path, &payload)
+    atomic_write_bytes(&path, &payload, true)
 }
 
 /// 定位本地 `Moonlight.exe`（优先 `$LOCALAPPDATA\Programs\Moonlight\6.2.0\Moonlight.exe`，再查 PATH）。
@@ -791,7 +829,12 @@ fn map_call_error(err: CallError) -> StreamError {
 impl StreamRemoteBackend for RegistryStreamRemote {
     fn host_exists(&self, host_id: &str) -> BoxFuture<'_, bool> {
         let id = host_id.to_owned();
-        Box::pin(async move { self.registry.get_host_config(&id).await.is_some() })
+        Box::pin(async move {
+            self.registry
+                .get_host_config(&id)
+                .await
+                .is_some_and(|h| h.enabled)
+        })
     }
 
     fn host_os(&self, host_id: &str) -> BoxFuture<'_, Option<LocalOs>> {
@@ -941,7 +984,7 @@ struct HostStreamSession {
     pair_cancel: Option<Arc<tokio::sync::Notify>>,
     exit_task: Option<tokio::task::JoinHandle<()>>,
     place_task: Option<tokio::task::JoinHandle<()>>,
-    paused_by_display_owner: bool,
+    paused_by_display_owner: Option<String>,
     error: Option<String>,
 }
 
@@ -958,7 +1001,7 @@ impl Default for HostStreamSession {
             pair_cancel: None,
             exit_task: None,
             place_task: None,
-            paused_by_display_owner: false,
+            paused_by_display_owner: None,
             error: None,
         }
     }
@@ -967,6 +1010,7 @@ impl Default for HostStreamSession {
 struct ManagerInner {
     persisted: PersistedMoonlightState,
     sessions: HashMap<String, HostStreamSession>,
+    display_owners: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -988,6 +1032,9 @@ pub struct StreamManager {
     gen_counter: AtomicU64,
     moonlight_cache: Arc<TokioMutex<CachedMoonlight>>,
     persist_lock: Arc<TokioMutex<()>>,
+    first_pair_lock: TokioMutex<()>,
+    owner_events: TokioMutex<()>,
+    portable_lock: Arc<TokioMutex<()>>,
     inner: Arc<TokioMutex<ManagerInner>>,
 }
 
@@ -1010,9 +1057,13 @@ impl StreamManager {
             gen_counter: AtomicU64::new(1),
             moonlight_cache: Arc::new(TokioMutex::new(CachedMoonlight::default())),
             persist_lock: Arc::new(TokioMutex::new(())),
+            first_pair_lock: TokioMutex::new(()),
+            owner_events: TokioMutex::new(()),
+            portable_lock: Arc::new(TokioMutex::new(())),
             inner: Arc::new(TokioMutex::new(ManagerInner {
                 persisted,
                 sessions: HashMap::new(),
+                display_owners: HashMap::new(),
             })),
         }
     }
@@ -1113,6 +1164,32 @@ impl StreamManager {
             .map_err(|e| StreamError::Internal(format!("save_persisted_state join error: {e}")))?
     }
 
+    async fn remove_portable_ini_async(host_dir: PathBuf) -> Result<(), StreamError> {
+        tokio::task::spawn_blocking(move || remove_portable_ini(&host_dir))
+            .await
+            .map_err(|e| StreamError::Internal(format!("remove_portable_ini join error: {e}")))?
+    }
+
+    /// 调用方必须已持有 `portable_lock`；本 helper 只核验代次并执行阻塞删除。
+    async fn cleanup_portable_ini_if_gen(
+        &self,
+        host_id: &str,
+        generation: u64,
+    ) -> Result<(), StreamError> {
+        let owns_generation = {
+            let guard = self.inner.lock().await;
+            guard
+                .sessions
+                .get(host_id)
+                .is_some_and(|s| s.generation == generation)
+        };
+        if owns_generation {
+            Self::remove_portable_ini_async(host_portable_dir(&self.moonlight_dir, host_id))
+                .await?;
+        }
+        Ok(())
+    }
+
     /// 返回指定主机是否已完成托管 Moonlight 配对。
     pub async fn is_paired(&self, host_id: &str) -> bool {
         self.inner
@@ -1194,6 +1271,39 @@ impl StreamManager {
             .await
             .ok_or_else(|| StreamError::NotSupported("Moonlight.exe not found".into()))?;
 
+        if self
+            .inner
+            .lock()
+            .await
+            .sessions
+            .get(&host_id)
+            .is_some_and(|s| s.state == LocalStreamState::Pairing)
+        {
+            return Err(StreamError::Remote {
+                code: ErrorCode::PairBusy,
+                message: format!("pairing already in progress for '{host_id}'"),
+            });
+        }
+
+        let needs_client = { self.inner.lock().await.persisted.client.is_none() };
+        let _first_pair_guard = if needs_client {
+            Some(self.first_pair_lock.lock().await)
+        } else {
+            None
+        };
+        if !self.remote.host_exists(&host_id).await {
+            return Err(StreamError::InvalidParams(format!(
+                "host '{host_id}' not found"
+            )));
+        }
+
+        let portable_guard = self.portable_lock.lock().await;
+        if !self.remote.host_exists(&host_id).await {
+            return Err(StreamError::InvalidParams(format!(
+                "host '{host_id}' not found"
+            )));
+        }
+
         let pair_gen = self.gen_counter.fetch_add(1, Ordering::Relaxed);
         let pair_cancel = Arc::new(tokio::sync::Notify::new());
         let existing_client = {
@@ -1222,303 +1332,329 @@ impl StreamManager {
             sess.pid = None;
             sess.process = None;
             sess.pair_cancel = Some(pair_cancel.clone());
+            sess.paused_by_display_owner = None;
             sess.error = None;
             guard.persisted.client.clone()
         };
         self.emit_change(&host_id);
 
-        let host_cwd = match self
-            .prepare_host_dir_async(&host_id, existing_client.clone(), None, target_ip)
-            .await
-        {
-            Ok(dir) => dir,
-            Err(err) => {
-                self.mark_error_if_gen(&host_id, pair_gen, err.to_string())
-                    .await;
-                return Err(err);
-            }
-        };
-
-        if !self.is_pairing_gen_valid(&host_id, pair_gen).await
-            || !self.remote.host_exists(&host_id).await
-        {
-            let msg = format!("pairing cancelled or host '{host_id}' removed");
-            self.clear_pair_tracking_if_gen(&host_id, pair_gen).await;
-            self.mark_error_if_gen(&host_id, pair_gen, msg.clone())
-                .await;
-            return Err(StreamError::Internal(msg));
-        }
-
-        // 规则 8：PIN 仅封装在 PairPin 中，绝不写入日志或错误文本。
-        let pin = generate_random_pin();
-        let pair_proc = match self.runner.spawn_pair(&exe, &host_cwd, target_ip, &pin) {
-            Ok(p) => p,
-            Err(err) => {
-                self.mark_error_if_gen(&host_id, pair_gen, err.to_string())
-                    .await;
-                return Err(err);
-            }
-        };
-        let pair_pid = pair_proc.pid();
-        let pair_proc_arc = Arc::new(TokioMutex::new(pair_proc));
-        let registered = {
-            let mut guard = self.inner.lock().await;
-            if let Some(sess) = guard.sessions.get_mut(&host_id)
-                && sess.generation == pair_gen
-                && sess.state == LocalStreamState::Pairing
+        let result: Result<LocalStreamPairResult, StreamError> = async {
+            let host_cwd = match self
+                .prepare_host_dir_async(&host_id, existing_client.clone(), None, target_ip)
+                .await
             {
-                sess.pid = Some(pair_pid);
-                sess.process = Some(pair_proc_arc.clone());
-                true
-            } else {
-                false
+                Ok(dir) => dir,
+                Err(err) => {
+                    self.mark_error_if_gen(&host_id, pair_gen, err.to_string())
+                        .await;
+                    return Err(err);
+                }
+            };
+
+            if !self.is_pairing_gen_valid(&host_id, pair_gen).await
+                || !self.remote.host_exists(&host_id).await
+            {
+                let msg = format!("pairing cancelled or host '{host_id}' removed");
+                self.clear_pair_tracking_if_gen(&host_id, pair_gen).await;
+                self.mark_error_if_gen(&host_id, pair_gen, msg.clone())
+                    .await;
+                return Err(StreamError::Internal(msg));
             }
-        };
-        if !registered {
-            let mut p = pair_proc_arc.lock().await;
-            let _ = p.kill_by_pid().await;
-            return Err(StreamError::Internal(format!(
-                "pairing cancelled for host '{host_id}'"
-            )));
-        }
 
-        tracing::info!(
-            host_id = %host_id,
-            endpoint_id = %endpoint_id,
-            pid = pair_pid,
-            timeout_s = timeout_s,
-            "starting automated Sunshine/Moonlight pairing"
-        );
-
-        let cancel_notified = pair_cancel.notified();
-        tokio::pin!(cancel_notified);
-        cancel_notified.as_mut().enable();
-        if !self.is_pairing_gen_valid(&host_id, pair_gen).await {
-            let _ = self.remote.pair_cancel(&host_id).await;
-            self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen)
-                .await;
-            return Err(StreamError::Internal(format!(
-                "pairing cancelled for host '{host_id}'"
-            )));
-        }
-
-        let rpc_budget = Duration::from_secs(u64::from(timeout_s) + 15);
-        let rpc_outcome = tokio::select! {
-            biased;
-            _ = &mut cancel_notified => {
-                let _ = self.remote.pair_cancel(&host_id).await;
-                self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen).await;
+            // 规则 8：PIN 仅封装在 PairPin 中，绝不写入日志或错误文本。
+            let pin = generate_random_pin();
+            let pair_proc = match self.runner.spawn_pair(&exe, &host_cwd, target_ip, &pin) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.mark_error_if_gen(&host_id, pair_gen, err.to_string())
+                        .await;
+                    return Err(err);
+                }
+            };
+            let pair_pid = pair_proc.pid();
+            let pair_proc_arc = Arc::new(TokioMutex::new(pair_proc));
+            let registered = {
+                let mut guard = self.inner.lock().await;
+                if let Some(sess) = guard.sessions.get_mut(&host_id)
+                    && sess.generation == pair_gen
+                    && sess.state == LocalStreamState::Pairing
+                {
+                    sess.pid = Some(pair_pid);
+                    sess.process = Some(pair_proc_arc.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            if !registered {
+                let mut p = pair_proc_arc.lock().await;
+                let _ = p.kill_by_pid().await;
+                drop(portable_guard);
                 return Err(StreamError::Internal(format!(
                     "pairing cancelled for host '{host_id}'"
                 )));
             }
-            pair_rpc_res = tokio::time::timeout(
-                rpc_budget,
-                self.remote
-                    .pair_begin(&host_id, pin, self.client_name.clone(), timeout_s),
-            ) => match pair_rpc_res {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err(StreamError::Timeout(format!(
-                    "stream.pair timed out after {timeout_s}s"
-                ))),
-            }
-        };
+            drop(portable_guard);
 
-        if let Err(err) = rpc_outcome {
-            let _ = self.remote.pair_cancel(&host_id).await;
-            self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen)
-                .await;
-            self.mark_error_if_gen(&host_id, pair_gen, err.to_string())
-                .await;
-            return Err(err);
-        }
+            tracing::info!(
+                host_id = %host_id,
+                endpoint_id = %endpoint_id,
+                pid = pair_pid,
+                timeout_s = timeout_s,
+                "starting automated Sunshine/Moonlight pairing"
+            );
 
-        // 若在 pair_begin 期间已被 stop_local_only 取消或主机被移除，立即清理并不等待 INI 落盘。
-        let still_pairing_after_rpc = self.is_pairing_gen_valid(&host_id, pair_gen).await;
-        if !still_pairing_after_rpc || !self.remote.host_exists(&host_id).await {
-            let msg = format!("pairing cancelled or host '{host_id}' removed");
-            let _ = self.remote.pair_cancel(&host_id).await;
-            self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen)
-                .await;
-            self.mark_error_if_gen(&host_id, pair_gen, msg.clone())
-                .await;
-            return Err(StreamError::Internal(msg));
-        }
-
-        // 实测（E5 / ROG↔130）：moonlight-qt 6.2.0 的 `pair` 在 Sunshine 接受 PIN 并把
-        // 客户端证书与 `srvcert` 写回便携 `Moonlight.ini` 后，会停留在主 GUI 窗口而不自动退出。
-        // 因此在有界窗口内同时等待：① 进程正常退出；② 便携 `Moonlight.ini` 落盘有效配对记录，
-        // 一旦落盘即按精确 PID 结束该 GUI 进程并持久化到 DPAPI。
-        let ini_path = host_cwd
-            .join("Moonlight Game Streaming Project")
-            .join("Moonlight.ini");
-        let need_client_id = existing_client.is_none();
-        let deadline = tokio::time::Instant::now() + PAIR_EXIT_WAIT_TIMEOUT;
-
-        let mut pair_result: Option<(Option<MoonlightClientIdentity>, ParsedIniHost)> = None;
-        let mut proc_exited = false;
-        let mut cancelled_during_wait = false;
-        loop {
+            let cancel_notified = pair_cancel.notified();
+            tokio::pin!(cancel_notified);
+            cancel_notified.as_mut().enable();
             if !self.is_pairing_gen_valid(&host_id, pair_gen).await {
-                cancelled_during_wait = true;
-                break;
+                let _ = self.remote.pair_cancel(&host_id).await;
+                self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen)
+                    .await;
+                return Err(StreamError::Internal(format!(
+                    "pairing cancelled for host '{host_id}'"
+                )));
             }
-            if let Some(found) = Self::read_paired_from_ini(ini_path.clone(), need_client_id).await
-            {
-                pair_result = Some(found);
-                break;
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let step = (deadline - now).min(Duration::from_millis(150));
-            tokio::select! {
+
+            let rpc_budget = Duration::from_secs(u64::from(timeout_s) + 15);
+            let rpc_outcome = tokio::select! {
                 biased;
                 _ = &mut cancel_notified => {
+                    let _ = self.remote.pair_cancel(&host_id).await;
+                    self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen).await;
+                    return Err(StreamError::Internal(format!(
+                        "pairing cancelled for host '{host_id}'"
+                    )));
+                }
+                pair_rpc_res = tokio::time::timeout(
+                    rpc_budget,
+                    self.remote
+                        .pair_begin(&host_id, pin, self.client_name.clone(), timeout_s),
+                ) => match pair_rpc_res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(StreamError::Timeout(format!(
+                        "stream.pair timed out after {timeout_s}s"
+                    ))),
+                }
+            };
+
+            if let Err(err) = rpc_outcome {
+                let _ = self.remote.pair_cancel(&host_id).await;
+                self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen)
+                    .await;
+                self.mark_error_if_gen(&host_id, pair_gen, err.to_string())
+                    .await;
+                return Err(err);
+            }
+
+            // 若在 pair_begin 期间已被 stop_local_only 取消或主机被移除，立即清理并不等待 INI 落盘。
+            let still_pairing_after_rpc = self.is_pairing_gen_valid(&host_id, pair_gen).await;
+            if !still_pairing_after_rpc || !self.remote.host_exists(&host_id).await {
+                let msg = format!("pairing cancelled or host '{host_id}' removed");
+                let _ = self.remote.pair_cancel(&host_id).await;
+                self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen)
+                    .await;
+                self.mark_error_if_gen(&host_id, pair_gen, msg.clone())
+                    .await;
+                return Err(StreamError::Internal(msg));
+            }
+
+            // 实测（E5 / ROG↔130）：moonlight-qt 6.2.0 的 `pair` 在 Sunshine 接受 PIN 并把
+            // 客户端证书与 `srvcert` 写回便携 `Moonlight.ini` 后，会停留在主 GUI 窗口而不自动退出。
+            // 因此在有界窗口内同时等待：① 进程正常退出；② 便携 `Moonlight.ini` 落盘有效配对记录，
+            // 一旦落盘即按精确 PID 结束该 GUI 进程并持久化到 DPAPI。
+            let ini_path = host_cwd
+                .join("Moonlight Game Streaming Project")
+                .join("Moonlight.ini");
+            let need_client_id = existing_client.is_none();
+            let deadline = tokio::time::Instant::now() + PAIR_EXIT_WAIT_TIMEOUT;
+
+            let mut pair_result: Option<(Option<MoonlightClientIdentity>, ParsedIniHost)> = None;
+            let mut proc_exited = false;
+            let mut cancelled_during_wait = false;
+            loop {
+                if !self.is_pairing_gen_valid(&host_id, pair_gen).await {
                     cancelled_during_wait = true;
                     break;
                 }
-                exit_res = async { pair_proc_arc.lock().await.wait_exit().await } => {
-                    proc_exited = true;
-                    match exit_res {
-                        Ok(0) => {
-                            pair_result = Self::read_paired_from_ini(ini_path.clone(), need_client_id).await;
-                            break;
-                        }
-                        Ok(code) => {
-                            self.clear_pair_tracking_if_gen(&host_id, pair_gen).await;
-                            let err = StreamError::Internal(format!(
-                                "moonlight pair exited with non-zero code {code}"
-                            ));
-                            self.mark_error_if_gen(&host_id, pair_gen, err.to_string()).await;
-                            return Err(err);
-                        }
-                        Err(err) => {
-                            self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen).await;
-                            self.mark_error_if_gen(&host_id, pair_gen, err.to_string()).await;
-                            return Err(err);
+                if let Some(found) = Self::read_paired_from_ini(ini_path.clone(), need_client_id).await
+                {
+                    pair_result = Some(found);
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let step = (deadline - now).min(Duration::from_millis(150));
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_notified => {
+                        cancelled_during_wait = true;
+                        break;
+                    }
+                    exit_res = async { pair_proc_arc.lock().await.wait_exit().await } => {
+                        proc_exited = true;
+                        match exit_res {
+                            Ok(0) => {
+                                pair_result = Self::read_paired_from_ini(ini_path.clone(), need_client_id).await;
+                                break;
+                            }
+                            Ok(code) => {
+                                self.clear_pair_tracking_if_gen(&host_id, pair_gen).await;
+                                let err = StreamError::Internal(format!(
+                                    "moonlight pair exited with non-zero code {code}"
+                                ));
+                                self.mark_error_if_gen(&host_id, pair_gen, err.to_string()).await;
+                                return Err(err);
+                            }
+                            Err(err) => {
+                                self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen).await;
+                                self.mark_error_if_gen(&host_id, pair_gen, err.to_string()).await;
+                                return Err(err);
+                            }
                         }
                     }
+                    _ = tokio::time::sleep(step) => {}
                 }
-                _ = tokio::time::sleep(step) => {}
             }
-        }
 
-        if proc_exited {
-            self.clear_pair_tracking_if_gen(&host_id, pair_gen).await;
-        } else {
-            self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen)
-                .await;
-        }
-
-        if cancelled_during_wait {
-            let _ = self.remote.pair_cancel(&host_id).await;
-            return Err(StreamError::Internal(format!(
-                "pairing cancelled for host '{host_id}'"
-            )));
-        }
-
-        let Some((parsed_client, parsed_host)) = pair_result else {
-            let err = StreamError::Timeout(
-                "moonlight pair did not persist paired host certificate after Sunshine accepted PIN"
-                    .into(),
-            );
-            self.mark_error_if_gen(&host_id, pair_gen, err.to_string())
-                .await;
-            return Err(err);
-        };
-
-        let record = PairedHostRecord {
-            host_id: host_id.clone(),
-            hostname: if parsed_host.hostname.is_empty() {
-                host_id.clone()
+            if proc_exited {
+                self.clear_pair_tracking_if_gen(&host_id, pair_gen).await;
             } else {
-                parsed_host.hostname
-            },
-            uuid: parsed_host.uuid,
-            mac: parsed_host.mac,
-            srvcert: parsed_host.srvcert,
-            nvidiasw: parsed_host.nvidiasw,
-            client_name: self.client_name.clone(),
-        };
+                self.kill_and_clear_pair_proc_if_gen(&host_id, pair_gen)
+                    .await;
+            }
 
-        // 持久化前串行加锁并二次核验代次未被取消且主机仍存在。
-        let _persist_guard = self.persist_lock.lock().await;
-        let host_still_exists = self.remote.host_exists(&host_id).await;
-        let next_persisted = {
-            let guard = self.inner.lock().await;
-            let gen_valid = guard
-                .sessions
-                .get(&host_id)
-                .is_some_and(|s| s.generation == pair_gen && s.state == LocalStreamState::Pairing);
-            if !host_still_exists || !gen_valid {
-                None
-            } else {
-                let mut next = guard.persisted.clone();
-                if let Some(c) = parsed_client {
-                    next.client = Some(c);
+            if cancelled_during_wait {
+                let _ = self.remote.pair_cancel(&host_id).await;
+                return Err(StreamError::Internal(format!(
+                    "pairing cancelled for host '{host_id}'"
+                )));
+            }
+
+            let Some((parsed_client, parsed_host)) = pair_result else {
+                let err = StreamError::Timeout(
+                    "moonlight pair did not persist paired host certificate after Sunshine accepted PIN"
+                        .into(),
+                );
+                self.mark_error_if_gen(&host_id, pair_gen, err.to_string())
+                    .await;
+                return Err(err);
+            };
+            if let (Some(returned), Some(expected)) = (&parsed_client, &existing_client)
+                && returned != expected
+            {
+                let err =
+                    StreamError::Internal("moonlight pair returned a different client identity".into());
+                self.mark_error_if_gen(&host_id, pair_gen, err.to_string())
+                    .await;
+                return Err(err);
+            }
+
+            let record = PairedHostRecord {
+                host_id: host_id.clone(),
+                hostname: if parsed_host.hostname.is_empty() {
+                    host_id.clone()
+                } else {
+                    parsed_host.hostname
+                },
+                uuid: parsed_host.uuid,
+                mac: parsed_host.mac,
+                srvcert: parsed_host.srvcert,
+                nvidiasw: parsed_host.nvidiasw,
+                client_name: self.client_name.clone(),
+            };
+
+            // 持久化前串行加锁并二次核验代次未被取消且主机仍存在。
+            let _persist_guard = self.persist_lock.lock().await;
+            let host_still_exists = self.remote.host_exists(&host_id).await;
+            let next_persisted = {
+                let guard = self.inner.lock().await;
+                let gen_valid = guard
+                    .sessions
+                    .get(&host_id)
+                    .is_some_and(|s| s.generation == pair_gen && s.state == LocalStreamState::Pairing);
+                if !host_still_exists || !gen_valid {
+                    None
+                } else {
+                    let mut next = guard.persisted.clone();
+                    if next.client.is_none()
+                        && let Some(c) = parsed_client
+                    {
+                        next.client = Some(c);
+                    }
+                    next.hosts.insert(host_id.clone(), record);
+                    Some(next)
                 }
-                next.hosts.insert(host_id.clone(), record);
-                Some(next)
+            };
+
+            let Some(next_persisted) = next_persisted else {
+                drop(_persist_guard);
+                let msg = format!("pairing cancelled or host '{host_id}' removed before persisting");
+                let _ = self.remote.pair_cancel(&host_id).await;
+                self.mark_error_if_gen(&host_id, pair_gen, msg.clone())
+                    .await;
+                return Err(StreamError::Internal(msg));
+            };
+
+            if let Err(err) = self.save_persisted_async(next_persisted.clone()).await {
+                drop(_persist_guard);
+                self.mark_error_if_gen(&host_id, pair_gen, err.to_string())
+                    .await;
+                return Err(err);
             }
-        };
 
-        let Some(next_persisted) = next_persisted else {
-            drop(_persist_guard);
-            let msg = format!("pairing cancelled or host '{host_id}' removed before persisting");
-            let _ = self.remote.pair_cancel(&host_id).await;
-            self.mark_error_if_gen(&host_id, pair_gen, msg.clone())
-                .await;
-            return Err(StreamError::Internal(msg));
-        };
-
-        if let Err(err) = self.save_persisted_async(next_persisted.clone()).await {
-            drop(_persist_guard);
-            self.mark_error_if_gen(&host_id, pair_gen, err.to_string())
-                .await;
-            return Err(err);
-        }
-
-        let host_still_exists_after_save = self.remote.host_exists(&host_id).await;
-        let rollback_snapshot = {
-            let mut guard = self.inner.lock().await;
-            let gen_valid = guard
-                .sessions
-                .get(&host_id)
-                .is_some_and(|s| s.generation == pair_gen && s.state == LocalStreamState::Pairing);
-            if !host_still_exists_after_save || !gen_valid {
-                Some(guard.persisted.clone())
-            } else {
-                guard.persisted = next_persisted;
-                let sess = guard.sessions.entry(host_id.clone()).or_default();
-                sess.state = LocalStreamState::Idle;
-                sess.pid = None;
-                sess.process = None;
-                sess.pair_cancel = None;
-                sess.error = None;
-                None
+            let host_still_exists_after_save = self.remote.host_exists(&host_id).await;
+            let rollback_snapshot = {
+                let mut guard = self.inner.lock().await;
+                let gen_valid = guard
+                    .sessions
+                    .get(&host_id)
+                    .is_some_and(|s| s.generation == pair_gen && s.state == LocalStreamState::Pairing);
+                if !host_still_exists_after_save || !gen_valid {
+                    Some(guard.persisted.clone())
+                } else {
+                    guard.persisted = next_persisted;
+                    let sess = guard.sessions.entry(host_id.clone()).or_default();
+                    sess.state = LocalStreamState::Idle;
+                    sess.pid = None;
+                    sess.process = None;
+                    sess.pair_cancel = None;
+                    sess.error = None;
+                    None
+                }
+            };
+            if let Some(prev_snapshot) = rollback_snapshot {
+                let _ = self.save_persisted_async(prev_snapshot).await;
+                drop(_persist_guard);
+                let msg = format!("pairing cancelled or host '{host_id}' removed during persist");
+                let _ = self.remote.pair_cancel(&host_id).await;
+                self.mark_error_if_gen(&host_id, pair_gen, msg.clone())
+                    .await;
+                return Err(StreamError::Internal(msg));
             }
-        };
-        if let Some(prev_snapshot) = rollback_snapshot {
-            let _ = self.save_persisted_async(prev_snapshot).await;
             drop(_persist_guard);
-            let msg = format!("pairing cancelled or host '{host_id}' removed during persist");
-            let _ = self.remote.pair_cancel(&host_id).await;
-            self.mark_error_if_gen(&host_id, pair_gen, msg.clone())
-                .await;
-            return Err(StreamError::Internal(msg));
-        }
-        drop(_persist_guard);
-        self.emit_change(&host_id);
 
-        Ok(LocalStreamPairResult {
-            paired: true,
-            host_id,
-            endpoint_id,
-            client_name: self.client_name.clone(),
-        })
+            Ok(LocalStreamPairResult {
+                paired: true,
+                host_id: host_id.clone(),
+                endpoint_id,
+                client_name: self.client_name.clone(),
+            })
+        }
+        .await;
+
+        let _portable_guard = self.portable_lock.lock().await;
+        if let Err(err) = self.cleanup_portable_ini_if_gen(&host_id, pair_gen).await {
+            tracing::warn!(host_id = %host_id, error = %err, "failed to clean portable Moonlight.ini after pairing");
+        }
+        drop(_portable_guard);
+        if result.is_ok() {
+            self.emit_change(&host_id);
+        }
+        result
     }
 
     /// 启动独立顶层窗口串流（`stream.start`，E4 + E6 + D1）。
@@ -1627,7 +1763,7 @@ impl StreamManager {
                 "host_id must not be empty".into(),
             ));
         }
-        let stopped = self.stop_local_only(&host_id, false).await;
+        let stopped = self.stop_local_only(&host_id, None, None).await;
         let end_remote = params.end_remote_session.unwrap_or(false);
         let remote_ended = if end_remote {
             self.remote.end_session(&host_id).await?;
@@ -1713,20 +1849,43 @@ impl StreamManager {
         }
     }
 
-    /// D1 显示器视频源 owner 变更联动：
-    /// - 切到远端主机时停止该主机的本地 moonlight-qt（严禁 `end_session`）并标记挂起；
-    /// - 切回 `"master-windows"` 时自动 `/resume` 恢复先前活跃的串流。
-    pub async fn on_display_owner_changed(&self, new_owner_config_host_id: Option<&str>) {
+    /// D1 显示器视频源 owner 联动处理：按 `edid_hash` 记忆最近一次可信 owner。
+    /// `None` 表示读回不确定，只保留上一状态，不触发暂停或恢复。
+    pub async fn on_display_owner_changed(
+        &self,
+        edid_hash: &str,
+        new_owner_config_host_id: Option<&str>,
+    ) {
         let Some(owner) = new_owner_config_host_id else {
             return;
         };
+        let _owner_events_guard = self.owner_events.lock().await;
+        let owner_changed = {
+            let mut guard = self.inner.lock().await;
+            if guard
+                .display_owners
+                .get(edid_hash)
+                .is_some_and(|old| old == owner)
+            {
+                false
+            } else {
+                guard
+                    .display_owners
+                    .insert(edid_hash.to_owned(), owner.to_owned());
+                true
+            }
+        };
+        if !owner_changed {
+            return;
+        }
+
         if owner == crate::display::MASTER_HOST_ID {
             let to_resume: Vec<(String, u64, StreamLaunchOpts)> = {
                 let mut guard = self.inner.lock().await;
                 let mut list = Vec::new();
                 for (hid, sess) in guard.sessions.iter_mut() {
-                    if sess.paused_by_display_owner {
-                        sess.paused_by_display_owner = false;
+                    if sess.paused_by_display_owner.as_deref() == Some(edid_hash) {
+                        sess.paused_by_display_owner = None;
                         if let Some(opts) = sess.opts.clone() {
                             list.push((hid.clone(), sess.generation, opts));
                         }
@@ -1747,23 +1906,27 @@ impl StreamManager {
                 }
             }
         } else {
-            let should_pause = {
+            let pause_gen = {
                 let guard = self.inner.lock().await;
-                guard.sessions.get(owner).is_some_and(|s| {
+                guard.sessions.get(owner).and_then(|s| {
                     matches!(
                         s.state,
                         LocalStreamState::Starting
                             | LocalStreamState::Streaming
                             | LocalStreamState::Failover
                     )
+                    .then_some(s.generation)
                 })
             };
-            if should_pause {
+            if let Some(generation) = pause_gen {
                 tracing::info!(
                     host_id = %owner,
+                    edid_hash = %edid_hash,
                     "display owner switched to remote host; stopping local moonlight without end_session (D1)"
                 );
-                let _ = self.stop_local_only(owner, true).await;
+                let _ = self
+                    .stop_local_only(owner, Some(edid_hash), Some(generation))
+                    .await;
             }
         }
     }
@@ -1772,7 +1935,7 @@ impl StreamManager {
     pub async fn shutdown(&self) {
         let host_ids: Vec<String> = { self.inner.lock().await.sessions.keys().cloned().collect() };
         for hid in host_ids {
-            let _ = self.stop_local_only(&hid, false).await;
+            let _ = self.stop_local_only(&hid, None, None).await;
         }
     }
 
@@ -1802,6 +1965,7 @@ impl StreamManager {
             )));
         }
 
+        let portable_guard = self.portable_lock.lock().await;
         let generation = self.gen_counter.fetch_add(1, Ordering::Relaxed);
         let (client_id, host_rec, old_proc, old_exit, old_place) = {
             let mut guard = self.inner.lock().await;
@@ -1830,7 +1994,8 @@ impl StreamManager {
                 LocalStreamState::Starting
             };
             sess.error = None;
-            sess.paused_by_display_owner = false;
+            sess.opts = Some(opts.clone());
+            sess.paused_by_display_owner = None;
             let old_proc = sess.process.take();
             let old_exit = sess.exit_task.take();
             let old_place = sess.place_task.take();
@@ -1858,6 +2023,7 @@ impl StreamManager {
             Err(err) => {
                 self.mark_error_if_gen(host_id, generation, err.to_string())
                     .await;
+                let _ = self.cleanup_portable_ini_if_gen(host_id, generation).await;
                 return Err(err);
             }
         };
@@ -1877,6 +2043,7 @@ impl StreamManager {
             );
             self.mark_error_if_gen(host_id, generation, msg.clone())
                 .await;
+            let _ = self.cleanup_portable_ini_if_gen(host_id, generation).await;
             return Err(StreamError::Internal(msg));
         }
 
@@ -1885,6 +2052,7 @@ impl StreamManager {
             Err(err) => {
                 self.mark_error_if_gen(host_id, generation, err.to_string())
                     .await;
+                let _ = self.cleanup_portable_ini_if_gen(host_id, generation).await;
                 return Err(err);
             }
         };
@@ -1920,11 +2088,42 @@ impl StreamManager {
 
         // 零轮询退出监视：仅阻塞等待该子进程句柄退出。
         let exit_inner = self.inner.clone();
+        let exit_portable = self.portable_lock.clone();
+        let exit_host_dir = host_portable_dir(&self.moonlight_dir, host_id);
         let exit_proc = proc_arc.clone();
         let exit_host_id = host_id.to_owned();
         let exit_cb = self.on_change.clone();
         let exit_task = tokio::spawn(async move {
             let _ = exit_proc.lock().await.wait_exit().await;
+            let _portable_guard = exit_portable.lock().await;
+            let valid_exit = {
+                let mut guard = exit_inner.lock().await;
+                if let Some(sess) = guard.sessions.get_mut(&exit_host_id)
+                    && sess.generation == generation
+                    && sess.state == LocalStreamState::Streaming
+                {
+                    sess.pid = None;
+                    sess.process = None;
+                    sess.place_task = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !valid_exit {
+                return;
+            }
+            let host_dir = exit_host_dir.clone();
+            let cleaned = tokio::task::spawn_blocking(move || remove_portable_ini(&host_dir))
+                .await
+                .unwrap_or_else(|e| {
+                    Err(StreamError::Internal(format!(
+                        "remove_portable_ini join error: {e}"
+                    )))
+                });
+            if let Err(err) = cleaned {
+                tracing::warn!(host_id = %exit_host_id, error = %err, "failed to clean portable Moonlight.ini after stream exit");
+            }
             let mut changed = false;
             {
                 let mut guard = exit_inner.lock().await;
@@ -1933,9 +2132,6 @@ impl StreamManager {
                     && sess.state == LocalStreamState::Streaming
                 {
                     sess.state = LocalStreamState::Idle;
-                    sess.pid = None;
-                    sess.process = None;
-                    sess.place_task = None;
                     changed = true;
                 }
             }
@@ -2001,6 +2197,7 @@ impl StreamManager {
         if let Some(t) = abort_exit {
             t.abort();
         }
+        drop(portable_guard);
 
         Ok(LocalStreamStartResult {
             host_id: host_id.to_owned(),
@@ -2012,12 +2209,31 @@ impl StreamManager {
         })
     }
 
-    async fn stop_local_only(&self, host_id: &str, paused_by_owner: bool) -> bool {
-        let (proc_opt, pair_cancel_opt, exit_opt, place_opt, was_active) = {
+    async fn stop_local_only(
+        &self,
+        host_id: &str,
+        paused_by_owner: Option<&str>,
+        expected_gen: Option<u64>,
+    ) -> bool {
+        let _portable_guard = self.portable_lock.lock().await;
+        let (proc_opt, pair_cancel_opt, exit_opt, place_opt, was_active, stop_gen) = {
             let mut guard = self.inner.lock().await;
             let Some(sess) = guard.sessions.get_mut(host_id) else {
                 return false;
             };
+            if expected_gen.is_some_and(|g| sess.generation != g) {
+                return false;
+            }
+            if paused_by_owner.is_some()
+                && !matches!(
+                    sess.state,
+                    LocalStreamState::Starting
+                        | LocalStreamState::Streaming
+                        | LocalStreamState::Failover
+                )
+            {
+                return false;
+            }
             let was_active = sess.process.is_some()
                 || matches!(
                     sess.state,
@@ -2026,10 +2242,11 @@ impl StreamManager {
                         | LocalStreamState::Streaming
                         | LocalStreamState::Failover
                 );
-            sess.generation = self.gen_counter.fetch_add(1, Ordering::Relaxed);
+            let stop_gen = self.gen_counter.fetch_add(1, Ordering::Relaxed);
+            sess.generation = stop_gen;
             sess.state = LocalStreamState::Idle;
             sess.pid = None;
-            sess.paused_by_display_owner = paused_by_owner;
+            sess.paused_by_display_owner = paused_by_owner.map(str::to_owned);
             sess.error = None;
             (
                 sess.process.take(),
@@ -2037,6 +2254,7 @@ impl StreamManager {
                 sess.exit_task.take(),
                 sess.place_task.take(),
                 was_active,
+                stop_gen,
             )
         };
         if let Some(cancel) = pair_cancel_opt {
@@ -2051,6 +2269,9 @@ impl StreamManager {
         if let Some(proc_arc) = proc_opt {
             let mut p = proc_arc.lock().await;
             let _ = p.kill_by_pid().await;
+        }
+        if let Err(err) = self.cleanup_portable_ini_if_gen(host_id, stop_gen).await {
+            tracing::warn!(host_id = %host_id, error = %err, "failed to clean portable Moonlight.ini");
         }
         if was_active {
             self.emit_change(host_id);
@@ -2070,6 +2291,7 @@ impl StreamManager {
     }
 
     async fn kill_and_clear_pair_proc_if_gen(&self, host_id: &str, pair_gen: u64) {
+        let _portable_guard = self.portable_lock.lock().await;
         let proc_opt = {
             let mut guard = self.inner.lock().await;
             if let Some(sess) = guard.sessions.get_mut(host_id)
@@ -2124,6 +2346,7 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::AtomicUsize;
     use tokio::sync::Notify;
 
     struct TempDir(PathBuf);
@@ -2251,6 +2474,8 @@ mod tests {
         end_session_calls: Vec<String>,
         capture_target_calls: Vec<(String, CaptureTarget)>,
         fail_pair_begin: Option<(ErrorCode, String)>,
+        pair_begin_release: Option<Arc<Notify>>,
+        pair_rpc_started: Option<Arc<Notify>>,
     }
 
     struct MockRemote {
@@ -2306,8 +2531,16 @@ mod tests {
             g.pair_begin_calls
                 .push((host_id.to_owned(), client_name, timeout_s));
             let err = g.fail_pair_begin.clone();
+            let release = g.pair_begin_release.take();
+            let started = g.pair_rpc_started.clone();
             drop(g);
             Box::pin(async move {
+                if let Some(n) = started {
+                    n.notify_one();
+                }
+                if let Some(n) = release {
+                    n.notified().await;
+                }
                 if let Some((code, message)) = err {
                     Err(StreamError::Remote { code, message })
                 } else {
@@ -2415,6 +2648,9 @@ mod tests {
         next_pid: AtomicU64,
         killed_pids: Arc<StdMutex<Vec<u32>>>,
         spawned_streams: StdMutex<Vec<(u32, IpAddr, PathBuf, StreamLaunchOpts)>>,
+        spawned_pair_count: AtomicUsize,
+        spawned_pair_uniqueids: StdMutex<Vec<String>>,
+        stream_notifications: StdMutex<Vec<Arc<Notify>>>,
         placed_windows: StdMutex<Vec<(u32, String, bool)>>,
     }
 
@@ -2424,6 +2660,9 @@ mod tests {
                 next_pid: AtomicU64::new(1000),
                 killed_pids: Arc::new(StdMutex::new(Vec::new())),
                 spawned_streams: StdMutex::new(Vec::new()),
+                spawned_pair_count: AtomicUsize::new(0),
+                spawned_pair_uniqueids: StdMutex::new(Vec::new()),
+                stream_notifications: StdMutex::new(Vec::new()),
                 placed_windows: StdMutex::new(Vec::new()),
             })
         }
@@ -2441,13 +2680,30 @@ mod tests {
             target_ip: IpAddr,
             _pin: &PairPin,
         ) -> Result<Box<dyn SpawnedProcess>, StreamError> {
+            self.spawned_pair_count.fetch_add(1, Ordering::SeqCst);
             let pid = self.next_pid.fetch_add(1, Ordering::Relaxed) as u32;
             // 模拟 Moonlight.exe pair 写入配对身份与 srvcert 到便携目录的 Moonlight.ini。
             let ini_path = cwd
                 .join("Moonlight Game Streaming Project")
                 .join("Moonlight.ini");
+            let existing_identity = std::fs::read_to_string(&ini_path)
+                .ok()
+                .and_then(|text| parse_moonlight_ini(&text).0);
+            let (certificate, key, uniqueid) = existing_identity
+                .map(|c| (c.certificate, c.key, c.uniqueid))
+                .unwrap_or_else(|| {
+                    (
+                        format!("\"@ByteArray(CLICERT{pid})\""),
+                        format!("\"@ByteArray(CLIKEY{pid})\""),
+                        format!("{pid:016x}"),
+                    )
+                });
+            self.spawned_pair_uniqueids
+                .lock()
+                .unwrap()
+                .push(uniqueid.clone());
             let ini = format!(
-                "[General]\ncertificate=\"@ByteArray(CLICERT)\"\nkey=\"@ByteArray(CLIKEY)\"\nuniqueid=deadbeef01234567\nmdns=false\n\n[hosts]\nsize=1\n1\\hostname=mac-mini-m4\n1\\uuid=BBE9347E-769F-4E2C-1A05-443251F05E7A\n1\\mac=AA:BB:CC:DD:EE:FF\n1\\localaddress={target_ip}\n1\\localport=47989\n1\\manualaddress={target_ip}\n1\\manualport=47989\n1\\srvcert=\"@ByteArray(SRVCERT)\"\n1\\nvidiasw=false\n"
+                "[General]\ncertificate={certificate}\nkey={key}\nuniqueid={uniqueid}\nmdns=false\n\n[hosts]\nsize=1\n1\\hostname=mac-mini-m4\n1\\uuid=BBE9347E-769F-4E2C-1A05-443251F05E7A\n1\\mac=AA:BB:CC:DD:EE:FF\n1\\localaddress={target_ip}\n1\\localport=47989\n1\\manualaddress={target_ip}\n1\\manualport=47989\n1\\srvcert=\"@ByteArray(SRVCERT)\"\n1\\nvidiasw=false\n"
             );
             std::fs::write(ini_path, ini).unwrap();
             Ok(Box::new(MockProc {
@@ -2472,11 +2728,16 @@ mod tests {
                 cwd.to_path_buf(),
                 opts.clone(),
             ));
+            let notify = Arc::new(Notify::new());
+            self.stream_notifications
+                .lock()
+                .unwrap()
+                .push(notify.clone());
             Ok(Box::new(MockProc {
                 pid,
                 exit_immediately: false,
                 killed_pids: self.killed_pids.clone(),
-                notify: Arc::new(Notify::new()),
+                notify,
             }))
         }
 
@@ -2603,11 +2864,25 @@ mod tests {
         assert!(!ini_after_failover.contains("10.0.0.2"));
 
         // 4. D1 显示器 owner 切到 mac-mini-m4：停止本地进程但不调用 end_session；切回 master-windows 后自动恢复。
-        mgr.on_display_owner_changed(Some("mac-mini-m4")).await;
+        let edid_main = "edid-main-4k";
+        let edid_other = "edid-other-display";
+        mgr.on_display_owner_changed(edid_main, Some(crate::display::MASTER_HOST_ID))
+            .await;
+        mgr.on_display_owner_changed(edid_main, Some("mac-mini-m4"))
+            .await;
         assert!(!mgr.is_streaming("mac-mini-m4").await);
         assert!(remote.st.lock().unwrap().end_session_calls.is_empty());
 
-        mgr.on_display_owner_changed(Some(crate::display::MASTER_HOST_ID))
+        mgr.on_display_owner_changed(edid_main, Some("mac-mini-m4"))
+            .await;
+        assert!(!mgr.is_streaming("mac-mini-m4").await);
+        mgr.on_display_owner_changed(edid_other, Some(crate::display::MASTER_HOST_ID))
+            .await;
+        assert!(!mgr.is_streaming("mac-mini-m4").await);
+        mgr.on_display_owner_changed(edid_main, None).await;
+        assert!(!mgr.is_streaming("mac-mini-m4").await);
+
+        mgr.on_display_owner_changed(edid_main, Some(crate::display::MASTER_HOST_ID))
             .await;
         assert!(mgr.is_streaming("mac-mini-m4").await);
         assert!(remote.st.lock().unwrap().end_session_calls.is_empty());
@@ -2640,6 +2915,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_pair_is_serialized_and_later_pair_reuses_shared_client_identity() {
+        let dir = TempDir::new("first-pair-race");
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        remote
+            .st
+            .lock()
+            .unwrap()
+            .os
+            .insert("mac-second".into(), LocalOs::Macos);
+        remote.st.lock().unwrap().endpoints.insert(
+            "mac-second".into(),
+            (
+                "lan".into(),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), 7443),
+            ),
+        );
+        let release = Arc::new(Notify::new());
+        let started = Arc::new(Notify::new());
+        remote.st.lock().unwrap().pair_begin_release = Some(release.clone());
+        remote.st.lock().unwrap().pair_rpc_started = Some(started.clone());
+        let runner = MockRunner::new();
+        let mgr = StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote.clone(),
+            runner.clone(),
+            None,
+        );
+
+        let mgr_a = Arc::new(mgr);
+        let mgr_b = mgr_a.clone();
+        let mgr_same = mgr_a.clone();
+        let pair_a = tokio::spawn(async move {
+            mgr_a
+                .pair(LocalStreamPairParams {
+                    host_id: "mac-mini-m4".into(),
+                    timeout_s: Some(20),
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("first pair reaches RPC barrier");
+
+        let same_host = tokio::time::timeout(
+            Duration::from_secs(2),
+            mgr_same.pair(LocalStreamPairParams {
+                host_id: "mac-mini-m4".into(),
+                timeout_s: Some(20),
+            }),
+        )
+        .await
+        .expect("same-host overlapping pair must not hang");
+        assert!(matches!(
+            same_host,
+            Err(StreamError::Remote {
+                code: ErrorCode::PairBusy,
+                ..
+            })
+        ));
+
+        let pair_b = tokio::spawn(async move {
+            mgr_b
+                .pair(LocalStreamPairParams {
+                    host_id: "mac-second".into(),
+                    timeout_s: Some(20),
+                })
+                .await
+        });
+        // B 必须停在首份身份串行门外：在 A 释放前不得到达第二次 pair_begin。
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), started.notified())
+                .await
+                .is_err()
+        );
+        assert_eq!(remote.st.lock().unwrap().pair_begin_calls.len(), 1);
+
+        release.notify_one();
+        let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async move {
+            tokio::join!(pair_a, pair_b)
+        })
+        .await
+        .expect("both pairs bounded");
+        res_a.unwrap().expect("pair A");
+        res_b.unwrap().expect("pair B");
+        assert_eq!(remote.st.lock().unwrap().pair_begin_calls.len(), 2);
+        assert_eq!(runner.spawned_pair_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            runner.spawned_pair_uniqueids.lock().unwrap().as_slice(),
+            &[format!("{:016x}", 1000), format!("{:016x}", 1000)]
+        );
+
+        let persisted = load_persisted_state(&dir.0);
+        assert!(persisted.hosts.contains_key("mac-mini-m4"));
+        assert!(persisted.hosts.contains_key("mac-second"));
+        let client = persisted.client.expect("one shared client identity");
+        assert_eq!(client.uniqueid, format!("{:016x}", 1000));
+    }
+
+    #[tokio::test]
     async fn pair_failure_cancels_remote_kills_exact_pid_and_never_leaks_pin() {
         let dir = TempDir::new("pair-fail");
         let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), true);
@@ -2667,6 +3042,7 @@ mod tests {
             vec!["mac-mini-m4".to_owned()]
         );
         assert_eq!(runner.killed_pids.lock().unwrap().len(), 1);
+        assert!(!portable_ini_path(&host_portable_dir(&dir.0, "mac-mini-m4")).exists());
         let summary = mgr.stream_summary("mac-mini-m4").await;
         assert_eq!(summary.state, LocalStreamState::Error);
         assert!(summary.error.is_some());
@@ -2740,6 +3116,82 @@ mod tests {
         assert!(res.paired);
         assert!(mgr.is_paired("mac-mini-m4").await);
         assert_eq!(killed.lock().unwrap().as_slice(), &[7777]);
+    }
+
+    #[tokio::test]
+    async fn portable_ini_is_removed_after_pair_exit_stop_restart_and_shutdown_without_touching_user_config()
+     {
+        let dir = TempDir::new("portable-lifecycle");
+        let user_dir = TempDir::new("portable-user");
+        let user_ini = user_dir.0.join("Moonlight.ini");
+        std::fs::write(&user_ini, b"user-owned").unwrap();
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let runner = MockRunner::new();
+        let changed = Arc::new(Notify::new());
+        let changed_cb = changed.clone();
+        let mgr = StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote,
+            runner.clone(),
+            Some(Arc::new(move |_| changed_cb.notify_waiters())),
+        );
+        let host_dir = host_portable_dir(&dir.0, "mac-mini-m4");
+        let ini = portable_ini_path(&host_dir);
+        let bak = crate::win32::atomic::backup_path_for(&ini);
+
+        mgr.pair(LocalStreamPairParams {
+            host_id: "mac-mini-m4".into(),
+            timeout_s: Some(15),
+        })
+        .await
+        .expect("pair");
+        assert!(!ini.exists(), "paired INI must be temporary");
+        assert!(!bak.exists(), "pair must not leave plaintext .bak");
+        assert!(load_persisted_state(&dir.0).client.is_some());
+
+        let start_params = || LocalStreamStartParams {
+            host_id: "mac-mini-m4".into(),
+            display_mode: None,
+            resolution: None,
+            fps: None,
+            bitrate_kbps: None,
+            absolute_mouse: None,
+            monitor_id: None,
+        };
+        mgr.start(start_params()).await.expect("first start");
+        assert!(ini.is_file(), "start recreates INI");
+        std::fs::write(&bak, b"").unwrap();
+        let exit_seen = changed.notified();
+        tokio::pin!(exit_seen);
+        exit_seen.as_mut().enable();
+        runner.stream_notifications.lock().unwrap()[0].notify_one();
+        tokio::time::timeout(Duration::from_secs(2), &mut exit_seen)
+            .await
+            .expect("natural exit change");
+        assert!(!ini.exists(), "natural exit removes INI");
+        assert!(!bak.exists(), "natural exit removes legacy empty .bak");
+
+        mgr.start(start_params()).await.expect("restart for stop");
+        assert!(ini.is_file());
+        let stop = mgr
+            .stop(LocalStreamStopParams {
+                host_id: "mac-mini-m4".into(),
+                end_remote_session: None,
+            })
+            .await
+            .expect("explicit stop");
+        assert!(stop.stopped);
+        assert!(!ini.exists(), "explicit stop removes INI");
+
+        mgr.start(start_params())
+            .await
+            .expect("restart for shutdown");
+        assert!(ini.is_file());
+        mgr.shutdown().await;
+        assert!(!ini.exists(), "shutdown removes INI");
+        assert!(!bak.exists());
+        assert_eq!(std::fs::read(&user_ini).unwrap(), b"user-owned");
     }
 
     #[tokio::test]
@@ -3063,6 +3515,7 @@ mod tests {
             &["mac-mini-m4".to_owned()]
         );
         assert_eq!(runner2.killed_pids.lock().unwrap().len(), 1);
+        assert!(!portable_ini_path(&host_portable_dir(&dir2.0, "mac-mini-m4")).exists());
 
         // 3. on_active_endpoint_changed 遇到 opts == None 或 launch 失败必须转 Error，绝不卡在 Failover。
         {
@@ -3582,14 +4035,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(stream_spawns.load(Ordering::SeqCst), 2);
-        mgr3.on_display_owner_changed(Some("mac-mini-m4")).await;
+        mgr3.on_display_owner_changed("edid-main-4k", Some("mac-mini-m4"))
+            .await;
         assert!(!mgr3.is_streaming("mac-mini-m4").await);
 
         gate_enabled.store(true, Ordering::SeqCst);
         let mgr3_d1 = mgr3.clone();
         let d1_task = tokio::spawn(async move {
             mgr3_d1
-                .on_display_owner_changed(Some(crate::display::MASTER_HOST_ID))
+                .on_display_owner_changed("edid-main-4k", Some(crate::display::MASTER_HOST_ID))
                 .await;
         });
         mon_entered.notified().await;

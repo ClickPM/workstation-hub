@@ -106,7 +106,7 @@ impl ClipboardPort {
         allow_text: bool,
         allow_image: bool,
         allowed: impl Fn(ClipboardKind) -> bool,
-    ) -> Option<ClipPayload> {
+    ) -> Option<(ClipPayload, u32)> {
         imp::capture(self, seq, allow_text, allow_image, allowed)
     }
 
@@ -554,15 +554,113 @@ pub(crate) fn utf16le_to_utf8(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(utf8)
 }
 
-/// UTF-8 → NUL 终止 UTF-16LE 字节。
-pub(crate) fn utf8_to_utf16le_nul(text: &[u8]) -> Option<Vec<u8>> {
-    let s = std::str::from_utf8(text).ok()?;
-    let mut out = Vec::with_capacity((s.len() + 1) * 2);
-    for unit in s.encode_utf16() {
+/// UTF-8 → NUL 终止 UTF-16LE 字节；Windows 文本剪贴板表示统一 CRLF。
+pub(crate) fn utf8_to_utf16le_nul(text: &[u8]) -> Option<(Vec<u8>, ClipFingerprint)> {
+    let mut normalized = std::borrow::Cow::Borrowed(std::str::from_utf8(text).ok()?);
+    if normalized
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\n' && (i == 0 || normalized.as_bytes()[i - 1] != b'\r'))
+    {
+        let mut out = String::with_capacity(normalized.len());
+        for line in normalized.split_inclusive('\n') {
+            if let Some(prefix) = line.strip_suffix('\n')
+                && !prefix.ends_with('\r')
+            {
+                out.push_str(prefix);
+                out.push_str("\r\n");
+            } else {
+                out.push_str(line);
+            }
+        }
+        normalized = std::borrow::Cow::Owned(out);
+    }
+    let digest = ClipFingerprint::of(ClipboardKind::Text, normalized.as_bytes());
+    let mut out = Vec::with_capacity((normalized.len() + 1) * 2);
+    for unit in normalized.encode_utf16() {
         out.extend_from_slice(&unit.to_le_bytes());
     }
     out.extend_from_slice(&0u16.to_le_bytes());
-    Some(out)
+    Some((out, digest))
+}
+
+// ---- 纯函数：PNG 结构截断 ----
+
+const fn png_crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static PNG_CRC_TABLE: [u32; 256] = png_crc_table();
+
+fn png_chunk_crc(kind: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &b in kind.iter().chain(data) {
+        crc = PNG_CRC_TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+/// 截掉首个完整合法 IEND 之后的尾部；结构、chunk 边界或 CRC 不合法即拒绝。
+fn truncate_png(bytes: &mut Vec<u8>) -> Option<()> {
+    if bytes.get(..8)? != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut pos = 8usize;
+    let mut seen_ihdr = false;
+    let mut seen_idat = false;
+    loop {
+        let header_end = pos.checked_add(8)?;
+        let header = bytes.get(pos..header_end)?;
+        let len = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
+        let kind: &[u8; 4] = header[4..8].try_into().ok()?;
+        if !kind.iter().all(u8::is_ascii_alphabetic) || !kind[2].is_ascii_uppercase() {
+            return None;
+        }
+        let data_start = pos.checked_add(8)?;
+        let data_end = data_start.checked_add(len)?;
+        let chunk_end = data_end.checked_add(4)?;
+        let data = bytes.get(data_start..data_end)?;
+        let stored = u32::from_be_bytes(bytes.get(data_end..chunk_end)?.try_into().ok()?);
+        if png_chunk_crc(kind, data) != stored {
+            return None;
+        }
+        if !seen_ihdr {
+            if kind != b"IHDR" || len != 13 {
+                return None;
+            }
+            seen_ihdr = true;
+        } else if kind == b"IHDR" {
+            return None;
+        }
+        if kind == b"IDAT" {
+            seen_idat = true;
+        }
+        if kind == b"IEND" {
+            if len != 0 || !seen_idat {
+                return None;
+            }
+            bytes.truncate(chunk_end);
+            return Some(());
+        }
+        pos = chunk_end;
+    }
 }
 
 #[cfg(windows)]
@@ -724,8 +822,143 @@ pub(crate) mod imp {
         }
     }
 
-    fn read_dword_flag(format: u32) -> bool {
-        dword_flag_allows(read_format_bytes(format, 16).as_deref())
+    fn finish_capture(
+        payload: ClipPayload,
+        allowed: impl Fn(ClipboardKind) -> bool,
+        sequence: impl Fn() -> u32,
+    ) -> Option<(ClipPayload, u32)> {
+        if !allowed(payload.kind()) {
+            return None;
+        }
+        let effective_seq = sequence();
+        if effective_seq == 0 {
+            return None;
+        }
+        Some((payload, effective_seq))
+    }
+
+    /// 打开剪贴板后的正文判定缝：测试注入格式读取与序号，绝不触碰真实系统剪贴板。
+    /// 只在首次 `GetClipboardData`（含隐私标志）前比对原始序号；延迟渲染在排他
+    /// 打开期间可合法推进序号，之后的有效序号统一在 finish 时采样。
+    pub(super) fn capture_locked(
+        port: &ClipboardPort,
+        seq: u32,
+        formats: &[(u32, Option<String>)],
+        types: (bool, bool),
+        allowed: impl Fn(ClipboardKind) -> bool,
+        read: impl Fn(u32, usize) -> Option<Vec<u8>>,
+        sequence: impl Fn() -> u32,
+    ) -> Option<(ClipPayload, u32)> {
+        let (allow_text, allow_image) = types;
+        // 文件剪贴板（CF_HDROP）整体跳过。
+        if formats.iter().any(|(f, _)| *f == CF_HDROP) {
+            return None;
+        }
+        let mut png_format = None;
+        let mut marker_present = false;
+        let mut exclude_present = false;
+        let mut history_format = None;
+        let mut cloud_format = None;
+        for (format, name) in formats {
+            let Some(name) = name else { continue };
+            if sensitive_format_name(name) {
+                return None;
+            }
+            // 特殊名一律 ASCII 大小写不敏感匹配。
+            if name.eq_ignore_ascii_case(ORIGIN_MARKER) {
+                marker_present = true;
+            } else if name.eq_ignore_ascii_case(FMT_EXCLUDE_MONITOR) {
+                exclude_present = true;
+            } else if name.eq_ignore_ascii_case(FMT_CAN_HISTORY) {
+                history_format = Some(*format);
+            } else if name.eq_ignore_ascii_case(FMT_CAN_CLOUD) {
+                cloud_format = Some(*format);
+            } else if name.eq_ignore_ascii_case(FMT_PNG) {
+                png_format = Some(*format);
+            }
+        }
+        if marker_present || exclude_present {
+            return None;
+        }
+        // 任何正文 / 隐私标志读取前的唯一原始序号检查。
+        if sequence() != seq {
+            return None;
+        }
+        // 隐私标志：枚举快照已确认存在；值非 1 / 读不出 / malformed → fail closed。
+        for flag in [history_format, cloud_format].into_iter().flatten() {
+            if !dword_flag_allows(read(flag, 16).as_deref()) {
+                return None;
+            }
+        }
+        // 早期授权门：至少一个种类仍有合格授权才继续；逐种类在正文读取前再查。
+        let image_ok = allow_image && allowed(ClipboardKind::Image);
+        let text_ok = allow_text && allowed(ClipboardKind::Text);
+        if !(image_ok || text_ok) {
+            return None;
+        }
+        // 图像优先：PNG 注册格式 → CF_DIBV5 → CF_DIB；无可用图像再回退文本。
+        // 可用性一律以枚举快照为准；已知存在的格式读不出正文即拒绝，不降级尝试其他表示。
+        if allow_image {
+            if let Some(fmt) = png_format {
+                if !allowed(ClipboardKind::Image) {
+                    return None;
+                }
+                let mut bytes = read(fmt, MAX_IMAGE_BYTES)?;
+                truncate_png(&mut bytes)?;
+                // canonical PNG 原始字节指纹：读取后立即检查同表示回环。
+                let digest = ClipFingerprint::of(ClipboardKind::Image, &bytes);
+                if is_recent(port, digest)? {
+                    return None;
+                }
+                if let Ok(payload) = ClipPayload::new(ClipboardKind::Image, bytes, MAX_IMAGE_PIXELS)
+                {
+                    return finish_capture(payload, &allowed, &sequence);
+                }
+                return None;
+            }
+            for fmt in [CF_DIBV5, CF_DIB] {
+                if !formats.iter().any(|(f, _)| *f == fmt) {
+                    continue;
+                }
+                if !allowed(ClipboardKind::Image) {
+                    return None;
+                }
+                let bytes = read(fmt, MAX_DIB_BYTES + 4096)?;
+                // DIB 原始表示指纹：重编码前先抑制（剥离标记后只剩 DIB 的 echo）。
+                let logical_digest = match parse_dib_layout(&bytes, MAX_IMAGE_PIXELS) {
+                    Some(layout) if layout.logical_len <= bytes.len() => {
+                        ClipFingerprint::of(ClipboardKind::Image, &bytes[..layout.logical_len])
+                    }
+                    _ => ClipFingerprint::of(ClipboardKind::Image, &bytes),
+                };
+                if is_recent(port, logical_digest)? {
+                    return None;
+                }
+                let converted = dib_to_png(&bytes, MAX_IMAGE_PIXELS)?;
+                if let Ok(payload) =
+                    ClipPayload::new(ClipboardKind::Image, converted.png, MAX_IMAGE_PIXELS)
+                {
+                    return finish_capture(payload, &allowed, &sequence);
+                }
+                return None;
+            }
+        }
+        if allow_text && formats.iter().any(|(f, _)| *f == CF_UNICODETEXT) {
+            if !allowed(ClipboardKind::Text) {
+                return None;
+            }
+            let bytes = read(CF_UNICODETEXT, ws_proto::clipboard::MAX_TEXT_BYTES * 2 + 8)?;
+            let utf8 = utf16le_to_utf8(&bytes)?;
+            // UTF-8 canonical 指纹：转换完成后立即检查同表示回环。
+            let digest = ClipFingerprint::of(ClipboardKind::Text, &utf8);
+            if is_recent(port, digest)? {
+                return None;
+            }
+            if let Ok(payload) = ClipPayload::new(ClipboardKind::Text, utf8, MAX_IMAGE_PIXELS) {
+                return finish_capture(payload, &allowed, &sequence);
+            }
+        }
+        None
     }
 
     pub fn capture(
@@ -734,7 +967,7 @@ pub(crate) mod imp {
         allow_text: bool,
         allow_image: bool,
         allowed: impl Fn(ClipboardKind) -> bool,
-    ) -> Option<ClipPayload> {
+    ) -> Option<(ClipPayload, u32)> {
         if seq == 0 || sequence_number() != seq {
             return None;
         }
@@ -763,130 +996,15 @@ pub(crate) mod imp {
             }
         }
         let formats = enumerate_formats()?;
-        // 文件剪贴板（CF_HDROP）整体跳过。
-        if formats.iter().any(|(f, _)| *f == CF_HDROP) {
-            return None;
-        }
-        let mut png_format = None;
-        let mut marker_present = false;
-        let mut exclude_present = false;
-        let mut history_format = None;
-        let mut cloud_format = None;
-        for (format, name) in &formats {
-            let Some(name) = name else { continue };
-            if sensitive_format_name(name) {
-                return None;
-            }
-            // 特殊名一律 ASCII 大小写不敏感匹配。
-            if name.eq_ignore_ascii_case(ORIGIN_MARKER) {
-                marker_present = true;
-            } else if name.eq_ignore_ascii_case(FMT_EXCLUDE_MONITOR) {
-                exclude_present = true;
-            } else if name.eq_ignore_ascii_case(FMT_CAN_HISTORY) {
-                history_format = Some(*format);
-            } else if name.eq_ignore_ascii_case(FMT_CAN_CLOUD) {
-                cloud_format = Some(*format);
-            } else if name.eq_ignore_ascii_case(FMT_PNG) {
-                png_format = Some(*format);
-            }
-        }
-        if marker_present || exclude_present {
-            return None;
-        }
-        // 隐私标志：枚举快照已确认存在；值非 1 / 读不出 / malformed → fail closed。
-        for flag in [history_format, cloud_format].into_iter().flatten() {
-            if !read_dword_flag(flag) {
-                return None;
-            }
-        }
-        // 早期授权门：至少一个种类仍有合格授权才继续；逐种类在正文读取前再查。
-        let image_ok = allow_image && allowed(ClipboardKind::Image);
-        let text_ok = allow_text && allowed(ClipboardKind::Text);
-        if sequence_number() != seq || !(image_ok || text_ok) {
-            return None;
-        }
-        // 图像优先：PNG 注册格式 → CF_DIBV5 → CF_DIB；无可用图像再回退文本。
-        // 可用性一律以上述枚举快照为准，不做第二次瞬态 IsClipboardFormatAvailable 探测：
-        // 已知存在的格式读不出正文即拒绝（返回 None），不降级尝试其他表示。
-        if allow_image {
-            if let Some(fmt) = png_format {
-                if !allowed(ClipboardKind::Image) {
-                    return None;
-                }
-                let bytes = read_format_bytes(fmt, MAX_IMAGE_BYTES)?;
-                if sequence_number() != seq {
-                    return None;
-                }
-                // canonical PNG 原始字节指纹：读取后立即检查同表示回环。
-                let digest = ClipFingerprint::of(ClipboardKind::Image, &bytes);
-                if is_recent(port, digest)? {
-                    return None;
-                }
-                if sequence_number() != seq || !allowed(ClipboardKind::Image) {
-                    return None;
-                }
-                if let Ok(payload) = ClipPayload::new(ClipboardKind::Image, bytes, MAX_IMAGE_PIXELS)
-                {
-                    return Some(payload);
-                }
-                return None;
-            }
-            for fmt in [CF_DIBV5, CF_DIB] {
-                if !formats.iter().any(|(f, _)| *f == fmt) {
-                    continue;
-                }
-                if !allowed(ClipboardKind::Image) {
-                    return None;
-                }
-                let bytes = read_format_bytes(fmt, MAX_DIB_BYTES + 4096)?;
-                if sequence_number() != seq {
-                    return None;
-                }
-                // DIB 原始表示指纹：重编码前先抑制（剥离标记后只剩 DIB 的 echo）。
-                let logical_digest = match parse_dib_layout(&bytes, MAX_IMAGE_PIXELS) {
-                    Some(layout) if layout.logical_len <= bytes.len() => {
-                        ClipFingerprint::of(ClipboardKind::Image, &bytes[..layout.logical_len])
-                    }
-                    _ => ClipFingerprint::of(ClipboardKind::Image, &bytes),
-                };
-                if is_recent(port, logical_digest)? {
-                    return None;
-                }
-                let converted = dib_to_png(&bytes, MAX_IMAGE_PIXELS)?;
-                if sequence_number() != seq || !allowed(ClipboardKind::Image) {
-                    return None;
-                }
-                if let Ok(payload) =
-                    ClipPayload::new(ClipboardKind::Image, converted.png, MAX_IMAGE_PIXELS)
-                {
-                    return Some(payload);
-                }
-                return None;
-            }
-        }
-        if allow_text && formats.iter().any(|(f, _)| *f == CF_UNICODETEXT) {
-            if !allowed(ClipboardKind::Text) {
-                return None;
-            }
-            let bytes =
-                read_format_bytes(CF_UNICODETEXT, ws_proto::clipboard::MAX_TEXT_BYTES * 2 + 8)?;
-            if sequence_number() != seq {
-                return None;
-            }
-            let utf8 = utf16le_to_utf8(&bytes)?;
-            // UTF-8 canonical 指纹：转换完成后立即检查同表示回环。
-            let digest = ClipFingerprint::of(ClipboardKind::Text, &utf8);
-            if is_recent(port, digest)? {
-                return None;
-            }
-            if sequence_number() != seq || !allowed(ClipboardKind::Text) {
-                return None;
-            }
-            if let Ok(payload) = ClipPayload::new(ClipboardKind::Text, utf8, MAX_IMAGE_PIXELS) {
-                return Some(payload);
-            }
-        }
-        None
+        capture_locked(
+            port,
+            seq,
+            &formats,
+            (allow_text, allow_image),
+            allowed,
+            read_format_bytes,
+            sequence_number,
+        )
     }
 
     /// 自有 GMEM 句柄 RAII：未移交时 Drop 释放；`SetClipboardData` 成功后 `transfer` 移交 OS。
@@ -984,16 +1102,16 @@ pub(crate) mod imp {
             dib_digest: ClipFingerprint,
         }
         enum Body {
-            Text(OwnedGlobal),
+            Text(OwnedGlobal, ClipFingerprint),
             Image(ImageBody),
         }
         let body = match payload.kind() {
             ClipboardKind::Text => {
-                let Some(utf16) = utf8_to_utf16le_nul(payload.bytes()) else {
+                let Some((utf16, text_digest)) = utf8_to_utf16le_nul(payload.bytes()) else {
                     return false;
                 };
                 match OwnedGlobal::alloc_copy(&utf16) {
-                    Some(g) => Body::Text(g),
+                    Some(g) => Body::Text(g, text_digest),
                     None => return false,
                 }
             }
@@ -1062,13 +1180,22 @@ pub(crate) mod imp {
         if set_data(cloud_format, cloud_zero).is_err() {
             return false;
         }
-        let mut dib_digest_record: Option<ClipFingerprint> = None;
+        let mut alternate_digest_record: Option<ClipFingerprint> = None;
         let ok = match body {
-            Body::Text(text) => set_data(CF_UNICODETEXT, text).is_ok(),
+            Body::Text(text, text_digest) => {
+                let ok = set_data(CF_UNICODETEXT, text).is_ok();
+                if ok {
+                    alternate_digest_record = Some(text_digest);
+                }
+                ok
+            }
             Body::Image(image) => {
-                dib_digest_record = Some(image.dib_digest);
-                set_data(image.png_format, image.png).is_ok()
-                    && set_data(CF_DIBV5, image.dib).is_ok()
+                let ok = set_data(image.png_format, image.png).is_ok()
+                    && set_data(CF_DIBV5, image.dib).is_ok();
+                if ok {
+                    alternate_digest_record = Some(image.dib_digest);
+                }
+                ok
             }
         };
         if !ok {
@@ -1083,7 +1210,9 @@ pub(crate) mod imp {
         if let Ok(mut state) = port.state.lock() {
             state.own_seq = Some(seq);
             state.recent.record(payload.fingerprint(), now);
-            if let Some(digest) = dib_digest_record {
+            if let Some(digest) = alternate_digest_record
+                && digest != payload.fingerprint()
+            {
                 state.recent.record(digest, now);
             }
         }
@@ -1105,7 +1234,7 @@ mod imp {
         _allow_text: bool,
         _allow_image: bool,
         _allowed: impl Fn(ClipboardKind) -> bool,
-    ) -> Option<ClipPayload> {
+    ) -> Option<(ClipPayload, u32)> {
         None
     }
 

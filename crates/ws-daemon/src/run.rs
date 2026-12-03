@@ -252,11 +252,7 @@ async fn run_inner() -> i32 {
         capabilities.push(Capability::VirtualDisplay);
     }
     #[cfg(target_os = "macos")]
-    if service
-        .clipboard()
-        .as_ref()
-        .is_some_and(|clipboard| clipboard.advertises())
-    {
+    if crate::clipboard::ClipboardService::advertises(&cfg.clipboard) {
         capabilities.push(Capability::Clipboard);
     }
     let server_cfg = ws_core::server::ServerConfig {

@@ -28,7 +28,6 @@ pub(crate) struct ClipboardService {
     handle: Arc<HandleSlot>,
     state: Mutex<State>,
     transfer: Semaphore,
-    advertise: bool,
 }
 
 struct PendingTicket {
@@ -96,7 +95,6 @@ impl ClipboardService {
             return None;
         }
         let peer = cfg.peer_spki_sha256?;
-        let advertise = trust.contains(&peer);
         Some(Arc::new(Self {
             peer,
             max_pixels: cfg.max_image_pixels,
@@ -104,13 +102,12 @@ impl ClipboardService {
             handle,
             state: Mutex::new(State::default()),
             transfer: Semaphore::new(1),
-            advertise,
         }))
     }
 
-    /// 启动时配置的 peer 已在 trust 中才宣告能力；运行期授权仍每次动态检查 trust。
-    pub(crate) fn advertises(&self) -> bool {
-        self.advertise
+    /// 能力宣告只看显式功能配置；运行期授权仍每次动态检查 trust / 对端 / 会话。
+    pub(crate) fn advertises(cfg: &ws_proto::config::daemon::ClipboardConfig) -> bool {
+        cfg.enabled && cfg.peer_spki_sha256.is_some()
     }
 
     pub(crate) fn authorized(&self, peer: &HostId, session: SessionId) -> bool {
@@ -699,6 +696,88 @@ mod tests {
         assert!(!service.authorized(&client_id.host_id(), session));
         conn.close();
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn clipboard_capability_is_configured_and_fresh_trust_authorizes_first_hello() {
+        let server_id = ws_core::identity::Identity::generate().unwrap();
+        let client_id = ws_core::identity::Identity::generate().unwrap();
+        let trust = ws_core::tls::TrustStore::new([]);
+        let temp = tempfile::tempdir().unwrap();
+        let slot = HandleSlot::new();
+        let tm = crate::service::TrustManager::new(
+            crate::trust::TrustStore::load(&temp.path().join("trust.toml")).unwrap(),
+            trust.clone(),
+            slot.clone(),
+        );
+        let cfg = ws_proto::config::daemon::ClipboardConfig {
+            enabled: true,
+            peer_spki_sha256: Some(client_id.host_id()),
+            ..Default::default()
+        };
+        assert!(ClipboardService::advertises(&cfg));
+        let mut capabilities = vec![];
+        if ClipboardService::advertises(&cfg) {
+            capabilities.push(ws_proto::wire::Capability::Clipboard);
+        }
+        let server = ws_core::server::serve(
+            ws_core::server::ServerConfig {
+                listen: vec![std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    0,
+                ))],
+                identity: server_id.clone(),
+                trust: trust.clone(),
+                capabilities,
+                session: Default::default(),
+                limits: Default::default(),
+            },
+            Arc::new(DummyHandler),
+        )
+        .await
+        .unwrap();
+        let server = Arc::new(server);
+        slot.set(server.clone());
+        let service = ClipboardService::new(&cfg, trust.clone(), slot).unwrap();
+        let mut opts = ws_core::client::ConnectOptions::new(
+            server.local_addrs()[0],
+            client_id.clone(),
+            server_id.host_id(),
+        );
+        opts.capabilities = vec![ws_proto::wire::Capability::Clipboard];
+        assert!(
+            ws_core::client::connect_control(opts.clone())
+                .await
+                .is_err(),
+            "empty TLS trust must reject the fresh client before trust add"
+        );
+        tm.add_client(&client_id.host_id().to_string(), "test-client")
+            .await
+            .unwrap();
+        let conn = ws_core::client::connect_control(opts).await.unwrap();
+        let hello = conn.server_hello();
+        assert!(
+            hello
+                .capabilities
+                .contains(&ws_proto::wire::Capability::Clipboard),
+            "configured clipboard capability must be advertised even when startup trust was empty"
+        );
+        assert!(service.authorized(&client_id.host_id(), hello.session_id));
+        conn.close();
+        server.shutdown().await;
+
+        let disabled = ws_proto::config::daemon::ClipboardConfig {
+            enabled: false,
+            peer_spki_sha256: Some(client_id.host_id()),
+            ..Default::default()
+        };
+        assert!(!ClipboardService::advertises(&disabled));
+        let no_peer = ws_proto::config::daemon::ClipboardConfig {
+            enabled: true,
+            peer_spki_sha256: None,
+            ..Default::default()
+        };
+        assert!(!ClipboardService::advertises(&no_peer));
     }
 
     #[test]
