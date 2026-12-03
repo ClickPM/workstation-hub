@@ -84,6 +84,8 @@ wire_enum! {
         PolicyReload = "policy.reload",
         /// 启用或禁用策略规则。
         PolicySetEnabled = "policy.set_enabled",
+        /// 只读预检策略启用授权。
+        PolicyCheckEnable = "policy.check_enable",
         /// 列出信任库。
         TrustList = "trust.list",
         /// 添加受信客户端。
@@ -955,6 +957,8 @@ wire_struct! {
         opt {
             /// 指定主机 id；省略则检查全部主机。
             host_id: Option<String> = "host_id",
+            /// 未保存候选端点；存在时执行只读候选探测。
+            candidate_endpoints: Option<Vec<LocalEndpointSpec>> = "candidate_endpoints",
         }
     }
 }
@@ -966,7 +970,10 @@ wire_struct! {
             /// 各主机诊断结果。
             results: Vec<LocalHostCheckResult> = "results",
         }
-        opt {}
+        opt {
+            /// 本次结果是否对应未保存候选端点探测。
+            candidate_checked: Option<bool> = "candidate_checked",
+        }
     }
 }
 
@@ -1432,6 +1439,30 @@ wire_struct! {
             id: String = "id",
             /// 目标启用状态。
             enabled: bool = "enabled",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `policy.check_enable` 参数。
+    pub struct LocalPolicyCheckEnableParams {
+        req {
+            /// 规则 id。
+            id: String = "id",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `policy.check_enable` 结果。
+    pub struct LocalPolicyCheckEnableResult {
+        req {
+            /// 规则 id。
+            id: String = "id",
+            /// 当前是否允许从禁用切换为启用。
+            allowed: bool = "allowed",
         }
         opt {}
     }

@@ -689,7 +689,65 @@ impl HostRegistry {
             &self.cfg.check_options,
         )
         .await;
-        Ok(LocalHostsCheckResult { results })
+        Ok(LocalHostsCheckResult {
+            results,
+            candidate_checked: None,
+        })
+    }
+
+    /// Authenticated, read-only probe of an unsaved endpoint list.
+    pub async fn check_candidate_endpoints(
+        &self,
+        host_id: &str,
+        specs: &[LocalEndpointSpec],
+    ) -> Result<LocalHostsCheckResult, RegistryError> {
+        if !(1..=32).contains(&specs.len()) {
+            return Err(RegistryError::InvalidParams(
+                "candidate_endpoints requires 1 to 32 entries".into(),
+            ));
+        }
+        let endpoints = parse_local_endpoints(specs)?;
+        let (pin, os) = {
+            let st = self.state.lock().await;
+            let mut proposed = st.file.clone();
+            let target = proposed
+                .hosts
+                .iter_mut()
+                .find(|h| h.id == host_id && h.enabled)
+                .ok_or_else(|| {
+                    RegistryError::InvalidParams(
+                        "candidate probe requires an enabled configured host".into(),
+                    )
+                })?;
+            target.endpoints.clone_from(&endpoints);
+            let identity = (target.pinned_spki_sha256, target.os);
+            validate_and_serialize(&proposed)?;
+            identity
+        };
+        let result = check_host_endpoints(
+            host_id,
+            HostId::from_bytes(*pin.as_bytes()),
+            &endpoints,
+            &self.cfg.identity,
+            self.cfg.env.clone(),
+            &self.cfg.check_options,
+        )
+        .await;
+        let st = self.state.lock().await;
+        if !st
+            .file
+            .hosts
+            .iter()
+            .any(|h| h.id == host_id && h.enabled && h.pinned_spki_sha256 == pin && h.os == os)
+        {
+            return Err(RegistryError::InvalidParams(
+                "candidate probe host changed; retry".into(),
+            ));
+        }
+        Ok(LocalHostsCheckResult {
+            results: vec![result],
+            candidate_checked: Some(true),
+        })
     }
 
     /// 全部主机配置、活跃信道句柄与剪贴板租约快照（同一状态锁内克隆，供剪贴板协调器）。
@@ -1963,6 +2021,82 @@ mod tests {
         .await
         .unwrap();
         (root, paths, reg)
+    }
+
+    #[tokio::test]
+    async fn candidate_probe_is_read_only_and_identity_bound() {
+        let (root, paths) = temp_paths("candidate-probe");
+        let mut host = clipboard_test_host();
+        host.enabled = true;
+        let file = HostsFile { hosts: vec![host] };
+        std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+        let env = ManualEnvironment::new();
+        env.set_egress(
+            "192.0.2.3:17443".parse().unwrap(),
+            ws_core::channel::Egress::NotReachableFromHere,
+        );
+        env.set_egress(
+            "127.0.0.1:19991".parse().unwrap(),
+            ws_core::channel::Egress::NotReachableFromHere,
+        );
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths: paths.clone(),
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(env),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+        let disk_before = std::fs::read(paths.hosts_toml()).unwrap();
+        let config_before = reg.get_host_config("mac").await.unwrap();
+        let spec = LocalEndpointSpec {
+            id: "candidate".into(),
+            priority: 1,
+            addr: "192.0.2.3:17443".into(),
+            kind_hint: LocalLinkKind::Wired,
+            via_host: None,
+            bind_local_ip: Some("192.0.2.2".into()),
+        };
+
+        let res = reg
+            .check_candidate_endpoints("mac", std::slice::from_ref(&spec))
+            .await
+            .unwrap();
+        assert_eq!(res.candidate_checked, Some(true));
+        assert_eq!(res.results.len(), 1);
+        assert_eq!(res.results[0].host_id, "mac");
+        assert_eq!(res.results[0].endpoints.len(), 1);
+        assert_eq!(res.results[0].endpoints[0].endpoint_id, "candidate");
+        assert_eq!(
+            res.results[0].endpoints[0].status,
+            ws_proto::local::LocalCheckStatus::NotReachableFromHere
+        );
+        assert_eq!(std::fs::read(paths.hosts_toml()).unwrap(), disk_before);
+        assert_eq!(reg.get_host_config("mac").await.unwrap(), config_before);
+
+        assert!(matches!(
+            reg.check_candidate_endpoints("mac", &[]).await,
+            Err(RegistryError::InvalidParams(_))
+        ));
+        let cycle = LocalEndpointSpec {
+            via_host: Some("mac".into()),
+            ..spec.clone()
+        };
+        assert!(matches!(
+            reg.check_candidate_endpoints("mac", &[cycle]).await,
+            Err(RegistryError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            reg.check_candidate_endpoints("missing", &[spec]).await,
+            Err(RegistryError::InvalidParams(_))
+        ));
+        assert_eq!(std::fs::read(paths.hosts_toml()).unwrap(), disk_before);
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     async fn lease_of(reg: &HostRegistry, host_id: &str) -> ClipboardLease {

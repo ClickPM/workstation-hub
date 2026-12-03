@@ -34,12 +34,12 @@ use ws_proto::local::{
     LocalHostPrivacyStatusResult, LocalHostsBootstrapParams, LocalHostsBootstrapResult,
     LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams,
     LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult, LocalMessage, LocalMethod,
-    LocalPolicyListResult, LocalPolicyReloadResult, LocalPolicyRuleSummary,
-    LocalPolicySetEnabledParams, LocalRequest, LocalResponse, LocalStreamPairParams,
-    LocalStreamPairResult, LocalStreamStartParams, LocalStreamStartResult, LocalStreamStopParams,
-    LocalStreamStopResult, LocalSubscribeResult, LocalTrustListResult, LocalTrustRemoveParams,
-    LocalTrustRemoveResult, ResyncRequired, SUBSCRIBER_QUEUE_LEN, StateDelta, StateSnapshot,
-    Subscribe, Topic, decode_raw, encode_raw,
+    LocalPolicyCheckEnableParams, LocalPolicyCheckEnableResult, LocalPolicyListResult,
+    LocalPolicyReloadResult, LocalPolicyRuleSummary, LocalPolicySetEnabledParams, LocalRequest,
+    LocalResponse, LocalStreamPairParams, LocalStreamPairResult, LocalStreamStartParams,
+    LocalStreamStartResult, LocalStreamStopParams, LocalStreamStopResult, LocalSubscribeResult,
+    LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult, ResyncRequired,
+    SUBSCRIBER_QUEUE_LEN, StateDelta, StateSnapshot, Subscribe, Topic, decode_raw, encode_raw,
 };
 use ws_proto::version::API_REVISION;
 use ws_proto::wire::rpc::{EnsureCaptureTargetResult, VcpValue, WireError};
@@ -199,6 +199,18 @@ pub trait LocalService: SnapshotProvider {
             ))
         })
     }
+    /// `policy.check_enable`（默认未接线）。
+    fn policy_check_enable(
+        &self,
+        _params: LocalPolicyCheckEnableParams,
+    ) -> BoxFuture<'_, Result<LocalPolicyCheckEnableResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "policy.check_enable not wired",
+            ))
+        })
+    }
     /// `trust.list`。
     fn trust_list(&self) -> BoxFuture<'_, Result<LocalTrustListResult, WireError>>;
     /// `trust.remove`。
@@ -308,7 +320,10 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
                 Some(raw) => decode_raw::<LocalHostsCheckParams>(raw).map_err(|e| {
                     wire_err(ErrorCode::InvalidParams, format!("invalid params: {e}"))
                 }),
-                None => Ok(LocalHostsCheckParams { host_id: None }),
+                None => Ok(LocalHostsCheckParams {
+                    host_id: None,
+                    candidate_endpoints: None,
+                }),
             };
             match parsed {
                 Ok(p) => service.hosts_check(p).await.and_then(|r| encode_result(&r)),
@@ -400,6 +415,13 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
         LocalMethod::PolicySetEnabled => match decode_required_params(req.params.as_ref()) {
             Ok(p) => service
                 .policy_set_enabled(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::PolicyCheckEnable => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .policy_check_enable(p)
                 .await
                 .and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
@@ -1274,7 +1296,12 @@ mod tests {
             &self,
             _params: LocalHostsCheckParams,
         ) -> BoxFuture<'_, Result<LocalHostsCheckResult, WireError>> {
-            Box::pin(async { Ok(LocalHostsCheckResult { results: vec![] }) })
+            Box::pin(async {
+                Ok(LocalHostsCheckResult {
+                    results: vec![],
+                    candidate_checked: None,
+                })
+            })
         }
         fn hosts_bootstrap_observed(
             &self,

@@ -1587,12 +1587,25 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
     rt(&LocalHostsRemoveResult { removed: true });
     rt(&LocalHostsCheckParams {
         host_id: Some("mac-mini-m4".into()),
+        candidate_endpoints: None,
+    });
+    rt(&LocalHostsCheckParams {
+        host_id: Some("mac-mini-m4".into()),
+        candidate_endpoints: Some(vec![ep_spec.clone()]),
     });
     rt(&LocalHostsCheckResult {
         results: vec![LocalHostCheckResult {
             host_id: "mac-mini-m4".into(),
             endpoints: vec![check.clone()],
         }],
+        candidate_checked: None,
+    });
+    rt(&LocalHostsCheckResult {
+        results: vec![LocalHostCheckResult {
+            host_id: "mac-mini-m4".into(),
+            endpoints: vec![check.clone()],
+        }],
+        candidate_checked: Some(true),
     });
 
     // 非阻塞两段式主机密钥确认：第一段返回精确 6 字段；第二段携带 confirm_host_key。
@@ -1779,6 +1792,13 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
     rt(&LocalPolicySetEnabledParams {
         id: "master-sleep-save-display".into(),
         enabled: true,
+    });
+    rt(&LocalPolicyCheckEnableParams {
+        id: "master-sleep-save-display".into(),
+    });
+    rt(&LocalPolicyCheckEnableResult {
+        id: "master-sleep-save-display".into(),
+        allowed: true,
     });
 
     // state_snapshot 五节与 state_delta 组合往返。

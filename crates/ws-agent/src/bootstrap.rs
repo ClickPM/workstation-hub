@@ -64,6 +64,9 @@ pub enum BootstrapError {
     /// 本地 I/O 或构件错误。
     #[error("local bootstrap I/O error: {0}")]
     Io(String),
+    /// 部署引导构件不可用。
+    #[error("deployment bootstrap artifact unavailable")]
+    ArtifactUnavailable,
     /// 引导已被用户取消。
     #[error("bootstrap cancelled")]
     Cancelled,
@@ -74,6 +77,7 @@ impl BootstrapError {
     pub fn error_code(&self) -> ErrorCode {
         match self {
             Self::InvalidParams(_) | Self::HostKeyValidation(_) => ErrorCode::InvalidParams,
+            Self::ArtifactUnavailable => ErrorCode::NotSupported,
             Self::Remote(_) | Self::Io(_) | Self::Cancelled => ErrorCode::Internal,
         }
     }
@@ -85,6 +89,7 @@ impl BootstrapError {
             Self::HostKeyValidation(_) => "SSH host key confirmation did not match",
             Self::Remote(_) => "SSH operation failed",
             Self::Io(_) => "bootstrap local I/O failed",
+            Self::ArtifactUnavailable => "deployment bootstrap artifact unavailable",
             Self::Cancelled => "bootstrap cancelled",
         }
     }
@@ -340,6 +345,29 @@ pub struct BootstrapOptions {
     pub check_options: CheckOptions,
     /// 写入远端 `trust.toml` 的主控标签（仅安全字符）。
     pub master_label: String,
+    /// 部署时指定的引导构件目录；`None` 表示未配置。
+    pub artifact_dir: Option<PathBuf>,
+}
+
+fn resolve_artifact_path(
+    explicit: Option<&str>,
+    dir: Option<&Path>,
+    os: Os,
+    arch: &str,
+) -> Result<PathBuf, BootstrapError> {
+    if let Some(path) = explicit {
+        return Ok(PathBuf::from(path));
+    }
+    let dir = dir
+        .filter(|path| path.is_absolute())
+        .ok_or(BootstrapError::ArtifactUnavailable)?;
+    let filename = match (os, arch) {
+        (Os::Macos, "arm64" | "aarch64") => "ws-daemon-macos-arm64.tar.gz",
+        (Os::Linux, "x86_64") => "ws-daemon-linux-x86_64",
+        (Os::Linux, "aarch64") => "ws-daemon-linux-aarch64",
+        _ => return Err(BootstrapError::ArtifactUnavailable),
+    };
+    Ok(dir.join(filename))
 }
 
 impl Default for BootstrapOptions {
@@ -354,6 +382,7 @@ impl Default for BootstrapOptions {
             scp_timeout: Duration::from_secs(120),
             check_options: CheckOptions::default(),
             master_label: default_master_label(),
+            artifact_dir: None,
         }
     }
 }
@@ -1098,6 +1127,15 @@ impl BootstrapManager {
         // ---- 步骤 0：输入校验 ----
         enter_step(bootstrap_id, observer, steps, 0);
         let target = BootstrapTarget::parse(&params.ssh_target)?;
+        if !params.dry_run.unwrap_or(false)
+            && params.artifact_path.is_none()
+            && !opts
+                .artifact_dir
+                .as_ref()
+                .is_some_and(|dir| dir.is_absolute())
+        {
+            return Err(BootstrapError::ArtifactUnavailable);
+        }
 
         let known_hosts = match &opts.known_hosts_path {
             Some(p) => p.clone(),
@@ -1178,7 +1216,7 @@ impl BootstrapManager {
             &mut cancel_rx,
         )
         .await?;
-        let (local_os, cfg_os, _arch) = parse_probe_output(&probe_out)?;
+        let (local_os, cfg_os, arch) = parse_probe_output(&probe_out)?;
         let derived_host_id = params
             .host_id
             .clone()
@@ -1206,15 +1244,21 @@ impl BootstrapManager {
 
         // ---- 步骤 3 & 4：0700 staging + scp -- 上传 + stdin JSON 调用 install.sh ----
         enter_step(bootstrap_id, observer, steps, 3);
-        let artifact_path_str = params.artifact_path.as_deref().ok_or_else(|| {
-            BootstrapError::InvalidParams("artifact_path is required when dry_run is false".into())
-        })?;
-        let artifact_path = PathBuf::from(artifact_path_str);
+        let deployed = params.artifact_path.is_none();
+        let artifact_path = resolve_artifact_path(
+            params.artifact_path.as_deref(),
+            opts.artifact_dir.as_deref(),
+            cfg_os,
+            &arch,
+        )?;
         let ap_check = artifact_path.clone();
         let is_file = tokio::task::spawn_blocking(move || ap_check.is_file())
             .await
             .map_err(|e| BootstrapError::Io(format!("artifact check join error: {e}")))?;
         if !is_file {
+            if deployed {
+                return Err(BootstrapError::ArtifactUnavailable);
+            }
             return Err(BootstrapError::InvalidParams(format!(
                 "artifact file does not exist: {}",
                 artifact_path.display()
@@ -2285,6 +2329,50 @@ mod tests {
         let script = normalized_install_sh();
         assert!(script.starts_with("#!/bin/sh\n"));
         assert!(!script.contains('\r'), "install.sh must be pure LF");
+    }
+
+    #[test]
+    fn artifact_resolution_prefers_explicit_and_selects_platform_filename() {
+        let dir = std::env::temp_dir().join("ws-artifacts");
+        assert_eq!(
+            resolve_artifact_path(Some("custom.bin"), Some(&dir), Os::Linux, "x86_64").unwrap(),
+            PathBuf::from("custom.bin"),
+            "explicit artifact_path must retain priority"
+        );
+        assert_eq!(
+            resolve_artifact_path(None, Some(&dir), Os::Macos, "arm64").unwrap(),
+            dir.join("ws-daemon-macos-arm64.tar.gz")
+        );
+        assert_eq!(
+            resolve_artifact_path(None, Some(&dir), Os::Macos, "aarch64").unwrap(),
+            dir.join("ws-daemon-macos-arm64.tar.gz"),
+            "Darwin aarch64 alias uses the same macOS arm64 artifact"
+        );
+        assert_eq!(
+            resolve_artifact_path(None, Some(&dir), Os::Linux, "x86_64").unwrap(),
+            dir.join("ws-daemon-linux-x86_64")
+        );
+        assert_eq!(
+            resolve_artifact_path(None, Some(&dir), Os::Linux, "aarch64").unwrap(),
+            dir.join("ws-daemon-linux-aarch64")
+        );
+    }
+
+    #[test]
+    fn artifact_resolution_rejects_missing_or_relative_dir_as_not_supported() {
+        for dir in [None, Some(Path::new("relative-artifacts"))] {
+            let err = resolve_artifact_path(None, dir, Os::Linux, "x86_64").unwrap_err();
+            assert!(matches!(err, BootstrapError::ArtifactUnavailable));
+            assert_eq!(err.error_code(), ErrorCode::NotSupported);
+            assert_eq!(
+                err.public_summary(),
+                "deployment bootstrap artifact unavailable"
+            );
+        }
+        assert!(matches!(
+            resolve_artifact_path(None, Some(&std::env::temp_dir()), Os::Windows, "x86_64"),
+            Err(BootstrapError::ArtifactUnavailable)
+        ));
     }
 
     #[test]

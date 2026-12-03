@@ -314,6 +314,40 @@ impl PolicyEngine {
         LocalPolicyListResult { rules }
     }
 
+    async fn sleep_targets_allowed(&self, rule: &Rule) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut seen = std::collections::HashSet::new();
+            for action in &rule.actions {
+                if let Action::DisplaySleep { host } = action
+                    && seen.insert(host.as_str())
+                    && !self.executor.display_sleep_allowed(host).await
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// 只读预检一条规则当前是否允许从禁用切换为启用；不写盘、不执行动作。
+    pub async fn check_enable(&self, id: &str) -> Result<bool, PolicyError> {
+        let rule = {
+            let st = self.state.lock().await;
+            st.file
+                .rules
+                .iter()
+                .find(|r| r.id == id)
+                .cloned()
+                .ok_or_else(|| PolicyError::InvalidParams(format!("unknown policy rule '{id}'")))?
+        };
+        let allowed = self.sleep_targets_allowed(&rule).await;
+        let st = self.state.lock().await;
+        let current_rule = st.file.rules.iter().find(|r| r.id == id);
+        Ok(allowed && current_rule == Some(&rule))
+    }
+
     /// 原子启用/禁用一条既有策略规则并持久化；启用 `display_sleep` 规则前实时核验远端授权。
     pub async fn set_enabled(
         &self,
@@ -328,22 +362,10 @@ impl PolicyEngine {
             )));
         };
         let rule = before.rules[index].clone();
-        if enabled && !rule.effective_enabled() {
-            let mut targets = Vec::<String>::new();
-            for action in &rule.actions {
-                if let Action::DisplaySleep { host } = action
-                    && !targets.iter().any(|existing| existing == host)
-                {
-                    targets.push(host.clone());
-                }
-            }
-            for host in targets {
-                if !self.executor.display_sleep_allowed(&host).await {
-                    return Err(PolicyError::NotSupported(
-                        "remote display sleep is not authorized".into(),
-                    ));
-                }
-            }
+        if enabled && !rule.effective_enabled() && !self.sleep_targets_allowed(&rule).await {
+            return Err(PolicyError::NotSupported(
+                "remote display sleep is not authorized".into(),
+            ));
         }
         if rule.effective_enabled() == enabled {
             let st = self.state.lock().await;
@@ -1254,20 +1276,61 @@ actions = [{ host = "arch-130", type = "custom_hook", name = "x", delivery = "at
 id = "sleep-default-off"
 trigger = "master_display_off"
 coalesce_ms = 100
-actions = [{ host = "mac", type = "display_sleep" }]
+actions = [
+  { host = "mac", type = "display_sleep" },
+  { host = "other", type = "display_sleep" },
+  { host = "mac", type = "display_sleep" },
+]
 "#;
         std::fs::write(paths.policies_toml(), toml).unwrap();
         let exec = Arc::new(MockExecutor::new(vec![], false));
         let engine = PolicyEngine::load(paths.clone(), exec.clone()).unwrap();
         assert_eq!(engine.list_rules().await.rules[0].enabled, Some(false));
 
+        assert!(matches!(
+            engine.check_enable("missing").await,
+            Err(PolicyError::InvalidParams(_))
+        ));
+        assert!(
+            !exec
+                .snapshot()
+                .iter()
+                .any(|call| matches!(call, RecordedCall::ExecAction { .. }))
+        );
+
         // 未报告授权（unknown）与显式 false 都 fail closed，且不写盘。
         let disk_before = std::fs::read_to_string(paths.policies_toml()).unwrap();
+        assert!(!engine.check_enable("sleep-default-off").await.unwrap());
         assert!(matches!(
             engine.set_enabled("sleep-default-off", true).await,
             Err(PolicyError::NotSupported(_))
         ));
         exec.allow_sleep("mac", false);
+        exec.allow_sleep("other", false);
+        assert!(matches!(
+            engine.set_enabled("sleep-default-off", true).await,
+            Err(PolicyError::NotSupported(_))
+        ));
+
+        // 单个目标授权但另一个去重目标拒绝时，预检与实际启用都 fail closed。
+        exec.allow_sleep("mac", true);
+        assert!(!engine.check_enable("sleep-default-off").await.unwrap());
+        assert!(matches!(
+            engine.set_enabled("sleep-default-off", true).await,
+            Err(PolicyError::NotSupported(_))
+        ));
+
+        // 两个不同目标全部授权后预检为 true；预检本身绝不写盘。
+        exec.allow_sleep("other", true);
+        assert!(engine.check_enable("sleep-default-off").await.unwrap());
+        assert_eq!(
+            std::fs::read_to_string(paths.policies_toml()).unwrap(),
+            disk_before,
+            "read-only preflight must leave policies.toml byte-for-byte unchanged"
+        );
+
+        // 预检不是授权凭证：撤销任一目标后，真正的启用转换必须重新核验并失败。
+        exec.allow_sleep("other", false);
         assert!(matches!(
             engine.set_enabled("sleep-default-off", true).await,
             Err(PolicyError::NotSupported(_))
@@ -1280,7 +1343,7 @@ actions = [{ host = "mac", type = "display_sleep" }]
         assert!(!disk_before.contains("enabled = true"));
         assert_eq!(engine.list_rules().await.rules[0].enabled, Some(false));
 
-        exec.allow_sleep("mac", true);
+        exec.allow_sleep("other", true);
         let summary = engine.set_enabled("sleep-default-off", true).await.unwrap();
         assert_eq!(summary.enabled, Some(true));
         assert!(

@@ -1135,7 +1135,11 @@ mod win_client {
                 }
             }
             Command::HostsCheck { host_id } => {
-                let res = encode_params!(&LocalHostsCheckParams { host_id }).and_then(|raw| {
+                let res = encode_params!(&LocalHostsCheckParams {
+                    host_id,
+                    candidate_endpoints: None
+                })
+                .and_then(|raw| {
                     call_decode!(
                         &mut client,
                         LocalMethod::HostsCheck,
@@ -1188,6 +1192,7 @@ mod win_client {
                                 host_id: res.host.id,
                                 endpoints: res.checks,
                             }],
+                            candidate_checked: None,
                         });
                         print!("{chk}");
                         0
@@ -1818,6 +1823,7 @@ mod tests {
                     message: Some("SPKI mismatch".into()),
                 }],
             }],
+            candidate_checked: None,
         });
         assert!(mismatch);
         assert!(chk.contains("PINNED_KEY_MISMATCH"));

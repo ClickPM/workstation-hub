@@ -10,13 +10,14 @@
 use std::path::PathBuf;
 
 const USAGE: &str = "usage:
-  ws-agent [run] [--root <dir>] [--pipe-suffix <suffix>]
+  ws-agent [run] [--root <dir>] [--pipe-suffix <suffix>] [--bootstrap-artifact-dir <dir>]
 ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AgentCli {
     root: Option<PathBuf>,
     pipe_suffix: Option<String>,
+    bootstrap_artifact_dir: Option<PathBuf>,
     show_help: bool,
 }
 
@@ -24,6 +25,7 @@ fn parse_args(args: &[String]) -> Result<AgentCli, String> {
     let mut cli = AgentCli {
         root: None,
         pipe_suffix: None,
+        bootstrap_artifact_dir: None,
         show_help: false,
     };
     let mut i = 0usize;
@@ -57,6 +59,19 @@ fn parse_args(args: &[String]) -> Result<AgentCli, String> {
                         format!("--pipe-suffix requires a non-empty [A-Za-z0-9._-] suffix\n{USAGE}")
                     })?;
                 cli.pipe_suffix = Some(val.clone());
+                i += 2;
+            }
+            "--bootstrap-artifact-dir" => {
+                let dir = args
+                    .get(i + 1)
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .ok_or_else(|| {
+                        format!(
+                            "--bootstrap-artifact-dir requires an absolute directory path\n{USAGE}"
+                        )
+                    })?;
+                cli.bootstrap_artifact_dir = Some(dir);
                 i += 2;
             }
             other => {
@@ -113,13 +128,13 @@ mod daemon {
         LocalHostsBootstrapParams, LocalHostsBootstrapResult, LocalHostsCheckParams,
         LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult,
         LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLeaseState, LocalOs, LocalOutlets,
-        LocalPolicyListResult, LocalPolicyReloadResult, LocalPolicyRuleSummary,
-        LocalPolicySetEnabledParams, LocalStreamPairParams, LocalStreamPairResult,
-        LocalStreamStartParams, LocalStreamStartResult, LocalStreamStopParams,
-        LocalStreamStopResult, LocalSunshineSummary, LocalTrustListResult, LocalTrustRemoveParams,
-        LocalTrustRemoveResult, SnapshotChannels, SnapshotDisplays, SnapshotEvents, SnapshotHealth,
-        SnapshotHosts, SnapshotPolicies, SnapshotTransfers, StateDelta, StateSnapshot, Topic,
-        encode_raw,
+        LocalPolicyCheckEnableParams, LocalPolicyCheckEnableResult, LocalPolicyListResult,
+        LocalPolicyReloadResult, LocalPolicyRuleSummary, LocalPolicySetEnabledParams,
+        LocalStreamPairParams, LocalStreamPairResult, LocalStreamStartParams,
+        LocalStreamStartResult, LocalStreamStopParams, LocalStreamStopResult, LocalSunshineSummary,
+        LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult, SnapshotChannels,
+        SnapshotDisplays, SnapshotEvents, SnapshotHealth, SnapshotHosts, SnapshotPolicies,
+        SnapshotTransfers, StateDelta, StateSnapshot, Topic, encode_raw,
     };
     use ws_proto::local::{
         LocalClipboardCancelParams, LocalClipboardCancelResult, LocalClipboardSettingsParams,
@@ -1379,6 +1394,16 @@ mod daemon {
             params: LocalHostsCheckParams,
         ) -> BoxFuture<'_, Result<LocalHostsCheckResult, WireError>> {
             Box::pin(async move {
+                if let Some(specs) = params.candidate_endpoints.as_deref() {
+                    let host_id = params.host_id.as_deref().ok_or_else(|| {
+                        wire_err(ErrorCode::InvalidParams, "candidate probe requires host_id")
+                    })?;
+                    return self
+                        .registry
+                        .check_candidate_endpoints(host_id, specs)
+                        .await
+                        .map_err(|e| wire_err(e.error_code(), e.to_string()));
+                }
                 let res = self
                     .registry
                     .check_hosts(params.host_id.as_deref())
@@ -1595,6 +1620,23 @@ mod daemon {
                     host_id: params.host_id,
                     onsite_checklist,
                     privacy,
+                })
+            })
+        }
+
+        fn policy_check_enable(
+            &self,
+            params: LocalPolicyCheckEnableParams,
+        ) -> BoxFuture<'_, Result<LocalPolicyCheckEnableResult, WireError>> {
+            Box::pin(async move {
+                let allowed = self
+                    .policy
+                    .check_enable(&params.id)
+                    .await
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
+                Ok(LocalPolicyCheckEnableResult {
+                    id: params.id,
+                    allowed,
                 })
             })
         }
@@ -1951,7 +1993,10 @@ mod daemon {
             identity.clone(),
             registry.clone(),
             env.clone(),
-            BootstrapOptions::default(),
+            BootstrapOptions {
+                artifact_dir: cli.bootstrap_artifact_dir,
+                ..BootstrapOptions::default()
+            },
         ));
 
         let mut watch_cfg = WatchConfig::new(
@@ -5303,6 +5348,7 @@ mod tests {
             AgentCli {
                 root: None,
                 pipe_suffix: None,
+                bootstrap_artifact_dir: None,
                 show_help: false,
             }
         );
@@ -5318,5 +5364,19 @@ mod tests {
         assert_eq!(parsed.pipe_suffix.as_deref(), Some("smoke-1"));
         assert!(parse_args(&["--pipe-suffix".into(), "bad/name".into()]).is_err());
         assert!(parse_args(&["--unknown".into()]).is_err());
+    }
+
+    #[test]
+    fn parse_args_bootstrap_artifact_dir_requires_absolute_path() {
+        assert_eq!(parse_args(&[]).unwrap().bootstrap_artifact_dir, None);
+        let abs = std::env::temp_dir().join("ws-artifacts");
+        let parsed = parse_args(&[
+            "--bootstrap-artifact-dir".into(),
+            abs.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.bootstrap_artifact_dir, Some(abs));
+        assert!(parse_args(&["--bootstrap-artifact-dir".into(), "relative".into()]).is_err());
+        assert!(parse_args(&["--bootstrap-artifact-dir".into()]).is_err());
     }
 }

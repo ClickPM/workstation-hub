@@ -22,6 +22,12 @@
 5. R6 和未画子页入口保留禁用占位；03 不显示文件拉取。画板 05 为收起态，画板 09 为展开态；使用所有者提供的正式设计稿，不自行补画。
 6. 2A 固定样例完成画板后打收口 SHA；2B 只改数据绑定与视图状态。接线后统一独立只读审查。
 
+2B 补充裁定（所有者确认三项均按推荐）：
+
+1. SSH 正式安装所需构件由 `ws-agent` 从部署时指定的位置读取；04 不增加选包控件。
+2. 扩展 `hosts.check` 只读探测未保存的候选端点；09 的 RTT 只展示当前地址、经由和绑定组合的真实结果，不提前写配置。
+3. `ws-agent` 提供熄屏规则的只读授权预检，实际启用时仍实时核验全部目标；未知或未授权不启用，UI 不修改远端配置。
+
 ## 交付物
 
 - `crates/ws-agent/`、`crates/ws-daemon/`：9 项修复与单测、显示器移除、策略/事件/引导进度/现场清单支撑；协议或配置语义先更新 `docs/architecture/02-protocol-and-ffi-spec.md` 再落代码。
@@ -57,5 +63,6 @@
 - 批次 7（2A mock-only 画板 03/04/05/06/09，隔离工作树）：实现并返修 03 Switcher、06 剪贴板设置、04 SSH 引导、05/09 端点与现场清单的固定样例视图；不触碰真实 SSH、剪贴板 payload、IPC、Rust、硬件或配置。返修后 04 使用响应式目标/checkbox、连续 0–7 进度、主机指纹确认卡、固定安全摘要、纵向滚动_extent 与固定 footer；05/09 使用数据驱动 draft probe、动态序号、横向 table scrolling、右侧裁剪标题/badges、Active accent pill、动态 onsite ready/total 与 scoped copy id。ROG `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./client-odin/build.ps1 -Diagnostics` 通过（0 警告 / 0 错误）；`odin test client-odin/ui -collection:wsui_deps=client-odin/out/odin` 7/7 通过（含 endpoint reorder/add-owned、reject 后 retry、altered binding 不沿用绿色 sample probe）；`git diff --check` exit 0。已生成 light/dark mock capture：`r5-2a-ssh-*`、`r5-2a-endpoints-*`、`r5-2a-endpoint-add-*`，并以 diagnostics-only `--capture-size 900 650` 生成 `r5-2a-ssh-small-light` / `r5-2a-endpoints-small-light` 证明窄窗口纵向与 table 横向滚动；截图仅位于 ignored `client-odin/out/diagnostics`。未记录 2A 收口 SHA，独立审查仍 pending。
 
 - 批次 8（2B 第一绑定切片，隔离工作树）：仅在 Odin CBOR fixtures / `test_send_fn` 下接入 clipboard settings 与元数据、policies 普通切换、有界脱敏 events、03 quick actions、06 Settings privacy permission；不包含真实 SSH/endpoint wiring，远端熄屏授权仍未 shipped，live tests pending，不声明端到端通过。
+- 批次 9（2B 后端支撑，ROG 隔离 target）：部署指定引导包目录、只读候选端点 `hosts.check`、只读 `policy.check_enable` 已按补充契约实现。`ws-proto` 协议 80/80、`ws-cli` 8/8、构件相关 3/3、候选探测 1/1、熄屏授权 1/1 通过；`ws-agent`/`ws-proto`/`ws-cli` 全目标 Clippy `-D warnings` 通过。端点测试证明未写盘，熄屏测试覆盖预检后撤销权限仍拒绝启用。未执行真实 SSH、远端探测、配对或熄屏。
 
 待记录。单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。
