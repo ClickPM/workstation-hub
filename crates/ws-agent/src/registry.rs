@@ -671,18 +671,21 @@ impl HostRegistry {
         if st.actor_generations.get(host_id).copied().unwrap_or(0) != expected_actor_gen {
             return PublishOutcome::ActorChanged;
         }
-        let current_status = st
+        let status_receiver = st
             .actors
             .get(host_id)
             .and_then(|actor| actor.handle.as_ref())
-            .map(|handle| handle.status().borrow().clone());
-        let current_snapshot = current_status
-            .as_ref()
+            .map(|handle| handle.status());
+        let current_status_guard = status_receiver.as_ref().map(|status| status.borrow());
+        let current_snapshot = current_status_guard
+            .as_deref()
             .map(ChannelStateSnapshot::from_status);
         if expected_status != current_snapshot.as_ref() {
             return PublishOutcome::ActorChanged;
         }
         publish();
+        // 复核与发布期间持有 watch 读守卫，阻塞同一 Actor 的 status_tx.send，避免旧 Active 覆盖新离线态。
+        drop(current_status_guard);
         PublishOutcome::Published
     }
 
@@ -1016,7 +1019,7 @@ impl HostRegistry {
         Ok(LocalHostsRemoveResult { removed: true })
     }
 
-    /// 并发诊断全部或指定主机端点（`hosts.check`），同时返回探测前每台主机自身及 `via_host` 依赖的代次。
+    /// 并发诊断全部或指定主机端点（`hosts.check`），同时返回探测前每台主机自身及全部传递 `via_host` 依赖的代次。
     pub async fn check_hosts_with_revisions(
         &self,
         host_id: Option<&str>,
@@ -1036,12 +1039,25 @@ impl HostRegistry {
                 .iter()
                 .map(|host| {
                     let mut required = HashSet::new();
-                    required.insert(host.id.clone());
-                    required.extend(
-                        host.endpoints
+                    let mut pending = vec![host.id.as_str()];
+                    while let Some(required_id) = pending.pop() {
+                        if !required.insert(required_id.to_owned()) {
+                            continue;
+                        }
+                        if let Some(required_host) = st
+                            .file
+                            .hosts
                             .iter()
-                            .filter_map(|endpoint| endpoint.via_host.clone()),
-                    );
+                            .find(|candidate| candidate.id == required_id)
+                        {
+                            pending.extend(
+                                required_host
+                                    .endpoints
+                                    .iter()
+                                    .filter_map(|endpoint| endpoint.via_host.as_deref()),
+                            );
+                        }
+                    }
                     let mut required: Vec<String> = required.into_iter().collect();
                     required.sort();
                     (
@@ -2001,6 +2017,134 @@ mod tests {
         .await
         .unwrap();
         (srv_id, handler, srv)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_holds_watch_read_guard_until_sync_closure_returns() {
+        let (root, paths) = temp_paths("publish-watch-guard");
+        let mut host = upsert_host([7; 32], Os::Linux);
+        host.enabled = true;
+        std::fs::write(
+            paths.hosts_toml(),
+            HostsFile { hosts: vec![host] }.to_toml_string().unwrap(),
+        )
+        .unwrap();
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths,
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+        let handle = reg
+            .state
+            .lock()
+            .await
+            .actors
+            .get("mac")
+            .and_then(|actor| actor.handle.clone())
+            .expect("enabled host actor");
+        let (revision, actor_generation, expected_status, _, _) =
+            reg.host_and_channel_snapshot("mac").await.unwrap();
+        let mut status_update = None;
+        let outcome = reg
+            .publish_if_host_and_actor_match(
+                "mac",
+                revision,
+                actor_generation,
+                expected_status.as_ref(),
+                || {
+                    let update_handle = handle.clone();
+                    status_update = Some(tokio::spawn(async move {
+                        // Actor 处理该命令时会执行 status_tx.send；持读守卫时必须在 send 上阻塞。
+                        update_handle.update_endpoints(Vec::new()).await
+                    }));
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert!(
+                        !status_update
+                            .as_ref()
+                            .expect("status update task")
+                            .is_finished(),
+                        "same-actor status send must not complete between recheck and publish"
+                    );
+                },
+            )
+            .await;
+        assert!(matches!(outcome, PublishOutcome::Published));
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            status_update.expect("status update task"),
+        )
+        .await
+        .expect("status send must unblock after publish returns")
+        .unwrap()
+        .expect("update actor endpoints");
+        assert_eq!(
+            handle.status().borrow().state,
+            ChannelState::Disconnected,
+            "the serialized status update must take effect only after publish"
+        );
+
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn check_hosts_revisions_include_transitive_via_host_dependencies() {
+        let (root, paths) = temp_paths("transitive-check-revisions");
+        let mut hosts = Vec::new();
+        for (index, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            let mut host = upsert_host([index as u8 + 1; 32], Os::Linux);
+            host.id = id.into();
+            host.endpoints[0].via_host = match id {
+                "b" => Some("a".into()),
+                "a" => Some("c".into()),
+                _ => None,
+            };
+            hosts.push(host);
+        }
+        std::fs::write(
+            paths.hosts_toml(),
+            HostsFile { hosts }.to_toml_string().unwrap(),
+        )
+        .unwrap();
+        let env = ManualEnvironment::new();
+        env.set_egress(
+            "127.0.0.1:19991".parse().unwrap(),
+            ws_core::channel::Egress::NotReachableFromHere,
+        );
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths,
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(env),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+
+        let (_, revisions) = reg.check_hosts_with_revisions(None).await.unwrap();
+        let required_ids = |host_id: &str| {
+            revisions[host_id]
+                .iter()
+                .map(|(required_id, _)| required_id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(required_ids("a"), ["a", "c"]);
+        assert_eq!(required_ids("b"), ["a", "b", "c"]);
+        assert_eq!(required_ids("c"), ["c"]);
+        assert_eq!(required_ids("d"), ["d"]);
+
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

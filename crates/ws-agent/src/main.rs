@@ -4647,7 +4647,7 @@ actions = [{ host = "mac", type = "display_wake" }]
         }
 
         #[tokio::test]
-        async fn hosts_check_skips_via_host_dependents_but_publishes_independent_host() {
+        async fn hosts_check_skips_transitive_via_host_dependents_but_publishes_independent_host() {
             let identity = Identity::generate().unwrap();
             let env = Arc::new(CheckGateEnvironment::new());
             let (service, mut client, shutdown_tx, root) = build_test_service_with_remote_and_env(
@@ -4692,9 +4692,69 @@ actions = [{ host = "mac", type = "display_wake" }]
             .await
             .unwrap();
 
+            let server_d_identity = Identity::generate().unwrap();
+            let server_d = ws_core::server::serve(
+                ws_core::server::ServerConfig {
+                    listen: vec![std::net::SocketAddr::from((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        0,
+                    ))],
+                    identity: server_d_identity.clone(),
+                    trust: ws_core::tls::TrustStore::new([identity.host_id()]),
+                    capabilities: vec![],
+                    session: Default::default(),
+                    limits: Default::default(),
+                },
+                Arc::new(CheckPingHandler),
+            )
+            .await
+            .unwrap();
+            service
+                .registry
+                .upsert_trusted_host(HostConfig {
+                    id: "linux".into(),
+                    label: "Linux dependency C".into(),
+                    os: Os::Linux,
+                    enabled: true,
+                    pinned_spki_sha256: server_c_identity.host_id().to_string().parse().unwrap(),
+                    ssh_bootstrap_target: "linux".into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "lan".into(),
+                        priority: 10,
+                        addr: server_c.local_addrs()[0],
+                        kind_hint: LinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                    clipboard: Default::default(),
+                })
+                .await
+                .unwrap();
+            service
+                .registry
+                .upsert_trusted_host(HostConfig {
+                    id: "workstation".into(),
+                    label: "Independent D".into(),
+                    os: Os::Linux,
+                    enabled: true,
+                    pinned_spki_sha256: server_d_identity.host_id().to_string().parse().unwrap(),
+                    ssh_bootstrap_target: "workstation".into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "lan".into(),
+                        priority: 10,
+                        addr: server_d.local_addrs()[0],
+                        kind_hint: LinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                    clipboard: Default::default(),
+                })
+                .await
+                .unwrap();
             let mut host_a = service.registry.get_host_config("mac").await.unwrap();
             host_a.pinned_spki_sha256 = server_a_identity.host_id().to_string().parse().unwrap();
             host_a.endpoints[0].addr = server_a.local_addrs()[0];
+            host_a.endpoints[0].via_host = Some("linux".into());
             service
                 .registry
                 .upsert_trusted_host(host_a.clone())
@@ -4721,27 +4781,6 @@ actions = [{ host = "mac", type = "display_wake" }]
                 })
                 .await
                 .unwrap();
-            service
-                .registry
-                .upsert_trusted_host(HostConfig {
-                    id: "linux".into(),
-                    label: "Linux independent".into(),
-                    os: Os::Linux,
-                    enabled: true,
-                    pinned_spki_sha256: server_c_identity.host_id().to_string().parse().unwrap(),
-                    ssh_bootstrap_target: "linux".into(),
-                    endpoints: vec![EndpointConfig {
-                        id: "lan".into(),
-                        priority: 10,
-                        addr: server_c.local_addrs()[0],
-                        kind_hint: LinkKind::Wired,
-                        via_host: None,
-                        bind_local_ip: None,
-                    }],
-                    clipboard: Default::default(),
-                })
-                .await
-                .unwrap();
 
             env.arm();
             let check_service = service.clone();
@@ -4757,13 +4796,13 @@ actions = [{ host = "mac", type = "display_wake" }]
             });
             env.wait_entered();
 
-            let mut disabled_host_a = host_a.clone();
-            disabled_host_a.enabled = false;
+            let mut disabled_dependency = service.registry.get_host_config("linux").await.unwrap();
+            disabled_dependency.enabled = false;
             service
                 .registry
-                .upsert_trusted_host(disabled_host_a)
+                .upsert_trusted_host(disabled_dependency)
                 .await
-                .expect("disable dependency host A during probe");
+                .expect("disable transitive dependency C during probe");
             env.release();
 
             let result = tokio::time::timeout(Duration::from_secs(5), check)
@@ -4771,32 +4810,53 @@ actions = [{ host = "mac", type = "display_wake" }]
                 .expect("hosts.check must finish")
                 .unwrap()
                 .unwrap();
-            assert_eq!(result.results.len(), 3);
+            assert_eq!(result.results.len(), 4);
+            let status = |host_id: &str| {
+                result
+                    .results
+                    .iter()
+                    .find(|result| result.host_id == host_id)
+                    .unwrap()
+                    .endpoints[0]
+                    .status
+            };
             assert_eq!(
-                result.results[0].endpoints[0].status,
-                LocalCheckStatus::Reachable
-            );
-            assert_eq!(
-                result.results[1].endpoints[0].status,
+                status("mac"),
                 LocalCheckStatus::BlockedByDependency,
-                "B must observe that its via_host dependency was disabled"
+                "A must observe that its direct dependency C was disabled"
             );
             assert_eq!(
-                result.results[2].endpoints[0].status,
-                LocalCheckStatus::Reachable
+                status("arch"),
+                LocalCheckStatus::BlockedByDependency,
+                "B must observe that its transitive dependency C was disabled"
             );
-            assert!(result.results[2].endpoints[0].rtt_ms.is_some());
+            assert_eq!(status("linux"), LocalCheckStatus::Reachable);
+            assert_eq!(status("workstation"), LocalCheckStatus::Reachable);
+            assert!(
+                result
+                    .results
+                    .iter()
+                    .find(|result| result.host_id == "workstation")
+                    .unwrap()
+                    .endpoints[0]
+                    .rtt_ms
+                    .is_some()
+            );
             {
                 let meta = service.host_meta.lock().expect("host_meta");
-                assert!(!meta.contains_key("mac"), "changed A must be skipped");
+                assert!(!meta.contains_key("linux"), "changed C must be skipped");
                 assert!(
-                    !meta.contains_key("arch"),
-                    "B must be skipped when its via_host dependency changed"
+                    !meta.contains_key("mac"),
+                    "A must be skipped when direct dependency C changed"
                 );
                 assert!(
-                    meta.get("linux")
+                    !meta.contains_key("arch"),
+                    "B must be skipped when transitive dependency C changed"
+                );
+                assert!(
+                    meta.get("workstation")
                         .is_some_and(|entry| entry.endpoint_rtts.contains_key("lan")),
-                    "independent C RTT must still be cached"
+                    "independent D RTT must still be cached"
                 );
             }
 
@@ -4808,17 +4868,16 @@ actions = [{ host = "mac", type = "display_wake" }]
             }
             for topic in [Topic::Hosts, Topic::Channels] {
                 assert!(ops.iter().any(|op| {
-                    op.topic == topic && op.key == "linux" && op.op == DeltaOpKind::Upsert
+                    op.topic == topic && op.key == "workstation" && op.op == DeltaOpKind::Upsert
                 }));
-                assert!(
-                    ops.iter().all(|op| {
-                        op.topic != topic || !matches!(op.key.as_str(), "mac" | "arch")
-                    })
-                );
+                assert!(ops.iter().all(|op| {
+                    op.topic != topic || !matches!(op.key.as_str(), "linux" | "mac" | "arch")
+                }));
             }
 
             server_a.shutdown().await;
             server_c.shutdown().await;
+            server_d.shutdown().await;
             let _ = shutdown_tx.send(true);
             service.stream.shutdown().await;
             service.policy.shutdown().await;

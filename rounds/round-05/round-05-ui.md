@@ -104,6 +104,16 @@
   5. `[high]` `crates/ws-agent/src/registry.rs:608–640` / `main.rs:745–804` 端点保存可能混发不同 `ChannelStatus` 的 `Hosts`/`Channels`/`Health` → **采纳** → 单次读取 `ChannelStatus` 同时构造 `Hosts`/`Channels` 并推导 `Health`，发布前比对 `ChannelStateSnapshot` 变化即重采样；补测 `hosts_put_resamples_same_actor_status_before_publishing_hosts_channels_health`。
   6. `[high]` `crates/ws-agent/src/main.rs:1731–1770` / `registry.rs:645–660` 全量 `hosts.check` 未校验 `via_host` 依赖代次 → **采纳** → 逐主机核验自身与全部 `via_host` 依赖代次，跳过受影响主机、正常发布无关主机；补测 `hosts_check_skips_via_host_dependents_but_publishes_independent_host`。
 
+### 第 5 轮（整改 diff `9331192..HEAD`，基线 `37c838a`，2026-12-04）
+
+- **执行器**：独立只读 T3 审查任务，`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`，非 CLIProxy）；审查前后核验 `HEAD=37c838a735c171b57d9b61e48515b6602b1c6322`、`git status --porcelain` 均为空。
+- **结论**：`findings: 5（high 5 / P2 0 / P3 0）` — 采纳整改 4 条（#1 / #3 / #4 / #5），#2 与 #3 互斥由主控按规则 9 裁定采纳 #3、历史无标记目录记 BACKLOG。
+  1. `[high]` `crates/ws-agent/src/stream.rs:1605–1678,1968–1982,2271–2315` 关停可能漏停刚登记的配对会话并残留 INI → **采纳** → `shutdown()` 先设 `shutting_down` 再排空 `portable_lock`，重新枚举并循环停清全部会话，持锁清理 INI 后释放目录锁；补测 `shutdown_drains_pair_holding_portable_lock_before_cleanup`。
+  2. `[high]` `crates/ws-agent/src/stream.rs:405–416,659–676,1326–1336` 新清理规则漏掉 `9331192` 含哈希无标记目录 → **不采纳（与 #3 互斥，记 BACKLOG）** → `9331192` 为本分支未发布中间提交，且 #3 已指出仅凭净化名与通用 `portable.dat` 放行存在误删用户文件风险（规则 9）；保留无专属标记目录不猜删，R4 历史崩溃遗留目录清理另记入 `rounds/BACKLOG.md`（P5）。
+  3. `[high]` `crates/ws-agent/src/stream.rs:659–695,1326–1331` 已配对主机净化名 + `portable.dat` 启发式仍可能误删用户 INI → **采纳** → 彻底删除 `known_legacy_dirs` + `portable.dat` 启发式分支，批量清理严格只认 `.ws-agent-managed` 专属标记；补测 `startup_and_shutdown_cleanup_only_agent_marked_portable_inis`。
+  4. `[high]` `crates/ws-agent/src/registry.rs:674–685` / `main.rs:795–821,1316–1359` 同一 Actor 在复核后释放 `watch` 读守卫导致 `Health` 回退 → **采纳** → `publish_if_host_and_actor_match` 保留 `watch::Ref` 读守卫至同步发布闭包返回后释放；补测 `publish_holds_watch_read_guard_until_sync_closure_returns`。
+  5. `[high]` `crates/ws-agent/src/registry.rs:1035–1055` / `main.rs:1758–1783` `hosts.check` 代次门禁漏掉间接 `via_host` 依赖 → **采纳** → 沿 `via_host` 用显式栈与 `HashSet` 递归收集传递依赖代次并防环；补测 `check_hosts_revisions_include_transitive_via_host_dependencies`、`hosts_check_skips_transitive_via_host_dependents_but_publishes_independent_host`。
+
 ## 实测与现场批次
 
 - 批次 1（PR #6 剪贴板，隔离工作树）：ROG `cargo test -p ws-agent --locked clipboard` 33/33 通过、`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过、`git diff --check` 通过；Mac mini 隔离 `/tmp/ws-r5-ui-1796260635-r5batch` `cargo test -p ws-daemon --lib --locked clipboard` 18/18 通过。
@@ -155,6 +165,9 @@
     - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（`ws-agent` 86+2 含 Unix symlink 回归、`ws-cli` 8、`ws-core`、`ws-daemon`、`ws-proto` 6+80，0 failed）。
   - **第 4 轮审查整改后复测（2026-12-04）**：
     - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **371 passed**）；`git diff --check` 通过；
+    - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（0 failed）。
+  - **第 5 轮审查整改后复测（2026-12-04）**：
+    - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **374 passed**）；`git diff --check` 通过；
     - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（0 failed）。
   - **待现场批次项（未做不宣称通过）**：原生 Win↔Mac 双向文本/图片实际复制粘贴与延迟渲染、敏感格式实机剪贴板条目过滤、正式 SSH 安装到目标机的在途取消/回滚、传输峰值 RSS 实测、托盘交互与跨 DPI 拖动目视确认。
 
