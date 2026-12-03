@@ -25,7 +25,7 @@
 ## 交付物
 
 - `crates/ws-agent/`、`crates/ws-daemon/`：9 项修复与单测、显示器移除、策略/事件/引导进度/现场清单支撑；协议或配置语义先更新 `docs/architecture/02-protocol-and-ffi-spec.md` 再落代码。
-- `client-odin/ui/` 与 `client-odin/ipc/`：固定样例阶段与独立收口 SHA 待记、接线阶段与 UI diff 待记。保留 `theme.odin` 唯一样式来源。
+- `client-odin/ui/` 与 `client-odin/ipc/`：画板 01–06、09 固定样例的 2A 收口 SHA 为 `5e9c4ac0bca6830a19f03d281eb99f60057b7d27`。2B 用该提交比较 `client-odin/ui`，确认不改布局或主题 token；接线、交互与实机验收另记。
 - 画板 05 收起态与画板 09 展开态（所有者正式稿，归档提交 `f0bf651`）为 2A 边界；`design/README.md`、`design/DIVERGENCE.md`、`ROUNDS.md`、`rounds/BACKLOG.md` 状态待完成后更新。
 
 ## 验收
