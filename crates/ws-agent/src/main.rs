@@ -70,7 +70,7 @@ fn parse_args(args: &[String]) -> Result<AgentCli, String> {
 #[cfg(windows)]
 mod daemon {
     use super::AgentCli;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,7 +79,8 @@ mod daemon {
     use ws_agent::check::CheckOptions;
     use ws_agent::clipboard::ClipboardCoordinator;
     use ws_agent::display::{
-        DisplayCoordinator, DisplayCoordinatorConfig, RegistryRemoteDisplay, Win32DdcBackend,
+        DisplayCoordinator, DisplayCoordinatorConfig, DisplayError, DisplayRefresh,
+        RegistryRemoteDisplay, Win32DdcBackend,
     };
     use ws_agent::local_ipc::{
         BoxFuture, LocalIpcConfig, LocalIpcServer, LocalService, SnapshotProvider, StateBroadcaster,
@@ -114,8 +115,8 @@ mod daemon {
         LocalPolicyReloadResult, LocalStreamPairParams, LocalStreamPairResult,
         LocalStreamStartParams, LocalStreamStartResult, LocalStreamStopParams,
         LocalStreamStopResult, LocalSunshineSummary, LocalTrustListResult, LocalTrustRemoveParams,
-        LocalTrustRemoveResult, SnapshotChannels, SnapshotHealth, SnapshotHosts, SnapshotTransfers,
-        StateDelta, StateSnapshot, Topic, encode_raw,
+        LocalTrustRemoveResult, SnapshotChannels, SnapshotDisplays, SnapshotHealth, SnapshotHosts,
+        SnapshotTransfers, StateDelta, StateSnapshot, Topic, encode_raw,
     };
     use ws_proto::local::{
         LocalClipboardCancelParams, LocalClipboardCancelResult, LocalClipboardSettingsParams,
@@ -287,6 +288,7 @@ mod daemon {
         health: Arc<StdMutex<HealthTracker>>,
         clipboard: Arc<ClipboardCoordinator>,
         host_meta: Arc<StdMutex<HashMap<String, CachedHostMeta>>>,
+        display_keys: tokio::sync::Mutex<HashMap<String, HashSet<String>>>,
     }
 
     impl AgentLocalService {
@@ -475,19 +477,85 @@ mod daemon {
                 .await;
         }
 
-        fn emit_displays_upsert(&self, displays: &[LocalDisplayState]) {
-            let mut ops = Vec::with_capacity(displays.len());
-            for d in displays {
-                if let Ok(raw) = encode_raw(d) {
+        /// 刷新显示器全量/过滤列表，并在成功观测集合内协调 display delta key 的增删。
+        ///
+        /// `publish=false` 只把快照实际携带的 key 并入既有集合：快照可能是新订阅者首次拿到该 key，
+        /// 不得消费旧订阅者仍待接收的 Remove。
+        async fn refresh_displays(
+            &self,
+            filter: Option<&str>,
+            publish: bool,
+        ) -> Result<LocalDisplayListResult, DisplayError> {
+            let mut keys = self.display_keys.lock().await;
+            let DisplayRefresh {
+                displays,
+                observed_hosts,
+            } = self.display.refresh_displays(filter).await?;
+            let mut ops = Vec::new();
+            let mut incoming: HashMap<&str, HashSet<String>> = observed_hosts
+                .iter()
+                .map(|id| (id.as_str(), HashSet::new()))
+                .collect();
+            for display in &displays {
+                let key = Self::display_delta_key(display);
+                if let Some(set) = incoming.get_mut(display.host_id.as_str()) {
+                    set.insert(key.clone());
+                }
+                if publish && let Ok(value) = encode_raw(display) {
                     ops.push(DeltaOp {
                         topic: Topic::Displays,
                         op: DeltaOpKind::Upsert,
-                        key: Self::display_delta_key(d),
-                        value: Some(raw),
+                        key,
+                        value: Some(value),
                     });
                 }
             }
-            self.emit_ops(ops);
+            for (host, fresh) in incoming {
+                let old = keys.entry(host.to_owned()).or_default();
+                if publish {
+                    ops.extend(old.difference(&fresh).map(|key| DeltaOp {
+                        topic: Topic::Displays,
+                        op: DeltaOpKind::Remove,
+                        key: key.clone(),
+                        value: None,
+                    }));
+                    *old = fresh;
+                } else {
+                    // Snapshot may be the first time a key is sent; don't consume an existing subscriber's pending removal.
+                    old.extend(fresh);
+                }
+            }
+            keys.retain(|_, set| !set.is_empty());
+            if publish {
+                self.emit_ops(ops);
+            }
+            Ok(LocalDisplayListResult { displays })
+        }
+
+        /// 权威配置中的主机已移除或禁用时，清除该主机已发布的显示器 key。
+        async fn remove_host_displays_if_unavailable(&self, host_id: &str) {
+            let mut state = self.display_keys.lock().await;
+            if self
+                .registry
+                .get_host_config(host_id)
+                .await
+                .is_some_and(|host| host.enabled)
+            {
+                return;
+            }
+            let removed = state.remove(host_id);
+            if let Some(keys) = removed {
+                self.emit_ops(
+                    keys.into_iter()
+                        .map(|key| DeltaOp {
+                            topic: Topic::Displays,
+                            op: DeltaOpKind::Remove,
+                            key,
+                            value: None,
+                        })
+                        .collect(),
+                );
+            }
         }
 
         async fn notify_stream_owners_from_displays(&self, displays: &[LocalDisplayState]) {
@@ -659,6 +727,8 @@ mod daemon {
                     removed,
                     ..
                 } => {
+                    let display_unavailable: Vec<String> =
+                        removed.iter().chain(updated.iter()).cloned().collect();
                     for host_id in removed.iter().chain(&updated) {
                         self.stop_stream_if_host_unavailable(host_id).await;
                     }
@@ -786,6 +856,9 @@ mod daemon {
                     for id in &clip_removed {
                         self.emit_clipboard_remove_guarded(id).await;
                     }
+                    for id in &display_unavailable {
+                        self.remove_host_displays_if_unavailable(id).await;
+                    }
                 }
                 ReloadOutcome::RolledBack { reason, .. } => {
                     tracing::warn!(reason = %reason, "hosts.toml hot reload rolled back");
@@ -795,20 +868,7 @@ mod daemon {
 
         async fn handle_displays_reloaded(&self, df: DisplaysFile) {
             self.display.update_config(df).await;
-            if let Ok(listed) = self.display.list_displays(None).await {
-                let mut ops = Vec::with_capacity(listed.displays.len());
-                for d in listed.displays {
-                    if let Ok(raw) = encode_raw(&d) {
-                        ops.push(DeltaOp {
-                            topic: Topic::Displays,
-                            op: DeltaOpKind::Upsert,
-                            key: Self::display_delta_key(&d),
-                            value: Some(raw),
-                        });
-                    }
-                }
-                self.emit_ops(ops);
-            }
+            let _ = self.refresh_displays(None, true).await;
         }
 
         async fn handle_registry_notification(&self, note: RegistryNotification) {
@@ -934,8 +994,7 @@ mod daemon {
                         }
                         EventBody::DisplayChanged(_) => {
                             self.display.invalidate_host_cache(&host_id).await;
-                            if let Ok(listed) = self.display.list_displays(None).await {
-                                self.emit_displays_upsert(&listed.displays);
+                            if let Ok(listed) = self.refresh_displays(None, true).await {
                                 self.notify_stream_owners_from_displays(&listed.displays)
                                     .await;
                             }
@@ -943,23 +1002,7 @@ mod daemon {
                         EventBody::OwnerChanged(oc) => {
                             let edid = oc.edid_hash.as_str().to_owned();
                             self.display.invalidate_edid_cache(&edid).await;
-                            if let Ok(listed) = self.display.list_displays(None).await {
-                                let mut ops = Vec::new();
-                                for d in listed.displays {
-                                    if d.edid_hash.as_ref().map(|e| e.as_str())
-                                        == Some(edid.as_str())
-                                        && let Ok(raw) = encode_raw(&d)
-                                    {
-                                        ops.push(DeltaOp {
-                                            topic: Topic::Displays,
-                                            op: DeltaOpKind::Upsert,
-                                            key: Self::display_delta_key(&d),
-                                            value: Some(raw),
-                                        });
-                                    }
-                                }
-                                self.emit_ops(ops);
-                            }
+                            let _ = self.refresh_displays(None, true).await;
                             let owner = self.display.cached_owner_config_host_id(&edid).await;
                             self.stream
                                 .on_display_owner_changed(&edid, owner.as_deref())
@@ -987,24 +1030,14 @@ mod daemon {
                                 });
                             }
                         }
+                        self.emit_ops(ops);
                         let mut refreshed_displays = Vec::new();
                         if snapshot_has_displays_key(&snap.state) {
                             self.display.invalidate_host_cache(&host_id).await;
-                            if let Ok(listed) = self.display.list_displays(None).await {
-                                for d in &listed.displays {
-                                    if let Ok(raw) = encode_raw(d) {
-                                        ops.push(DeltaOp {
-                                            topic: Topic::Displays,
-                                            op: DeltaOpKind::Upsert,
-                                            key: Self::display_delta_key(d),
-                                            value: Some(raw),
-                                        });
-                                    }
-                                }
+                            if let Ok(listed) = self.refresh_displays(None, true).await {
                                 refreshed_displays = listed.displays;
                             }
                         }
-                        self.emit_ops(ops);
                         if !refreshed_displays.is_empty() {
                             self.notify_stream_owners_from_displays(&refreshed_displays)
                                 .await;
@@ -1053,7 +1086,13 @@ mod daemon {
                 let seq = self.seq.load(Ordering::Relaxed);
                 let hosts = self.decorated_hosts_snapshot().await;
                 let channels = self.decorated_channel_snapshots().await;
-                let displays = self.display.displays_snapshot().await;
+                let displays = SnapshotDisplays {
+                    items: self
+                        .refresh_displays(None, false)
+                        .await
+                        .map(|r| r.displays)
+                        .unwrap_or_default(),
+                };
                 let transfers = SnapshotTransfers { items: Vec::new() };
                 let health = self.build_health_snapshot();
                 let clipboard = self.clipboard.snapshot(None).await;
@@ -1103,6 +1142,8 @@ mod daemon {
                 };
                 let mut ops = Vec::with_capacity(3);
                 let decorated_host = self.decorate_host_summary(res.host).await;
+                let decorated_host_id = decorated_host.id.clone();
+                let decorated_host_enabled = decorated_host.enabled;
                 if let Ok(raw) = encode_raw(&decorated_host) {
                     ops.push(DeltaOp {
                         topic: Topic::Hosts,
@@ -1138,6 +1179,10 @@ mod daemon {
                     }
                 }
                 self.emit_ops(ops);
+                if !decorated_host_enabled {
+                    self.remove_host_displays_if_unavailable(&decorated_host_id)
+                        .await;
+                }
                 Ok(LocalHostsPutResult {
                     host: decorated_host,
                     checks: res.checks,
@@ -1185,6 +1230,7 @@ mod daemon {
                     self.emit_topic_remove(Topic::Channels, id.clone());
                     self.emit_topic_remove(Topic::Health, id.clone());
                     self.emit_clipboard_remove_guarded(&id).await;
+                    self.remove_host_displays_if_unavailable(&id).await;
                 }
                 Ok(res)
             })
@@ -1293,14 +1339,17 @@ mod daemon {
             params: LocalDisplayListParams,
         ) -> BoxFuture<'_, Result<LocalDisplayListResult, WireError>> {
             Box::pin(async move {
-                let is_full = params.host_id.is_none();
-                let listed = self
-                    .display
-                    .list_displays(params.host_id.as_deref())
-                    .await
-                    .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
-                if is_full {
-                    self.emit_displays_upsert(&listed.displays);
+                let listed = if params.host_id.is_none() {
+                    self.refresh_displays(None, true)
+                        .await
+                        .map_err(|e| wire_err(e.error_code(), e.to_string()))?
+                } else {
+                    self.display
+                        .list_displays(params.host_id.as_deref())
+                        .await
+                        .map_err(|e| wire_err(e.error_code(), e.to_string()))?
+                };
+                if params.host_id.is_none() {
                     self.notify_stream_owners_from_displays(&listed.displays)
                         .await;
                 }
@@ -1331,22 +1380,7 @@ mod daemon {
                     .set_vcp(params)
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
-                if let Ok(listed) = self.display.list_displays(None).await {
-                    let mut ops = Vec::new();
-                    for d in listed.displays {
-                        if d.edid_hash.as_ref().map(|e| e.as_str()) == Some(edid.as_str())
-                            && let Ok(raw) = encode_raw(&d)
-                        {
-                            ops.push(DeltaOp {
-                                topic: Topic::Displays,
-                                op: DeltaOpKind::Upsert,
-                                key: Self::display_delta_key(&d),
-                                value: Some(raw),
-                            });
-                        }
-                    }
-                    self.emit_ops(ops);
-                }
+                let _ = self.refresh_displays(None, true).await;
                 let owner = self.display.cached_owner_config_host_id(&edid).await;
                 self.stream
                     .on_display_owner_changed(&edid, owner.as_deref())
@@ -1490,6 +1524,7 @@ mod daemon {
                     self.emit_topic_remove(Topic::Channels, id.clone());
                     self.emit_topic_remove(Topic::Health, id.clone());
                     self.emit_clipboard_remove_guarded(&id).await;
+                    self.remove_host_displays_if_unavailable(&id).await;
                 }
                 Ok(res)
             })
@@ -1734,6 +1769,7 @@ mod daemon {
             health: health.clone(),
             clipboard: clipboard.clone(),
             host_meta: Arc::new(StdMutex::new(HashMap::new())),
+            display_keys: Default::default(),
         });
 
         let pipe_name = match cli.pipe_suffix {
@@ -1920,7 +1956,7 @@ mod daemon {
             decode_raw,
         };
         use ws_proto::version::API_REVISION;
-        use ws_proto::wire::event::{Event, EventBody, HealthChanged};
+        use ws_proto::wire::event::{DisplayChanged, Event, EventBody, HealthChanged};
         use ws_proto::wire::ids::{EdidHash, RequestId};
         use ws_proto::wire::rpc::{CaptureTarget, Delivery, DisplayInfo, SetVcpParams, VcpValue};
 
@@ -1962,7 +1998,10 @@ mod daemon {
             }
         }
 
-        struct EmptyRemoteDisplay;
+        #[derive(Default)]
+        struct EmptyRemoteDisplay {
+            state: Arc<AtomicUsize>,
+        }
         impl RemoteDisplayBackend for EmptyRemoteDisplay {
             fn known_hosts(&self) -> ws_agent::display::BoxFuture<'_, Vec<String>> {
                 Box::pin(async { vec!["mac".into()] })
@@ -1979,18 +2018,21 @@ mod daemon {
             ) -> ws_agent::display::BoxFuture<'_, Result<Vec<DisplayInfo>, DisplayError>>
             {
                 let is_mac = host_id == "mac";
+                let state = self.state.load(Ordering::SeqCst);
                 Box::pin(async move {
-                    if is_mac {
-                        Ok(vec![DisplayInfo {
+                    match state {
+                        0 if is_mac => Ok(vec![DisplayInfo {
                             hpd: true,
                             ddc_capable: true,
                             is_virtual: false,
                             edid_hash: Some(EdidHash::from(TEST_EDID)),
                             uuid: Some("mac-uuid".into()),
                             connector: Some("HDMI-1".into()),
-                        }])
-                    } else {
-                        Ok(Vec::new())
+                        }]),
+                        0 | 1 => Ok(Vec::new()),
+                        _ => Err(DisplayError::Remote(
+                            "injected remote display enumeration failure".into(),
+                        )),
                     }
                 })
             }
@@ -2048,6 +2090,17 @@ mod daemon {
         }
 
         async fn build_test_service() -> (
+            Arc<AgentLocalService>,
+            tokio::io::DuplexStream,
+            watch::Sender<bool>,
+            std::path::PathBuf,
+        ) {
+            build_test_service_with_remote(Arc::new(EmptyRemoteDisplay::default())).await
+        }
+
+        async fn build_test_service_with_remote(
+            remote_display: Arc<dyn RemoteDisplayBackend>,
+        ) -> (
             Arc<AgentLocalService>,
             tokio::io::DuplexStream,
             watch::Sender<bool>,
@@ -2119,7 +2172,7 @@ hpd_on_switch_away = "kept"
             let display = Arc::new(DisplayCoordinator::new(
                 DisplayCoordinatorConfig::new(identity.host_id().to_string(), df),
                 Arc::new(StaticLocalDdc),
-                Arc::new(EmptyRemoteDisplay),
+                remote_display,
             ));
             let policy = Arc::new(
                 PolicyEngine::load(
@@ -2164,6 +2217,7 @@ hpd_on_switch_away = "kept"
                     remote_health: HashMap::new(),
                 })),
                 host_meta: Arc::new(StdMutex::new(HashMap::new())),
+                display_keys: Default::default(),
             });
 
             let (mut client, server) = tokio::io::duplex(64 * 1024);
@@ -2213,6 +2267,119 @@ hpd_on_switch_away = "kept"
             assert!(matches!(snap, LocalMessage::StateSnapshot(_)));
 
             (service, client, shutdown_tx, root)
+        }
+
+        #[tokio::test]
+        async fn r5_displays_delta_removes_unplugged_and_removed_hosts_not_transient_errors() {
+            let remote_state = Arc::new(AtomicUsize::new(0));
+            let remote_display = Arc::new(EmptyRemoteDisplay {
+                state: remote_state.clone(),
+            });
+            let (service, mut client, shutdown_tx, root) =
+                build_test_service_with_remote(remote_display).await;
+            let mac_key = format!("mac:{TEST_EDID}");
+
+            let initial = service.snapshot().await;
+            let initial_displays: SnapshotDisplays = decode_raw(&initial.displays).unwrap();
+            assert!(
+                initial_displays.items.iter().any(|d| d.host_id == "mac"
+                    && d.edid_hash.as_ref().map(EdidHash::as_str) == Some(TEST_EDID)),
+                "initial snapshot must contain the remote fixture display"
+            );
+
+            let display_changed = |seq| {
+                ChannelEvent::Event(Event {
+                    seq,
+                    body: EventBody::DisplayChanged(DisplayChanged {
+                        displays: Vec::new(),
+                    }),
+                })
+            };
+
+            // 远端枚举失败不是完整样本：不得把它误判为拔屏。
+            remote_state.store(2, Ordering::SeqCst);
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: display_changed(1),
+                })
+                .await;
+            let transient_delta = recv_delta(&mut client).await;
+            assert!(
+                !transient_delta.ops.iter().any(|o| {
+                    o.topic == Topic::Displays && o.op == DeltaOpKind::Remove && o.key == mac_key
+                }),
+                "transient remote enumeration error must not remove {mac_key}: {:?}",
+                transient_delta.ops
+            );
+
+            // 同一主机成功返回空列表才是完整样本：只移除该主机自己的显示器 key。
+            remote_state.store(1, Ordering::SeqCst);
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: display_changed(2),
+                })
+                .await;
+            let empty_delta = recv_delta(&mut client).await;
+            let display_removes: Vec<&DeltaOp> = empty_delta
+                .ops
+                .iter()
+                .filter(|o| o.topic == Topic::Displays && o.op == DeltaOpKind::Remove)
+                .collect();
+            assert_eq!(display_removes.len(), 1);
+            assert_eq!(display_removes[0].key, mac_key);
+            assert!(display_removes[0].value.is_none());
+            assert!(
+                empty_delta.ops.iter().any(|o| o.topic == Topic::Displays
+                    && o.op == DeltaOpKind::Upsert
+                    && o.key == format!("{MASTER_HOST_ID}:{TEST_EDID}")),
+                "local display keys must be untouched by the remote removal"
+            );
+
+            // 下一次成功观测到显示器后，同一 key 必须重新 Upsert。
+            remote_state.store(0, Ordering::SeqCst);
+            service
+                .handle_registry_notification(RegistryNotification::RemoteEvent {
+                    host_id: "mac".into(),
+                    event: display_changed(3),
+                })
+                .await;
+            let restored_delta = recv_delta(&mut client).await;
+            assert!(
+                restored_delta.ops.iter().any(|o| o.topic == Topic::Displays
+                    && o.op == DeltaOpKind::Upsert
+                    && o.key == mac_key),
+                "restored remote display must be upserted"
+            );
+
+            // 权威主机移除也清除该主机已发布显示器 key；不得碰其他 host 的 display key。
+            let removed = service
+                .hosts_remove(LocalHostsRemoveParams {
+                    id: "mac".into(),
+                    confirm_streaming: None,
+                })
+                .await
+                .unwrap();
+            assert!(removed.removed);
+            let mut removal_ops = Vec::new();
+            while let Some(LocalMessage::StateDelta(delta)) =
+                read_msg_timeout(&mut client, Duration::from_millis(100)).await
+            {
+                removal_ops.extend(delta.ops);
+            }
+            let host_display_removes: Vec<&DeltaOp> = removal_ops
+                .iter()
+                .filter(|o| o.topic == Topic::Displays && o.op == DeltaOpKind::Remove)
+                .collect();
+            assert_eq!(host_display_removes.len(), 1);
+            assert_eq!(host_display_removes[0].key, mac_key);
+            assert!(host_display_removes[0].value.is_none());
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
         }
 
         #[tokio::test]
@@ -2589,6 +2756,13 @@ hpd_on_switch_away = "kept"
                 .await;
             let _ = recv_delta(&mut client).await;
             service
+                .display_keys
+                .lock()
+                .await
+                .entry("old-host".into())
+                .or_default()
+                .insert("old-host:old-edid".into());
+            service
                 .handle_hosts_reload_outcome(ReloadOutcome::Applied {
                     added: vec!["mac".into()],
                     updated: vec![],
@@ -2596,8 +2770,13 @@ hpd_on_switch_away = "kept"
                     unchanged: vec![],
                 })
                 .await;
-            let d4 = recv_delta(&mut client).await;
-            assert!(d4.ops.iter().any(|o| {
+            let mut ops4 = recv_delta(&mut client).await.ops;
+            while let Some(LocalMessage::StateDelta(extra)) =
+                read_msg_timeout(&mut client, Duration::from_millis(80)).await
+            {
+                ops4.extend(extra.ops);
+            }
+            assert!(ops4.iter().any(|o| {
                 o.topic == Topic::Health
                     && o.op == DeltaOpKind::Upsert
                     && o.key == "agent"
@@ -2606,21 +2785,25 @@ hpd_on_switch_away = "kept"
                         .status
                         == HealthStatus::Healthy
             }));
-            assert!(d4.ops.iter().any(|o| o.topic == Topic::Channels
+            assert!(ops4.iter().any(|o| o.topic == Topic::Channels
                 && o.key == "mac"
                 && o.op == DeltaOpKind::Upsert));
-            assert!(d4.ops.iter().any(|o| o.topic == Topic::Health
+            assert!(ops4.iter().any(|o| o.topic == Topic::Health
                 && o.key == "mac"
                 && o.op == DeltaOpKind::Upsert));
-            assert!(d4.ops.iter().any(|o| o.topic == Topic::Hosts
+            assert!(ops4.iter().any(|o| o.topic == Topic::Hosts
                 && o.key == "old-host"
                 && o.op == DeltaOpKind::Remove));
-            assert!(d4.ops.iter().any(|o| o.topic == Topic::Channels
+            assert!(ops4.iter().any(|o| o.topic == Topic::Channels
                 && o.key == "old-host"
                 && o.op == DeltaOpKind::Remove));
-            assert!(d4.ops.iter().any(|o| o.topic == Topic::Health
+            assert!(ops4.iter().any(|o| o.topic == Topic::Health
                 && o.key == "old-host"
                 && o.op == DeltaOpKind::Remove));
+            assert!(ops4.iter().any(|o| o.topic == Topic::Displays
+                && o.key == "old-host:old-edid"
+                && o.op == DeltaOpKind::Remove
+                && o.value.is_none()));
 
             // 5. hosts_put 同步发 Hosts + Channels Upsert。
             service
@@ -2704,6 +2887,13 @@ hpd_on_switch_away = "kept"
                 })
                 .await
                 .unwrap();
+            service
+                .display_keys
+                .lock()
+                .await
+                .entry("arch".into())
+                .or_default()
+                .insert("arch:arch-edid".into());
             let tr = service
                 .trust_remove(LocalTrustRemoveParams { spki_sha256: spki2 })
                 .await
@@ -2724,6 +2914,10 @@ hpd_on_switch_away = "kept"
             assert!(trust_rem_ops.iter().any(|o| o.topic == Topic::Health
                 && o.key == "arch"
                 && o.op == DeltaOpKind::Remove));
+            assert!(trust_rem_ops.iter().any(|o| o.topic == Topic::Displays
+                && o.key == "arch:arch-edid"
+                && o.op == DeltaOpKind::Remove
+                && o.value.is_none()));
 
             let _ = shutdown_tx.send(true);
             service.policy.shutdown().await;
@@ -2775,6 +2969,13 @@ hpd_on_switch_away = "kept"
                 decode_raw(health_op.value.as_ref().unwrap()).unwrap();
             assert_eq!(put_health.status, HealthStatus::Degraded);
             assert_eq!(put_health.lease, Some(LocalLeaseState::None));
+            assert!(
+                put_ops.iter().any(|o| o.topic == Topic::Displays
+                    && o.op == DeltaOpKind::Remove
+                    && o.key == format!("mac:{TEST_EDID}")
+                    && o.value.is_none()),
+                "hosts_put(enabled=false) must remove mac display keys"
+            );
 
             let snap1 = service.snapshot().await;
             let snap1_health: SnapshotHealth = decode_raw(&snap1.health).unwrap();
@@ -2852,6 +3053,13 @@ hpd_on_switch_away = "kept"
                 .unwrap();
 
             service
+                .display_keys
+                .lock()
+                .await
+                .entry("mac".into())
+                .or_default()
+                .insert(format!("mac:{TEST_EDID}"));
+            service
                 .handle_hosts_reload_outcome(ReloadOutcome::Applied {
                     added: vec!["new-host".into()],
                     updated: vec!["mac".into()],
@@ -2894,6 +3102,16 @@ hpd_on_switch_away = "kept"
             .unwrap();
             assert_eq!(new_reload_h.status, HealthStatus::Degraded);
             assert_eq!(new_reload_h.lease, Some(LocalLeaseState::None));
+            let reload_display_delta = recv_delta(&mut client).await;
+            assert!(
+                reload_display_delta.ops.iter().any(|o| {
+                    o.topic == Topic::Displays
+                        && o.op == DeltaOpKind::Remove
+                        && o.key == format!("mac:{TEST_EDID}")
+                        && o.value.is_none()
+                }),
+                "reload disabling mac must remove its display keys"
+            );
 
             let snap2 = service.snapshot().await;
             let snap2_health: SnapshotHealth = decode_raw(&snap2.health).unwrap();
@@ -3483,6 +3701,7 @@ hpd_on_switch_away = "kept"
                     remote_health: HashMap::new(),
                 })),
                 host_meta: Arc::new(StdMutex::new(HashMap::new())),
+                display_keys: Default::default(),
             });
 
             // 1. 快照携带 agent 的 hostname / os_version / outlets 与显示器的 label / inputs，
@@ -4116,6 +4335,7 @@ hpd_on_switch_away = "kept"
                     remote_health: HashMap::new(),
                 })),
                 host_meta: Arc::new(StdMutex::new(meta_map)),
+                display_keys: Default::default(),
             });
 
             let (mut client, server) = tokio::io::duplex(64 * 1024);

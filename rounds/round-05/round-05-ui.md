@@ -47,5 +47,6 @@
 - 批次 1（PR #6 剪贴板，隔离工作树）：ROG `cargo test -p ws-agent --locked clipboard` 33/33 通过、`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过、`git diff --check` 通过；Mac mini 隔离 `/tmp/ws-r5-ui-1796260635-r5batch` `cargo test -p ws-daemon --lib --locked clipboard` 18/18 通过。
 - 批次 2（PR #5 串流与剪贴板复审收紧，ROG）：`cargo fmt --all` 通过；`cargo test -p ws-agent --locked stream` lib 12/12 通过且 main 命中 1/1 通过；`cargo test -p ws-agent --locked clipboard` 33/33 通过；`cargo test -p ws-agent --locked win32::atomic` 4/4 通过；`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过；`git diff --check` 通过。
 - 批次 2 整改返修（串流配对/停止/退出锁序与便携 INI 清理，ROG）：`cargo fmt --all` 通过；`cargo test -p ws-agent --locked stream` lib 12/12 通过且 main 命中 1/1 通过；`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过；`git diff --check` 通过。剪贴板与 atomic 文件未改动，未重复对应测试。
+- 批次 3（BACKLOG P1 #4 显示器删除 delta，ROG）：`cargo fmt --all` 通过；`cargo test -p ws-agent --locked --bin ws-agent delta_tests` 10/10 通过；`cargo clippy -p ws-agent --bin ws-agent --tests --locked -- -D warnings` 通过；`git diff --check` 通过。
 
 待记录。单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。
