@@ -446,6 +446,9 @@ mod daemon {
         }
     }
 
+    #[cfg(test)]
+    type HostDecorationHook = Arc<dyn Fn(&str) + Send + Sync>;
+
     struct AgentLocalService {
         registry: Arc<HostRegistry>,
         display: Arc<DisplayCoordinator>,
@@ -458,6 +461,8 @@ mod daemon {
         host_meta: Arc<StdMutex<HashMap<String, CachedHostMeta>>>,
         display_keys: tokio::sync::Mutex<HashMap<String, HashSet<String>>>,
         policy_keys: tokio::sync::Mutex<HashSet<String>>,
+        #[cfg(test)]
+        host_decoration_hook: StdMutex<Option<HostDecorationHook>>,
     }
 
     impl AgentLocalService {
@@ -553,6 +558,17 @@ mod daemon {
                 }),
             };
             host.stream = Some(self.stream.stream_summary(&host.id).await);
+            #[cfg(test)]
+            {
+                let hook = self
+                    .host_decoration_hook
+                    .lock()
+                    .expect("host_decoration_hook")
+                    .clone();
+                if let Some(hook) = hook {
+                    hook(&host.id);
+                }
+            }
             host
         }
 
@@ -741,7 +757,7 @@ mod daemon {
             // Actor 可因剪贴板能力翻转而重建，但主机结构代次不变；发布前必须重采样，
             // 并在 Actor 变化后有限重试，绝不能把旧 Active 行与新 Actor 信道行混发。
             for _ in 0..8 {
-                let Some((cur_rev, cur_actor_gen, host, channel)) =
+                let Some((cur_rev, cur_actor_gen, expected_status, host, channel)) =
                     self.registry.host_and_channel_snapshot(&res.host.id).await
                 else {
                     break;
@@ -779,6 +795,7 @@ mod daemon {
                         &decorated_host_id,
                         revision,
                         cur_actor_gen,
+                        expected_status.as_ref(),
                         || {
                             let prev_active = {
                                 let mut guard = self.health.lock().expect("health");
@@ -1730,12 +1747,12 @@ mod daemon {
                             ),
                         );
                     }
-                    let expected_revisions: HashMap<String, u64> = updates
+                    let expected_revisions: HashMap<String, Vec<(String, u64)>> = updates
                         .iter()
                         .filter_map(|(host_id, _)| {
                             probe_revisions
                                 .get(host_id)
-                                .map(|revision| (host_id.clone(), *revision))
+                                .map(|required| (host_id.clone(), required.clone()))
                         })
                         .collect();
                     self.registry
@@ -2396,6 +2413,8 @@ mod daemon {
             host_meta: Arc::new(StdMutex::new(HashMap::new())),
             display_keys: Default::default(),
             policy_keys: Default::default(),
+            #[cfg(test)]
+            host_decoration_hook: StdMutex::new(None),
         });
 
         let pipe_name = match cli.pipe_suffix {
@@ -3004,6 +3023,7 @@ hpd_on_switch_away = "kept"
                 host_meta: Arc::new(StdMutex::new(HashMap::new())),
                 display_keys: Default::default(),
                 policy_keys: Default::default(),
+                host_decoration_hook: StdMutex::new(None),
             });
 
             let (mut client, server) = tokio::io::duplex(64 * 1024);
@@ -4223,6 +4243,159 @@ actions = [{ host = "mac", type = "display_wake" }]
             let _ = std::fs::remove_dir_all(&root);
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn hosts_put_resamples_same_actor_status_before_publishing_hosts_channels_health() {
+            let identity = Identity::generate().unwrap();
+            let (service, mut client, shutdown_tx, root) = build_test_service_with_remote_and_env(
+                Arc::new(EmptyRemoteDisplay::default()),
+                identity.clone(),
+                Arc::new(ManualEnvironment::new()),
+            )
+            .await;
+            let server_identity = Identity::generate().unwrap();
+            let server = ws_core::server::serve(
+                ws_core::server::ServerConfig {
+                    listen: vec![std::net::SocketAddr::from((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        0,
+                    ))],
+                    identity: server_identity.clone(),
+                    trust: ws_core::tls::TrustStore::new([identity.host_id()]),
+                    capabilities: vec![],
+                    session: Default::default(),
+                    limits: Default::default(),
+                },
+                Arc::new(CheckPingHandler),
+            )
+            .await
+            .unwrap();
+            let mut host = service.registry.get_host_config("mac").await.unwrap();
+            host.pinned_spki_sha256 = server_identity.host_id().to_string().parse().unwrap();
+            host.endpoints[0].addr = server.local_addrs()[0];
+            service
+                .registry
+                .upsert_trusted_host(host.clone())
+                .await
+                .unwrap();
+            let handle = service.registry.channel_handle("mac").await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while handle.status().borrow().state != ws_core::channel::ChannelState::Active {
+                assert!(Instant::now() < deadline, "test host did not become Active");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let (result, revision) = service
+                .registry
+                .put_host_with_revision(LocalHostsPutParams {
+                    id: "mac".into(),
+                    label: None,
+                    enabled: None,
+                    endpoints: vec![LocalEndpointSpec {
+                        id: "lan".into(),
+                        priority: 10,
+                        addr: host.endpoints[0].addr.to_string(),
+                        kind_hint: LocalLinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                })
+                .await
+                .unwrap();
+
+            let server = Arc::new(server);
+            let hook_server = server.clone();
+            let hook_handle = handle.clone();
+            let hook_calls = Arc::new(AtomicUsize::new(0));
+            let hook_calls_for_hook = hook_calls.clone();
+            *service.host_decoration_hook.lock().unwrap() = Some(Arc::new(move |_| {
+                // 第一次装饰在重采样前；第二次装饰故意在同一 Actor 上把 Active 翻成 Disconnected。
+                if hook_calls_for_hook.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let server = hook_server.clone();
+                    let handle = hook_handle.clone();
+                    let shutdown = std::thread::spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        runtime.block_on(server.shutdown());
+                    });
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while handle.status().borrow().state
+                        != ws_core::channel::ChannelState::Disconnected
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "same Actor did not flip to Disconnected during decoration"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    shutdown.join().unwrap();
+                }
+            }));
+
+            let finished = service.finish_hosts_put_result(result, revision).await;
+            assert_eq!(finished.host.state, LocalChannelState::Disconnected);
+            assert_eq!(hook_calls.load(Ordering::SeqCst), 3);
+
+            let mut deltas = Vec::new();
+            while let Some(LocalMessage::StateDelta(delta)) =
+                read_msg_timeout(&mut client, Duration::from_millis(200)).await
+            {
+                deltas.push(delta);
+            }
+            let mut final_host = None;
+            let mut final_channel = None;
+            let mut final_health = None;
+            for delta in deltas {
+                let host = delta.ops.iter().rev().find(|op| {
+                    op.topic == Topic::Hosts && op.key == "mac" && op.op == DeltaOpKind::Upsert
+                });
+                let channel = delta.ops.iter().rev().find(|op| {
+                    op.topic == Topic::Channels && op.key == "mac" && op.op == DeltaOpKind::Upsert
+                });
+                if let (Some(host), Some(channel)) = (host, channel) {
+                    let host: LocalHostSummary = decode_raw(host.value.as_ref().unwrap()).unwrap();
+                    let channel: LocalChannelSnapshot =
+                        decode_raw(channel.value.as_ref().unwrap()).unwrap();
+                    assert_eq!(
+                        host.state, channel.state,
+                        "Hosts and Channels from one delta must never mix channel states"
+                    );
+                    final_host = Some(host);
+                    final_channel = Some(channel);
+                }
+                if let Some(health) = delta.ops.iter().rev().find(|op| {
+                    op.topic == Topic::Health && op.key == "mac" && op.op == DeltaOpKind::Upsert
+                }) {
+                    final_health = Some(
+                        decode_raw::<LocalHealthEntry>(health.value.as_ref().unwrap()).unwrap(),
+                    );
+                }
+            }
+            assert_eq!(final_host.unwrap().state, LocalChannelState::Disconnected);
+            assert_eq!(
+                final_channel.unwrap().state,
+                LocalChannelState::Disconnected
+            );
+            assert_eq!(final_health.unwrap().status, HealthStatus::Degraded);
+            assert_eq!(
+                service
+                    .health
+                    .lock()
+                    .unwrap()
+                    .host_active
+                    .get("mac")
+                    .copied(),
+                Some(false)
+            );
+
+            server.shutdown().await;
+            let _ = shutdown_tx.send(true);
+            service.stream.shutdown().await;
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
         #[tokio::test]
         async fn hosts_check_discards_rtt_when_host_identity_changes_during_probe() {
             let identity = Identity::generate().unwrap();
@@ -4466,6 +4639,186 @@ actions = [{ host = "mac", type = "display_wake" }]
 
             server_a.shutdown().await;
             server_b.shutdown().await;
+            let _ = shutdown_tx.send(true);
+            service.stream.shutdown().await;
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn hosts_check_skips_via_host_dependents_but_publishes_independent_host() {
+            let identity = Identity::generate().unwrap();
+            let env = Arc::new(CheckGateEnvironment::new());
+            let (service, mut client, shutdown_tx, root) = build_test_service_with_remote_and_env(
+                Arc::new(EmptyRemoteDisplay::default()),
+                identity.clone(),
+                env.clone(),
+            )
+            .await;
+
+            let server_a_identity = Identity::generate().unwrap();
+            let server_a = ws_core::server::serve(
+                ws_core::server::ServerConfig {
+                    listen: vec![std::net::SocketAddr::from((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        0,
+                    ))],
+                    identity: server_a_identity.clone(),
+                    trust: ws_core::tls::TrustStore::new([identity.host_id()]),
+                    capabilities: vec![],
+                    session: Default::default(),
+                    limits: Default::default(),
+                },
+                Arc::new(CheckPingHandler),
+            )
+            .await
+            .unwrap();
+            let server_c_identity = Identity::generate().unwrap();
+            let server_c = ws_core::server::serve(
+                ws_core::server::ServerConfig {
+                    listen: vec![std::net::SocketAddr::from((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        0,
+                    ))],
+                    identity: server_c_identity.clone(),
+                    trust: ws_core::tls::TrustStore::new([identity.host_id()]),
+                    capabilities: vec![],
+                    session: Default::default(),
+                    limits: Default::default(),
+                },
+                Arc::new(CheckPingHandler),
+            )
+            .await
+            .unwrap();
+
+            let mut host_a = service.registry.get_host_config("mac").await.unwrap();
+            host_a.pinned_spki_sha256 = server_a_identity.host_id().to_string().parse().unwrap();
+            host_a.endpoints[0].addr = server_a.local_addrs()[0];
+            service
+                .registry
+                .upsert_trusted_host(host_a.clone())
+                .await
+                .unwrap();
+            service
+                .registry
+                .upsert_trusted_host(HostConfig {
+                    id: "arch".into(),
+                    label: "Arch via mac".into(),
+                    os: Os::Linux,
+                    enabled: false,
+                    pinned_spki_sha256: "44".repeat(32).parse().unwrap(),
+                    ssh_bootstrap_target: "arch".into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "lan".into(),
+                        priority: 10,
+                        addr: "127.0.0.1:19999".parse().unwrap(),
+                        kind_hint: LinkKind::Wired,
+                        via_host: Some("mac".into()),
+                        bind_local_ip: None,
+                    }],
+                    clipboard: Default::default(),
+                })
+                .await
+                .unwrap();
+            service
+                .registry
+                .upsert_trusted_host(HostConfig {
+                    id: "linux".into(),
+                    label: "Linux independent".into(),
+                    os: Os::Linux,
+                    enabled: true,
+                    pinned_spki_sha256: server_c_identity.host_id().to_string().parse().unwrap(),
+                    ssh_bootstrap_target: "linux".into(),
+                    endpoints: vec![EndpointConfig {
+                        id: "lan".into(),
+                        priority: 10,
+                        addr: server_c.local_addrs()[0],
+                        kind_hint: LinkKind::Wired,
+                        via_host: None,
+                        bind_local_ip: None,
+                    }],
+                    clipboard: Default::default(),
+                })
+                .await
+                .unwrap();
+
+            env.arm();
+            let check_service = service.clone();
+            let check = tokio::task::spawn_blocking(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(check_service.hosts_check(LocalHostsCheckParams {
+                    host_id: None,
+                    candidate_endpoints: None,
+                }))
+            });
+            env.wait_entered();
+
+            let mut disabled_host_a = host_a.clone();
+            disabled_host_a.enabled = false;
+            service
+                .registry
+                .upsert_trusted_host(disabled_host_a)
+                .await
+                .expect("disable dependency host A during probe");
+            env.release();
+
+            let result = tokio::time::timeout(Duration::from_secs(5), check)
+                .await
+                .expect("hosts.check must finish")
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.results.len(), 3);
+            assert_eq!(
+                result.results[0].endpoints[0].status,
+                LocalCheckStatus::Reachable
+            );
+            assert_eq!(
+                result.results[1].endpoints[0].status,
+                LocalCheckStatus::BlockedByDependency,
+                "B must observe that its via_host dependency was disabled"
+            );
+            assert_eq!(
+                result.results[2].endpoints[0].status,
+                LocalCheckStatus::Reachable
+            );
+            assert!(result.results[2].endpoints[0].rtt_ms.is_some());
+            {
+                let meta = service.host_meta.lock().expect("host_meta");
+                assert!(!meta.contains_key("mac"), "changed A must be skipped");
+                assert!(
+                    !meta.contains_key("arch"),
+                    "B must be skipped when its via_host dependency changed"
+                );
+                assert!(
+                    meta.get("linux")
+                        .is_some_and(|entry| entry.endpoint_rtts.contains_key("lan")),
+                    "independent C RTT must still be cached"
+                );
+            }
+
+            let mut ops = Vec::new();
+            while let Some(LocalMessage::StateDelta(delta)) =
+                read_msg_timeout(&mut client, Duration::from_millis(200)).await
+            {
+                ops.extend(delta.ops);
+            }
+            for topic in [Topic::Hosts, Topic::Channels] {
+                assert!(ops.iter().any(|op| {
+                    op.topic == topic && op.key == "linux" && op.op == DeltaOpKind::Upsert
+                }));
+                assert!(
+                    ops.iter().all(|op| {
+                        op.topic != topic || !matches!(op.key.as_str(), "mac" | "arch")
+                    })
+                );
+            }
+
+            server_a.shutdown().await;
+            server_c.shutdown().await;
             let _ = shutdown_tx.send(true);
             service.stream.shutdown().await;
             service.policy.shutdown().await;
@@ -5512,6 +5865,7 @@ hpd_on_switch_away = "kept"
                 host_meta: Arc::new(StdMutex::new(HashMap::new())),
                 display_keys: Default::default(),
                 policy_keys: Default::default(),
+                host_decoration_hook: StdMutex::new(None),
             });
 
             // 1. 快照携带 agent 的 hostname / os_version / outlets 与显示器的 label / inputs，
@@ -6156,6 +6510,7 @@ hpd_on_switch_away = "kept"
                 host_meta: Arc::new(StdMutex::new(meta_map)),
                 display_keys: Default::default(),
                 policy_keys: Default::default(),
+                host_decoration_hook: StdMutex::new(None),
             });
 
             let (mut client, server) = tokio::io::duplex(64 * 1024);

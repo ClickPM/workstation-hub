@@ -20,14 +20,14 @@ use crate::display::DisplayCoordinator;
 use crate::registry::HostRegistry;
 use crate::win32::window::place_window_on_monitor;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex as TokioMutex;
@@ -54,6 +54,9 @@ const WINDOW_PLACE_MAX_ATTEMPTS: usize = 30;
 const WINDOW_PLACE_POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// `pair_begin` 完成后等待 `Moonlight.exe pair` 写盘退出的上限。
 const PAIR_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// agent 专属便携目录归属标记；批量清理绝不把它与通用 `portable.dat` 混为一谈。
+const MANAGED_PORTABLE_MARKER_FILE: &str = ".ws-agent-managed";
+const MANAGED_PORTABLE_MARKER_CONTENT: &[u8] = b"workstation-hub-managed-portable-v1\n";
 
 /// 异步 Future 别名。
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -388,6 +391,11 @@ pub fn prepare_host_portable_dir(
     if !portable_marker.exists() {
         atomic_write_bytes(&portable_marker, b"1", true)?;
     }
+    atomic_write_bytes(
+        &host_dir.join(MANAGED_PORTABLE_MARKER_FILE),
+        MANAGED_PORTABLE_MARKER_CONTENT,
+        false,
+    )?;
 
     let ini_content = render_pinned_moonlight_ini(client, host, target_ip, target_port);
     atomic_write_bytes(&ini_path, ini_content.as_bytes(), false)?;
@@ -500,8 +508,40 @@ fn is_managed_portable_marker(path: &Path) -> Result<bool, StreamError> {
     Ok(bytes.as_slice() == b"1")
 }
 
+fn is_agent_managed_marker(path: &Path) -> Result<bool, StreamError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "inspect agent managed marker failed: {err}"
+            )));
+        }
+    };
+    if !is_safe_managed_file(&meta) || meta.len() != MANAGED_PORTABLE_MARKER_CONTENT.len() as u64 {
+        return Ok(false);
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|err| StreamError::Internal(format!("read agent managed marker failed: {err}")))?;
+    Ok(bytes.as_slice() == MANAGED_PORTABLE_MARKER_CONTENT)
+}
+
 /// 仅独占持有托管目录锁的实例可执行批量清理；锁文件本身也必须是真实常规文件。
 fn try_acquire_managed_dir_lock(moonlight_dir: &Path) -> Option<std::fs::File> {
+    match std::fs::symlink_metadata(moonlight_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(err) = std::fs::create_dir_all(moonlight_dir) {
+                tracing::warn!(error = %err, "failed to create managed Moonlight directory");
+                return None;
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to inspect managed Moonlight directory");
+            return None;
+        }
+        Ok(_) => {}
+    }
+    // 创建后仍须复核真实目录属性；已有符号链接/重解析点绝不被覆盖或跟随。
     if !verify_managed_moonlight_root(moonlight_dir) {
         return None;
     }
@@ -537,7 +577,11 @@ fn try_acquire_managed_dir_lock(moonlight_dir: &Path) -> Option<std::fs::File> {
 }
 
 /// 清理所有旧版/现行托管便携目录中的明文 INI；只扫描一层目录，且绝不跟随符号链接或重解析点。
-fn cleanup_all_managed_portable_inis(moonlight_dir: &Path) -> Result<(), StreamError> {
+/// 新目录依赖 agent 专属标记；旧版 R4 目录仅接受本实例 DPAPI 状态中已知主机的精确净化名。
+fn cleanup_all_managed_portable_inis(
+    moonlight_dir: &Path,
+    known_legacy_dirs: &HashSet<String>,
+) -> Result<(), StreamError> {
     if !verify_managed_moonlight_root(moonlight_dir) {
         return Ok(());
     }
@@ -602,16 +646,34 @@ fn cleanup_all_managed_portable_inis(moonlight_dir: &Path) -> Result<(), StreamE
         if !is_safe_managed_dir(&meta) {
             continue;
         }
-        let marker = host_dir.join("portable.dat");
-        let managed = match is_managed_portable_marker(&marker) {
-            Ok(managed) => managed,
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
+        let agent_marker =
+            match is_agent_managed_marker(&host_dir.join(MANAGED_PORTABLE_MARKER_FILE)) {
+                Ok(managed) => managed,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    false
                 }
-                false
+            };
+        let legacy_name_matches = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| known_legacy_dirs.contains(name));
+        let legacy_marker = if legacy_name_matches {
+            match is_managed_portable_marker(&host_dir.join("portable.dat")) {
+                Ok(managed) => managed,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    false
+                }
             }
+        } else {
+            false
         };
+        let managed = agent_marker || legacy_marker;
         let sub_dir = host_dir.join("Moonlight Game Streaming Project");
         let sub_safe = match std::fs::symlink_metadata(&sub_dir) {
             Ok(meta) => is_safe_managed_dir(&meta),
@@ -1247,7 +1309,8 @@ pub struct StreamManager {
     first_pair_lock: TokioMutex<()>,
     owner_events: TokioMutex<()>,
     portable_lock: Arc<TokioMutex<()>>,
-    dir_lock: std::sync::Mutex<Option<std::fs::File>>,
+    dir_lock: Arc<std::sync::Mutex<Option<std::fs::File>>>,
+    shutting_down: Arc<AtomicBool>,
     inner: Arc<TokioMutex<ManagerInner>>,
 }
 
@@ -1261,9 +1324,16 @@ impl StreamManager {
         on_change: Option<StreamChangeCallback>,
     ) -> Self {
         let persisted = load_persisted_state(&moonlight_dir);
-        let dir_lock = std::sync::Mutex::new(try_acquire_managed_dir_lock(&moonlight_dir));
+        let known_legacy_dirs = persisted
+            .hosts
+            .keys()
+            .map(|host_id| sanitize_host_dir_name(host_id))
+            .collect();
+        let dir_lock = Arc::new(std::sync::Mutex::new(try_acquire_managed_dir_lock(
+            &moonlight_dir,
+        )));
         if dir_lock.lock().expect("managed dir lock").is_some()
-            && let Err(err) = cleanup_all_managed_portable_inis(&moonlight_dir)
+            && let Err(err) = cleanup_all_managed_portable_inis(&moonlight_dir, &known_legacy_dirs)
         {
             tracing::warn!(error = %err, "failed to clean legacy managed Moonlight INIs");
         }
@@ -1280,6 +1350,7 @@ impl StreamManager {
             owner_events: TokioMutex::new(()),
             portable_lock: Arc::new(TokioMutex::new(())),
             dir_lock,
+            shutting_down: Arc::new(AtomicBool::new(false)),
             inner: Arc::new(TokioMutex::new(ManagerInner {
                 persisted,
                 sessions: HashMap::new(),
@@ -1292,6 +1363,26 @@ impl StreamManager {
         if let Some(ref cb) = self.on_change {
             cb(host_id.to_owned());
         }
+    }
+
+    /// 所有便携 INI 写入、子进程启动与清理的共同前置条件。
+    fn ensure_dir_lock_and_open(&self) -> Result<(), StreamError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(StreamError::Internal(
+                "stream manager is shutting down".into(),
+            ));
+        }
+        if !self
+            .dir_lock
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+        {
+            return Err(StreamError::Internal(
+                "managed Moonlight directory lock is not held".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// 获取缓存的 Moonlight 版本（首次探测经 `spawn_blocking` 执行，绝不在 Tokio 工作线程同步执行子进程）。
@@ -1471,6 +1562,7 @@ impl StreamManager {
         params
             .validate()
             .map_err(|m| StreamError::InvalidParams(m.to_owned()))?;
+        self.ensure_dir_lock_and_open()?;
         let host_id = params.host_id.clone();
         let timeout_s = params.effective_timeout_s();
 
@@ -1511,6 +1603,7 @@ impl StreamManager {
         }
 
         let portable_guard = self.portable_lock.lock().await;
+        self.ensure_dir_lock_and_open()?;
         if !self.remote.host_exists(&host_id).await {
             return Err(StreamError::InvalidParams(format!(
                 "host '{host_id}' not found"
@@ -1582,6 +1675,7 @@ impl StreamManager {
             }
 
             // 规则 8：PIN 仅封装在 PairPin 中，绝不写入日志或错误文本。
+            self.ensure_dir_lock_and_open()?;
             let pin = generate_random_pin();
             let pair_proc = match self.runner.spawn_pair(&exe, &host_cwd, target_ip, &pin) {
                 Ok(p) => p,
@@ -1788,7 +1882,11 @@ impl StreamManager {
             };
 
             // 持久化前串行加锁并二次核验代次未被取消且主机仍存在。
+            // 同时持 portable_lock，确保 shutdown 要么等本次状态落盘后清理，要么先拒绝本次写入。
+            let _persist_portable_guard = self.portable_lock.lock().await;
+            self.ensure_dir_lock_and_open()?;
             let _persist_guard = self.persist_lock.lock().await;
+            self.ensure_dir_lock_and_open()?;
             let host_still_exists = self.remote.host_exists(&host_id).await;
             let next_persisted = {
                 let guard = self.inner.lock().await;
@@ -1856,6 +1954,7 @@ impl StreamManager {
                 return Err(StreamError::Internal(msg));
             }
             drop(_persist_guard);
+            drop(_persist_portable_guard);
 
             Ok(LocalStreamPairResult {
                 paired: true,
@@ -1866,11 +1965,20 @@ impl StreamManager {
         }
         .await;
 
-        let _portable_guard = self.portable_lock.lock().await;
-        if let Err(err) = self.cleanup_portable_ini_if_gen(&host_id, pair_gen).await {
-            tracing::warn!(host_id = %host_id, error = %err, "failed to clean portable Moonlight.ini after pairing");
+        if !self.shutting_down.load(Ordering::SeqCst)
+            && self
+                .dir_lock
+                .lock()
+                .map(|guard| guard.is_some())
+                .unwrap_or(false)
+        {
+            let _portable_guard = self.portable_lock.lock().await;
+            if self.ensure_dir_lock_and_open().is_ok()
+                && let Err(err) = self.cleanup_portable_ini_if_gen(&host_id, pair_gen).await
+            {
+                tracing::warn!(host_id = %host_id, error = %err, "failed to clean portable Moonlight.ini after pairing");
+            }
         }
-        drop(_portable_guard);
         if result.is_ok() {
             self.emit_change(&host_id);
         }
@@ -1888,6 +1996,7 @@ impl StreamManager {
                 "host_id must not be empty".into(),
             ));
         }
+        self.ensure_dir_lock_and_open()?;
         if !self.remote.host_exists(&host_id).await {
             return Err(StreamError::InvalidParams(format!(
                 "host '{host_id}' not found"
@@ -1983,6 +2092,7 @@ impl StreamManager {
                 "host_id must not be empty".into(),
             ));
         }
+        self.ensure_dir_lock_and_open()?;
         let stopped = self.stop_local_only(&host_id, None, None).await;
         let end_remote = params.end_remote_session.unwrap_or(false);
         let remote_ended = if end_remote {
@@ -2005,6 +2115,10 @@ impl StreamManager {
         new_endpoint_id: String,
         new_addr: SocketAddr,
     ) {
+        if let Err(err) = self.ensure_dir_lock_and_open() {
+            tracing::debug!(host_id = %host_id, error = %err, "ignoring endpoint change while stream manager is unavailable");
+            return;
+        }
         let new_ip = new_addr.ip();
         let (failover_gen, saved_opts) = {
             let mut guard = self.inner.lock().await;
@@ -2153,25 +2267,37 @@ impl StreamManager {
 
     /// 优雅停止全部已启动的本地 moonlight-qt 子进程（仅按精确 PID）。
     pub async fn shutdown(&self) {
+        // 先关闭所有新配对/启动/切流入口，再等待在途写入收束。
+        self.shutting_down.store(true, Ordering::SeqCst);
         let host_ids: Vec<String> = { self.inner.lock().await.sessions.keys().cloned().collect() };
         for hid in host_ids {
-            let _ = self.stop_local_only(&hid, None, None).await;
+            let _ = self.stop_local_only_for_shutdown(&hid, None, None).await;
         }
         let _portable_guard = self.portable_lock.lock().await;
         let has_active_session = self.inner.lock().await.sessions.values().any(|session| {
-            matches!(
-                session.state,
-                LocalStreamState::Pairing
-                    | LocalStreamState::Starting
-                    | LocalStreamState::Streaming
-                    | LocalStreamState::Failover
-            )
+            session.process.is_some()
+                || matches!(
+                    session.state,
+                    LocalStreamState::Pairing
+                        | LocalStreamState::Starting
+                        | LocalStreamState::Streaming
+                        | LocalStreamState::Failover
+                )
         });
         let owns_dir_lock = self.dir_lock.lock().expect("managed dir lock").is_some();
         if !has_active_session && owns_dir_lock {
+            let known_legacy_dirs = self
+                .inner
+                .lock()
+                .await
+                .persisted
+                .hosts
+                .keys()
+                .map(|host_id| sanitize_host_dir_name(host_id))
+                .collect();
             let moonlight_dir = self.moonlight_dir.clone();
             match tokio::task::spawn_blocking(move || {
-                cleanup_all_managed_portable_inis(&moonlight_dir)
+                cleanup_all_managed_portable_inis(&moonlight_dir, &known_legacy_dirs)
             })
             .await
             {
@@ -2184,6 +2310,7 @@ impl StreamManager {
                 }
             }
         }
+        // 清理必须在 portable_lock 与目录锁都仍持有时完成，之后才允许下一实例接管。
         if owns_dir_lock {
             *self.dir_lock.lock().expect("managed dir lock") = None;
         }
@@ -2198,6 +2325,7 @@ impl StreamManager {
         is_failover: bool,
         expected_gen: Option<u64>,
     ) -> Result<LocalStreamStartResult, StreamError> {
+        self.ensure_dir_lock_and_open()?;
         let (exe, _ver) = self
             .resolve_moonlight_exe()
             .await
@@ -2216,6 +2344,7 @@ impl StreamManager {
         }
 
         let portable_guard = self.portable_lock.lock().await;
+        self.ensure_dir_lock_and_open()?;
         let generation = self.gen_counter.fetch_add(1, Ordering::Relaxed);
         let (client_id, host_rec, old_proc, old_exit, old_place) = {
             let mut guard = self.inner.lock().await;
@@ -2279,6 +2408,7 @@ impl StreamManager {
         };
 
         // 准备期间若被 stop/remove 或另一启动取代，绝不复活进程。
+        self.ensure_dir_lock_and_open()?;
         let still_valid_before_spawn = self.remote.host_exists(host_id).await
             && self
                 .inner
@@ -2339,6 +2469,8 @@ impl StreamManager {
         // 零轮询退出监视：仅阻塞等待该子进程句柄退出。
         let exit_inner = self.inner.clone();
         let exit_portable = self.portable_lock.clone();
+        let exit_dir_lock = self.dir_lock.clone();
+        let exit_shutting_down = self.shutting_down.clone();
         let exit_host_dir = host_portable_dir(&self.moonlight_dir, host_id);
         let exit_proc = proc_arc.clone();
         let exit_host_id = host_id.to_owned();
@@ -2361,6 +2493,15 @@ impl StreamManager {
                 }
             };
             if !valid_exit {
+                return;
+            }
+            // shutdown 先标记关停再等待 portable_lock；若锁已释放，绝不能再碰目录。
+            if exit_shutting_down.load(Ordering::SeqCst)
+                || !exit_dir_lock
+                    .lock()
+                    .map(|guard| guard.is_some())
+                    .unwrap_or(false)
+            {
                 return;
             }
             let host_dir = exit_host_dir.clone();
@@ -2466,6 +2607,32 @@ impl StreamManager {
         expected_gen: Option<u64>,
     ) -> bool {
         let _portable_guard = self.portable_lock.lock().await;
+        if self.ensure_dir_lock_and_open().is_err() {
+            return false;
+        }
+        self.stop_local_only_locked(host_id, paused_by_owner, expected_gen)
+            .await
+    }
+
+    /// shutdown 已先标记关停；此变体只用于在仍持有目录锁时收束既有会话。
+    async fn stop_local_only_for_shutdown(
+        &self,
+        host_id: &str,
+        paused_by_owner: Option<&str>,
+        expected_gen: Option<u64>,
+    ) -> bool {
+        let _portable_guard = self.portable_lock.lock().await;
+        self.stop_local_only_locked(host_id, paused_by_owner, expected_gen)
+            .await
+    }
+
+    /// 调用方必须持有 `portable_lock`；关停变体还必须仍持有目录锁。
+    async fn stop_local_only_locked(
+        &self,
+        host_id: &str,
+        paused_by_owner: Option<&str>,
+        expected_gen: Option<u64>,
+    ) -> bool {
         let (proc_opt, pair_cancel_opt, exit_opt, place_opt, was_active, stop_gen) = {
             let mut guard = self.inner.lock().await;
             let Some(sess) = guard.sessions.get_mut(host_id) else {
@@ -2668,6 +2835,10 @@ mod tests {
         )
         .unwrap();
         assert!(cwd.join("portable.dat").is_file());
+        assert_eq!(
+            std::fs::read(cwd.join(MANAGED_PORTABLE_MARKER_FILE)).unwrap(),
+            MANAGED_PORTABLE_MARKER_CONTENT
+        );
         let written = std::fs::read_to_string(
             cwd.join("Moonlight Game Streaming Project")
                 .join("Moonlight.ini"),
@@ -2731,17 +2902,45 @@ mod tests {
         let dir = TempDir::new("portable-cleanup-legacy");
         let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
         let legacy = dir.0.join("hosts").join("legacy_host");
+        let new_managed = dir.0.join("hosts").join("new_managed");
+        let foreign = dir.0.join("hosts").join("foreign_portable");
         let unmanaged = dir.0.join("hosts").join("unmanaged_dir");
         let legacy_ini = portable_ini_path(&legacy);
-        let legacy_bak = crate::win32::atomic::backup_path_for(&legacy_ini);
+        let new_managed_ini = portable_ini_path(&new_managed);
+        let foreign_ini = portable_ini_path(&foreign);
         let unmanaged_ini = portable_ini_path(&unmanaged);
-        let unmanaged_bak = crate::win32::atomic::backup_path_for(&unmanaged_ini);
-        for ini in [&legacy_ini, &unmanaged_ini] {
+        for host_dir in [&legacy, &new_managed, &foreign, &unmanaged] {
+            let ini = portable_ini_path(host_dir);
             std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
-            std::fs::write(ini, b"managed-or-user").unwrap();
-            std::fs::write(crate::win32::atomic::backup_path_for(ini), b"backup").unwrap();
+            std::fs::write(&ini, b"managed-or-user").unwrap();
+            std::fs::write(crate::win32::atomic::backup_path_for(&ini), b"backup").unwrap();
         }
         std::fs::write(legacy.join("portable.dat"), b"1").unwrap();
+        std::fs::write(foreign.join("portable.dat"), b"1").unwrap();
+        std::fs::write(
+            new_managed.join(MANAGED_PORTABLE_MARKER_FILE),
+            MANAGED_PORTABLE_MARKER_CONTENT,
+        )
+        .unwrap();
+        save_persisted_state(
+            &dir.0,
+            &PersistedMoonlightState {
+                client: None,
+                hosts: HashMap::from([(
+                    "legacy_host".into(),
+                    PairedHostRecord {
+                        host_id: "legacy_host".into(),
+                        hostname: "Legacy".into(),
+                        uuid: "legacy-uuid".into(),
+                        mac: String::new(),
+                        srvcert: "legacy-cert".into(),
+                        nvidiasw: false,
+                        client_name: "CKROG14AIR".into(),
+                    },
+                )]),
+            },
+        )
+        .unwrap();
 
         let mgr = StreamManager::new(
             dir.0.clone(),
@@ -2750,80 +2949,108 @@ mod tests {
             MockRunner::new(),
             None,
         );
-        assert!(
-            !legacy_ini.exists(),
-            "startup must remove legacy managed INI"
-        );
-        assert!(
-            !legacy_bak.exists(),
-            "startup must remove legacy managed INI backup"
-        );
-        assert!(
-            unmanaged_ini.exists(),
-            "unmanaged user INI must remain untouched"
-        );
-        assert!(
-            unmanaged_bak.exists(),
-            "unmanaged user INI backup must remain untouched"
-        );
+        for ini in [&legacy_ini, &new_managed_ini] {
+            assert!(!ini.exists(), "startup must remove agent-owned INI");
+            assert!(!crate::win32::atomic::backup_path_for(ini).exists());
+        }
+        for ini in [&foreign_ini, &unmanaged_ini] {
+            assert!(ini.exists(), "unowned INI must remain untouched");
+            assert!(crate::win32::atomic::backup_path_for(ini).exists());
+        }
 
-        std::fs::create_dir_all(legacy_ini.parent().unwrap()).unwrap();
-        std::fs::write(&legacy_ini, b"managed").unwrap();
-        std::fs::write(&legacy_bak, b"backup").unwrap();
+        for host_dir in [&legacy, &new_managed] {
+            let ini = portable_ini_path(host_dir);
+            std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+            std::fs::write(&ini, b"managed").unwrap();
+            std::fs::write(crate::win32::atomic::backup_path_for(&ini), b"backup").unwrap();
+        }
         mgr.shutdown().await;
-        assert!(!legacy_ini.exists(), "shutdown must remove managed INI");
-        assert!(
-            !legacy_bak.exists(),
-            "shutdown must remove managed INI backup"
-        );
-        assert!(unmanaged_ini.exists());
-        assert!(unmanaged_bak.exists());
+        for ini in [&legacy_ini, &new_managed_ini] {
+            assert!(!ini.exists(), "shutdown must remove agent-owned INI");
+            assert!(!crate::win32::atomic::backup_path_for(ini).exists());
+        }
+        for ini in [&foreign_ini, &unmanaged_ini] {
+            assert!(ini.exists());
+            assert!(crate::win32::atomic::backup_path_for(ini).exists());
+        }
     }
 
     #[tokio::test]
-    async fn second_instance_without_dir_lock_never_cleans_first_instance_ini() {
+    async fn first_instance_creates_and_locks_missing_dir_and_rejects_second_instance() {
         let dir = TempDir::new("portable-cleanup-dir-lock");
+        let moonlight_dir = dir.0.join("new-config").join("moonlight");
+        assert!(!moonlight_dir.exists());
         let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let runner = MockRunner::new();
         let first = StreamManager::new(
-            dir.0.clone(),
+            moonlight_dir.clone(),
             "CKROG14AIR".into(),
             remote.clone(),
-            MockRunner::new(),
+            runner.clone(),
             None,
+        );
+        assert!(
+            moonlight_dir.is_dir(),
+            "first instance must create the managed root"
         );
         assert!(first.dir_lock.lock().unwrap().is_some());
 
-        let host_dir = host_portable_dir(&dir.0, "mac-mini-m4");
+        let host_dir = host_portable_dir(&moonlight_dir, "mac-mini-m4");
         let ini = portable_ini_path(&host_dir);
         std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
         std::fs::write(host_dir.join("portable.dat"), b"1").unwrap();
+        std::fs::write(
+            host_dir.join(MANAGED_PORTABLE_MARKER_FILE),
+            MANAGED_PORTABLE_MARKER_CONTENT,
+        )
+        .unwrap();
         std::fs::write(&ini, b"in-use").unwrap();
 
         let second = StreamManager::new(
-            dir.0.clone(),
+            moonlight_dir.clone(),
             "CKROG14AIR".into(),
             remote.clone(),
-            MockRunner::new(),
+            runner.clone(),
             None,
         );
         assert!(second.dir_lock.lock().unwrap().is_none());
-        second.shutdown().await;
         assert!(
-            std::fs::read(&ini).unwrap().as_slice() == b"in-use",
+            second
+                .pair(LocalStreamPairParams {
+                    host_id: "mac-mini-m4".into(),
+                    timeout_s: None,
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            second
+                .start(LocalStreamStartParams {
+                    host_id: "mac-mini-m4".into(),
+                    display_mode: None,
+                    resolution: None,
+                    fps: None,
+                    bitrate_kbps: None,
+                    absolute_mouse: None,
+                    monitor_id: None,
+                })
+                .await
+                .is_err()
+        );
+        second.shutdown().await;
+        assert_eq!(
+            std::fs::read(&ini).unwrap().as_slice(),
+            b"in-use",
             "a rejected second instance must not clean the first instance's INI"
         );
+        assert_eq!(runner.spawned_pair_count.load(Ordering::SeqCst), 0);
+        assert!(runner.spawned_streams.lock().unwrap().is_empty());
 
         first.shutdown().await;
         assert!(!ini.exists(), "the lock owner must clean its managed INI");
         assert!(first.dir_lock.lock().unwrap().is_none());
 
-        let third = StreamManager::new(
-            dir.0.clone(),
-            "CKROG14AIR".into(),
-            remote,
-            MockRunner::new(),
-            None,
-        );
+        let third = StreamManager::new(moonlight_dir, "CKROG14AIR".into(), remote, runner, None);
         assert!(
             third.dir_lock.lock().unwrap().is_some(),
             "shutdown must release the exclusive directory lock"
@@ -2831,26 +3058,85 @@ mod tests {
         third.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn shutdown_blocks_pair_and_start_before_and_after_completion() {
+        let dir = TempDir::new("portable-shutdown-gate");
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let runner = MockRunner::new();
+        let mgr = Arc::new(StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote,
+            runner.clone(),
+            None,
+        ));
+        let portable_guard = mgr.portable_lock.lock().await;
+        let shutdown_mgr = mgr.clone();
+        let shutdown = tokio::spawn(async move { shutdown_mgr.shutdown().await });
+        for _ in 0..100 {
+            if mgr.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(mgr.shutting_down.load(Ordering::SeqCst));
+
+        let pair = LocalStreamPairParams {
+            host_id: "mac-mini-m4".into(),
+            timeout_s: None,
+        };
+        let start = LocalStreamStartParams {
+            host_id: "mac-mini-m4".into(),
+            display_mode: None,
+            resolution: None,
+            fps: None,
+            bitrate_kbps: None,
+            absolute_mouse: None,
+            monitor_id: None,
+        };
+        assert!(mgr.pair(pair.clone()).await.is_err());
+        assert!(mgr.start(start.clone()).await.is_err());
+        drop(portable_guard);
+        tokio::time::timeout(Duration::from_secs(2), shutdown)
+            .await
+            .expect("shutdown must finish")
+            .unwrap();
+
+        assert!(mgr.pair(pair).await.is_err());
+        assert!(mgr.start(start).await.is_err());
+        assert_eq!(runner.spawned_pair_count.load(Ordering::SeqCst), 0);
+        assert!(runner.spawned_streams.lock().unwrap().is_empty());
+        assert!(!portable_ini_path(&host_portable_dir(&dir.0, "mac-mini-m4")).exists());
+    }
+
     #[test]
-    fn cleanup_requires_exact_agent_portable_marker_contents() {
+    fn cleanup_requires_exact_agent_managed_marker_contents() {
         let dir = TempDir::new("portable-cleanup-marker");
-        let markers: [Option<&[u8]>; 4] = [None, Some(b""), Some(b"0"), Some(b"true")];
+        let markers: [Option<&[u8]>; 5] = [
+            None,
+            Some(b""),
+            Some(b"workstation-hub-managed-portable-v1"),
+            Some(b"workstation-hub-managed-portable-v2\n"),
+            Some(MANAGED_PORTABLE_MARKER_CONTENT),
+        ];
         for (index, marker) in markers.iter().enumerate() {
             let host_dir = dir.0.join("hosts").join(format!("host-{index}"));
             let ini = portable_ini_path(&host_dir);
             std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
             std::fs::write(&ini, b"user-or-unmanaged").unwrap();
+            std::fs::write(host_dir.join("portable.dat"), b"1").unwrap();
             if let Some(contents) = marker {
-                std::fs::write(host_dir.join("portable.dat"), contents).unwrap();
+                std::fs::write(host_dir.join(MANAGED_PORTABLE_MARKER_FILE), contents).unwrap();
             }
         }
 
-        cleanup_all_managed_portable_inis(&dir.0).unwrap();
+        cleanup_all_managed_portable_inis(&dir.0, &HashSet::new()).unwrap();
         for index in 0..markers.len() {
             let ini = portable_ini_path(&dir.0.join("hosts").join(format!("host-{index}")));
-            assert!(
+            assert_eq!(
                 ini.exists(),
-                "marker case {index} must not be treated as agent-owned"
+                index + 1 != markers.len(),
+                "only the exact agent marker case {index} may be treated as agent-owned"
             );
         }
     }
@@ -2862,6 +3148,11 @@ mod tests {
         let ini = portable_ini_path(&host_dir);
         std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
         std::fs::write(host_dir.join("portable.dat"), b"1").unwrap();
+        std::fs::write(
+            host_dir.join(MANAGED_PORTABLE_MARKER_FILE),
+            MANAGED_PORTABLE_MARKER_CONTENT,
+        )
+        .unwrap();
         let outside = dir.0.join("outside.ini");
         std::fs::write(&outside, b"user-data").unwrap();
 
@@ -2874,7 +3165,7 @@ mod tests {
             Err(err) => panic!("create test symlink failed: {err}"),
         }
 
-        cleanup_all_managed_portable_inis(&dir.0).unwrap();
+        cleanup_all_managed_portable_inis(&dir.0, &HashSet::new()).unwrap();
         assert_eq!(std::fs::read(&outside).unwrap().as_slice(), b"user-data");
         assert!(
             std::fs::symlink_metadata(&ini)
@@ -2898,7 +3189,7 @@ mod tests {
         let linked_root = dir.0.join("linked-moonlight");
         std::os::unix::fs::symlink(&outside, &linked_root).unwrap();
 
-        cleanup_all_managed_portable_inis(&linked_root).unwrap();
+        cleanup_all_managed_portable_inis(&linked_root, &HashSet::new()).unwrap();
         assert_eq!(std::fs::read(&ini).unwrap().as_slice(), b"user-data");
     }
 
@@ -2927,7 +3218,7 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        cleanup_all_managed_portable_inis(&linked_root).unwrap();
+        cleanup_all_managed_portable_inis(&linked_root, &HashSet::new()).unwrap();
         assert_eq!(std::fs::read(&ini).unwrap().as_slice(), b"user-data");
         std::fs::remove_dir(&linked_root).unwrap();
     }
@@ -4009,21 +4300,12 @@ mod tests {
     #[tokio::test]
     async fn pair_prepare_error_cancel_during_pair_and_failover_error_never_stick() {
         // 1. prepare_host_portable_dir 失败必须标 Error，绝不卡在 Pairing。
-        let dir_file = std::env::temp_dir().join(format!(
-            "wsh-stream-file-blocker-{}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        std::fs::write(&dir_file, b"not a directory").unwrap();
+        let dir = TempDir::new("pair-prepare-error");
+        // 根目录锁正常持有，但 hosts 路径被文件占满，确保失败发生在准备便携目录阶段。
+        std::fs::write(dir.0.join("hosts"), b"not a directory").unwrap();
         let remote1 = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
         let runner1 = MockRunner::new();
-        let mgr1 = StreamManager::new(
-            dir_file.clone(),
-            "CKROG14AIR".into(),
-            remote1,
-            runner1,
-            None,
-        );
+        let mgr1 = StreamManager::new(dir.0.clone(), "CKROG14AIR".into(), remote1, runner1, None);
         let err = mgr1
             .pair(LocalStreamPairParams {
                 host_id: "mac-mini-m4".into(),
@@ -4036,7 +4318,6 @@ mod tests {
             mgr1.stream_summary("mac-mini-m4").await.state,
             LocalStreamState::Error
         );
-        let _ = std::fs::remove_file(&dir_file);
 
         // 2. pair 期间 stop_local_only（或 hosts.remove）取消配对：stop 返回 true、调用 pair_cancel、精确 PID 查杀、且绝不落盘。
         struct GatePairRemote {

@@ -477,6 +477,21 @@ impl PolicyEngine {
             _ => {}
         }
 
+        // 亮屏/解锁必须先取消待执行熄屏任务，再进入可能缓慢的远端状态上报。
+        let cancel_pending_display_off = matches!(
+            &event,
+            SensorEvent::DisplayState {
+                state: 1 | 2,
+                initial: false,
+            } | SensorEvent::SessionUnlocked
+        );
+        if cancel_pending_display_off {
+            let mut st = self.state.lock().await;
+            for (_, (_, handle)) in st.pending_display_off.drain() {
+                handle.abort();
+            }
+        }
+
         // 2. 推导并上报主控端电源状态（`policy.report_master_state`）。
         if let Some(next_master_state) = derive_master_state(&event) {
             let should_report = {
@@ -577,19 +592,10 @@ impl PolicyEngine {
             } => {
                 let mut st = self.state.lock().await;
                 st.last_display_state = Some(state);
-                if state == 1 {
-                    // 显示器重新亮起：立即取消尚在 coalesce_ms 窗口或授权等待中的熄屏防抖任务。
-                    for (_, (_, h)) in st.pending_display_off.drain() {
-                        h.abort();
-                    }
-                }
             }
             SensorEvent::SessionUnlocked => {
                 let matched = {
-                    let mut st = self.state.lock().await;
-                    for (_, (_, h)) in st.pending_display_off.drain() {
-                        h.abort();
-                    }
+                    let st = self.state.lock().await;
                     st.file
                         .rules
                         .iter()
@@ -1226,6 +1232,8 @@ mod tests {
         calls: StdMutex<Vec<RecordedCall>>,
         authorization_started: Arc<tokio::sync::Notify>,
         authorization_release: Arc<tokio::sync::Notify>,
+        report_started: Arc<tokio::sync::Notify>,
+        report_release: Arc<tokio::sync::Notify>,
     }
 
     impl AuthorizationBlockingExecutor {
@@ -1234,6 +1242,8 @@ mod tests {
                 calls: StdMutex::new(Vec::new()),
                 authorization_started: Arc::new(tokio::sync::Notify::new()),
                 authorization_release: Arc::new(tokio::sync::Notify::new()),
+                report_started: Arc::new(tokio::sync::Notify::new()),
+                report_release: Arc::new(tokio::sync::Notify::new()),
             }
         }
     }
@@ -1270,13 +1280,22 @@ mod tests {
         fn report_master_state(
             &self,
             _host_id: &str,
-            _state: MasterState,
+            state: MasterState,
         ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
-            Box::pin(async { Ok(()) })
+            if state != MasterState::Awake {
+                return Box::pin(async { Ok(()) });
+            }
+            let started = self.report_started.clone();
+            let release = self.report_release.clone();
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(())
+            })
         }
 
         fn active_hosts(&self) -> BoxFuture<'_, Vec<String>> {
-            Box::pin(async { Vec::new() })
+            Box::pin(async { vec!["mac-mini-m4".into()] })
         }
 
         fn display_sleep_allowed(&self, _host_id: &str) -> BoxFuture<'_, bool> {
@@ -1339,11 +1358,11 @@ actions = [
                 rand::random::<u64>()
             ));
             let exec = Arc::new(AuthorizationBlockingExecutor::new());
-            let engine = PolicyEngine::from_file(
+            let engine = Arc::new(PolicyEngine::from_file(
                 AgentPaths::from_root(&root),
                 PoliciesFile::from_toml_str(POLICIES).unwrap(),
                 exec.clone(),
-            );
+            ));
             engine
                 .on_sensor_event(SensorEvent::DisplayState {
                     state: 0,
@@ -1357,16 +1376,29 @@ actions = [
             .await
             .expect("display-off task must reach authorization");
 
-            if unlock {
-                engine.on_sensor_event(SensorEvent::SessionUnlocked).await;
-            } else {
-                engine
-                    .on_sensor_event(SensorEvent::DisplayState {
-                        state: 1,
-                        initial: false,
-                    })
-                    .await;
-            }
+            let wake_engine = engine.clone();
+            let wake = tokio::spawn(async move {
+                if unlock {
+                    wake_engine
+                        .on_sensor_event(SensorEvent::SessionUnlocked)
+                        .await;
+                } else {
+                    wake_engine
+                        .on_sensor_event(SensorEvent::DisplayState {
+                            state: 1,
+                            initial: false,
+                        })
+                        .await;
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(2), exec.report_started.notified())
+                .await
+                .expect("wake/unlock must reach the blocked Awake report");
+            assert!(
+                engine.state.lock().await.pending_display_off.is_empty(),
+                "pending display-off must be cancelled before Awake reporting completes"
+            );
+
             exec.authorization_release.notify_one();
             tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -1385,6 +1417,11 @@ actions = [
                 engine.state.lock().await.pending_display_off.is_empty(),
                 "cancelled pending display-off entry must be removed"
             );
+            exec.report_release.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), wake)
+                .await
+                .expect("wake/unlock event must finish after report release")
+                .unwrap();
             engine.shutdown().await;
         }
     }

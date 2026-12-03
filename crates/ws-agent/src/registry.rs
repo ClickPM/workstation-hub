@@ -261,6 +261,27 @@ struct RegistryState {
     next_actor_generation: u64,
 }
 
+/// 轻量信道状态快照；用于在装饰期间复核 Hosts/Channels 仍来自同一份状态。
+#[derive(Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ChannelStateSnapshot {
+    state: ChannelState,
+    active_endpoint_id: Option<String>,
+    standby_endpoint_id: Option<String>,
+    forced_endpoint_id: Option<String>,
+}
+
+impl ChannelStateSnapshot {
+    fn from_status(status: &ChannelStatus) -> Self {
+        Self {
+            state: status.state,
+            active_endpoint_id: status.active_endpoint_id().map(ToOwned::to_owned),
+            standby_endpoint_id: status.standby_endpoint_id().map(ToOwned::to_owned),
+            forced_endpoint_id: status.forced_endpoint.clone(),
+        }
+    }
+}
+
 /// 主机行发布代际门禁结果。
 pub enum PublishOutcome {
     Published,
@@ -605,27 +626,40 @@ impl HostRegistry {
     }
 
     /// 在单次注册表锁内同时采样主机行、信道行、结构代次与 Actor 代次。
+    /// `watch` 状态只读一次，Hosts 与 Channels 必须共享同一份 `ChannelStatus`。
     pub async fn host_and_channel_snapshot(
         &self,
         host_id: &str,
-    ) -> Option<(u64, u64, LocalHostSummary, LocalChannelSnapshot)> {
+    ) -> Option<(
+        u64,
+        u64,
+        Option<ChannelStateSnapshot>,
+        LocalHostSummary,
+        LocalChannelSnapshot,
+    )> {
         let st = self.state.lock().await;
         let host = st.file.hosts.iter().find(|host| host.id == host_id)?;
         let actor = st.actors.get(host_id);
+        let status = actor
+            .and_then(|actor| actor.handle.as_ref())
+            .map(|handle| handle.status().borrow().clone());
+        let state_snapshot = status.as_ref().map(ChannelStateSnapshot::from_status);
         Some((
             st.host_revisions.get(host_id).copied().unwrap_or(0),
             st.actor_generations.get(host_id).copied().unwrap_or(0),
-            build_host_summary(host, actor, self.cfg.env.as_ref()),
-            build_channel_snapshot(host, actor),
+            state_snapshot,
+            build_host_summary_from_status(host, status.as_ref(), self.cfg.env.as_ref()),
+            build_channel_snapshot_from_status(host, status.as_ref()),
         ))
     }
 
-    /// 在注册表锁内同时复核主机结构代次与 Actor 代次后同步发布。
+    /// 在注册表锁内同时复核主机结构代次、Actor 代次与装饰前信道状态后同步发布。
     pub async fn publish_if_host_and_actor_match(
         &self,
         host_id: &str,
         expected_rev: u64,
         expected_actor_gen: u64,
+        expected_status: Option<&ChannelStateSnapshot>,
         publish: impl FnOnce(),
     ) -> PublishOutcome {
         let st = self.state.lock().await;
@@ -637,22 +671,39 @@ impl HostRegistry {
         if st.actor_generations.get(host_id).copied().unwrap_or(0) != expected_actor_gen {
             return PublishOutcome::ActorChanged;
         }
+        let current_status = st
+            .actors
+            .get(host_id)
+            .and_then(|actor| actor.handle.as_ref())
+            .map(|handle| handle.status().borrow().clone());
+        let current_snapshot = current_status
+            .as_ref()
+            .map(ChannelStateSnapshot::from_status);
+        if expected_status != current_snapshot.as_ref() {
+            return PublishOutcome::ActorChanged;
+        }
         publish();
         PublishOutcome::Published
     }
 
-    /// 在注册表状态锁内逐主机复核代次，只把仍匹配的主机交给发布闭包。
+    /// 在注册表状态锁内逐主机复核自身及全部 `via_host` 依赖代次，只把仍匹配的主机交给发布闭包。
     pub async fn publish_for_matching_host_revisions(
         &self,
-        expected_revisions: &HashMap<String, u64>,
+        expected_revisions: &HashMap<String, Vec<(String, u64)>>,
         publish: impl FnOnce(&HashSet<String>),
     ) {
         let st = self.state.lock().await;
         let matching: HashSet<String> = expected_revisions
             .iter()
-            .filter(|(host_id, expected_revision)| {
+            .filter(|(host_id, required_revisions)| {
                 st.file.hosts.iter().any(|host| &host.id == *host_id)
-                    && st.host_revisions.get(*host_id).copied().unwrap_or(0) == **expected_revision
+                    && required_revisions
+                        .iter()
+                        .all(|(required_id, expected_revision)| {
+                            st.file.hosts.iter().any(|host| &host.id == required_id)
+                                && st.host_revisions.get(required_id).copied().unwrap_or(0)
+                                    == *expected_revision
+                        })
             })
             .map(|(host_id, _)| host_id.clone())
             .collect();
@@ -965,28 +1016,45 @@ impl HostRegistry {
         Ok(LocalHostsRemoveResult { removed: true })
     }
 
-    /// 并发诊断全部或指定主机端点（`hosts.check`），同时返回探测前的主机结构代次。
+    /// 并发诊断全部或指定主机端点（`hosts.check`），同时返回探测前每台主机自身及 `via_host` 依赖的代次。
     pub async fn check_hosts_with_revisions(
         &self,
         host_id: Option<&str>,
-    ) -> Result<(LocalHostsCheckResult, HashMap<String, u64>), RegistryError> {
+    ) -> Result<(LocalHostsCheckResult, HashMap<String, Vec<(String, u64)>>), RegistryError> {
         let (targets, revisions) = {
             let st = self.state.lock().await;
             let targets: Vec<HostConfig> = match host_id {
                 Some(id) => {
-                    let Some(h) = st.file.hosts.iter().find(|h| h.id == id) else {
+                    let Some(host) = st.file.hosts.iter().find(|host| host.id == id) else {
                         return Err(RegistryError::HostNotFound(id.to_owned()));
                     };
-                    vec![h.clone()]
+                    vec![host.clone()]
                 }
                 None => st.file.hosts.clone(),
             };
             let revisions = targets
                 .iter()
                 .map(|host| {
+                    let mut required = HashSet::new();
+                    required.insert(host.id.clone());
+                    required.extend(
+                        host.endpoints
+                            .iter()
+                            .filter_map(|endpoint| endpoint.via_host.clone()),
+                    );
+                    let mut required: Vec<String> = required.into_iter().collect();
+                    required.sort();
                     (
                         host.id.clone(),
-                        st.host_revisions.get(&host.id).copied().unwrap_or(0),
+                        required
+                            .into_iter()
+                            .map(|required_id| {
+                                (
+                                    required_id.clone(),
+                                    st.host_revisions.get(&required_id).copied().unwrap_or(0),
+                                )
+                            })
+                            .collect(),
                     )
                 })
                 .collect();
@@ -1626,16 +1694,22 @@ fn build_host_summary(
     env: &dyn NetEnvironment,
 ) -> LocalHostSummary {
     let status = actor
-        .and_then(|a| a.handle.as_ref())
-        .map(|h| h.status().borrow().clone());
-    let state = map_channel_state(host.enabled, status.as_ref());
-    let active_endpoint_id = status
-        .as_ref()
-        .and_then(|s| s.active_endpoint_id().map(ToOwned::to_owned));
-    let standby_endpoint_id = status
-        .as_ref()
-        .and_then(|s| s.standby_endpoint_id().map(ToOwned::to_owned));
+        .and_then(|actor| actor.handle.as_ref())
+        .map(|handle| handle.status().borrow().clone());
+    build_host_summary_from_status(host, status.as_ref(), env)
+}
 
+fn build_host_summary_from_status(
+    host: &HostConfig,
+    status: Option<&ChannelStatus>,
+    env: &dyn NetEnvironment,
+) -> LocalHostSummary {
+    let state = map_channel_state(host.enabled, status);
+
+    let active_endpoint_id =
+        status.and_then(|status| status.active_endpoint_id().map(ToOwned::to_owned));
+    let standby_endpoint_id =
+        status.and_then(|status| status.standby_endpoint_id().map(ToOwned::to_owned));
     let endpoints = host
         .endpoints
         .iter()
@@ -1691,24 +1765,30 @@ fn build_channel_snapshot(
     actor: Option<&HostActorEntry>,
 ) -> LocalChannelSnapshot {
     let status = actor
-        .and_then(|a| a.handle.as_ref())
-        .map(|h| h.status().borrow().clone());
-    let state = map_channel_state(host.enabled, status.as_ref());
-    let active_kind = status.as_ref().and_then(|s| {
-        s.active
-            .and_then(|i| s.endpoints.get(i))
-            .map(|e| LocalLinkKind::from(e.kind))
+        .and_then(|actor| actor.handle.as_ref())
+        .map(|handle| handle.status().borrow().clone());
+    build_channel_snapshot_from_status(host, status.as_ref())
+}
+
+fn build_channel_snapshot_from_status(
+    host: &HostConfig,
+    status: Option<&ChannelStatus>,
+) -> LocalChannelSnapshot {
+    let state = map_channel_state(host.enabled, status);
+    let active_kind = status.and_then(|status| {
+        status
+            .active
+            .and_then(|index| status.endpoints.get(index))
+            .map(|endpoint| LocalLinkKind::from(endpoint.kind))
     });
     LocalChannelSnapshot {
         host_id: host.id.clone(),
         state,
         active_endpoint_id: status
-            .as_ref()
-            .and_then(|s| s.active_endpoint_id().map(ToOwned::to_owned)),
+            .and_then(|status| status.active_endpoint_id().map(ToOwned::to_owned)),
         standby_endpoint_id: status
-            .as_ref()
-            .and_then(|s| s.standby_endpoint_id().map(ToOwned::to_owned)),
-        forced_endpoint_id: status.as_ref().and_then(|s| s.forced_endpoint.clone()),
+            .and_then(|status| status.standby_endpoint_id().map(ToOwned::to_owned)),
+        forced_endpoint_id: status.and_then(|status| status.forced_endpoint.clone()),
         active_kind,
         rtt_ms: None,
     }

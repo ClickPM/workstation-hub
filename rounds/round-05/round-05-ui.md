@@ -93,6 +93,17 @@
   6. `[high]` `crates/ws-agent/src/main.rs:1659–1723` 单机 RTT 变化导致用旧整行覆盖他机新状态 → **采纳** → 按主机缓存待发增量，仅发布自身 RTT 缓存确有变化且代次匹配的主机；补测 `hosts_check_emits_only_hosts_whose_cached_rtt_changed`。
   7. `[P2]` `client-odin/ui/mock_state_test.odin:113–121` 草稿保留测试未经过实际提交路径 → **采纳** → 在 `r5_endpoints.odin` 抽出生产提交辅助 `try_accept_endpoint_draft` 并在单测中真实触发断言不发射 `Endpoints_Add`、原输入保留且编辑器仍打开（`test_endpoint_draft_submission_preserves_rejected_input`）。
 
+### 第 4 轮（整改 diff `4d26e53..HEAD`，基线 `9331192`，2026-12-04）
+
+- **执行器**：独立只读 T3 审查任务，`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`，非 CLIProxy）；审查前后核验 `HEAD=93311922da4673a7c727cb74071de45229435005`、`git status --porcelain` 均为空。
+- **结论**：`findings: 6（high 6 / P2 0 / P3 0）` — 全部 6 条采纳并按最小修复整改。
+  1. `[high]` `crates/ws-agent/src/stream.rs:504,1264` / `main.rs:2377,2426` 首次启动缺 `moonlight` 目录未持锁 → **采纳** → `try_acquire_managed_dir_lock` 安全创建缺省目录后校验并加锁，配对/串流/切流/清理均以持锁为前置条件；补测 `first_instance_creates_and_locks_missing_dir_and_rejects_second_instance`。
+  2. `[high]` `crates/ws-agent/src/main.rs:2540–2541` / `stream.rs:2155–2189` 关停清理期间仍可受理新启动 → **采纳** → 引入 `shutting_down` 原子关停门，关停入口第一时间拒接新配对/启动/切流并收束在途写路径后再停会话、清理 INI、最后释放目录锁；补测 `shutdown_blocks_pair_and_start_before_and_after_completion`。
+  3. `[high]` `crates/ws-agent/src/stream.rs:480–500,605–634` 通用 `portable.dat` 不能证明目录归 agent 托管 → **采纳** → 写入专属标记 `.ws-agent-managed`，批量清理仅认专属标记或 `persisted.hosts` 已知历史配对目录名 + `portable.dat`；补测 `startup_and_shutdown_cleanup_all_managed_portable_inis_only`、`cleanup_requires_exact_agent_managed_marker_contents`。
+  4. `[high]` `crates/ws-agent/src/policy.rs:496,581–592` 亮屏/解锁被 `report_master_state(Awake)` 挡在取消逻辑前 → **采纳** → 亮屏/解锁先立即取消待执行熄屏任务再上报远端状态；强化回归测试 `display_off_authorization_wait_remains_cancellable_by_wake_or_unlock`（保持 `Awake` 上报在途阻塞）。
+  5. `[high]` `crates/ws-agent/src/registry.rs:608–640` / `main.rs:745–804` 端点保存可能混发不同 `ChannelStatus` 的 `Hosts`/`Channels`/`Health` → **采纳** → 单次读取 `ChannelStatus` 同时构造 `Hosts`/`Channels` 并推导 `Health`，发布前比对 `ChannelStateSnapshot` 变化即重采样；补测 `hosts_put_resamples_same_actor_status_before_publishing_hosts_channels_health`。
+  6. `[high]` `crates/ws-agent/src/main.rs:1731–1770` / `registry.rs:645–660` 全量 `hosts.check` 未校验 `via_host` 依赖代次 → **采纳** → 逐主机核验自身与全部 `via_host` 依赖代次，跳过受影响主机、正常发布无关主机；补测 `hosts_check_skips_via_host_dependents_but_publishes_independent_host`。
+
 ## 实测与现场批次
 
 - 批次 1（PR #6 剪贴板，隔离工作树）：ROG `cargo test -p ws-agent --locked clipboard` 33/33 通过、`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过、`git diff --check` 通过；Mac mini 隔离 `/tmp/ws-r5-ui-1796260635-r5batch` `cargo test -p ws-daemon --lib --locked clipboard` 18/18 通过。
@@ -142,6 +153,9 @@
   - **第 3 轮审查整改后复测（2026-12-04）**：
     - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **368 passed**，含 Windows junction 回归）；`odin test client-odin/ipc` **40/40（0 泄漏）**、`odin test client-odin/ui` **8/8（0 泄漏）**；`client-odin/build.ps1` 普通与 `-Diagnostics` 均 **0 警告 / 0 错误**；
     - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（`ws-agent` 86+2 含 Unix symlink 回归、`ws-cli` 8、`ws-core`、`ws-daemon`、`ws-proto` 6+80，0 failed）。
+  - **第 4 轮审查整改后复测（2026-12-04）**：
+    - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **371 passed**）；`git diff --check` 通过；
+    - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（0 failed）。
   - **待现场批次项（未做不宣称通过）**：原生 Win↔Mac 双向文本/图片实际复制粘贴与延迟渲染、敏感格式实机剪贴板条目过滤、正式 SSH 安装到目标机的在途取消/回滚、传输峰值 RSS 实测、托盘交互与跨 DPI 拖动目视确认。
 
 单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。
