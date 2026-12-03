@@ -71,6 +71,15 @@
       "h": 900,
       "title": "08 设置 · 环境策略编辑器",
       "expand": "fill"
+    },
+    {
+      "file": "AddHostEndpoint.dc.html",
+      "x": 0,
+      "y": 4080,
+      "w": 1440,
+      "h": 900,
+      "title": "09 添加主机 · 添加端点（展开态）",
+      "expand": "fill"
     }
   ],
   "annotations": [
