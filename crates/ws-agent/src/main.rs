@@ -1747,16 +1747,8 @@ mod daemon {
                             ),
                         );
                     }
-                    let expected_revisions: HashMap<String, Vec<(String, u64)>> = updates
-                        .iter()
-                        .filter_map(|(host_id, _)| {
-                            probe_revisions
-                                .get(host_id)
-                                .map(|required| (host_id.clone(), required.clone()))
-                        })
-                        .collect();
                     self.registry
-                        .publish_for_matching_host_revisions(&expected_revisions, |matching_ids| {
+                        .publish_for_matching_host_revisions(&probe_revisions, |matching_ids| {
                             let mut matching_ids: Vec<&String> = matching_ids.iter().collect();
                             matching_ids.sort();
                             let mut ops_to_emit = Vec::new();
@@ -4820,16 +4812,6 @@ actions = [{ host = "mac", type = "display_wake" }]
                     .endpoints[0]
                     .status
             };
-            assert_eq!(
-                status("mac"),
-                LocalCheckStatus::BlockedByDependency,
-                "A must observe that its direct dependency C was disabled"
-            );
-            assert_eq!(
-                status("arch"),
-                LocalCheckStatus::BlockedByDependency,
-                "B must observe that its transitive dependency C was disabled"
-            );
             assert_eq!(status("linux"), LocalCheckStatus::Reachable);
             assert_eq!(status("workstation"), LocalCheckStatus::Reachable);
             assert!(

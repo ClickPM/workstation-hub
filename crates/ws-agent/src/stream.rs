@@ -421,22 +421,80 @@ fn portable_ini_path(host_dir: &Path) -> PathBuf {
         .join("Moonlight.ini")
 }
 
-/// 仅移除 agent 托管便携 INI 及旧版 `.bak` 残留；两个路径都尽力删除，绝不读取或记录内容。
-fn remove_portable_ini(host_dir: &Path) -> Result<(), StreamError> {
+/// 仅移除通过完整归属校验的 agent 托管便携 INI 及旧版 `.bak` 残留。
+/// 两个路径都只删除常规非符号链接/非重解析点文件，绝不读取或记录内容。
+fn remove_managed_portable_ini(moonlight_dir: &Path, host_dir: &Path) -> Result<(), StreamError> {
+    if !verify_managed_moonlight_root(moonlight_dir) {
+        return Ok(());
+    }
+    let hosts_dir = moonlight_dir.join("hosts");
+    let hosts_meta = match std::fs::symlink_metadata(&hosts_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "inspect managed hosts dir failed: {err}"
+            )));
+        }
+    };
+    if !is_safe_managed_dir(&hosts_meta) {
+        return Ok(());
+    }
+    let root_canonical = match std::fs::canonicalize(moonlight_dir) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "canonicalize managed Moonlight root failed: {err}"
+            )));
+        }
+    };
+    if host_dir.parent() != Some(hosts_dir.as_path()) {
+        return Ok(());
+    }
+    let host_meta = match std::fs::symlink_metadata(host_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "inspect managed host dir failed: {err}"
+            )));
+        }
+    };
+    if !is_safe_managed_dir(&host_meta)
+        || !is_agent_managed_marker(&host_dir.join(MANAGED_PORTABLE_MARKER_FILE))?
+    {
+        return Ok(());
+    }
+    let sub_dir = host_dir.join("Moonlight Game Streaming Project");
+    let sub_safe = match std::fs::symlink_metadata(&sub_dir) {
+        Ok(meta) => is_safe_managed_dir(&meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "inspect portable subdir failed: {err}"
+            )));
+        }
+    };
+    if !sub_safe
+        || !std::fs::canonicalize(&sub_dir)
+            .is_ok_and(|canonical| canonical.starts_with(&root_canonical))
+    {
+        return Ok(());
+    }
+
     let ini = portable_ini_path(host_dir);
     let bak = crate::win32::atomic::backup_path_for(&ini);
     let mut first_err = None;
     for path in [ini, bak] {
         match std::fs::symlink_metadata(&path) {
-            Ok(meta)
-                if meta.is_file() && !meta.file_type().is_symlink() && !is_reparse_point(&meta) =>
-            {
+            Ok(meta) if is_safe_managed_file(&meta) => {
                 if let Err(err) = std::fs::remove_file(&path)
                     && err.kind() != std::io::ErrorKind::NotFound
                     && first_err.is_none()
                 {
                     first_err = Some(StreamError::Internal(format!(
-                        "remove portable INI failed: {err}"
+                        "remove managed portable INI failed: {err}"
                     )));
                 }
             }
@@ -445,14 +503,14 @@ fn remove_portable_ini(host_dir: &Path) -> Result<(), StreamError> {
             Err(err) => {
                 if first_err.is_none() {
                     first_err = Some(StreamError::Internal(format!(
-                        "inspect portable INI failed: {err}"
+                        "inspect managed portable INI failed: {err}"
                     )));
                 }
             }
         }
     }
     match first_err {
-        Some(e) => Err(e),
+        Some(err) => Err(err),
         None => Ok(()),
     }
 }
@@ -572,16 +630,6 @@ fn cleanup_all_managed_portable_inis(moonlight_dir: &Path) -> Result<(), StreamE
     if !is_safe_managed_dir(&hosts_meta) {
         return Ok(());
     }
-    let root_canonical = match std::fs::canonicalize(moonlight_dir) {
-        Ok(path) => path,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(StreamError::Internal(format!(
-                "canonicalize managed Moonlight root failed: {err}"
-            )));
-        }
-    };
-
     let entries = match std::fs::read_dir(&hosts_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -604,52 +652,7 @@ fn cleanup_all_managed_portable_inis(moonlight_dir: &Path) -> Result<(), StreamE
                 continue;
             }
         };
-        let host_dir = entry.path();
-        let meta = match std::fs::symlink_metadata(&host_dir) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(StreamError::Internal(format!(
-                        "inspect managed host dir failed: {err}"
-                    )));
-                }
-                continue;
-            }
-        };
-        if !is_safe_managed_dir(&meta) {
-            continue;
-        }
-        let managed = match is_agent_managed_marker(&host_dir.join(MANAGED_PORTABLE_MARKER_FILE)) {
-            Ok(managed) => managed,
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-                false
-            }
-        };
-        if !managed {
-            continue;
-        }
-        let sub_dir = host_dir.join("Moonlight Game Streaming Project");
-        let sub_safe = match std::fs::symlink_metadata(&sub_dir) {
-            Ok(meta) => is_safe_managed_dir(&meta),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(StreamError::Internal(format!(
-                        "inspect portable subdir failed: {err}"
-                    )));
-                }
-                false
-            }
-        };
-        let canonical_sub_safe = sub_safe
-            && std::fs::canonicalize(&sub_dir)
-                .is_ok_and(|canonical| canonical.starts_with(&root_canonical));
-        if canonical_sub_safe
-            && let Err(err) = remove_portable_ini(&host_dir)
+        if let Err(err) = remove_managed_portable_ini(moonlight_dir, &entry.path())
             && first_err.is_none()
         {
             first_err = Some(err);
@@ -1427,10 +1430,15 @@ impl StreamManager {
             .map_err(|e| StreamError::Internal(format!("save_persisted_state join error: {e}")))?
     }
 
-    async fn remove_portable_ini_async(host_dir: PathBuf) -> Result<(), StreamError> {
-        tokio::task::spawn_blocking(move || remove_portable_ini(&host_dir))
+    async fn remove_managed_portable_ini_async(
+        moonlight_dir: PathBuf,
+        host_dir: PathBuf,
+    ) -> Result<(), StreamError> {
+        tokio::task::spawn_blocking(move || remove_managed_portable_ini(&moonlight_dir, &host_dir))
             .await
-            .map_err(|e| StreamError::Internal(format!("remove_portable_ini join error: {e}")))?
+            .map_err(|e| {
+                StreamError::Internal(format!("remove_managed_portable_ini join error: {e}"))
+            })?
     }
 
     /// 调用方必须已持有 `portable_lock`；本 helper 只核验代次并执行阻塞删除。
@@ -1447,8 +1455,11 @@ impl StreamManager {
                 .is_some_and(|s| s.generation == generation)
         };
         if owns_generation {
-            Self::remove_portable_ini_async(host_portable_dir(&self.moonlight_dir, host_id))
-                .await?;
+            Self::remove_managed_portable_ini_async(
+                self.moonlight_dir.clone(),
+                host_portable_dir(&self.moonlight_dir, host_id),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -2449,6 +2460,7 @@ impl StreamManager {
         let exit_portable = self.portable_lock.clone();
         let exit_dir_lock = self.dir_lock.clone();
         let exit_shutting_down = self.shutting_down.clone();
+        let exit_moonlight_dir = self.moonlight_dir.clone();
         let exit_host_dir = host_portable_dir(&self.moonlight_dir, host_id);
         let exit_proc = proc_arc.clone();
         let exit_host_id = host_id.to_owned();
@@ -2482,14 +2494,17 @@ impl StreamManager {
             {
                 return;
             }
+            let moonlight_dir = exit_moonlight_dir.clone();
             let host_dir = exit_host_dir.clone();
-            let cleaned = tokio::task::spawn_blocking(move || remove_portable_ini(&host_dir))
-                .await
-                .unwrap_or_else(|e| {
-                    Err(StreamError::Internal(format!(
-                        "remove_portable_ini join error: {e}"
-                    )))
-                });
+            let cleaned = tokio::task::spawn_blocking(move || {
+                remove_managed_portable_ini(&moonlight_dir, &host_dir)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(StreamError::Internal(format!(
+                    "remove_managed_portable_ini join error: {e}"
+                )))
+            });
             if let Err(err) = cleaned {
                 tracing::warn!(host_id = %exit_host_id, error = %err, "failed to clean portable Moonlight.ini after stream exit");
             }
@@ -2857,6 +2872,13 @@ mod tests {
         for ini in [&ini_a, &ini_b] {
             std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
             std::fs::write(ini, b"managed").unwrap();
+            let host_dir = ini.parent().unwrap().parent().unwrap();
+            std::fs::write(host_dir.join("portable.dat"), b"1").unwrap();
+            std::fs::write(
+                host_dir.join(MANAGED_PORTABLE_MARKER_FILE),
+                MANAGED_PORTABLE_MARKER_CONTENT,
+            )
+            .unwrap();
         }
         {
             let mut inner = mgr.inner.lock().await;
@@ -2873,6 +2895,50 @@ mod tests {
             ini_b.exists(),
             "cleaning A must never remove B's managed INI"
         );
+    }
+
+    #[tokio::test]
+    async fn pair_failure_and_shutdown_preserve_user_ini_when_managed_marker_is_a_directory() {
+        let dir = TempDir::new("portable-cleanup-marker-directory");
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let runner = MockRunner::new();
+        let host_dir = host_portable_dir(&dir.0, "mac-mini-m4");
+        let ini = portable_ini_path(&host_dir);
+        let bak = crate::win32::atomic::backup_path_for(&ini);
+        std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        std::fs::write(&ini, b"user-owned-ini").unwrap();
+        std::fs::write(&bak, b"user-owned-backup").unwrap();
+        std::fs::create_dir_all(host_dir.join(MANAGED_PORTABLE_MARKER_FILE)).unwrap();
+
+        let mgr = StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote,
+            runner.clone(),
+            None,
+        );
+        assert!(
+            mgr.pair(LocalStreamPairParams {
+                host_id: "mac-mini-m4".into(),
+                timeout_s: None,
+            })
+            .await
+            .is_err(),
+            "pair must fail before rewriting the INI when the marker is not a regular file"
+        );
+        assert_eq!(std::fs::read(&ini).unwrap().as_slice(), b"user-owned-ini");
+        assert_eq!(
+            std::fs::read(&bak).unwrap().as_slice(),
+            b"user-owned-backup"
+        );
+
+        mgr.shutdown().await;
+        assert_eq!(std::fs::read(&ini).unwrap().as_slice(), b"user-owned-ini");
+        assert_eq!(
+            std::fs::read(&bak).unwrap().as_slice(),
+            b"user-owned-backup"
+        );
+        assert_eq!(runner.spawned_pair_count.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

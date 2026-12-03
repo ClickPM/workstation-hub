@@ -15,7 +15,7 @@ use crate::check::{CheckOptions, check_host_endpoints, check_hosts, normalize_en
 use crate::paths::AgentPaths;
 use crate::win32::egress::Win32NetEnvironment;
 use crate::win32::watch::SelfWriteSuppressor;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -246,6 +246,7 @@ impl ClipboardLease {
 struct HostActorEntry {
     config: HostConfig,
     handle: Option<ChannelHandle>,
+    status: Option<tokio::sync::watch::Receiver<ChannelStatus>>,
     relay_task: Option<tokio::task::JoinHandle<()>>,
     event_task: Option<tokio::task::JoinHandle<()>>,
     clipboard_lease: ClipboardLease,
@@ -280,6 +281,13 @@ impl ChannelStateSnapshot {
             forced_endpoint_id: status.forced_endpoint.clone(),
         }
     }
+}
+
+/// `hosts.check` 探测前的轻量依赖代次快照；所有可达主机与直接依赖边各只保存一次。
+pub struct CheckHostsRevisionSnapshot {
+    target_ids: Vec<String>,
+    host_revisions: HashMap<String, u64>,
+    direct_via_hosts: HashMap<String, Vec<String>>,
 }
 
 /// 主机行发布代际门禁结果。
@@ -641,8 +649,8 @@ impl HostRegistry {
         let host = st.file.hosts.iter().find(|host| host.id == host_id)?;
         let actor = st.actors.get(host_id);
         let status = actor
-            .and_then(|actor| actor.handle.as_ref())
-            .map(|handle| handle.status().borrow().clone());
+            .and_then(|actor| actor.status.as_ref())
+            .map(|status| status.borrow().clone());
         let state_snapshot = status.as_ref().map(ChannelStateSnapshot::from_status);
         Some((
             st.host_revisions.get(host_id).copied().unwrap_or(0),
@@ -671,12 +679,11 @@ impl HostRegistry {
         if st.actor_generations.get(host_id).copied().unwrap_or(0) != expected_actor_gen {
             return PublishOutcome::ActorChanged;
         }
-        let status_receiver = st
+        let current_status_guard = st
             .actors
             .get(host_id)
-            .and_then(|actor| actor.handle.as_ref())
-            .map(|handle| handle.status());
-        let current_status_guard = status_receiver.as_ref().map(|status| status.borrow());
+            .and_then(|actor| actor.status.as_ref())
+            .map(|status| status.borrow());
         let current_snapshot = current_status_guard
             .as_deref()
             .map(ChannelStateSnapshot::from_status);
@@ -692,23 +699,50 @@ impl HostRegistry {
     /// 在注册表状态锁内逐主机复核自身及全部 `via_host` 依赖代次，只把仍匹配的主机交给发布闭包。
     pub async fn publish_for_matching_host_revisions(
         &self,
-        expected_revisions: &HashMap<String, Vec<(String, u64)>>,
+        expected: &CheckHostsRevisionSnapshot,
         publish: impl FnOnce(&HashSet<String>),
     ) {
         let st = self.state.lock().await;
-        let matching: HashSet<String> = expected_revisions
+        let current_ids: HashSet<&str> =
+            st.file.hosts.iter().map(|host| host.id.as_str()).collect();
+        let mut stale = HashSet::new();
+        let mut pending = VecDeque::new();
+        for (host_id, expected_revision) in &expected.host_revisions {
+            let host_id = host_id.as_str();
+            if !current_ids.contains(host_id)
+                || st.host_revisions.get(host_id).copied().unwrap_or(0) != *expected_revision
+            {
+                stale.insert(host_id);
+                pending.push_back(host_id);
+            }
+        }
+
+        let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (dependent, via_hosts) in &expected.direct_via_hosts {
+            for via_host in via_hosts {
+                dependents
+                    .entry(via_host.as_str())
+                    .or_default()
+                    .push(dependent.as_str());
+            }
+        }
+        while let Some(host_id) = pending.pop_front() {
+            if let Some(direct_dependents) = dependents.get(host_id) {
+                for dependent in direct_dependents {
+                    if stale.insert(dependent) {
+                        pending.push_back(dependent);
+                    }
+                }
+            }
+        }
+
+        let matching: HashSet<String> = expected
+            .target_ids
             .iter()
-            .filter(|(host_id, required_revisions)| {
-                st.file.hosts.iter().any(|host| &host.id == *host_id)
-                    && required_revisions
-                        .iter()
-                        .all(|(required_id, expected_revision)| {
-                            st.file.hosts.iter().any(|host| &host.id == required_id)
-                                && st.host_revisions.get(required_id).copied().unwrap_or(0)
-                                    == *expected_revision
-                        })
+            .filter(|host_id| {
+                current_ids.contains(host_id.as_str()) && !stale.contains(host_id.as_str())
             })
-            .map(|(host_id, _)| host_id.clone())
+            .cloned()
             .collect();
         publish(&matching);
     }
@@ -1023,7 +1057,7 @@ impl HostRegistry {
     pub async fn check_hosts_with_revisions(
         &self,
         host_id: Option<&str>,
-    ) -> Result<(LocalHostsCheckResult, HashMap<String, Vec<(String, u64)>>), RegistryError> {
+    ) -> Result<(LocalHostsCheckResult, CheckHostsRevisionSnapshot), RegistryError> {
         let (targets, revisions) = {
             let st = self.state.lock().await;
             let targets: Vec<HostConfig> = match host_id {
@@ -1035,46 +1069,44 @@ impl HostRegistry {
                 }
                 None => st.file.hosts.clone(),
             };
-            let revisions = targets
+            let by_id: HashMap<&str, &HostConfig> = st
+                .file
+                .hosts
                 .iter()
-                .map(|host| {
-                    let mut required = HashSet::new();
-                    let mut pending = vec![host.id.as_str()];
-                    while let Some(required_id) = pending.pop() {
-                        if !required.insert(required_id.to_owned()) {
-                            continue;
-                        }
-                        if let Some(required_host) = st
-                            .file
-                            .hosts
-                            .iter()
-                            .find(|candidate| candidate.id == required_id)
+                .map(|host| (host.id.as_str(), host))
+                .collect();
+            let mut host_revisions = HashMap::new();
+            let mut direct_via_hosts = HashMap::new();
+            let mut visited = HashSet::new();
+            let mut pending: Vec<&str> = targets.iter().map(|host| host.id.as_str()).collect();
+            while let Some(required_id) = pending.pop() {
+                if !visited.insert(required_id) {
+                    continue;
+                }
+                host_revisions.insert(
+                    required_id.to_owned(),
+                    st.host_revisions.get(required_id).copied().unwrap_or(0),
+                );
+                let mut direct = Vec::new();
+                let mut direct_seen = HashSet::new();
+                if let Some(required_host) = by_id.get(required_id) {
+                    for endpoint in &required_host.endpoints {
+                        if let Some(via_host) = endpoint.via_host.as_deref()
+                            && direct_seen.insert(via_host)
                         {
-                            pending.extend(
-                                required_host
-                                    .endpoints
-                                    .iter()
-                                    .filter_map(|endpoint| endpoint.via_host.as_deref()),
-                            );
+                            direct.push(via_host.to_owned());
+                            pending.push(via_host);
                         }
                     }
-                    let mut required: Vec<String> = required.into_iter().collect();
-                    required.sort();
-                    (
-                        host.id.clone(),
-                        required
-                            .into_iter()
-                            .map(|required_id| {
-                                (
-                                    required_id.clone(),
-                                    st.host_revisions.get(&required_id).copied().unwrap_or(0),
-                                )
-                            })
-                            .collect(),
-                    )
-                })
-                .collect();
-            (targets, revisions)
+                }
+                direct_via_hosts.insert(required_id.to_owned(), direct);
+            }
+            let snapshot = CheckHostsRevisionSnapshot {
+                target_ids: targets.iter().map(|host| host.id.clone()).collect(),
+                host_revisions,
+                direct_via_hosts,
+            };
+            (targets, snapshot)
         };
         let results = check_hosts(
             &targets,
@@ -1488,6 +1520,7 @@ impl HostRegistry {
             return HostActorEntry {
                 config: host,
                 handle: None,
+                status: None,
                 relay_task: None,
                 event_task: None,
                 clipboard_lease: ClipboardLease::new(),
@@ -1593,6 +1626,7 @@ impl HostRegistry {
 
         HostActorEntry {
             config: host,
+            status: Some(handle.status()),
             handle: Some(handle),
             relay_task: Some(relay_task),
             event_task: Some(event_task),
@@ -1710,8 +1744,8 @@ fn build_host_summary(
     env: &dyn NetEnvironment,
 ) -> LocalHostSummary {
     let status = actor
-        .and_then(|actor| actor.handle.as_ref())
-        .map(|handle| handle.status().borrow().clone());
+        .and_then(|actor| actor.status.as_ref())
+        .map(|status| status.borrow().clone());
     build_host_summary_from_status(host, status.as_ref(), env)
 }
 
@@ -1781,8 +1815,8 @@ fn build_channel_snapshot(
     actor: Option<&HostActorEntry>,
 ) -> LocalChannelSnapshot {
     let status = actor
-        .and_then(|actor| actor.handle.as_ref())
-        .map(|handle| handle.status().borrow().clone());
+        .and_then(|actor| actor.status.as_ref())
+        .map(|status| status.borrow().clone());
     build_channel_snapshot_from_status(host, status.as_ref())
 }
 
@@ -2041,17 +2075,27 @@ mod tests {
         })
         .await
         .unwrap();
-        let handle = reg
+        let initial_status = reg
             .state
             .lock()
             .await
             .actors
             .get("mac")
-            .and_then(|actor| actor.handle.clone())
-            .expect("enabled host actor");
+            .and_then(|actor| actor.handle.as_ref())
+            .map(|handle| handle.status().borrow().clone())
+            .expect("enabled host actor status");
+        let (status_tx, status_rx) = tokio::sync::watch::channel(initial_status);
+        {
+            let mut st = reg.state.lock().await;
+            st.actors.get_mut("mac").expect("enabled host actor").status = Some(status_rx.clone());
+        }
         let (revision, actor_generation, expected_status, _, _) =
             reg.host_and_channel_snapshot("mac").await.unwrap();
-        let mut status_update = None;
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<()>();
+        let mut disconnected = status_rx.borrow().clone();
+        disconnected.state = ChannelState::Disconnected;
+        let mut sender = None;
         let outcome = reg
             .publish_if_host_and_actor_match(
                 "mac",
@@ -2059,33 +2103,33 @@ mod tests {
                 actor_generation,
                 expected_status.as_ref(),
                 || {
-                    let update_handle = handle.clone();
-                    status_update = Some(tokio::spawn(async move {
-                        // Actor 处理该命令时会执行 status_tx.send；持读守卫时必须在 send 上阻塞。
-                        update_handle.update_endpoints(Vec::new()).await
+                    sender = Some(std::thread::spawn({
+                        let started_tx = started_tx.clone();
+                        let sent_tx = sent_tx.clone();
+                        move || {
+                            started_tx.send(()).unwrap();
+                            let _ = status_tx.send(disconnected);
+                            sent_tx.send(()).unwrap();
+                        }
                     }));
-                    std::thread::sleep(Duration::from_millis(100));
+                    started_rx.recv().expect("sender thread must start");
                     assert!(
-                        !status_update
-                            .as_ref()
-                            .expect("status update task")
-                            .is_finished(),
-                        "same-actor status send must not complete between recheck and publish"
+                        sent_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+                        "same-actor status send must remain blocked until the publish closure returns"
                     );
                 },
             )
             .await;
         assert!(matches!(outcome, PublishOutcome::Published));
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            status_update.expect("status update task"),
-        )
-        .await
-        .expect("status send must unblock after publish returns")
-        .unwrap()
-        .expect("update actor endpoints");
+        sent_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("status send must unblock after publish returns");
+        sender
+            .expect("status sender thread")
+            .join()
+            .expect("status sender thread must finish");
         assert_eq!(
-            handle.status().borrow().state,
+            status_rx.borrow().state,
             ChannelState::Disconnected,
             "the serialized status update must take effect only after publish"
         );
@@ -2095,15 +2139,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_hosts_revisions_include_transitive_via_host_dependencies() {
+    async fn check_hosts_revision_snapshot_propagates_transitive_staleness() {
         let (root, paths) = temp_paths("transitive-check-revisions");
         let mut hosts = Vec::new();
-        for (index, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        for (index, id) in ["arch", "mac", "linux", "workstation"]
+            .into_iter()
+            .enumerate()
+        {
             let mut host = upsert_host([index as u8 + 1; 32], Os::Linux);
             host.id = id.into();
             host.endpoints[0].via_host = match id {
-                "b" => Some("a".into()),
-                "a" => Some("c".into()),
+                "arch" => Some("mac".into()),
+                "mac" => Some("linux".into()),
                 _ => None,
             };
             hosts.push(host);
@@ -2113,15 +2160,10 @@ mod tests {
             HostsFile { hosts }.to_toml_string().unwrap(),
         )
         .unwrap();
-        let env = ManualEnvironment::new();
-        env.set_egress(
-            "127.0.0.1:19991".parse().unwrap(),
-            ws_core::channel::Egress::NotReachableFromHere,
-        );
         let reg = HostRegistry::load_and_start(RegistryConfig {
             paths,
             identity: Identity::generate().unwrap(),
-            env: Arc::new(env),
+            env: Arc::new(ManualEnvironment::new()),
             channel_params: ChannelParams::default(),
             capabilities: vec![],
             check_options: CheckOptions::default(),
@@ -2131,17 +2173,80 @@ mod tests {
         .await
         .unwrap();
 
-        let (_, revisions) = reg.check_hosts_with_revisions(None).await.unwrap();
-        let required_ids = |host_id: &str| {
-            revisions[host_id]
-                .iter()
-                .map(|(required_id, _)| required_id.as_str())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(required_ids("a"), ["a", "c"]);
-        assert_eq!(required_ids("b"), ["a", "b", "c"]);
-        assert_eq!(required_ids("c"), ["c"]);
-        assert_eq!(required_ids("d"), ["d"]);
+        let (_, snapshot) = reg.check_hosts_with_revisions(None).await.unwrap();
+        let mut target_ids = snapshot.target_ids.clone();
+        target_ids.sort();
+        assert_eq!(target_ids, ["arch", "linux", "mac", "workstation"]);
+        assert_eq!(snapshot.host_revisions.len(), 4);
+        assert_eq!(snapshot.direct_via_hosts.len(), 4);
+        assert_eq!(snapshot.direct_via_hosts["arch"], ["mac"]);
+        assert_eq!(snapshot.direct_via_hosts["mac"], ["linux"]);
+        assert!(snapshot.direct_via_hosts["linux"].is_empty());
+        assert!(snapshot.direct_via_hosts["workstation"].is_empty());
+
+        let mut linux = reg.get_host_config("linux").await.unwrap();
+        linux.label = "Linux changed".into();
+        reg.upsert_trusted_host(linux).await.unwrap();
+        let mut matching = None;
+        reg.publish_for_matching_host_revisions(&snapshot, |matching_ids| {
+            matching = Some(matching_ids.clone());
+        })
+        .await;
+        assert_eq!(
+            matching.expect("publish callback"),
+            HashSet::from(["workstation".to_owned()]),
+            "changing linux must invalidate linux, mac, and transitive dependent arch only"
+        );
+
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn check_hosts_revision_snapshot_is_linear_for_long_dependency_chain() {
+        const HOST_COUNT: usize = 64;
+        let (root, paths) = temp_paths("linear-check-revisions");
+        let mut hosts = Vec::with_capacity(HOST_COUNT);
+        for index in 0..HOST_COUNT {
+            let mut host = upsert_host([index as u8 + 1; 32], Os::Linux);
+            host.id = format!("host-{index:02}");
+            host.ssh_bootstrap_target = host.id.clone();
+            if index > 0 {
+                host.endpoints[0].via_host = Some(format!("host-{:02}", index - 1));
+            }
+            hosts.push(host);
+        }
+        std::fs::write(
+            paths.hosts_toml(),
+            HostsFile { hosts }.to_toml_string().unwrap(),
+        )
+        .unwrap();
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths,
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+
+        let (_, snapshot) = reg.check_hosts_with_revisions(None).await.unwrap();
+        assert_eq!(snapshot.target_ids.len(), HOST_COUNT);
+        assert_eq!(snapshot.host_revisions.len(), HOST_COUNT);
+        assert_eq!(snapshot.direct_via_hosts.len(), HOST_COUNT);
+        assert_eq!(
+            snapshot
+                .direct_via_hosts
+                .values()
+                .map(Vec::len)
+                .sum::<usize>(),
+            HOST_COUNT - 1,
+            "the snapshot must store each dependency edge once, not every transitive closure"
+        );
 
         reg.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
