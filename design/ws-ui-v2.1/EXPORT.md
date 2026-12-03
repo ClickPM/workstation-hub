@@ -6,10 +6,12 @@ Anything left out is listed below.
 ## Contents
 
 - `AddHost.dc.html`
+- `AddHostDiscover.dc.html`
 - `AddHostDone.dc.html`
 - `Main.dc.html`
 - `MainDark.dc.html`
 - `Settings.dc.html`
+- `SettingsPolicies.dc.html`
 - `Switcher.dc.html`
 - `canvas.json` — the canvas: its pages, where each artboard sits, its notes and shapes
 - `_runtime/` — what runs the pages in a browser; not part of the design

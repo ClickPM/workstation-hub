@@ -53,6 +53,24 @@
       "h": 900,
       "title": "06 设置 · 剪贴板",
       "expand": "fill"
+    },
+    {
+      "file": "AddHostDiscover.dc.html",
+      "x": 0,
+      "y": 3060,
+      "w": 1440,
+      "h": 900,
+      "title": "07 添加主机 · 局域网发现与 CPace 配对",
+      "expand": "fill"
+    },
+    {
+      "file": "SettingsPolicies.dc.html",
+      "x": 1520,
+      "y": 3060,
+      "w": 1440,
+      "h": 900,
+      "title": "08 设置 · 环境策略编辑器",
+      "expand": "fill"
     }
   ],
   "annotations": [
