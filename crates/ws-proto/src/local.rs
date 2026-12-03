@@ -458,6 +458,7 @@ impl_local_envelope!(LocalResponse, "response");
 impl_local_envelope!(StateSnapshot, "state_snapshot");
 impl_local_envelope!(StateDelta, "state_delta");
 impl_local_envelope!(ResyncRequired, "resync_required");
+impl_local_envelope!(LocalBootstrapProgress, "bootstrap_progress");
 
 /// ws-local 顶层消息。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -474,6 +475,8 @@ pub enum LocalMessage {
     StateDelta(StateDelta),
     /// 需要重新同步。
     ResyncRequired(ResyncRequired),
+    /// SSH bootstrap opt-in 进度。
+    BootstrapProgress(LocalBootstrapProgress),
     /// 未识别的 `type`。
     Unknown,
 }
@@ -491,6 +494,7 @@ impl<C> Encode<C> for LocalMessage {
             Self::StateSnapshot(v) => encode_envelope(v, e, ctx),
             Self::StateDelta(v) => encode_envelope(v, e, ctx),
             Self::ResyncRequired(v) => encode_envelope(v, e, ctx),
+            Self::BootstrapProgress(v) => encode_envelope(v, e, ctx),
             Self::Unknown => Err(encode::Error::message(
                 "cannot encode unknown local message",
             )),
@@ -508,6 +512,9 @@ impl<'b, C> Decode<'b, C> for LocalMessage {
             "state_snapshot" => Self::StateSnapshot(StateSnapshot::decode(d, ctx)?),
             "state_delta" => Self::StateDelta(StateDelta::decode(d, ctx)?),
             "resync_required" => Self::ResyncRequired(ResyncRequired::decode(d, ctx)?),
+            "bootstrap_progress" => {
+                Self::BootstrapProgress(LocalBootstrapProgress::decode(d, ctx)?)
+            }
             _ => {
                 d.skip()?;
                 Self::Unknown
@@ -1002,6 +1009,8 @@ wire_struct! {
             artifact_path: Option<String> = "artifact_path",
             /// 第二段调用时携带的人工核对主机密钥确认。
             confirm_host_key: Option<LocalHostKeyConfirmation> = "confirm_host_key",
+            /// 是否在同一连接上接收 `bootstrap_progress` 进度帧（缺省 false）。
+            progress: Option<bool> = "progress",
         }
     }
 }
@@ -1046,6 +1055,21 @@ wire_struct! {
             /// 已执行步骤摘要。
             steps: Option<Vec<String>> = "steps",
         }
+    }
+}
+
+wire_struct! {
+    /// `hosts.bootstrap` opt-in 进度帧；仅发往发起请求的同一条连接。
+    pub struct LocalBootstrapProgress {
+        req {
+            /// 与原始 `hosts.bootstrap` 请求完全相同的 request id。
+            request_id: RequestId = "request_id",
+            /// agent 分配的 bootstrap id。
+            bootstrap_id: String = "bootstrap_id",
+            /// 进入的真实阶段（0–7）。
+            step: u8 = "step",
+        }
+        opt {}
     }
 }
 

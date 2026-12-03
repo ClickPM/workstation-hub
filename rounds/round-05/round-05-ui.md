@@ -19,14 +19,14 @@
 2. 契约先行：`policy.set_enabled`、可选 `policies` 状态、原子落盘并热重载。Mac 熄屏规则默认关，需在 Mac 本机显式确认物理安全取舍并启用 `allow_remote_display_sleep`；权限缺失或未知不允许启用，UI 不代改远端配置。
 3. Agent 保留最近 64 条脱敏元数据，由可选 `events` 快照与增量推送。
 4. 剪贴板仅显示脱敏元数据，差异记入 `design/DIVERGENCE.md`。
-5. R6 和未画子页入口保留禁用占位；03 不显示文件拉取。05「添加端点」先补 `.dc.html`、重渲 PNG、更新索引，再纳入 2A。
+5. R6 和未画子页入口保留禁用占位；03 不显示文件拉取。画板 05 为收起态，画板 09 为展开态；使用所有者提供的正式设计稿，不自行补画。
 6. 2A 固定样例完成画板后打收口 SHA；2B 只改数据绑定与视图状态。接线后统一独立只读审查。
 
 ## 交付物
 
 - `crates/ws-agent/`、`crates/ws-daemon/`：9 项修复与单测、显示器移除、策略/事件/引导进度/现场清单支撑；协议或配置语义先更新 `docs/architecture/02-protocol-and-ffi-spec.md` 再落代码。
 - `client-odin/ui/` 与 `client-odin/ipc/`：固定样例阶段与独立收口 SHA 待记、接线阶段与 UI diff 待记。保留 `theme.odin` 唯一样式来源。
-- 画板 05 修订与 `design/README.md`、`design/DIVERGENCE.md`、`ROUNDS.md`、`rounds/BACKLOG.md` 状态，待完成后更新。
+- 画板 05 收起态与画板 09 展开态（所有者正式稿，归档提交 `f0bf651`）为 2A 边界；`design/README.md`、`design/DIVERGENCE.md`、`ROUNDS.md`、`rounds/BACKLOG.md` 状态待完成后更新。
 
 ## 验收
 
@@ -51,5 +51,7 @@
 
 - 批次 4（策略启停与实时隐私/现场清单，隔离工作树）：ROG `cargo fmt --all` 通过；`cargo test -p ws-proto --locked --test protocol` 78/78 通过；`cargo test -p ws-agent --locked policy` lib 7/7 通过且 main 命中 1/1 通过；补充 `cargo test -p ws-agent --locked --bin ws-agent delta_tests` 11/11 通过；`cargo clippy -p ws-agent -p ws-proto --all-targets --locked -- -D warnings` 通过；`git diff --check` 通过。Mac mini 隔离 `/tmp/ws-r5-ui-1796260635-r5batch` 已按 HEAD archive + 当前 diff 重建并复用 target，`cargo test -p ws-daemon --lib --locked rpc::host` 3/3 通过。整改返修（隐私同会话校验、同配置 reload 不取消防抖、动作间禁用复查）：`cargo fmt --all` 通过；`cargo test -p ws-agent --locked policy` lib 8/8 通过且 main 命中 1/1 通过；`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过；`git diff --check` 通过。未标记完成或审查完成。
 - 批次 5（有界脱敏 `events` 状态，隔离工作树）：捕获源为信道上线/离线/Active 端点切换、远端 `DisplayChanged`、完成且已记录的剪贴板接收/发送元数据、策略规则触发选择、bootstrap 完成并确认已配置主机后的 `host_added`、配置回滚告警；不创建 recurring task，事件仅保存在 agent 内存的新到旧 64 条有界环，UI 重连后经快照重放。ROG `cargo fmt --all` 通过；`cargo test -p ws-proto --locked --test protocol` 79/79 通过；`cargo test -p ws-agent --locked --bin ws-agent delta_tests` 12/12 通过；`cargo test -p ws-agent --locked --lib clipboard` 33/33 通过；`cargo clippy -p ws-agent -p ws-proto --all-targets --locked -- -D warnings` 通过；`git diff --check` 通过（exit 0）。未标记完成或审查完成。
+
+- 批次 6（SSH bootstrap 同连接进度与取消，隔离工作树）：`hosts.bootstrap` 增加 opt-in `progress`，进度仅含固定 step 0–7 与请求关联 id，不写远端 stdout/stderr、指纹、主机或路径；同连接在途时仅允许 `hosts.cancel_bootstrap`，省略 id 只取消本连接任务，断连/shutdown 请求普通取消与尽力 rollback（连接清理至多 30 s）。进度通道每任务 8 帧、服务最多 16 条本地连接，无新增 recurring task、轮询定时器或额外网络任务。ROG `cargo fmt --all` 通过；`cargo test -p ws-proto --locked --test protocol` 80/80 通过；`cargo test -p ws-agent --lib --locked bootstrap` 10/10 通过（含 progress/cancel/disconnect 与 invalid target 安全进度）；`cargo test -p ws-cli --locked` 8/8 通过；`cargo clippy -p ws-agent -p ws-cli --all-targets --locked -- -D warnings` 通过；`git diff --check` 通过（exit 0）。未进行真实 SSH、生产/Mac 访问，跨机真实 SSH/rollback/dry-run 未执行，未标记完成或审查完成。首次定向返修（取消作用域、连接关停与两类 listener failure 汇聚有界等待、收尾探测 bind-aware 出口）已实施：ROG `cargo fmt --all` 通过；`cargo test -p ws-agent --lib --locked local_ipc::tests` 9/9 通过（含半帧进度交错、late no-id false、ephemeral named pipe shutdown 等）；`cargo test -p ws-agent --lib --locked bootstrap::tests` 7/7 通过；`cargo test -p ws-agent --lib --locked check::tests` 3/3 通过；`cargo clippy -p ws-agent -p ws-core --all-targets --locked -- -D warnings` 通过；`git diff --check` exit 0。独立审查仍 pending。
 
 待记录。单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。

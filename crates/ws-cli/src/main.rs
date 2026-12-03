@@ -1242,6 +1242,7 @@ mod win_client {
                     no_sunshine_pair: Some(no_sunshine_pair),
                     artifact_path: artifact_path.clone(),
                     confirm_host_key: None,
+                    progress: None,
                 };
                 let first_res = match encode_params!(&first_params).and_then(|raw| {
                     call_decode!(
@@ -1320,6 +1321,7 @@ mod win_client {
                     dry_run: Some(dry_run),
                     no_sunshine_pair: Some(no_sunshine_pair),
                     artifact_path,
+                    progress: None,
                     confirm_host_key: Some(LocalHostKeyConfirmation {
                         host,
                         port,

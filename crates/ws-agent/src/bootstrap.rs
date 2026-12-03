@@ -23,7 +23,7 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::sync::{Mutex as TokioMutex, watch};
+use tokio::sync::{Mutex as TokioMutex, mpsc, watch};
 use ws_core::HostId;
 use ws_core::channel::{Egress, NetEnvironment};
 use ws_core::client::{ConnectOptions, connect_control};
@@ -31,10 +31,11 @@ use ws_core::identity::Identity;
 use ws_proto::config::hosts::{EndpointConfig, HostConfig, LinkKind, Os, SpkiSha256};
 use ws_proto::error_code::ErrorCode;
 use ws_proto::local::{
-    LocalBootstrapStatus, LocalCancelBootstrapResult, LocalCheckStatus, LocalEndpointSpec,
-    LocalHostKeyConfirmation, LocalHostsBootstrapParams, LocalHostsBootstrapResult, LocalLinkKind,
-    LocalOs,
+    LocalBootstrapProgress, LocalBootstrapStatus, LocalCancelBootstrapResult, LocalCheckStatus,
+    LocalEndpointSpec, LocalHostKeyConfirmation, LocalHostsBootstrapParams,
+    LocalHostsBootstrapResult, LocalLinkKind, LocalOs,
 };
+use ws_proto::wire::ids::RequestId;
 use ws_proto::wire::rpc::{
     Delivery, HostPrivacyStatusParams, HostPrivacyStatusResult, PermissionStatus, RpcCall,
     RpcResult,
@@ -76,6 +77,31 @@ impl BootstrapError {
             Self::Remote(_) | Self::Io(_) | Self::Cancelled => ErrorCode::Internal,
         }
     }
+
+    /// 可展示给 opt-in UI 的固定错误摘要；绝不携带远端 stdout/stderr、路径或目标。
+    pub fn public_summary(&self) -> &'static str {
+        match self {
+            Self::InvalidParams(_) => "invalid SSH target or bootstrap configuration",
+            Self::HostKeyValidation(_) => "SSH host key confirmation did not match",
+            Self::Remote(_) => "SSH operation failed",
+            Self::Io(_) => "bootstrap local I/O failed",
+            Self::Cancelled => "bootstrap cancelled",
+        }
+    }
+}
+
+/// `hosts.bootstrap` opt-in 进度与取消观察者。
+///
+/// `request_id` 必须与原请求 wire bytes 完全一致；`steps` 只接收固定阶段号，
+/// `cancel` 用于同连接取消或断连后的普通取消/回滚。
+#[derive(Clone)]
+pub struct BootstrapObserver {
+    /// 原始 `hosts.bootstrap` 请求 id。
+    pub request_id: RequestId,
+    /// 有界进度发送端（8 个阶段帧足够覆盖全部进度）。
+    pub steps: mpsc::Sender<LocalBootstrapProgress>,
+    /// 该连接 / 该任务的取消信号。
+    pub cancel: watch::Sender<bool>,
 }
 
 /// 经严格校验的 SSH 引导目标（`04 § 1.1` 第 0 步）。
@@ -912,6 +938,33 @@ struct InstallJsonPayload<'a> {
     listen_port: u16,
 }
 
+const BOOTSTRAP_STEP_SUMMARIES: [&str; 8] = [
+    "step 0: parse SSH target",
+    "step 1: verify SSH host key",
+    "step 2: probe remote platform",
+    "step 3: prepare and transfer installer",
+    "step 4: install and register service",
+    "step 5: exchange trust anchors",
+    "step 6: prepare endpoint suggestions",
+    "step 7: check endpoints and privacy",
+];
+
+fn enter_step(
+    bootstrap_id: &str,
+    observer: Option<&BootstrapObserver>,
+    steps: &mut Vec<String>,
+    step: u8,
+) {
+    steps.push(BOOTSTRAP_STEP_SUMMARIES[usize::from(step)].into());
+    if let Some(observer) = observer {
+        let _ = observer.steps.try_send(LocalBootstrapProgress {
+            request_id: observer.request_id,
+            bootstrap_id: bootstrap_id.to_owned(),
+            step,
+        });
+    }
+}
+
 struct ActiveJob {
     cancel_tx: watch::Sender<bool>,
 }
@@ -947,7 +1000,7 @@ impl BootstrapManager {
         &self,
         params: LocalHostsBootstrapParams,
     ) -> Result<LocalHostsBootstrapResult, BootstrapError> {
-        self.bootstrap_with_options(params, self.default_options.clone())
+        self.bootstrap_inner(params, self.default_options.clone(), None)
             .await
     }
 
@@ -957,15 +1010,44 @@ impl BootstrapManager {
         params: LocalHostsBootstrapParams,
         opts: BootstrapOptions,
     ) -> Result<LocalHostsBootstrapResult, BootstrapError> {
+        self.bootstrap_inner(params, opts, None).await
+    }
+
+    /// 使用默认选项执行 SSH 引导，并向同连接观察者发送固定阶段进度。
+    pub async fn bootstrap_observed(
+        &self,
+        params: LocalHostsBootstrapParams,
+        observer: BootstrapObserver,
+    ) -> Result<LocalHostsBootstrapResult, BootstrapError> {
+        self.bootstrap_inner(params, self.default_options.clone(), Some(observer))
+            .await
+    }
+
+    async fn bootstrap_inner(
+        &self,
+        params: LocalHostsBootstrapParams,
+        opts: BootstrapOptions,
+        observer: Option<BootstrapObserver>,
+    ) -> Result<LocalHostsBootstrapResult, BootstrapError> {
         let bootstrap_id = format!("bs-{:016x}", rand::random::<u64>());
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = match &observer {
+            Some(o) => (o.cancel.clone(), o.cancel.subscribe()),
+            None => watch::channel(false),
+        };
         self.active
             .lock()
             .await
             .insert(bootstrap_id.clone(), ActiveJob { cancel_tx });
-
+        let mut steps = Vec::new();
         let outcome = self
-            .run_pipeline(&bootstrap_id, params, opts, cancel_rx)
+            .run_pipeline(
+                &bootstrap_id,
+                params,
+                opts,
+                observer.as_ref(),
+                &mut steps,
+                cancel_rx,
+            )
             .await;
         self.active.lock().await.remove(&bootstrap_id);
         match outcome {
@@ -984,30 +1066,19 @@ impl BootstrapManager {
                 suggested_listen: None,
                 checks: None,
                 onsite_checklist: None,
-                steps: Some(vec!["cancelled by user; remote staging cleaned".into()]),
+                steps: Some(steps.to_vec()),
             }),
             other => other,
         }
     }
 
-    /// 取消指定或在途的 SSH 引导任务，终止 `ssh.exe`/`scp.exe` 子进程并触发回滚清理。
+    /// 取消显式指定的 SSH 引导任务；`None` 不指向任何跨连接任务。
     pub async fn cancel(&self, bootstrap_id: Option<&str>) -> LocalCancelBootstrapResult {
         let jobs = self.active.lock().await;
-        let mut cancelled = false;
-        match bootstrap_id {
-            Some(id) => {
-                if let Some(job) = jobs.get(id) {
-                    let _ = job.cancel_tx.send(true);
-                    cancelled = true;
-                }
-            }
-            None => {
-                for job in jobs.values() {
-                    let _ = job.cancel_tx.send(true);
-                    cancelled = true;
-                }
-            }
-        }
+        let cancelled = bootstrap_id.and_then(|id| jobs.get(id)).is_some_and(|job| {
+            job.cancel_tx.send_replace(true);
+            true
+        });
         LocalCancelBootstrapResult { cancelled }
     }
 
@@ -1016,13 +1087,17 @@ impl BootstrapManager {
         bootstrap_id: &str,
         params: LocalHostsBootstrapParams,
         opts: BootstrapOptions,
+        observer: Option<&BootstrapObserver>,
+        steps: &mut Vec<String>,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<LocalHostsBootstrapResult, BootstrapError> {
-        let mut steps = Vec::new();
+        if *cancel_rx.borrow() {
+            return Err(BootstrapError::Cancelled);
+        }
 
         // ---- 步骤 0：输入校验 ----
+        enter_step(bootstrap_id, observer, steps, 0);
         let target = BootstrapTarget::parse(&params.ssh_target)?;
-        steps.push(format!("step 0: validated ssh target '{}'", target.raw));
 
         let known_hosts = match &opts.known_hosts_path {
             Some(p) => p.clone(),
@@ -1033,6 +1108,7 @@ impl BootstrapManager {
         }
 
         // ---- 步骤 1：解析真实主机/端口 + known_hosts 核对（禁止 StrictHostKeyChecking=no/accept-new）----
+        enter_step(bootstrap_id, observer, steps, 1);
         let (resolved_host, resolved_port) =
             resolve_ssh_host_port(&target, opts.ssh_timeout, &mut cancel_rx).await?;
         let lookup_token = known_hosts_lookup_token(&resolved_host, resolved_port);
@@ -1069,12 +1145,15 @@ impl BootstrapManager {
                         suggested_listen: None,
                         checks: None,
                         onsite_checklist: None,
-                        steps: None,
+                        steps: Some(steps.to_vec()),
                     });
                 }
                 Some(conf) => {
                     let canonical =
                         validate_host_key_confirmation(conf, &resolved_host, resolved_port)?;
+                    if *cancel_rx.borrow() {
+                        return Err(BootstrapError::Cancelled);
+                    }
                     let kh_path = known_hosts.clone();
                     let canon = canonical.clone();
                     tokio::task::spawn_blocking(move || {
@@ -1084,19 +1163,12 @@ impl BootstrapManager {
                     .map_err(|e| {
                         BootstrapError::Io(format!("known_hosts write join error: {e}"))
                     })??;
-                    steps.push(format!(
-                        "step 1: host key confirmed and recorded ({})",
-                        conf.sha256_fingerprint
-                    ));
                 }
             }
-        } else {
-            steps.push(format!(
-                "step 1: host key already trusted in known_hosts ({lookup_token})"
-            ));
         }
 
         // ---- 步骤 2：固定命令探测 OS / 架构 ----
+        enter_step(bootstrap_id, observer, steps, 2);
         let probe_out = run_ssh(
             &target,
             &known_hosts,
@@ -1106,17 +1178,12 @@ impl BootstrapManager {
             &mut cancel_rx,
         )
         .await?;
-        let (local_os, cfg_os, arch) = parse_probe_output(&probe_out)?;
+        let (local_os, cfg_os, _arch) = parse_probe_output(&probe_out)?;
         let derived_host_id = params
             .host_id
             .clone()
             .unwrap_or_else(|| sanitize_label(&target.host).to_ascii_lowercase());
         let derived_label = params.label.clone().unwrap_or_else(|| target.host.clone());
-        steps.push(format!(
-            "step 2: probed remote OS={:?} arch={arch}",
-            local_os
-        ));
-
         if params.dry_run.unwrap_or(false) {
             return Ok(LocalHostsBootstrapResult {
                 status: LocalBootstrapStatus::DryRunOk,
@@ -1133,11 +1200,12 @@ impl BootstrapManager {
                 suggested_listen: None,
                 checks: None,
                 onsite_checklist: None,
-                steps: Some(steps),
+                steps: Some(steps.to_vec()),
             });
         }
 
         // ---- 步骤 3 & 4：0700 staging + scp -- 上传 + stdin JSON 调用 install.sh ----
+        enter_step(bootstrap_id, observer, steps, 3);
         let artifact_path_str = params.artifact_path.as_deref().ok_or_else(|| {
             BootstrapError::InvalidParams("artifact_path is required when dry_run is false".into())
         })?;
@@ -1184,7 +1252,6 @@ impl BootstrapManager {
             .ok_or_else(|| BootstrapError::Remote("remote mktemp -d returned empty path".into()))?
             .to_owned();
         validate_staging_dir(&staging_dir)?;
-        steps.push("step 3a: created 0700 remote staging directory".into());
 
         // 从此处开始，任何错误或取消都必须执行远端回滚并清理 staging 目录。
         let stage_res = self
@@ -1201,7 +1268,8 @@ impl BootstrapManager {
                 &derived_host_id,
                 &derived_label,
                 &opts,
-                &mut steps,
+                observer,
+                steps,
                 &mut cancel_rx,
             )
             .await;
@@ -1244,6 +1312,7 @@ impl BootstrapManager {
         host_id: &str,
         label: &str,
         opts: &BootstrapOptions,
+        observer: Option<&BootstrapObserver>,
         steps: &mut Vec<String>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<LocalHostsBootstrapResult, BootstrapError> {
@@ -1283,7 +1352,6 @@ impl BootstrapManager {
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&rm_path)).await;
         scp_artifact_res?;
         scp_script_res?;
-        steps.push("step 3b: uploaded artifact and LF install.sh via scp --".into());
 
         // 通过 stdin JSON 喂参数给远端 install.sh（不在命令行拼接任何参数）。
         let install_payload = InstallJsonPayload {
@@ -1299,6 +1367,7 @@ impl BootstrapManager {
         let payload_json = serde_json::to_string(&install_payload)
             .map_err(|e| BootstrapError::Io(e.to_string()))?;
         let install_cmd = format!("sh {staging_dir}/install.sh");
+        enter_step(bootstrap_id, observer, steps, 4);
         let install_out = run_ssh(
             target,
             known_hosts,
@@ -1323,12 +1392,8 @@ impl BootstrapManager {
         let installed_bin = installed_bin.ok_or_else(|| {
             BootstrapError::Remote("install.sh succeeded but did not report installed_bin".into())
         })?;
-        steps.push(format!(
-            "step 3c/4: sha256 verified and atomically installed (register_service={})",
-            opts.register_service
-        ));
-
         // ---- 步骤 5：SSH 会话内完成 SPKI 双向信任交换（stdin 传入本机 SPKI）----
+        enter_step(bootstrap_id, observer, steps, 5);
         let master_label = sanitize_label(&opts.master_label);
         let env_prefix = match &opts.install_root {
             Some(root) => {
@@ -1362,9 +1427,9 @@ impl BootstrapManager {
         )
         .await?;
         let remote_spki = parse_identity_show_spki(&id_out)?;
-        steps.push("step 5: exchanged SPKI trust anchors over SSH".into());
 
         // ---- 步骤 6：读取 ws-daemon net list --json 生成端点与 listen 建议 ----
+        enter_step(bootstrap_id, observer, steps, 6);
         let net_cmd = format!("{env_prefix}{installed_bin} net list --json");
         let net_out = run_ssh(
             target,
@@ -1387,13 +1452,7 @@ impl BootstrapManager {
             &existing_hosts,
             host_id,
         );
-        steps.push(format!(
-            "step 6: generated {} endpoint suggestions and {} listen addrs",
-            suggested_endpoints.len(),
-            suggested_listen.len()
-        ));
-
-        // ---- 步骤 7：写入 HostRegistry、执行并发 hosts check 与 host.privacy_status 拼装现场清单 ----
+        // ---- 步骤 7：本地提交前执行并发 hosts check 与 host.privacy_status 拼装现场清单 ----
         let endpoint_configs: Vec<EndpointConfig> = suggested_endpoints
             .iter()
             .filter_map(|e| {
@@ -1429,35 +1488,40 @@ impl BootstrapManager {
             endpoints: endpoint_configs.clone(),
             clipboard: Default::default(),
         };
+        // 本地配置尚未提交前，收尾网络探测可随时取消；提交后不再声称能回滚已安装主机。
+        enter_step(bootstrap_id, observer, steps, 7);
+        let peer_host_id = HostId::from_bytes(*remote_spki.as_bytes());
+        let check_res = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|v| *v) => return Err(BootstrapError::Cancelled),
+            res = check_host_endpoints(
+                host_id,
+                peer_host_id,
+                &endpoint_configs,
+                &self.identity,
+                self.env.clone(),
+                &opts.check_options,
+            ) => res,
+        };
+
+        let privacy = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|v| *v) => return Err(BootstrapError::Cancelled),
+            res = fetch_privacy_status_if_reachable(
+                &endpoint_configs,
+                &check_res.endpoints,
+                &self.identity,
+                peer_host_id,
+            ) => res,
+        };
+        if *cancel_rx.borrow() {
+            return Err(BootstrapError::Cancelled);
+        }
         self.registry
             .upsert_trusted_host(host_cfg)
             .await
             .map_err(|e| BootstrapError::Io(e.to_string()))?;
-
-        let peer_host_id = HostId::from_bytes(*remote_spki.as_bytes());
-        let check_res = check_host_endpoints(
-            host_id,
-            peer_host_id,
-            &endpoint_configs,
-            &self.identity,
-            self.env.clone(),
-            &opts.check_options,
-        )
-        .await;
-
-        let privacy = fetch_privacy_status_if_reachable(
-            &endpoint_configs,
-            &check_res.endpoints,
-            &self.identity,
-            peer_host_id,
-        )
-        .await;
         let onsite_checklist = build_onsite_checklist(local_os, privacy.as_ref(), &install_todos);
-        steps.push(format!(
-            "step 7: host saved, checked ({} endpoints), onsite checklist ({} items)",
-            check_res.endpoints.len(),
-            onsite_checklist.len()
-        ));
 
         Ok(LocalHostsBootstrapResult {
             status: LocalBootstrapStatus::Completed,
@@ -1603,29 +1667,33 @@ async fn run_cmd_cancellable(
         .spawn()
         .map_err(|e| BootstrapError::Remote(format!("failed to spawn process: {e}")))?;
 
-    if let Some(mut stdin) = child.stdin.take()
-        && let Some(bytes) = stdin_bytes
-    {
-        if stdin.write_all(bytes).await.is_err() {
-            let _ = child.kill().await;
-            return Err(BootstrapError::Remote("failed writing child stdin".into()));
+    let operation = async move {
+        if let Some(mut stdin) = child.stdin.take()
+            && let Some(bytes) = stdin_bytes
+        {
+            if stdin.write_all(bytes).await.is_err() {
+                let _ = child.kill().await;
+                return Err(BootstrapError::Remote("failed writing child stdin".into()));
+            }
+            let _ = stdin.shutdown().await;
         }
-        let _ = stdin.shutdown().await;
-    }
-
-    let out_future = child.wait_with_output();
-    tokio::pin!(out_future);
+        child
+            .wait_with_output()
+            .await
+            .map_err(|e| BootstrapError::Remote(format!("child process I/O error: {e}")))
+    };
+    tokio::pin!(operation);
 
     tokio::select! {
-        res = tokio::time::timeout(timeout, &mut out_future) => {
-            match res {
-                Ok(Ok(output)) => Ok(output),
-                Ok(Err(e)) => Err(BootstrapError::Remote(format!("child process I/O error: {e}"))),
-                Err(_) => Err(BootstrapError::Remote("SSH command timed out".into())),
-            }
-        }
+        biased;
         _ = cancel_rx.wait_for(|v| *v) => {
             Err(BootstrapError::Cancelled)
+        }
+        res = tokio::time::timeout(timeout, &mut operation) => {
+            match res {
+                Ok(outcome) => outcome,
+                Err(_) => Err(BootstrapError::Remote("SSH command timed out".into())),
+            }
         }
     }
 }
@@ -2363,6 +2431,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bootstrap_invalid_target_emits_only_safe_step_zero() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-bs-progress-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = crate::paths::AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let identity = Identity::generate().unwrap();
+        let env = Arc::new(ManualEnvironment::new());
+        let reg = Arc::new(
+            HostRegistry::load_and_start(crate::registry::RegistryConfig {
+                paths,
+                identity: identity.clone(),
+                env: env.clone(),
+                channel_params: Default::default(),
+                capabilities: vec![],
+                check_options: Default::default(),
+                self_write_suppressor: None,
+                notifications: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let mgr = BootstrapManager::new(identity, reg.clone(), env, BootstrapOptions::default());
+        let (steps_tx, mut steps_rx) = mpsc::channel(8);
+        let (cancel, _) = watch::channel(false);
+        let request_id = RequestId::from([0x33; 16]);
+        let err = mgr
+            .bootstrap_observed(
+                LocalHostsBootstrapParams {
+                    ssh_target: "-oProxyCommand=untrusted".into(),
+                    host_id: None,
+                    label: None,
+                    dry_run: Some(true),
+                    no_sunshine_pair: None,
+                    artifact_path: None,
+                    confirm_host_key: None,
+                    progress: Some(true),
+                },
+                BootstrapObserver {
+                    request_id,
+                    steps: steps_tx,
+                    cancel,
+                },
+            )
+            .await
+            .expect_err("invalid target must fail before any OS command");
+        assert!(matches!(err, BootstrapError::InvalidParams(_)));
+        let progress = steps_rx.try_recv().expect("step 0 entry must be reported");
+        assert_eq!(progress.request_id, request_id);
+        assert_eq!(progress.step, 0);
+        assert!(progress.bootstrap_id.starts_with("bs-"));
+        assert!(!progress.bootstrap_id.contains("untrusted"));
+        assert!(steps_rx.try_recv().is_err());
+
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn bootstrap_cancel_returns_true_for_active_job_and_false_for_unknown() {
         let root = std::env::temp_dir().join(format!(
             "wsh-bs-cancel-{}-{:016x}",
@@ -2395,6 +2524,8 @@ mod tests {
             .lock()
             .await
             .insert("bs-demo".into(), ActiveJob { cancel_tx: tx });
+        assert!(!mgr.cancel(None).await.cancelled);
+        assert!(!*rx.borrow_and_update());
         assert!(mgr.cancel(Some("bs-demo")).await.cancelled);
         assert!(*rx.borrow_and_update());
 

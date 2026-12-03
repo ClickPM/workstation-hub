@@ -72,6 +72,10 @@ pub enum Egress {
 pub trait NetEnvironment: Send + Sync + 'static {
     /// 查询到远端地址的出口。
     fn egress(&self, remote: SocketAddr) -> Egress;
+    /// 按调用方显式 bind 查询出口；默认忽略 bind，平台实现可覆盖。
+    fn egress_with_bind(&self, remote: SocketAddr, _bind: Option<IpAddr>) -> Egress {
+        self.egress(remote)
+    }
     /// 查询依赖主机是否可用。
     fn host_up(&self, host: &str) -> bool;
     /// 环境变化计数。

@@ -1450,6 +1450,22 @@ mod daemon {
             })
         }
 
+        fn hosts_bootstrap_observed(
+            &self,
+            params: LocalHostsBootstrapParams,
+            observer: ws_agent::bootstrap::BootstrapObserver,
+        ) -> BoxFuture<'_, Result<LocalHostsBootstrapResult, WireError>> {
+            Box::pin(async move {
+                let res = self
+                    .bootstrap
+                    .bootstrap_observed(params, observer)
+                    .await
+                    .map_err(|e| wire_err(e.error_code(), e.public_summary()))?;
+                self.emit_bootstrap_delta(&res).await;
+                Ok(res)
+            })
+        }
+
         fn hosts_cancel_bootstrap(
             &self,
             params: LocalCancelBootstrapParams,

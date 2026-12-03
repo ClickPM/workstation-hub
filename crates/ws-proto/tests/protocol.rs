@@ -1611,6 +1611,7 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
         no_sunshine_pair: Some(true),
         artifact_path: None,
         confirm_host_key: Some(host_key),
+        progress: Some(true),
     });
     let confirm_needed = LocalHostsBootstrapResult {
         status: LocalBootstrapStatus::HostKeyConfirmationRequired,
@@ -2119,6 +2120,24 @@ fn local_events_snapshot_and_delta_roundtrip_absent_compatible() {
     assert_eq!(
         decode_payload::<LocalMessage>(&frame[4..]).unwrap(),
         LocalMessage::StateDelta(delta)
+    );
+}
+
+#[test]
+fn local_bootstrap_progress_roundtrip() {
+    let progress = LocalBootstrapProgress {
+        request_id: RequestId::from([0x5a; 16]),
+        bootstrap_id: "bs-0123456789abcdef".into(),
+        step: 4,
+    };
+    assert_eq!(
+        decode_cbor::<LocalBootstrapProgress>(&cbor(&progress)),
+        progress
+    );
+    let frame = encode_frame(&LocalMessage::BootstrapProgress(progress.clone())).unwrap();
+    assert_eq!(
+        decode_payload::<LocalMessage>(&frame[4..]).unwrap(),
+        LocalMessage::BootstrapProgress(progress)
     );
 }
 
