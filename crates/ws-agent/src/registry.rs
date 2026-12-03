@@ -2055,6 +2055,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn publish_holds_watch_read_guard_until_sync_closure_returns() {
+        // 并发烟测：发布 closure 执行期间，另一线程的 watch 写入不应完成；
+        // 发布返回后该写入应解除阻塞并生效。这里不证明与 OS 调度无关的写锁竞争顺序。
         let (root, paths) = temp_paths("publish-watch-guard");
         let mut host = upsert_host([7; 32], Os::Linux);
         host.enabled = true;
@@ -2115,7 +2117,7 @@ mod tests {
                     started_rx.recv().expect("sender thread must start");
                     assert!(
                         sent_rx.recv_timeout(Duration::from_millis(100)).is_err(),
-                        "same-actor status send must remain blocked until the publish closure returns"
+                        "concurrent smoke test: status write must not complete while publish closure is running"
                     );
                 },
             )
@@ -2123,7 +2125,7 @@ mod tests {
         assert!(matches!(outcome, PublishOutcome::Published));
         sent_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("status send must unblock after publish returns");
+            .expect("concurrent smoke test: status write must unblock after publish returns");
         sender
             .expect("status sender thread")
             .join()
@@ -2131,7 +2133,7 @@ mod tests {
         assert_eq!(
             status_rx.borrow().state,
             ChannelState::Disconnected,
-            "the serialized status update must take effect only after publish"
+            "concurrent smoke test: status write must take effect after publish returns"
         );
 
         reg.shutdown().await;

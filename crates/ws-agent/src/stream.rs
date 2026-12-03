@@ -373,6 +373,42 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8], backup: bool) -> Result<(), Str
     }
 }
 
+/// 创建并复核一个托管目录；已存在的符号链接、重解析点或非目录项一律拒绝。
+fn ensure_safe_managed_dir(path: &Path) -> Result<(), StreamError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if is_safe_managed_dir(&meta) => Ok(()),
+        Ok(_) => Err(StreamError::Internal(format!(
+            "unsafe managed directory: {}",
+            path.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::create_dir(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(StreamError::Internal(format!(
+                        "create managed directory failed: {err}"
+                    )));
+                }
+            }
+            let meta = std::fs::symlink_metadata(path).map_err(|err| {
+                StreamError::Internal(format!("inspect managed directory failed: {err}"))
+            })?;
+            if is_safe_managed_dir(&meta) {
+                Ok(())
+            } else {
+                Err(StreamError::Internal(format!(
+                    "unsafe managed directory: {}",
+                    path.display()
+                )))
+            }
+        }
+        Err(err) => Err(StreamError::Internal(format!(
+            "inspect managed directory failed: {err}"
+        ))),
+    }
+}
+
 /// 为指定主机准备隔离便携工作目录，并原子写入锁定到 `target_ip` 的 `Moonlight.ini`。
 pub fn prepare_host_portable_dir(
     moonlight_dir: &Path,
@@ -382,20 +418,158 @@ pub fn prepare_host_portable_dir(
     target_ip: IpAddr,
     target_port: u16,
 ) -> Result<PathBuf, StreamError> {
-    let host_dir = host_portable_dir(moonlight_dir, host_id);
-    let ini_path = portable_ini_path(&host_dir);
-    std::fs::create_dir_all(ini_path.parent().unwrap())
-        .map_err(|e| StreamError::Internal(format!("create portable dir failed: {e}")))?;
-
-    let portable_marker = host_dir.join("portable.dat");
-    if !portable_marker.exists() {
-        atomic_write_bytes(&portable_marker, b"1", true)?;
+    match std::fs::symlink_metadata(moonlight_dir) {
+        Ok(meta) if is_safe_managed_dir(&meta) => {}
+        Ok(_) => {
+            return Err(StreamError::Internal(format!(
+                "unsafe managed Moonlight root: {}",
+                moonlight_dir.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(moonlight_dir).map_err(|err| {
+                StreamError::Internal(format!("create managed Moonlight root failed: {err}"))
+            })?;
+        }
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "inspect managed Moonlight root failed: {err}"
+            )));
+        }
     }
-    atomic_write_bytes(
-        &host_dir.join(MANAGED_PORTABLE_MARKER_FILE),
-        MANAGED_PORTABLE_MARKER_CONTENT,
-        false,
-    )?;
+    if !verify_managed_moonlight_root(moonlight_dir) {
+        return Err(StreamError::Internal(format!(
+            "unsafe managed Moonlight root: {}",
+            moonlight_dir.display()
+        )));
+    }
+    let root_canonical = std::fs::canonicalize(moonlight_dir).map_err(|err| {
+        StreamError::Internal(format!("canonicalize managed Moonlight root failed: {err}"))
+    })?;
+
+    let hosts_dir = moonlight_dir.join("hosts");
+    ensure_safe_managed_dir(&hosts_dir)?;
+    let host_dir = host_portable_dir(moonlight_dir, host_id);
+    ensure_safe_managed_dir(&host_dir)?;
+    if host_dir.parent() != Some(hosts_dir.as_path()) {
+        return Err(StreamError::Internal(
+            "managed host directory escaped hosts directory".into(),
+        ));
+    }
+
+    let sub_dir = host_dir.join("Moonlight Game Streaming Project");
+    let sub_dir_exists = match std::fs::symlink_metadata(&sub_dir) {
+        Ok(meta) if is_safe_managed_dir(&meta) => true,
+        Ok(_) => {
+            return Err(StreamError::Internal(format!(
+                "unsafe portable subdirectory: {}",
+                sub_dir.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "inspect portable subdirectory failed: {err}"
+            )));
+        }
+    };
+    if sub_dir_exists {
+        let sub_canonical = std::fs::canonicalize(&sub_dir).map_err(|err| {
+            StreamError::Internal(format!("canonicalize portable subdirectory failed: {err}"))
+        })?;
+        if !sub_canonical.starts_with(&root_canonical) {
+            return Err(StreamError::Internal(
+                "portable subdirectory escaped managed Moonlight root".into(),
+            ));
+        }
+    }
+
+    let marker_path = host_dir.join(MANAGED_PORTABLE_MARKER_FILE);
+    match std::fs::symlink_metadata(&marker_path) {
+        Ok(meta) if is_safe_managed_file(&meta) => {}
+        Ok(_) => {
+            return Err(StreamError::Internal(format!(
+                "unsafe agent managed marker: {}",
+                marker_path.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "inspect agent managed marker failed: {err}"
+            )));
+        }
+    }
+    let already_managed = is_agent_managed_marker(&marker_path)?;
+    let portable_marker = host_dir.join("portable.dat");
+    let ini_path = portable_ini_path(&host_dir);
+    let bak_path = crate::win32::atomic::backup_path_for(&ini_path);
+    if !already_managed {
+        for path in [&ini_path, &bak_path] {
+            match std::fs::symlink_metadata(path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(StreamError::Internal(format!(
+                        "refusing to overwrite unmanaged portable path: {}",
+                        path.display()
+                    )));
+                }
+                Err(err) => {
+                    return Err(StreamError::Internal(format!(
+                        "inspect unmanaged portable path failed: {err}"
+                    )));
+                }
+            }
+        }
+    }
+    for path in [&ini_path, &portable_marker] {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if is_safe_managed_file(&meta) => {}
+            Ok(_) => {
+                return Err(StreamError::Internal(format!(
+                    "unsafe managed portable file: {}",
+                    path.display()
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(StreamError::Internal(format!(
+                    "inspect managed portable file failed: {err}"
+                )));
+            }
+        }
+    }
+
+    ensure_safe_managed_dir(&sub_dir)?;
+    let sub_canonical = std::fs::canonicalize(&sub_dir).map_err(|err| {
+        StreamError::Internal(format!("canonicalize portable subdirectory failed: {err}"))
+    })?;
+    if !sub_canonical.starts_with(&root_canonical) {
+        return Err(StreamError::Internal(
+            "portable subdirectory escaped managed Moonlight root".into(),
+        ));
+    }
+
+    match std::fs::symlink_metadata(&portable_marker) {
+        Ok(meta) if is_safe_managed_file(&meta) => {}
+        Ok(_) => {
+            return Err(StreamError::Internal(format!(
+                "unsafe managed portable marker: {}",
+                portable_marker.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            atomic_write_bytes(&portable_marker, b"1", true)?;
+        }
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "inspect managed portable marker failed: {err}"
+            )));
+        }
+    }
+    if !already_managed {
+        atomic_write_bytes(&marker_path, MANAGED_PORTABLE_MARKER_CONTENT, false)?;
+    }
 
     let ini_content = render_pinned_moonlight_ini(client, host, target_ip, target_port);
     atomic_write_bytes(&ini_path, ini_content.as_bytes(), false)?;
@@ -2939,6 +3113,113 @@ mod tests {
             b"user-owned-backup"
         );
         assert_eq!(runner.spawned_pair_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn pair_failure_and_shutdown_preserve_unmanaged_backup_when_ini_path_is_directory() {
+        let dir = TempDir::new("portable-unmanaged-ini-directory");
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let runner = MockRunner::new();
+        let host_dir = host_portable_dir(&dir.0, "mac-mini-m4");
+        let ini = portable_ini_path(&host_dir);
+        let bak = crate::win32::atomic::backup_path_for(&ini);
+        let marker = host_dir.join(MANAGED_PORTABLE_MARKER_FILE);
+        std::fs::create_dir_all(&ini).unwrap();
+        std::fs::write(&bak, b"user-owned-backup").unwrap();
+        assert!(!marker.exists());
+
+        let mgr = StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote,
+            runner.clone(),
+            None,
+        );
+        assert!(
+            mgr.pair(LocalStreamPairParams {
+                host_id: "mac-mini-m4".into(),
+                timeout_s: None,
+            })
+            .await
+            .is_err(),
+            "pair must reject an unmanaged INI path before writing any managed marker"
+        );
+        assert!(
+            !marker.exists(),
+            "failed preparation must not claim the directory"
+        );
+        assert!(
+            ini.is_dir(),
+            "the pre-existing INI directory must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read(&bak).unwrap().as_slice(),
+            b"user-owned-backup"
+        );
+
+        mgr.shutdown().await;
+        assert!(
+            !marker.exists(),
+            "shutdown must not claim the unmanaged directory"
+        );
+        assert!(
+            ini.is_dir(),
+            "shutdown must preserve the pre-existing INI directory"
+        );
+        assert_eq!(
+            std::fs::read(&bak).unwrap().as_slice(),
+            b"user-owned-backup"
+        );
+        assert_eq!(runner.spawned_pair_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn prepare_rejects_symlink_or_junction_portable_subdir_without_writing_ini() {
+        let dir = TempDir::new("portable-subdir-link");
+        let outside = TempDir::new("portable-subdir-link-outside");
+        let host_dir = host_portable_dir(&dir.0, "mac-mini-m4");
+        let sub_dir = host_dir.join("Moonlight Game Streaming Project");
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside.0, &sub_dir).unwrap();
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(&sub_dir)
+                .arg(&outside.0)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        assert!(
+            prepare_host_portable_dir(
+                &dir.0,
+                "mac-mini-m4",
+                None,
+                None,
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                47989,
+            )
+            .is_err(),
+            "a linked portable subdirectory must be rejected before any INI write"
+        );
+        assert!(!outside.0.join("Moonlight.ini").exists());
+        assert!(!host_dir.join(MANAGED_PORTABLE_MARKER_FILE).exists());
+        assert!(!host_dir.join("portable.dat").exists());
+
+        #[cfg(unix)]
+        std::fs::remove_file(&sub_dir).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(&sub_dir).unwrap();
     }
 
     #[tokio::test]

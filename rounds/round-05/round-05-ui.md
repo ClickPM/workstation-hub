@@ -121,7 +121,15 @@
   1. `[high]` `crates/ws-agent/src/stream.rs:1612–1616,2237–2245,1437–1452` 配对准备失败和关停仍可删除无专属标记的用户 INI → **采纳** → 将全部便携 INI 删除路径（批量清理、逐主机异步清理、退出监听）统一收敛至 `remove_managed_portable_ini`，强制校验托管根、非符号链接/重解析点、`host_dir` 父级关系、`.ws-agent-managed` 专属常规标记与子目录 canonical 前缀；补测 `pair_failure_and_shutdown_preserve_user_ini_when_managed_marker_is_a_directory`。
   2. `[P2]` `crates/ws-agent/src/registry.rs:1038–1077` 全量诊断按目标重复保存传递依赖导致 $O(N^2)$ 无界分配 → **采纳** → 改为 $O(V+E)$ `CheckHostsRevisionSnapshot`（每台可达主机与直接 `via_host` 边各存一次），发布门禁用迭代反向 BFS 传播失效；补测 `check_hosts_revision_snapshot_propagates_transitive_staleness`、`check_hosts_revision_snapshot_is_linear_for_long_dependency_chain`。
   3. `[P2]` `crates/ws-agent/src/main.rs:4799–4831` 传递依赖回归测试依赖异步离线传播时序 → **采纳** → 移除对 `mac`/`arch` 即时探测 `BlockedByDependency` 的竞态断言，保留结果总数、`workstation` 探测及缓存/发布核心断言。
-  4. `[P2]` `crates/ws-agent/src/registry.rs:2061–2086` `watch` 守卫回归测试在单线程运行时用 `sleep(100ms)` + `!is_finished()` 可能假通过 → **采纳** → `HostActorEntry` 直接保存 `watch::Receiver<ChannelStatus>`，单测改为独立 OS 线程先发 `started` 信号确认到达 `status_tx.send` 后再断言 100 ms 超时与返回后立即解除阻塞。
+  4. `[P2]` `crates/ws-agent/src/registry.rs:2061–2086` `watch` 守卫回归测试在单线程运行时用 `sleep(100ms)` + `!is_finished()` 可能假通过 → **采纳** → `HostActorEntry` 直接保存 `watch::Receiver<ChannelStatus>`，单测改为多线程运行时下由独立 OS 线程执行并发状态写入的并发烟测（验证发布闭包期间写入未完成、返回后解除阻塞并生效）。
+
+### 第 7 轮（整改 diff `bd5e947..HEAD`，基线 `c9bb9e8`，2026-12-04）
+
+- **执行器**：独立只读 T3 审查任务，`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`，非 CLIProxy）；审查前后核验 `HEAD=c9bb9e82e7ce45e3b9958a23bfdff78c7b76f812`、`git status --porcelain` 均为空。
+- **结论**：`findings: 3（high 2 / P2 1 / P3 0）` — 全部 3 条采纳整改并补充跨平台回归测试。
+  1. `[high]` `crates/ws-agent/src/stream.rs:465,487,1626` 无专属标记主机目录若已有用户 `Moonlight.ini.bak` 且 `Moonlight.ini` 为目录，准备阶段先写标记后失败导致清理误删用户备份 → **采纳** → 写入任何标记或 INI 前先检查归属：无有效 `.ws-agent-managed` 标记且已存在 `Moonlight.ini` 或 `.bak` 时直接拒绝准备，不写标记不动既有路径；补测 `pair_failure_and_shutdown_preserve_unmanaged_backup_when_ini_path_is_directory`。
+  2. `[high]` `crates/ws-agent/src/stream.rs:469,2500` 准备阶段仍可经符号链接/Windows junction 子目录写入明文私钥而退出清理跳过 → **采纳** → `prepare_host_portable_dir` 写入前按与清理一致的路径校验逐层检查托管根、`hosts`、主机目录与便携子目录（`ensure_safe_managed_dir` + canonical 前缀），遇符号链接/重解析点/非目录项立即拒绝；补测 `prepare_rejects_symlink_or_junction_portable_subdir_without_writing_ini`（覆盖 Windows junction 与 Unix symlink）。
+  3. `[P2]` `crates/ws-agent/src/registry.rs:2110–2118` `watch` 守卫并发烟测不宜表述为与 OS 调度无关的写锁竞争确定性证明 → **采纳** → 保留并发烟测并修正单测注释、断言文案及本任务卡表述。
 
 ## 实测与现场批次
 
@@ -181,6 +189,9 @@
   - **第 6 轮审查整改后复测（2026-12-04）**：
     - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **376 passed**）；`git diff --check` 通过；
     - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（0 failed）。
+  - **第 7 轮审查整改后复测（2026-12-04）**：
+    - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **378 passed**，含 Windows junction 回归）；`git diff --check` 通过；
+    - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（`ws-agent` lib 94/94 含 Unix symlink 回归，0 failed）。
   - **待现场批次项（未做不宣称通过）**：原生 Win↔Mac 双向文本/图片实际复制粘贴与延迟渲染、敏感格式实机剪贴板条目过滤、正式 SSH 安装到目标机的在途取消/回滚、传输峰值 RSS 实测、托盘交互与跨 DPI 拖动目视确认。
 
 单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。
