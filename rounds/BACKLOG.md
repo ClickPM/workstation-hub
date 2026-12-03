@@ -4,7 +4,7 @@
 
 **本文只留未关闭条目。** 已处理的连同结论压成一行移到 [`BACKLOG-CLOSED.md`](BACKLOG-CLOSED.md)；
 实现与画板不一致的地方收在 [`design/DIVERGENCE.md`](../design/DIVERGENCE.md)，本文不重备一份（AGENTS.md 规则 3）。
-当前 **30 条未关闭项**。
+当前 **31 条未关闭项**。
 
 ## 怎么读这份表
 
@@ -21,8 +21,8 @@
 | **P2 功能缺口** | 3 | 该有没有的能力。**全部需所有者裁定**，界面类还要先补画板（规则 3）。 |
 | **P3 设计稿欠账** | — | 不用：实现与画板的偏离记 `design/DIVERGENCE.md`。 |
 | **P4 平台与分发** | 3 | 安装、签名、打包、三平台构建链、现场清单。 |
-| **P5 内部工程与验收** | 20 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
-| | **30** | |
+| **P5 内部工程与验收** | 21 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
+| | **31** | |
 
 **新增条目**：挑一档追在该档末尾，照同样的三行格式写；不新开档位，一条只进一档。
 **只收本项目自己的问题**：出在上游（Sunshine、moonlight-qt、Dear ImGui、OS）的不进本表；实现因此与画板对不上的，记 `design/DIVERGENCE.md`。
@@ -72,7 +72,7 @@
   - **产品**：全仓声明 GPL-3.0-or-later，但仓库里没有许可证全文，下游拿到源码或二进制时看不到条款。
   - **技术**：各 crate 的 `Cargo.toml` 已写 `license = "GPL-3.0-or-later"`，仓库根没有 `LICENSE` / `COPYING`。最小修法是放入 GPL-3.0 全文；属于纯文档，由所有者决定放进哪个分支。（R1，2026-12-01）
 
-## P5 · 内部工程与验收（20）
+## P5 · 内部工程与验收（21）
 
 - **标题**：Sunshine 长时间压测
   - **产品**：长时间 4K60 串流是否稳定（掉帧、编码器异常、内存）还没有数据。
@@ -134,3 +134,6 @@
 - **标题**：便携 Moonlight 目录校验与原子写之间存在同用户进程级文件系统 TOCTOU 窗口
   - **产品**：仅当同一 Windows 用户下的恶意或并发外部进程在微秒级窗口内将 `%LOCALAPPDATA%\workstation-hub\moonlight\hosts\<hash>\Moonlight Game Streaming Project` 替换为指向托管根外的 junction 时，才会绕过写入前路径校验；同用户进程原本即可直接访问 DPAPI `moonlight.state.dpapi` 与本机命名管道。
   - **技术**：`crates/ws-agent/src/stream.rs` 的 `prepare_host_portable_dir` 已在写入前逐层校验托管根/`hosts`/主机目录/子目录及 canonical 前缀并独占 `.ws-agent.lock`；彻底消除同用户文件系统 TOCTOU 需引入目录句柄绑定写入与替换（Windows `CreateFileW` + `SetFileInformationByHandle(FileRenameInfoEx)` / Unix `openat` + `renameat`）的新 `unsafe` FFI 或新依赖，超出当前威胁模型及规则 1/6 与审查边界，留待所有者按需立项评估。（R5 阶段二审查第 8 轮，2026-12-04）
+- **标题**：特制 ACL 同时允许删除标记文件却禁止删除空暂存目录及重建标记时，可能残留 0 字节空暂存目录
+  - **产品**：极端定制 ACL 下（允许删 `staging/init-*/.ws-agent-managed`，同时禁止删除该空目录与在其中新建文件），仅在权限恢复前残留一个 0 字节空目录；不含任何凭据或用户文件，不影响主机配对或串流。
+  - **技术**：`crates/ws-agent/src/stream.rs` 的 `remove_managed_staging_dir` 须先清空目录方可执行 `remove_dir`，失败时已按 `create_new` 尝试恢复 `.ws-agent-managed` 并向上报告恢复失败错误；因文件系统原语限制无法在目录内同时保持非空与可删，且不可放宽无标记目录校验，按审查边界记录于此待所有者评估。（R5 阶段二审查第 12 轮，2026-12-04）

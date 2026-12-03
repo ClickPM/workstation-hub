@@ -159,6 +159,13 @@
   1. `[high]` `crates/ws-agent/src/stream.rs:1084–1092` 合法主机 ID（如 `.init-mac`）的正式目录按 `.init-` 前缀被误判为暂存目录导致重启漏清明文私钥 → **采纳** → 暂存目录迁至同级 `moonlight_dir/staging/init-*`，批量清理分离扫描 `hosts/`（全量清 INI，不做前缀分流）与 `staging/`（严格白名单回收暂存目录）；补测 `cleanup_cleans_ini_for_host_id_starting_with_dot_init`。
   2. `[high]` `crates/ws-agent/src/stream.rs:928–943` 删除暂存目录返回非 `NotFound` 错误后已丢失 `.ws-agent-managed` 标记导致后续清理无法重试 → **采纳** → `remove_dir` 非 `NotFound` 失败时以 `create_new`（`write_new_staging_file`）不覆盖地恢复 `.ws-agent-managed` 标记，保留对无标记目录的严格校验；补测 `cleanup_restores_marker_and_retries_when_staging_remove_dir_fails`（覆盖 Windows 句柄占用与 Unix 只读父目录）。
 
+### 第 12 轮（整改 diff `a553fe3..HEAD`，基线 `d34864b`，2026-12-04）
+
+- **执行器**：独立只读 T3 审查任务，`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`，非 CLIProxy）；审查前后核验 `HEAD=d34864b7e0aaf89371a3ae704ea3d769b0e118d8`、`git status --porcelain` 均为空。
+- **结论**：`findings: 2（high 2 / P2 0 / P3 0）` — 采纳整改 #1 及 #2 错误透出，特制 ACL 原语边界记 BACKLOG。
+  1. `[high]` `crates/ws-agent/src/stream.rs:1133` `staging/` 扫描未限定 `init-*` 前缀可能回收用户复制到 `staging/backup` 的备份目录 → **采纳** → `MANAGED_STAGING_DIR_PREFIX = "init-"` 同时用于 `staging/` 扫描与 `remove_managed_staging_dir` 内部防线，`hosts/` 保持不做前缀分流；在 `cleanup_reclaims_marked_staging_dir_only_when_contents_are_expected` 中补充 `staging/backup` 保留回归断言。
+  2. `[high]` `crates/ws-agent/src/stream.rs:937–953` 恢复 `.ws-agent-managed` 标记失败时错误被丢弃、特制 ACL 下无法同时保持非空与可删 → **采纳错误透出 + 原语边界记 BACKLOG** → 不再静默丢弃 `write_new_staging_file` 恢复错误，在返回错误中同时携带删除错误与恢复错误；定制 Windows ACL 同时允许删标记却禁止 `remove_dir` 与 `create_new` 属文件系统原语边界（最坏仅遗留 0 字节空目录且零凭据/用户数据风险），按审查边界记入 `rounds/BACKLOG.md`（P5）。
+
 ## 实测与现场批次
 
 - 批次 1（PR #6 剪贴板，隔离工作树）：ROG `cargo test -p ws-agent --locked clipboard` 33/33 通过、`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过、`git diff --check` 通过；Mac mini 隔离 `/tmp/ws-r5-ui-1796260635-r5batch` `cargo test -p ws-daemon --lib --locked clipboard` 18/18 通过。
@@ -232,6 +239,9 @@
   - **第 11 轮审查整改后复测（2026-12-04）**：
     - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **383 passed**，含 Windows 目录句柄占用恢复标记重试回归）；`git diff --check` 通过；
     - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（`ws-agent` lib 99/99，含 Unix 只读父目录恢复标记重试回归，0 failed）。
+  - **第 12 轮审查整改后复测（2026-12-04）**：
+    - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **383 passed**，含 `staging/backup` 保留断言）；`git diff --check` 通过；
+    - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（`ws-agent` lib 99/99，0 failed）。
   - **待现场批次项（未做不宣称通过）**：原生 Win↔Mac 双向文本/图片实际复制粘贴与延迟渲染、敏感格式实机剪贴板条目过滤、正式 SSH 安装到目标机的在途取消/回滚、传输峰值 RSS 实测、托盘交互与跨 DPI 拖动目视确认。
 
 单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。

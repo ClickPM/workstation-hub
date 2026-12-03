@@ -59,6 +59,7 @@ const PAIR_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MANAGED_PORTABLE_MARKER_FILE: &str = ".ws-agent-managed";
 const MANAGED_PORTABLE_MARKER_CONTENT: &[u8] = b"workstation-hub-managed-portable-v1\n";
 const MANAGED_STAGING_ROOT_DIR: &str = "staging";
+const MANAGED_STAGING_DIR_PREFIX: &str = "init-";
 
 /// 异步 Future 别名。
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -494,7 +495,7 @@ pub fn prepare_host_portable_dir(
                 ));
             }
             let staging_dir = staging_root.join(format!(
-                "init-{}-{}",
+                "{MANAGED_STAGING_DIR_PREFIX}{}-{}",
                 std::process::id(),
                 rand::random::<u64>()
             ));
@@ -766,6 +767,13 @@ fn remove_managed_portable_ini(moonlight_dir: &Path, host_dir: &Path) -> Result<
 /// 回收只含预期初始化产物的 agent 托管 `init-*` 暂存目录。
 /// 任何额外条目、非空子目录、符号链接/重解析点或非 UTF-8 名称都令目录原样保留。
 fn remove_managed_staging_dir(moonlight_dir: &Path, staging_dir: &Path) -> Result<(), StreamError> {
+    if staging_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_none_or(|name| !name.starts_with(MANAGED_STAGING_DIR_PREFIX))
+    {
+        return Ok(());
+    }
     if !verify_managed_moonlight_root(moonlight_dir) {
         return Ok(());
     }
@@ -947,7 +955,13 @@ fn remove_managed_staging_dir(moonlight_dir: &Path, staging_dir: &Path) -> Resul
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => {
-            let _ = write_new_staging_file(&marker_path, MANAGED_PORTABLE_MARKER_CONTENT);
+            if let Err(restore_err) =
+                write_new_staging_file(&marker_path, MANAGED_PORTABLE_MARKER_CONTENT)
+            {
+                return Err(StreamError::Internal(format!(
+                    "remove managed staging dir failed: {err}; restore marker failed: {restore_err}"
+                )));
+            }
             Err(StreamError::Internal(format!(
                 "remove managed staging dir failed: {err}"
             )))
@@ -1130,7 +1144,11 @@ fn cleanup_all_managed_portable_inis(moonlight_dir: &Path) -> Result<(), StreamE
                             continue;
                         }
                     };
-                    if let Err(err) = remove_managed_staging_dir(moonlight_dir, &entry.path())
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(MANAGED_STAGING_DIR_PREFIX))
+                        && let Err(err) = remove_managed_staging_dir(moonlight_dir, &entry.path())
                         && first_err.is_none()
                     {
                         first_err = Some(err);
@@ -3580,6 +3598,15 @@ mod tests {
         .unwrap();
         std::fs::write(valid.join("portable.dat"), b"1").unwrap();
 
+        let backup = staging_root.join("backup");
+        std::fs::create_dir_all(backup.join("Moonlight Game Streaming Project")).unwrap();
+        std::fs::write(
+            backup.join(MANAGED_PORTABLE_MARKER_FILE),
+            MANAGED_PORTABLE_MARKER_CONTENT,
+        )
+        .unwrap();
+        std::fs::write(backup.join("portable.dat"), b"1").unwrap();
+
         let unmarked = staging_root.join("init-abandoned-unmarked");
         std::fs::create_dir_all(unmarked.join("Moonlight Game Streaming Project")).unwrap();
         std::fs::write(unmarked.join("portable.dat"), b"1").unwrap();
@@ -3600,6 +3627,26 @@ mod tests {
         assert!(
             !valid.exists(),
             "expected staging contents must be reclaimed"
+        );
+        assert!(backup.is_dir(), "non-init staging dir must be preserved");
+        assert_eq!(
+            std::fs::read(backup.join(MANAGED_PORTABLE_MARKER_FILE))
+                .unwrap()
+                .as_slice(),
+            MANAGED_PORTABLE_MARKER_CONTENT
+        );
+        assert_eq!(
+            std::fs::read(backup.join("portable.dat"))
+                .unwrap()
+                .as_slice(),
+            b"1"
+        );
+        assert!(backup.join("Moonlight Game Streaming Project").is_dir());
+        assert_eq!(
+            std::fs::read_dir(backup.join("Moonlight Game Streaming Project"))
+                .unwrap()
+                .count(),
+            0
         );
         assert!(unmarked.is_dir(), "unmarked staging dir must be preserved");
         assert!(!unmarked.join(MANAGED_PORTABLE_MARKER_FILE).exists());
