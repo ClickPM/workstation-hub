@@ -44,11 +44,11 @@ valid_endpoint_addr :: proc(addr: string) -> bool {
 	}
 
 	if strings.contains(host, ":") {
-		_, ok := net.parse_ip6_address(host)
-		return ok
+		ip6, ok := net.parse_ip6_address(host)
+		return ok && ip6 != {}
 	}
-	_, ok := net.parse_ip4_address(host)
-	return ok
+	ip4, ok := net.parse_ip4_address(host)
+	return ok && ip4 != {0, 0, 0, 0}
 }
 
 reset_endpoint_draft :: proc(o: ^Overlay_View) {

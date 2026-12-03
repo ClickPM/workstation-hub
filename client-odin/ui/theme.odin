@@ -311,6 +311,7 @@ Settings_Badge_W :: 24
 Overlay_Input_Stroke :: 1
 Settings_Intro_Icon_W :: 36
 Settings_Intro_Pad :: 16
+Settings_Intro_Toggle_Gap :: f32(8)
 Settings_Intro_Gap :: 10
 Settings_After_Intro :: 18
 Settings_Host_Title_Gap :: 26

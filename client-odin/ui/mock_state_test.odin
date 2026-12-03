@@ -108,3 +108,16 @@ test_mock_endpoint_draft_requires_default_binding :: proc(t: ^testing.T) {
     altered := mock_snapshot(&m,sample,0,1)
     testing.expect(t,!altered.onboarding.draft.reachable && altered.onboarding.draft.rtt == nil,"altered binding must not reuse green sample probe")
 }
+
+@(test)
+test_endpoint_unspecified_draft_validation_preserves_input :: proc(t: ^testing.T) {
+    for sample in ([]string{"0.0.0.0", "0.0.0.0:7443", "::", "[::]:7443"}) {
+        overlay: Overlay_View
+        overlay.endpoint_open = true
+        for i in 0..<len(sample) do overlay.endpoint_address[i] = sample[i]
+        before := overlay.endpoint_address
+        testing.expect(t, !valid_endpoint_addr(endpoint_address_text(&overlay)), "unspecified endpoint draft must be rejected")
+        testing.expect(t, overlay.endpoint_address == before, "rejected draft must remain editable instead of being cleared")
+        testing.expect(t, overlay.endpoint_open, "rejected draft must keep the endpoint editor open")
+    }
+}

@@ -154,7 +154,7 @@ endpoint_table_result_fixture :: proc(host_id: string, endpoints: []Endpoint_Can
 
 @(test)
 r5_endpoint_addr_validation_rejects_invalid_drafts :: proc(t: ^testing.T) {
-	for addr in ([]string{"mac.local", "10.0.0.1:0", "999.0.0.1", "10.0.0.1:65536", " 10.0.0.1", "[::1]", "[::1]:0"}) {
+	for addr in ([]string{"mac.local", "10.0.0.1:0", "999.0.0.1", "10.0.0.1:65536", " 10.0.0.1", "[::1]", "[::1]:0", "0.0.0.0", "0.0.0.0:7443", "::", "[::]:7443"}) {
 		testing.expect(t, !valid_endpoint_addr(addr), fmt.tprintf("invalid endpoint address must be rejected: %s", addr))
 	}
 	for addr in ([]string{"10.0.0.1", "10.0.0.1:7443", "::1", "[::1]:7443"}) {
@@ -168,7 +168,7 @@ r5_endpoint_addr_validation_rejects_invalid_drafts :: proc(t: ^testing.T) {
 	c.test_send_fn = capture_test_send
 	c.test_send_ctx = &cap
 	testing.expect(t, live_open_endpoints(&c))
-	for addr in ([]string{"mac.local", "10.0.0.1:0", "999.0.0.1"}) {
+	for addr in ([]string{"mac.local", "10.0.0.1:0", "999.0.0.1", "0.0.0.0", "0.0.0.0:7443", "::", "[::]:7443"}) {
 		live_client_handle_intent(&c, {kind=.Endpoints_Add, text=temp_cstr(addr)})
 		testing.expect_value(t, len(c.endpoint_view.working_endpoints), 1)
 	}

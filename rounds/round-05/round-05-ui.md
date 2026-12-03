@@ -68,6 +68,19 @@
   11. `[P2]` `client-odin/ui/r5_settings.odin:151` 布局尺寸字面量 `8`/`58` 绕过主题模块 → **采纳** → 迁入 `client-odin/ui/theme.odin`（`Settings_Host_Name_Gap` / `Settings_Unsupported_Right`），像素零变化。
   12. `[P2]` `rounds/round-05/round-05-ui.md:90,93` 原生剪贴板与正式 SSH 安装取消缺目标机证据 → **拆分处置** → ① 已在 ROG 上针对本地阻滞 TCP 端口补测真实 `hosts.bootstrap(progress=true)` 进入 step 1 后同连接 `hosts.cancel_bootstrap` 实时终止与连接恢复（不触碰 Mac 生产配置/服务）；② 原生 Win↔Mac 双向剪贴板复制粘贴/延迟渲染/敏感格式过滤与正式安装到生产主机，按本任务卡「验收/禁止」段明确归入待现场批次（不改生产状态、不污染现场剪贴板、不把未做当通过），不在无人模式越界执行。
 
+### 第 2 轮（全量 `main...HEAD`，基线 `48af92f`，2026-12-04）
+
+- **执行器**：独立只读 T3 审查任务，`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`，非 CLIProxy）；审查前后核验 `HEAD=48af92fa7950834f4eefac658a74c37910f53687`、`git status --porcelain` 均为空。
+- **结论**：`findings: 8（high 6 / P2 2 / P3 0）` — 全部 8 条采纳并按最小修复整改。
+  1. `[high]` `crates/ws-agent/src/main.rs:719,1950` / `registry.rs:1264` 并发修改剪贴板设置推进主机代次吞掉端点增量 → **采纳** → `set_clipboard` 不再推进主机结构代次（剪贴板继续独立校验租约）；补测 `clipboard_settings_do_not_swallow_in_flight_hosts_delta`。
+  2. `[high]` `crates/ws-agent/src/policy.rs:238,317,741` 重启让热重载拒绝的含熄屏混合规则生效 → **采纳** → 启动读入的已启用含 `display_sleep` 规则记入 `unverified_sleep_rules`（不改磁盘），执行任意动作前须先通过 `sleep_targets_allowed` 实时全目标校验；补测 `startup_unverified_mixed_sleep_rule_waits_for_live_authorization`。
+  3. `[high]` `crates/ws-agent/src/policy.rs:560,674` 禁用再启用仍执行禁用前选中的规则 → **采纳** → 在匹配规则的同一把锁内捕获规则代次并传给即时执行与防抖路径；补测 `matched_rule_generations_are_captured_before_sequential_execution`、`matched_debounced_rule_generation_is_captured_before_waiting`。
+  4. `[high]` `crates/ws-agent/src/stream.rs:397,1194,2099` 升级后未清理旧无哈希托管目录里的明文 Moonlight 凭据 → **采纳** → 启动与无活跃会话关停时（`shutdown` 经 `spawn_blocking`）仅扫描一层带 `portable.dat` 常规标记且非重解析点/符号链接的托管目录及其非重解析点 `Moonlight Game Streaming Project` 子目录，清理 INI 与 `.bak`；补测 `startup_and_shutdown_cleanup_all_managed_portable_inis_only`。
+  5. `[high]` `crates/ws-agent/src/main.rs:1593,1632` / `registry.rs:889` `hosts.check` 可能把旧信任身份 RTT 写给新身份 → **采纳** → 探测携带注册表主机代次，收尾在注册表锁内复核代次后再缓存与发布；补测 `hosts_check_discards_rtt_when_host_identity_changes_during_probe`。
+  6. `[high]` `client-odin/ui/r5_endpoints.odin:46,215` 未指定 IP（`0.0.0.0` / `::`）可进入端点工作表 → **采纳** → 解析后拒绝 IPv4/IPv6 未指定地址，与后端 `check.rs` 严格对齐；补测 `r5_endpoint_addr_validation_rejects_invalid_drafts`、`test_endpoint_unspecified_draft_validation_preserves_input`。
+  7. `[P2]` `crates/ws-agent/src/policy.rs:714` / `registry.rs:1268` 已删规则和主机 ID 永久占用代次表 → **采纳** → 改为仅存现存 ID + 全局单调递增计数器；补测 `rule_generations_track_only_current_rules_and_never_reuse_ids`、`host_revisions_ignore_clipboard_and_track_only_current_hosts`。
+  8. `[P2]` `client-odin/ui/r5_settings.odin:102` 间距字面量 `8` 绕过主题模块 → **采纳** → 迁入 `client-odin/ui/theme.odin`（`Settings_Intro_Toggle_Gap`），像素零变化。
+
 ## 实测与现场批次
 
 - 批次 1（PR #6 剪贴板，隔离工作树）：ROG `cargo test -p ws-agent --locked clipboard` 33/33 通过、`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过、`git diff --check` 通过；Mac mini 隔离 `/tmp/ws-r5-ui-1796260635-r5batch` `cargo test -p ws-daemon --lib --locked clipboard` 18/18 通过。
@@ -111,6 +124,9 @@
     - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **353 passed**，含全部 11 项整改新增回归单测）；`odin test client-odin/ipc` **40/40（0 泄漏）**、`odin test client-odin/ui` **7/7（0 泄漏）**；`client-odin/build.ps1` 普通与 `-Diagnostics` 均 **0 警告 / 0 错误**；
     - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（`ws-agent` 75+2、`ws-cli` 8、`ws-core`、`ws-daemon`、`ws-proto` 6+80，0 failed）；
     - ROG 隔离 SSH 在途取消实测（本地阻滞 TCP 端口 `127.0.0.1:57779`，`--root D:\target-r5-ui\e2e-ssh-cancel --pipe-suffix r5-ssh-cancel`）：`hosts.bootstrap(dry_run=true, progress=true)` 按序推送安全步骤 `[0, 1]`，进入 step 1 并接受连接后同连接发送 `hosts.cancel_bootstrap {}`，返回 `cancelled=true`，`hosts.bootstrap` 在 `0 ms` 内返回 `status=cancelled`（仅含安全阶段摘要），同连接后续 `hosts.list` 正常恢复，零残留进程、未触碰 Mac 生产配置。
+  - **第 2 轮审查整改后复测（2026-12-04）**：
+    - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **361 passed**）；`odin test client-odin/ipc` **40/40（0 泄漏）**、`odin test client-odin/ui` **8/8（0 泄漏）**；`client-odin/build.ps1` 普通与 `-Diagnostics` 均 **0 警告 / 0 错误**；
+    - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（`ws-agent` 81+2、`ws-cli` 8、`ws-core`、`ws-daemon`、`ws-proto` 6+80，0 failed）。
   - **待现场批次项（未做不宣称通过）**：原生 Win↔Mac 双向文本/图片实际复制粘贴与延迟渲染、敏感格式实机剪贴板条目过滤、正式 SSH 安装到目标机的在途取消/回滚、传输峰值 RSS 实测、托盘交互与跨 DPI 拖动目视确认。
 
 单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。

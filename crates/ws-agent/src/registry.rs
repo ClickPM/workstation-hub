@@ -256,6 +256,7 @@ struct RegistryState {
     last_good_toml: String,
     actors: HashMap<String, HostActorEntry>,
     host_revisions: HashMap<String, u64>,
+    next_host_revision: u64,
 }
 
 /// 主机注册表与每主机 Actor 协调器。
@@ -296,6 +297,7 @@ impl HostRegistry {
                 last_good_toml,
                 actors: HashMap::new(),
                 host_revisions: HashMap::new(),
+                next_host_revision: 1,
             }),
         };
         {
@@ -573,6 +575,24 @@ impl HostRegistry {
         true
     }
 
+    /// 在注册表状态锁内复核一组主机代次后同步发布；任一主机删除或代次变化即整体丢弃。
+    pub async fn publish_if_host_revisions(
+        &self,
+        expected_revisions: &HashMap<String, u64>,
+        publish: impl FnOnce(),
+    ) -> bool {
+        let st = self.state.lock().await;
+        for (host_id, expected_revision) in expected_revisions {
+            if !st.file.hosts.iter().any(|host| &host.id == host_id)
+                || st.host_revisions.get(host_id).copied().unwrap_or(0) != *expected_revision
+            {
+                return false;
+            }
+        }
+        publish();
+        true
+    }
+
     /// 剪贴板行发布的代际守卫：同时比对主机提交代次与 actor 租约。
     pub async fn publish_clipboard_if_host_revision(
         &self,
@@ -680,7 +700,6 @@ impl HostRegistry {
         self.write_hosts_toml(&serialized).await?;
         st.last_good_toml = serialized;
         self.reconcile_locked(&mut st, final_file).await;
-        bump_host_revision(&mut st, &host_id);
 
         let summary = build_host_summary(
             st.file
@@ -836,7 +855,6 @@ impl HostRegistry {
         self.write_hosts_toml(&serialized).await?;
         st.last_good_toml = serialized;
         self.reconcile_locked(&mut st, final_file).await;
-        bump_host_revision(&mut st, &host_id);
 
         let summary = build_host_summary(
             st.file
@@ -881,14 +899,14 @@ impl HostRegistry {
         Ok(LocalHostsRemoveResult { removed: true })
     }
 
-    /// 并发诊断全部或指定主机端点（`hosts.check`）。
-    pub async fn check_hosts(
+    /// 并发诊断全部或指定主机端点（`hosts.check`），同时返回探测前的主机结构代次。
+    pub async fn check_hosts_with_revisions(
         &self,
         host_id: Option<&str>,
-    ) -> Result<LocalHostsCheckResult, RegistryError> {
-        let targets: Vec<HostConfig> = {
+    ) -> Result<(LocalHostsCheckResult, HashMap<String, u64>), RegistryError> {
+        let (targets, revisions) = {
             let st = self.state.lock().await;
-            match host_id {
+            let targets: Vec<HostConfig> = match host_id {
                 Some(id) => {
                     let Some(h) = st.file.hosts.iter().find(|h| h.id == id) else {
                         return Err(RegistryError::HostNotFound(id.to_owned()));
@@ -896,7 +914,17 @@ impl HostRegistry {
                     vec![h.clone()]
                 }
                 None => st.file.hosts.clone(),
-            }
+            };
+            let revisions = targets
+                .iter()
+                .map(|host| {
+                    (
+                        host.id.clone(),
+                        st.host_revisions.get(&host.id).copied().unwrap_or(0),
+                    )
+                })
+                .collect();
+            (targets, revisions)
         };
         let results = check_hosts(
             &targets,
@@ -905,10 +933,21 @@ impl HostRegistry {
             &self.cfg.check_options,
         )
         .await;
-        Ok(LocalHostsCheckResult {
-            results,
-            candidate_checked: None,
-        })
+        Ok((
+            LocalHostsCheckResult {
+                results,
+                candidate_checked: None,
+            },
+            revisions,
+        ))
+    }
+
+    /// 并发诊断全部或指定主机端点（`hosts.check`）。
+    pub async fn check_hosts(
+        &self,
+        host_id: Option<&str>,
+    ) -> Result<LocalHostsCheckResult, RegistryError> {
+        Ok(self.check_hosts_with_revisions(host_id).await?.0)
     }
 
     /// Authenticated, read-only probe of an unsaved endpoint list.
@@ -1261,15 +1300,15 @@ impl HostRegistry {
         }
 
         for host in &new_file.hosts {
-            if old_hosts.get(&host.id) != Some(host) {
+            if old_hosts
+                .get(&host.id)
+                .is_none_or(|old| !same_host_structure(old, host))
+            {
                 bump_host_revision(st, &host.id);
             }
         }
-        for host_id in old_hosts.keys() {
-            if !new_ids.contains(host_id) {
-                bump_host_revision(st, host_id);
-            }
-        }
+        st.host_revisions
+            .retain(|host_id, _| new_ids.contains(host_id));
         st.file = new_file;
         ReloadOutcome::Applied {
             added,
@@ -1406,10 +1445,20 @@ impl HostRegistry {
     }
 }
 
+fn same_host_structure(left: &HostConfig, right: &HostConfig) -> bool {
+    left.id == right.id
+        && left.label == right.label
+        && left.os == right.os
+        && left.enabled == right.enabled
+        && left.pinned_spki_sha256 == right.pinned_spki_sha256
+        && left.ssh_bootstrap_target == right.ssh_bootstrap_target
+        && left.endpoints == right.endpoints
+}
+
 fn bump_host_revision(st: &mut RegistryState, host_id: &str) {
-    let revision = st.host_revisions.get(host_id).copied().unwrap_or(0);
-    st.host_revisions
-        .insert(host_id.to_owned(), revision.saturating_add(1));
+    let revision = st.next_host_revision;
+    st.next_host_revision = st.next_host_revision.saturating_add(1);
+    st.host_revisions.insert(host_id.to_owned(), revision);
 }
 
 async fn stop_actor_entry(entry: HostActorEntry) {
@@ -2759,6 +2808,81 @@ mod tests {
             .find(|(h, _, _)| h.id == host_id)
             .map(|(_, _, l)| l)
             .expect("lease present")
+    }
+
+    #[tokio::test]
+    async fn host_revisions_ignore_clipboard_and_track_only_current_hosts() {
+        let (root, paths, reg) = clipboard_test_registry("revision-bounded").await;
+        let initial_revision = reg
+            .state
+            .lock()
+            .await
+            .host_revisions
+            .get("mac")
+            .copied()
+            .unwrap();
+
+        reg.set_clipboard(LocalClipboardSettingsParams {
+            host_id: "mac".into(),
+            enabled: None,
+            text: None,
+            image: Some(false),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reg.state
+                .lock()
+                .await
+                .host_revisions
+                .get("mac")
+                .copied()
+                .unwrap(),
+            initial_revision,
+            "pure clipboard settings must not invalidate Hosts/Channels commits"
+        );
+
+        for index in 0..16u8 {
+            let mut host = upsert_host([index; 32], Os::Linux);
+            host.id = format!("host-{index}");
+            let file = HostsFile { hosts: vec![host] };
+            std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+            assert!(matches!(
+                reg.reload_from_disk().await,
+                ReloadOutcome::Applied { .. }
+            ));
+            let st = reg.state.lock().await;
+            assert_eq!(st.host_revisions.len(), st.file.hosts.len());
+            assert!(!st.host_revisions.contains_key("mac"));
+        }
+        std::fs::write(
+            paths.hosts_toml(),
+            HostsFile { hosts: vec![] }.to_toml_string().unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            reg.reload_from_disk().await,
+            ReloadOutcome::Applied { .. }
+        ));
+        assert!(reg.state.lock().await.host_revisions.is_empty());
+
+        let file = HostsFile {
+            hosts: vec![clipboard_test_host()],
+        };
+        std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+        assert!(matches!(
+            reg.reload_from_disk().await,
+            ReloadOutcome::Applied { .. }
+        ));
+        let st = reg.state.lock().await;
+        assert_eq!(st.host_revisions.len(), st.file.hosts.len());
+        assert!(
+            st.host_revisions.get("mac").copied().unwrap() > initial_revision,
+            "recreated host id must receive a fresh monotonic revision"
+        );
+        drop(st);
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

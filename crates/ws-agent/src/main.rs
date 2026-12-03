@@ -675,6 +675,49 @@ mod daemon {
             self.cache_endpoint_rtts(&result.host.id, &endpoints, &result.checks);
         }
 
+        fn checked_endpoint_rtt(
+            endpoint_id: &str,
+            fingerprint: &EndpointFingerprint,
+            checks: &[LocalEndpointCheck],
+        ) -> Option<u32> {
+            checks
+                .iter()
+                .find(|check| {
+                    check.endpoint_id == endpoint_id
+                        && check.addr == fingerprint.addr
+                        && check.via_host.as_deref().unwrap_or("")
+                            == fingerprint.via_host.as_deref().unwrap_or("")
+                })
+                .filter(|check| check.status == LocalCheckStatus::Reachable)
+                .and_then(|check| check.rtt_ms)
+        }
+
+        fn apply_checked_rtts_to_host(host: &mut LocalHostSummary, checks: &[LocalEndpointCheck]) {
+            for endpoint in &mut host.endpoints {
+                let fingerprint = EndpointFingerprint::from_summary(endpoint);
+                endpoint.rtt_ms = Self::checked_endpoint_rtt(&endpoint.id, &fingerprint, checks);
+            }
+            host.rtt_ms = host.active_endpoint_id.as_ref().and_then(|active_id| {
+                host.endpoints
+                    .iter()
+                    .find(|endpoint| &endpoint.id == active_id)
+                    .and_then(|endpoint| endpoint.rtt_ms)
+            });
+        }
+
+        fn apply_checked_rtts_to_channel(
+            channel: &mut LocalChannelSnapshot,
+            checks: &[LocalEndpointCheck],
+        ) {
+            channel.rtt_ms = channel.active_endpoint_id.as_ref().and_then(|active_id| {
+                checks
+                    .iter()
+                    .find(|check| &check.endpoint_id == active_id)
+                    .filter(|check| check.status == LocalCheckStatus::Reachable)
+                    .and_then(|check| check.rtt_ms)
+            });
+        }
+
         /// `hosts.put` 与 `hosts.put_endpoints` 共用状态装饰和订阅增量发布。
         async fn finish_hosts_put_result(
             &self,
@@ -1590,27 +1633,12 @@ mod daemon {
                         .await
                         .map_err(|e| wire_err(e.error_code(), e.to_string()));
                 }
-                let probe_baseline: HashMap<String, Vec<EndpointFingerprint>> = self
+                let (res, probe_revisions) = self
                     .registry
-                    .hosts_snapshot()
-                    .await
-                    .items
-                    .into_iter()
-                    .map(|host| {
-                        let endpoints = host
-                            .endpoints
-                            .iter()
-                            .map(EndpointFingerprint::from_summary)
-                            .collect();
-                        (host.id, endpoints)
-                    })
-                    .collect();
-                let res = self
-                    .registry
-                    .check_hosts(params.host_id.as_deref())
+                    .check_hosts_with_revisions(params.host_id.as_deref())
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
-                let mut updated_hosts = Vec::new();
+                let mut updates = Vec::new();
                 for h in &res.results {
                     let Some(config) = self.registry.get_host_config(&h.host_id).await else {
                         continue;
@@ -1625,43 +1653,76 @@ mod daemon {
                             )
                         })
                         .collect();
-                    let current_fingerprints: Vec<EndpointFingerprint> = endpoints
-                        .iter()
-                        .map(|(_, fingerprint)| fingerprint.clone())
-                        .collect();
-                    if probe_baseline.get(&h.host_id) == Some(&current_fingerprints)
-                        && self.cache_endpoint_rtts(&h.host_id, &endpoints, &h.endpoints)
-                    {
-                        updated_hosts.push(h.host_id.clone());
-                    }
+                    updates.push((h.host_id.clone(), endpoints));
                 }
-                if !updated_hosts.is_empty() {
+                if !updates.is_empty() {
                     let hosts_snap = self.decorated_hosts_snapshot().await;
                     let ch_snap = self.decorated_channel_snapshots().await;
                     let mut ops = Vec::new();
-                    for hid in &updated_hosts {
-                        if let Some(h) = hosts_snap.items.iter().find(|x| &x.id == hid)
-                            && let Ok(raw) = encode_raw(h)
-                        {
-                            ops.push(DeltaOp {
-                                topic: Topic::Hosts,
-                                op: DeltaOpKind::Upsert,
-                                key: h.id.clone(),
-                                value: Some(raw),
-                            });
+                    for (hid, _) in &updates {
+                        let Some(check_result) =
+                            res.results.iter().find(|result| &result.host_id == hid)
+                        else {
+                            continue;
+                        };
+                        if let Some(host) = hosts_snap.items.iter().find(|host| &host.id == hid) {
+                            let mut host = host.clone();
+                            Self::apply_checked_rtts_to_host(&mut host, &check_result.endpoints);
+                            if let Ok(raw) = encode_raw(&host) {
+                                ops.push(DeltaOp {
+                                    topic: Topic::Hosts,
+                                    op: DeltaOpKind::Upsert,
+                                    key: host.id.clone(),
+                                    value: Some(raw),
+                                });
+                            }
                         }
-                        if let Some(c) = ch_snap.items.iter().find(|x| &x.host_id == hid)
-                            && let Ok(raw) = encode_raw(c)
+                        if let Some(channel) =
+                            ch_snap.items.iter().find(|channel| &channel.host_id == hid)
                         {
-                            ops.push(DeltaOp {
-                                topic: Topic::Channels,
-                                op: DeltaOpKind::Upsert,
-                                key: c.host_id.clone(),
-                                value: Some(raw),
-                            });
+                            let mut channel = channel.clone();
+                            Self::apply_checked_rtts_to_channel(
+                                &mut channel,
+                                &check_result.endpoints,
+                            );
+                            if let Ok(raw) = encode_raw(&channel) {
+                                ops.push(DeltaOp {
+                                    topic: Topic::Channels,
+                                    op: DeltaOpKind::Upsert,
+                                    key: channel.host_id.clone(),
+                                    value: Some(raw),
+                                });
+                            }
                         }
                     }
-                    self.emit_ops(ops);
+                    let expected_revisions: HashMap<String, u64> = updates
+                        .iter()
+                        .filter_map(|(host_id, _)| {
+                            probe_revisions
+                                .get(host_id)
+                                .map(|revision| (host_id.clone(), *revision))
+                        })
+                        .collect();
+                    self.registry
+                        .publish_if_host_revisions(&expected_revisions, || {
+                            let mut changed = false;
+                            for (host_id, endpoints) in &updates {
+                                if let Some(check_result) =
+                                    res.results.iter().find(|result| &result.host_id == host_id)
+                                    && self.cache_endpoint_rtts(
+                                        host_id,
+                                        endpoints,
+                                        &check_result.endpoints,
+                                    )
+                                {
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                self.emit_ops(ops);
+                            }
+                        })
+                        .await;
                 }
                 Ok(res)
             })
@@ -2451,8 +2512,9 @@ mod daemon {
     #[cfg(test)]
     mod delta_tests {
         use super::*;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
+        use std::sync::Condvar;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::sync::watch;
         use ws_agent::display::{
@@ -2460,7 +2522,7 @@ mod daemon {
         };
         use ws_agent::local_ipc::serve_connection;
         use ws_agent::win32::ddc::{Win32DdcError, Win32Display};
-        use ws_core::channel::{ChannelEvent, ManualEnvironment};
+        use ws_core::channel::{ChannelEvent, Egress, ManualEnvironment, NetEnvironment};
         use ws_core::identity::Identity;
         use ws_proto::config::hosts::{EndpointConfig, HostConfig, HostsFile, LinkKind, Os};
         use ws_proto::frame::{
@@ -2478,6 +2540,115 @@ mod daemon {
 
         const TEST_EDID: &str = "xmi27a1-66a124b6238499cd";
         const TEST_CONNECTOR_ONLY: &str = r"\\.\DISPLAY2";
+
+        struct CheckGateEnvironment {
+            inner: ManualEnvironment,
+            armed: AtomicBool,
+            gate: StdMutex<(bool, bool)>,
+            gate_cv: Condvar,
+        }
+
+        impl CheckGateEnvironment {
+            fn new() -> Self {
+                Self {
+                    inner: ManualEnvironment::new(),
+                    armed: AtomicBool::new(false),
+                    gate: StdMutex::new((false, false)),
+                    gate_cv: Condvar::new(),
+                }
+            }
+
+            fn arm(&self) {
+                *self.gate.lock().unwrap() = (false, false);
+                self.armed.store(true, Ordering::SeqCst);
+            }
+
+            fn wait_entered(&self) {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut gate = self.gate.lock().unwrap();
+                while !gate.0 {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        panic!("hosts.check did not enter the probe gate");
+                    }
+                    let (next, _) = self
+                        .gate_cv
+                        .wait_timeout(gate, deadline.saturating_duration_since(now))
+                        .unwrap();
+                    gate = next;
+                }
+            }
+
+            fn release(&self) {
+                self.armed.store(false, Ordering::SeqCst);
+                self.gate.lock().unwrap().1 = true;
+                self.gate_cv.notify_all();
+            }
+        }
+
+        impl NetEnvironment for CheckGateEnvironment {
+            fn egress(&self, remote: std::net::SocketAddr) -> Egress {
+                self.inner.egress(remote)
+            }
+
+            fn egress_with_bind(
+                &self,
+                remote: std::net::SocketAddr,
+                bind: Option<std::net::IpAddr>,
+            ) -> Egress {
+                if self.armed.load(Ordering::SeqCst) {
+                    let mut gate = self.gate.lock().unwrap();
+                    gate.0 = true;
+                    self.gate_cv.notify_all();
+                    while !gate.1 {
+                        gate = self.gate_cv.wait(gate).unwrap();
+                    }
+                }
+                self.inner.egress_with_bind(remote, bind)
+            }
+
+            fn host_up(&self, host: &str) -> bool {
+                self.inner.host_up(host)
+            }
+
+            fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+                self.inner.changes()
+            }
+        }
+
+        impl ws_agent::registry::RegistryEnvironment for CheckGateEnvironment {
+            fn register_bind_ip(
+                &self,
+                remote: std::net::SocketAddr,
+                bind_local_ip: Option<std::net::IpAddr>,
+            ) {
+                self.inner.register_bind_ip(remote, bind_local_ip);
+            }
+
+            fn set_host_up(&self, host_id: &str, up: bool) {
+                self.inner.set_host_up(host_id, up);
+            }
+        }
+
+        struct CheckPingHandler;
+
+        impl ws_core::server::ServiceHandler for CheckPingHandler {
+            async fn handle(
+                &self,
+                _peer: &ws_core::server::PeerInfo,
+                _call: ws_proto::wire::rpc::RpcCall,
+            ) -> Result<ws_proto::wire::rpc::RpcResult, ws_proto::wire::rpc::WireError>
+            {
+                Err(ws_proto::wire::rpc::WireError {
+                    code: ws_proto::error_code::ErrorCode::NotSupported,
+                    message: "unused".into(),
+                })
+            }
+
+            async fn state_snapshot(&self, _peer: &ws_core::server::PeerInfo) -> ws_proto::RawCbor {
+                ws_proto::RawCbor::from_bytes(vec![0xf6]).unwrap()
+            }
+        }
 
         struct StaticLocalDdc;
         impl LocalDdcBackend for StaticLocalDdc {
@@ -2653,6 +2824,27 @@ mod daemon {
             watch::Sender<bool>,
             std::path::PathBuf,
         ) {
+            build_test_service_with_remote_and_env(
+                remote_display,
+                Identity::generate().unwrap(),
+                Arc::new(ManualEnvironment::new()),
+            )
+            .await
+        }
+
+        async fn build_test_service_with_remote_and_env<E>(
+            remote_display: Arc<dyn RemoteDisplayBackend>,
+            identity: Identity,
+            env: Arc<E>,
+        ) -> (
+            Arc<AgentLocalService>,
+            tokio::io::DuplexStream,
+            watch::Sender<bool>,
+            std::path::PathBuf,
+        )
+        where
+            E: ws_agent::registry::RegistryEnvironment + 'static,
+        {
             let root = std::env::temp_dir().join(format!(
                 "wsh-main-delta-{}-{:016x}",
                 std::process::id(),
@@ -2660,8 +2852,6 @@ mod daemon {
             ));
             let paths = AgentPaths::from_root(&root);
             paths.ensure_dirs().unwrap();
-            let identity = Identity::generate().unwrap();
-            let env = Arc::new(ManualEnvironment::new());
             let registry = Arc::new(
                 HostRegistry::load_and_start(RegistryConfig {
                     paths: paths.clone(),
@@ -3858,6 +4048,188 @@ actions = [{ host = "mac", type = "display_wake" }]
             let _ = shutdown_tx.send(true);
             drop(client);
             let _ = server_task.await;
+            service.stream.shutdown().await;
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn clipboard_settings_do_not_swallow_in_flight_hosts_delta() {
+            let (service, mut client, shutdown_tx, root) = build_test_service().await;
+            let host = service.registry.get_host_config("mac").await.unwrap();
+            let (result, revision) = service
+                .registry
+                .put_host_endpoints_with_revision(LocalHostsPutEndpointsParams {
+                    id: host.id.clone(),
+                    expected_spki_sha256: host.pinned_spki_sha256.to_string(),
+                    expected_endpoints: host
+                        .endpoints
+                        .iter()
+                        .map(|ep| LocalEndpointSpec {
+                            id: ep.id.clone(),
+                            priority: ep.priority,
+                            addr: ep.addr.to_string(),
+                            kind_hint: LocalLinkKind::from(ep.kind_hint),
+                            via_host: ep.via_host.clone(),
+                            bind_local_ip: ep.bind_local_ip.map(|ip| ip.to_string()),
+                        })
+                        .collect(),
+                    endpoints: vec![
+                        LocalEndpointSpec {
+                            id: "lan".into(),
+                            priority: 10,
+                            addr: "127.0.0.1:19991".into(),
+                            kind_hint: LocalLinkKind::Wired,
+                            via_host: None,
+                            bind_local_ip: None,
+                        },
+                        LocalEndpointSpec {
+                            id: "backup".into(),
+                            priority: 20,
+                            addr: "127.0.0.1:19992".into(),
+                            kind_hint: LocalLinkKind::Wifi,
+                            via_host: None,
+                            bind_local_ip: None,
+                        },
+                    ],
+                })
+                .await
+                .unwrap();
+            service
+                .registry
+                .set_clipboard(LocalClipboardSettingsParams {
+                    host_id: "mac".into(),
+                    enabled: None,
+                    text: None,
+                    image: Some(false),
+                })
+                .await
+                .unwrap();
+
+            service.finish_hosts_put_result(result, revision).await;
+            let mut ops = Vec::new();
+            while let Some(LocalMessage::StateDelta(delta)) =
+                read_msg_timeout(&mut client, Duration::from_millis(150)).await
+            {
+                ops.extend(delta.ops);
+            }
+            assert!(ops.iter().any(|op| {
+                op.topic == Topic::Hosts
+                    && op.key == "mac"
+                    && op.op == DeltaOpKind::Upsert
+                    && decode_raw::<LocalHostSummary>(op.value.as_ref().unwrap())
+                        .unwrap()
+                        .endpoints
+                        .len()
+                        == 2
+            }));
+            assert!(ops.iter().any(|op| {
+                op.topic == Topic::Channels && op.key == "mac" && op.op == DeltaOpKind::Upsert
+            }));
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn hosts_check_discards_rtt_when_host_identity_changes_during_probe() {
+            let identity = Identity::generate().unwrap();
+            let env = Arc::new(CheckGateEnvironment::new());
+            let (service, mut client, shutdown_tx, root) = build_test_service_with_remote_and_env(
+                Arc::new(EmptyRemoteDisplay::default()),
+                identity.clone(),
+                env.clone(),
+            )
+            .await;
+            let server_identity = Identity::generate().unwrap();
+            let server = ws_core::server::serve(
+                ws_core::server::ServerConfig {
+                    listen: vec![std::net::SocketAddr::from((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        0,
+                    ))],
+                    identity: server_identity.clone(),
+                    trust: ws_core::tls::TrustStore::new([identity.host_id()]),
+                    capabilities: vec![],
+                    session: Default::default(),
+                    limits: Default::default(),
+                },
+                Arc::new(CheckPingHandler),
+            )
+            .await
+            .unwrap();
+            let mut host = service.registry.get_host_config("mac").await.unwrap();
+            host.pinned_spki_sha256 = server_identity.host_id().to_string().parse().unwrap();
+            host.endpoints[0].addr = server.local_addrs()[0];
+            service
+                .registry
+                .upsert_trusted_host(host.clone())
+                .await
+                .unwrap();
+
+            env.arm();
+            let check_service = service.clone();
+            let check = tokio::task::spawn_blocking(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(check_service.hosts_check(LocalHostsCheckParams {
+                    host_id: Some("mac".into()),
+                    candidate_endpoints: None,
+                }))
+            });
+            env.wait_entered();
+
+            let replacement_identity = Identity::generate().unwrap();
+            let mut replacement = host;
+            replacement.pinned_spki_sha256 =
+                replacement_identity.host_id().to_string().parse().unwrap();
+            service
+                .registry
+                .upsert_trusted_host(replacement)
+                .await
+                .unwrap();
+            env.release();
+
+            let result = tokio::time::timeout(Duration::from_secs(5), check)
+                .await
+                .expect("hosts.check must finish")
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.results.len(), 1);
+            assert_eq!(
+                result.results[0].endpoints[0].status,
+                LocalCheckStatus::Reachable,
+                "the in-flight probe must have succeeded against the old identity"
+            );
+            assert!(result.results[0].endpoints[0].rtt_ms.is_some());
+            assert!(
+                service.host_meta.lock().expect("host_meta").is_empty(),
+                "stale identity RTT must not be written into the replacement host metadata"
+            );
+            assert!(
+                read_msg_timeout(&mut client, Duration::from_millis(200))
+                    .await
+                    .is_none(),
+                "stale hosts.check result must not publish Hosts/Channels deltas"
+            );
+            assert_eq!(
+                service
+                    .registry
+                    .get_host_config("mac")
+                    .await
+                    .unwrap()
+                    .pinned_spki_sha256
+                    .to_string(),
+                replacement_identity.host_id().to_string()
+            );
+
+            server.shutdown().await;
+            let _ = shutdown_tx.send(true);
             service.stream.shutdown().await;
             service.policy.shutdown().await;
             service.registry.shutdown().await;

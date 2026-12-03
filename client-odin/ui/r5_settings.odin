@@ -99,7 +99,7 @@ draw_clipboard_settings :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
         arrow_x := label_x+measure(nil, Small_Font_Size, "本机").x+sc(l, Settings_Intro_Gap)
         draw_icon(l, cd, {arrow_x+sc(l,Settings_Text_Arrow_W*0.5), center_y(intro)}, sc(l, Settings_Text_Arrow_W), l.colors.muted, .Sync_Arrows)
         peer_x := arrow_x+sc(l, Settings_Text_Arrow_W+Settings_Intro_Gap)
-        tr_left := intro.max.x-sc(l, Settings_Intro_Pad+Toggle_W+8)
+        tr_left := intro.max.x-sc(l, Settings_Intro_Pad+Toggle_W+Settings_Intro_Toggle_Gap)
         if l.state.clipboard_peer != nil {
             text_clip(l, Rect{{peer_x, intro.min.y}, {tr_left, intro.max.y}}, {peer_x, text_y}, l.colors.text, l.state.clipboard_peer, Small_Font_Size)
         }

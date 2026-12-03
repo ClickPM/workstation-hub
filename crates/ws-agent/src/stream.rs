@@ -437,6 +437,112 @@ fn remove_portable_ini(host_dir: &Path) -> Result<(), StreamError> {
     }
 }
 
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// 清理所有旧版/现行托管便携目录中的明文 INI；只扫描一层目录，且绝不跟随符号链接或重解析点。
+fn cleanup_all_managed_portable_inis(moonlight_dir: &Path) -> Result<(), StreamError> {
+    let hosts_dir = moonlight_dir.join("hosts");
+    let hosts_meta = match std::fs::symlink_metadata(&hosts_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "inspect managed hosts dir failed: {err}"
+            )));
+        }
+    };
+    if !hosts_meta.is_dir() || is_reparse_point(&hosts_meta) {
+        return Ok(());
+    }
+
+    let entries = match std::fs::read_dir(&hosts_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "read managed hosts dir failed: {err}"
+            )));
+        }
+    };
+    let mut first_err = None;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(StreamError::Internal(format!(
+                        "read managed host entry failed: {err}"
+                    )));
+                }
+                continue;
+            }
+        };
+        let host_dir = entry.path();
+        let meta = match std::fs::symlink_metadata(&host_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(StreamError::Internal(format!(
+                        "inspect managed host dir failed: {err}"
+                    )));
+                }
+                continue;
+            }
+        };
+        if !meta.is_dir() || is_reparse_point(&meta) {
+            continue;
+        }
+        let marker = host_dir.join("portable.dat");
+        let managed = match std::fs::symlink_metadata(&marker) {
+            Ok(meta) => meta.is_file() && !is_reparse_point(&meta),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(StreamError::Internal(format!(
+                        "inspect portable marker failed: {err}"
+                    )));
+                }
+                false
+            }
+        };
+        let sub_dir = host_dir.join("Moonlight Game Streaming Project");
+        let sub_safe = match std::fs::symlink_metadata(&sub_dir) {
+            Ok(meta) => meta.is_dir() && !is_reparse_point(&meta),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(StreamError::Internal(format!(
+                        "inspect portable subdir failed: {err}"
+                    )));
+                }
+                false
+            }
+        };
+        if managed
+            && sub_safe
+            && let Err(err) = remove_portable_ini(&host_dir)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 fn state_store_path(moonlight_dir: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -1055,6 +1161,9 @@ impl StreamManager {
         on_change: Option<StreamChangeCallback>,
     ) -> Self {
         let persisted = load_persisted_state(&moonlight_dir);
+        if let Err(err) = cleanup_all_managed_portable_inis(&moonlight_dir) {
+            tracing::warn!(error = %err, "failed to clean legacy managed Moonlight INIs");
+        }
         Self {
             moonlight_dir,
             client_name,
@@ -1944,6 +2053,32 @@ impl StreamManager {
         for hid in host_ids {
             let _ = self.stop_local_only(&hid, None, None).await;
         }
+        let _portable_guard = self.portable_lock.lock().await;
+        let has_active_session = self.inner.lock().await.sessions.values().any(|session| {
+            matches!(
+                session.state,
+                LocalStreamState::Pairing
+                    | LocalStreamState::Starting
+                    | LocalStreamState::Streaming
+                    | LocalStreamState::Failover
+            )
+        });
+        if !has_active_session {
+            let moonlight_dir = self.moonlight_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                cleanup_all_managed_portable_inis(&moonlight_dir)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "failed to clean managed Moonlight INIs at shutdown");
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to join managed Moonlight INI cleanup at shutdown");
+                }
+            }
+        }
     }
 
     async fn launch_on_endpoint(
@@ -2481,6 +2616,60 @@ mod tests {
             ini_b.exists(),
             "cleaning A must never remove B's managed INI"
         );
+    }
+
+    #[tokio::test]
+    async fn startup_and_shutdown_cleanup_all_managed_portable_inis_only() {
+        let dir = TempDir::new("portable-cleanup-legacy");
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let legacy = dir.0.join("hosts").join("legacy_host");
+        let unmanaged = dir.0.join("hosts").join("unmanaged_dir");
+        let legacy_ini = portable_ini_path(&legacy);
+        let legacy_bak = crate::win32::atomic::backup_path_for(&legacy_ini);
+        let unmanaged_ini = portable_ini_path(&unmanaged);
+        let unmanaged_bak = crate::win32::atomic::backup_path_for(&unmanaged_ini);
+        for ini in [&legacy_ini, &unmanaged_ini] {
+            std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+            std::fs::write(ini, b"managed-or-user").unwrap();
+            std::fs::write(crate::win32::atomic::backup_path_for(ini), b"backup").unwrap();
+        }
+        std::fs::write(legacy.join("portable.dat"), b"1").unwrap();
+
+        let mgr = StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote.clone(),
+            MockRunner::new(),
+            None,
+        );
+        assert!(
+            !legacy_ini.exists(),
+            "startup must remove legacy managed INI"
+        );
+        assert!(
+            !legacy_bak.exists(),
+            "startup must remove legacy managed INI backup"
+        );
+        assert!(
+            unmanaged_ini.exists(),
+            "unmanaged user INI must remain untouched"
+        );
+        assert!(
+            unmanaged_bak.exists(),
+            "unmanaged user INI backup must remain untouched"
+        );
+
+        std::fs::create_dir_all(legacy_ini.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_ini, b"managed").unwrap();
+        std::fs::write(&legacy_bak, b"backup").unwrap();
+        mgr.shutdown().await;
+        assert!(!legacy_ini.exists(), "shutdown must remove managed INI");
+        assert!(
+            !legacy_bak.exists(),
+            "shutdown must remove managed INI backup"
+        );
+        assert!(unmanaged_ini.exists());
+        assert!(unmanaged_bak.exists());
     }
 
     #[tokio::test]
