@@ -145,6 +145,13 @@
   1. `[high]` `crates/ws-agent/src/stream.rs:459–476,496–519` 首次创建 `host_dir` 后、写标记前进程异常退出会残留无标记目录导致该主机无法再配对或串流 → **采纳** → 首次初始化改在 `.init-*` 临时 staging 目录写好 `.ws-agent-managed`、`portable.dat` 与空便携子目录（不写明文 INI）后原子 `rename` 到最终 `host_dir`，失败即清 staging；发布与复用统一走托管标记/子目录校验；补测 `prepare_staging_publish_never_leaves_unmarked_host_dir_and_subsequent_prepare_succeeds`。
   2. `[P2]` `crates/ws-agent/src/stream.rs:515–519,3231–3271` 符号链接/junction 回归测试未预置有效归属标记，实际先因缺标记返回未命中子目录校验 → **采纳** → 预置有效 `.ws-agent-managed` 标记并显式断言命中 `unsafe portable subdirectory`，保留外部目标无 `Moonlight.ini` 断言。
 
+### 第 10 轮（整改 diff `ca383c0..HEAD`，基线 `4a9870b`，2026-12-04）
+
+- **执行器**：独立只读 T3 审查任务，`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`，非 CLIProxy）；审查前后核验 `HEAD=4a9870b81295f01a797facca0fb1a754a942f681`、`git status --porcelain` 均为空。
+- **结论**：`findings: 2（high 1 / P2 1 / P3 0）` — 全部 2 条采纳整改并补充回归测试。
+  1. `[high]` `crates/ws-agent/src/stream.rs:461–498,830–875` 初始化中断后已写归属标记的 `.init-*` 暂存目录不会被重启/关停回收 → **采纳** → 暂存目录改用 `create_new` + `sync_all` 仅写预期三项；在独占锁保护的 `cleanup_all_managed_portable_inis` 中新增 `remove_managed_staging_dir`，严格校验归属标记、路径安全与三项白名单（空子目录/`portable.dat`/`.ws-agent-managed`）后按固定顺序非递归回收，任何无标记或含额外内容目录原样保留；补测 `cleanup_reclaims_marked_staging_dir_only_when_contents_are_expected`。
+  2. `[P2]` `crates/ws-agent/src/stream.rs:3241–3295` 孤儿暂存目录测试命名超出实际覆盖范围 → **采纳** → 重命名为 `orphaned_unmarked_staging_dir_does_not_block_prepare_and_is_preserved`，如实反映覆盖范围。
+
 ## 实测与现场批次
 
 - 批次 1（PR #6 剪贴板，隔离工作树）：ROG `cargo test -p ws-agent --locked clipboard` 33/33 通过、`cargo clippy -p ws-agent --all-targets --locked -- -D warnings` 通过、`git diff --check` 通过；Mac mini 隔离 `/tmp/ws-r5-ui-1796260635-r5batch` `cargo test -p ws-daemon --lib --locked clipboard` 18/18 通过。
@@ -212,6 +219,9 @@
   - **第 9 轮审查整改后复测（2026-12-04）**：
     - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **380 passed**）；`git diff --check` 通过；
     - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（`ws-agent` lib 96/96，0 failed）。
+  - **第 10 轮审查整改后复测（2026-12-04）**：
+    - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **381 passed**）；`git diff --check` 通过；
+    - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（`ws-agent` lib 97/97，0 failed）。
   - **待现场批次项（未做不宣称通过）**：原生 Win↔Mac 双向文本/图片实际复制粘贴与延迟渲染、敏感格式实机剪贴板条目过滤、正式 SSH 安装到目标机的在途取消/回滚、传输峰值 RSS 实测、托盘交互与跨 DPI 拖动目视确认。
 
 单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。
