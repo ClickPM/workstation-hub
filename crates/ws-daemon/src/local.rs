@@ -602,6 +602,13 @@ mod tests {
             resp.outcome.as_ref().unwrap_err().code,
             ws_proto::error_code::ErrorCode::NotSupported
         );
+        // hosts.put_endpoints（目录内）→ not_supported，不能误报 unknown_method。
+        let resp = call(&sock, LocalMethod::HostsPutEndpoints, None).await;
+        assert_eq!(resp.method, LocalMethod::HostsPutEndpoints);
+        assert_eq!(
+            resp.outcome.as_ref().unwrap_err().code,
+            ws_proto::error_code::ErrorCode::NotSupported
+        );
         // 未知 → unknown_method，响应 method 写 Unknown。
         // 类型化编码器拒绝编码 Unknown，因此手工构造 method 文本落线的请求帧。
         let resp = call_raw_method(&sock, "bogus.method").await;

@@ -6,6 +6,11 @@ import ui "../ui"
 
 Endpoint_View_Session :: struct {
 	host_id, host_pin: string,
+	baseline_endpoints: [dynamic]Endpoint_Candidate,
+	working_endpoints: [dynamic]Endpoint_Candidate,
+	dirty: bool,
+	saving: bool,
+	save_request: [16]u8,
 	request: [16]u8,
 	checking: bool,
 	probe_id, addr, via, bind: string,
@@ -38,10 +43,65 @@ clear_onsite :: proc(e: ^Endpoint_View_Session) {
 	e.onsite_checking = false
 }
 
+endpoint_candidate_destroy :: proc(ep: ^Endpoint_Candidate) {
+	delete(ep.id)
+	delete(ep.addr)
+	delete(ep.via_host)
+	delete(ep.bind_local_ip)
+	ep^ = {}
+}
+
+clear_endpoint_candidates :: proc(endpoints: ^[dynamic]Endpoint_Candidate) {
+	for &ep in endpoints^ do endpoint_candidate_destroy(&ep)
+	delete(endpoints^)
+	endpoints^ = nil
+}
+
+clone_endpoint_candidate :: proc(ep: Endpoint_Candidate) -> Endpoint_Candidate {
+	return {
+		id = clone_str(ep.id),
+		addr = clone_str(ep.addr),
+		via_host = clone_str(ep.via_host),
+		bind_local_ip = clone_str(ep.bind_local_ip),
+		priority = ep.priority,
+		kind = ep.kind,
+	}
+}
+
+endpoint_candidates_from_host :: proc(h: ^Host_Summary) -> [dynamic]Endpoint_Candidate {
+	out := make([dynamic]Endpoint_Candidate, 0, len(h.endpoints))
+	for ep in h.endpoints do append(&out, clone_endpoint_candidate(endpoint_candidate_from_summary(ep)))
+	return out
+}
+
+clone_endpoint_candidates :: proc(endpoints: []Endpoint_Candidate) -> [dynamic]Endpoint_Candidate {
+	out := make([dynamic]Endpoint_Candidate, 0, len(endpoints))
+	for ep in endpoints do append(&out, clone_endpoint_candidate(ep))
+	return out
+}
+
+sort_endpoint_candidates :: proc(endpoints: ^[dynamic]Endpoint_Candidate) {
+	for i in 1..<len(endpoints^) {
+		row := endpoints^[i]
+		j := i
+		for j > 0 && endpoints^[j-1].priority > row.priority {
+			endpoints^[j] = endpoints^[j-1]
+			j -= 1
+		}
+		endpoints^[j] = row
+	}
+}
+
+normalize_endpoint_priorities :: proc(endpoints: ^[dynamic]Endpoint_Candidate) {
+	for &ep, i in endpoints^ do ep.priority = u32(i)
+}
+
 live_close_endpoints :: proc(c: ^Live_Client) {
 	e := &c.endpoint_view
 	clear_endpoint_probe(e)
 	clear_onsite(e)
+	clear_endpoint_candidates(&e.baseline_endpoints)
+	clear_endpoint_candidates(&e.working_endpoints)
 	delete(e.host_id)
 	delete(e.host_pin)
 	e^ = {}
@@ -59,6 +119,13 @@ live_bind_endpoint_host :: proc(c: ^Live_Client, h: ^Host_Summary) -> bool {
 	live_close_endpoints(c)
 	c.endpoint_view.host_id = clone_str(h.id)
 	c.endpoint_view.host_pin = clone_str(h.pinned_spki_sha256)
+	c.endpoint_view.baseline_endpoints = endpoint_candidates_from_host(h)
+	c.endpoint_view.working_endpoints = clone_endpoint_candidates(c.endpoint_view.baseline_endpoints[:])
+	sort_endpoint_candidates(&c.endpoint_view.baseline_endpoints)
+	sort_endpoint_candidates(&c.endpoint_view.working_endpoints)
+	c.endpoint_view.dirty = false
+	c.endpoint_view.saving = false
+	c.endpoint_view.save_request = {}
 	c.dirty = true
 	live_request_onsite(c)
 	return true
@@ -109,11 +176,25 @@ endpoint_bind_known :: proc(h: ^Host_Summary, bind: string) -> bool {
 	return false
 }
 
-endpoint_draft_identity :: proc(h: ^Host_Summary) -> (id: string, priority: u32, ok: bool) {
+endpoint_bind_known_in_candidates :: proc(endpoints: []Endpoint_Candidate, bind: string) -> bool {
+	for ep in endpoints {
+		if ep.bind_local_ip == bind do return true
+	}
+	return false
+}
+
+endpoint_address_nonempty :: proc(addr: string) -> bool {
+	for ch in addr {
+		if ch != ' ' do return true
+	}
+	return false
+}
+
+endpoint_draft_identity :: proc(endpoints: []Endpoint_Candidate) -> (id: string, priority: u32, ok: bool) {
 	for i in 0..=32 {
 		candidate_id := fmt.tprintf("ws-ui-draft-%d",i)
 		used := false
-		for ep in h.endpoints {
+		for ep in endpoints {
 			if ep.id == candidate_id || ep.priority == u32(i) {
 				used = true
 				break
@@ -122,6 +203,12 @@ endpoint_draft_identity :: proc(h: ^Host_Summary) -> (id: string, priority: u32,
 		if !used do return candidate_id,u32(i),true
 	}
 	return "",0,false
+}
+
+live_endpoint_editable :: proc(c: ^Live_Client, h: ^Host_Summary) -> bool {
+	if h == nil || !h.enabled || !valid_spki_pin(h.pinned_spki_sha256) do return false
+	e := &c.endpoint_view
+	return !e.saving && !e.checking
 }
 
 live_request_onsite :: proc(c: ^Live_Client) {
@@ -200,45 +287,58 @@ live_endpoint_test :: proc(c: ^Live_Client, intent: ui.Intent) {
 	h := live_endpoint_host(c)
 	if h == nil do return
 	e := &c.endpoint_view
-	if e.checking do return
+	if e.checking || e.saving do return
 
 	addr := endpoint_intent_text(intent.text)
 	if intent.text == nil {
 		clear_endpoint_probe(e)
 		e.request = gen_request_id()
-		e.checking = true
-		frame,ok := encode_hosts_check_frame(e.request,h.id,context.temp_allocator)
-		if !ok do clear_endpoint_probe(e)
-		live_send_frame(c,frame,ok)
+		if e.dirty {
+			if len(e.working_endpoints) < 1 || len(e.working_endpoints) > 32 {
+				c.dirty = true
+				return
+			}
+			e.checking = true
+			frame,ok := encode_candidate_check_frame(e.request,h.id,e.working_endpoints[:],context.temp_allocator)
+			if !ok do clear_endpoint_probe(e)
+			live_send_frame(c,frame,ok)
+		} else {
+			e.checking = true
+			frame,ok := encode_hosts_check_frame(e.request,h.id,context.temp_allocator)
+			if !ok do clear_endpoint_probe(e)
+			live_send_frame(c,frame,ok)
+		}
 		c.dirty = true
 		return
 	}
 
 	via := endpoint_intent_text(intent.via_id)
 	bind := endpoint_intent_text(intent.bind_ip)
-	valid := valid_bounded_text(addr,255,true) && len(h.endpoints) < 32
+	valid := valid_bounded_text(addr,255,true) && endpoint_address_nonempty(addr) && len(e.working_endpoints) < 32
 	if valid && len(via) > 0 {
 		via_host := find_host_summary(c,via)
 		valid = via_host != nil && via_host.id != h.id
 	}
-	if valid && len(bind) > 0 do valid = endpoint_bind_known(h,bind)
+	if valid && len(bind) > 0 {
+		valid = endpoint_bind_known(h,bind) || endpoint_bind_known_in_candidates(e.working_endpoints[:],bind)
+	}
 	if !valid {
 		clear_endpoint_probe(e)
 		c.dirty = true
 		return
 	}
 
-	draft_id,draft_priority,id_ok := endpoint_draft_identity(h)
+	draft_id,draft_priority,id_ok := endpoint_draft_identity(e.working_endpoints[:])
 	if !id_ok {
 		clear_endpoint_probe(e)
 		c.dirty = true
 		return
 	}
-	specs := make([]Endpoint_Candidate,len(h.endpoints)+1,context.temp_allocator)
-	for ep,i in h.endpoints {
-		specs[i] = endpoint_candidate_from_summary(ep)
+	specs := make([]Endpoint_Candidate,len(e.working_endpoints)+1,context.temp_allocator)
+	for ep,i in e.working_endpoints {
+		specs[i] = ep
 	}
-	specs[len(h.endpoints)] = Endpoint_Candidate{
+	specs[len(e.working_endpoints)] = Endpoint_Candidate{
 		id = draft_id,
 		addr = addr,
 		via_host = via,
@@ -261,6 +361,103 @@ live_endpoint_test :: proc(c: ^Live_Client, intent: ui.Intent) {
 		c.dirty = true
 	}
 	live_send_frame(c,frame,ok)
+}
+
+live_endpoint_move :: proc(c: ^Live_Client, intent: ui.Intent) {
+	h := live_endpoint_host(c)
+	if !live_endpoint_editable(c,h) do return
+	e := &c.endpoint_view
+	from,to := intent.from_index,intent.to_index
+	if from < 0 || from >= len(e.working_endpoints) || to < 0 || to >= len(e.working_endpoints) || from == to do return
+	row := e.working_endpoints[from]
+	if from < to {
+		for j in from..<to do e.working_endpoints[j] = e.working_endpoints[j+1]
+	} else {
+		for j := from; j > to; j -= 1 do e.working_endpoints[j] = e.working_endpoints[j-1]
+	}
+	e.working_endpoints[to] = row
+	normalize_endpoint_priorities(&e.working_endpoints)
+	e.dirty = true
+	clear_endpoint_probe(e)
+	c.dirty = true
+}
+
+live_endpoint_add :: proc(c: ^Live_Client, intent: ui.Intent) {
+	h := live_endpoint_host(c)
+	if !live_endpoint_editable(c,h) do return
+	e := &c.endpoint_view
+	if len(e.working_endpoints) >= 32 do return
+	addr := endpoint_intent_text(intent.text)
+	via := endpoint_intent_text(intent.via_id)
+	bind := endpoint_intent_text(intent.bind_ip)
+	if !valid_bounded_text(addr,255,true) || !endpoint_address_nonempty(addr) do return
+	if len(via) > 0 {
+		via_host := find_host_summary(c,via)
+		if via_host == nil || via_host.id == h.id do return
+	}
+	if len(bind) > 0 && !endpoint_bind_known(h,bind) && !endpoint_bind_known_in_candidates(e.working_endpoints[:],bind) do return
+	id,priority,ok := endpoint_draft_identity(e.working_endpoints[:])
+	if !ok do return
+	append(&e.working_endpoints, Endpoint_Candidate{
+		id = clone_str(id),
+		addr = clone_str(addr),
+		via_host = clone_str(via),
+		bind_local_ip = clone_str(bind),
+		priority = priority,
+		kind = .Other,
+	})
+	normalize_endpoint_priorities(&e.working_endpoints)
+	e.dirty = true
+	clear_endpoint_probe(e)
+	c.dirty = true
+}
+
+live_endpoint_save :: proc(c: ^Live_Client) {
+	h := live_endpoint_host(c)
+	if !live_endpoint_editable(c,h) do return
+	e := &c.endpoint_view
+	if len(e.working_endpoints) < 1 || len(e.working_endpoints) > 32 do return
+	req := gen_request_id()
+	frame,ok := encode_put_endpoints_frame(
+		req,
+		h.id,
+		h.pinned_spki_sha256,
+		e.baseline_endpoints[:],
+		e.working_endpoints[:],
+		context.temp_allocator,
+	)
+	if !ok do return
+	e.saving = true
+	e.save_request = req
+	live_send_frame(c,frame,true)
+	c.dirty = true
+}
+
+live_endpoint_save_response :: proc(c: ^Live_Client, resp: Response_Envelope) -> bool {
+	e := &c.endpoint_view
+	if resp.method != "hosts.put_endpoints" || !e.saving || resp.request_id != e.save_request do return false
+	e.saving = false
+	e.save_request = {}
+	if live_endpoint_host(c) == nil {
+		live_close_endpoints(c)
+		c.dirty = true
+		return true
+	}
+	if resp.ok {
+		result,ok := decode_put_endpoints_result(resp.result_raw,e.host_id,e.host_pin,e.working_endpoints[:])
+		if ok {
+			clear_endpoint_candidates(&e.baseline_endpoints)
+			clear_endpoint_candidates(&e.working_endpoints)
+			e.baseline_endpoints = endpoint_candidates_from_host(&result.host)
+			e.working_endpoints = clone_endpoint_candidates(e.baseline_endpoints[:])
+			sort_endpoint_candidates(&e.baseline_endpoints)
+			sort_endpoint_candidates(&e.working_endpoints)
+			e.dirty = false
+		}
+		host_summary_destroy(&result.host)
+	}
+	c.dirty = true
+	return true
 }
 
 live_endpoint_draft_reset :: proc(c: ^Live_Client) {
@@ -306,6 +503,15 @@ endpoint_role_view :: proc(ep: Endpoint_Summary) -> ui.Endpoint_Role_View {
 	return .None
 }
 
+endpoint_runtime_match :: proc(h: ^Host_Summary, candidate: Endpoint_Candidate) -> ^Endpoint_Summary {
+	for &ep in h.endpoints {
+		if ep.id == candidate.id && ep.addr == candidate.addr && ep.via_host == candidate.via_host && ep.bind_local_ip == candidate.bind_local_ip {
+			return &ep
+		}
+	}
+	return nil
+}
+
 live_project_endpoint_view :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 	h := live_endpoint_host(c)
 	if h == nil do return
@@ -314,14 +520,12 @@ live_project_endpoint_view :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 	s.onboarding.host_name = temp_cstr(endpoint_view_label(h.label,h.id))
 	s.onboarding.has_sunshine = h.has_sunshine && h.sunshine.paired
 	s.onboarding.endpoint_available = true
-	s.onboarding.endpoint_editable = false
+	s.onboarding.endpoint_editable = live_endpoint_editable(c,h)
 	s.onboarding.endpoint_checking = e.checking
 	s.onboarding.onsite_available = !e.onsite_checking
 
-	rows := make([]ui.Endpoint_Row_View,len(h.endpoints),context.temp_allocator)
-	priorities := make([]u32,len(h.endpoints),context.temp_allocator)
-	for ep,i in h.endpoints {
-		priorities[i] = ep.priority
+	rows := make([]ui.Endpoint_Row_View,len(e.working_endpoints),context.temp_allocator)
+	for ep,i in e.working_endpoints {
 		via_text := "—"
 		if len(ep.via_host) > 0 {
 			via_text = ep.via_host
@@ -334,26 +538,16 @@ live_project_endpoint_view :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 			address = temp_cstr(ep.addr),
 			via = temp_cstr(via_text),
 			binding = temp_cstr(bind_text),
-			role = endpoint_role_view(ep),
 		}
-		if ep.has_runtime_kind {
-			link,has_link := endpoint_view_link(ep.runtime_kind)
-			rows[i].link = link
-			rows[i].has_link = has_link
+		if runtime := endpoint_runtime_match(h,ep); runtime != nil {
+			rows[i].role = endpoint_role_view(runtime^)
+			if runtime.has_runtime_kind {
+				link,has_link := endpoint_view_link(runtime.runtime_kind)
+				rows[i].link = link
+				rows[i].has_link = has_link
+			}
+			if runtime.has_rtt_ms do rows[i].rtt = temp_cstr(fmt.tprintf("%d ms",runtime.rtt_ms))
 		}
-		if ep.has_rtt_ms do rows[i].rtt = temp_cstr(fmt.tprintf("%d ms",ep.rtt_ms))
-	}
-	for i in 1..<len(rows) {
-		row := rows[i]
-		priority := priorities[i]
-		j := i
-		for j > 0 && priorities[j-1] > priority {
-			rows[j] = rows[j-1]
-			priorities[j] = priorities[j-1]
-			j -= 1
-		}
-		rows[j] = row
-		priorities[j] = priority
 	}
 	s.onboarding.endpoints = rows
 
@@ -375,7 +569,7 @@ live_project_endpoint_view :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 	bind_count := 0
 	bind_choices[bind_count] = {id = nil,label = "自动"}
 	bind_count += 1
-	for ep in h.endpoints {
+	for ep in e.baseline_endpoints {
 		if len(ep.bind_local_ip) == 0 || bind_count >= 32 do continue
 		duplicate := false
 		for j in 1..<bind_count {

@@ -32,14 +32,15 @@ use ws_proto::local::{
     LocalDisplayListParams, LocalDisplayListResult, LocalDisplayReadVcpParams,
     LocalDisplaySetVcpParams, LocalDisplaySetVcpResult, LocalHello, LocalHostPrivacyStatusParams,
     LocalHostPrivacyStatusResult, LocalHostsBootstrapParams, LocalHostsBootstrapResult,
-    LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams,
-    LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult, LocalMessage, LocalMethod,
-    LocalPolicyCheckEnableParams, LocalPolicyCheckEnableResult, LocalPolicyListResult,
-    LocalPolicyReloadResult, LocalPolicyRuleSummary, LocalPolicySetEnabledParams, LocalRequest,
-    LocalResponse, LocalStreamPairParams, LocalStreamPairResult, LocalStreamStartParams,
-    LocalStreamStartResult, LocalStreamStopParams, LocalStreamStopResult, LocalSubscribeResult,
-    LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult, ResyncRequired,
-    SUBSCRIBER_QUEUE_LEN, StateDelta, StateSnapshot, Subscribe, Topic, decode_raw, encode_raw,
+    LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult,
+    LocalHostsPutEndpointsParams, LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams,
+    LocalHostsRemoveResult, LocalMessage, LocalMethod, LocalPolicyCheckEnableParams,
+    LocalPolicyCheckEnableResult, LocalPolicyListResult, LocalPolicyReloadResult,
+    LocalPolicyRuleSummary, LocalPolicySetEnabledParams, LocalRequest, LocalResponse,
+    LocalStreamPairParams, LocalStreamPairResult, LocalStreamStartParams, LocalStreamStartResult,
+    LocalStreamStopParams, LocalStreamStopResult, LocalSubscribeResult, LocalTrustListResult,
+    LocalTrustRemoveParams, LocalTrustRemoveResult, ResyncRequired, SUBSCRIBER_QUEUE_LEN,
+    StateDelta, StateSnapshot, Subscribe, Topic, decode_raw, encode_raw,
 };
 use ws_proto::version::API_REVISION;
 use ws_proto::wire::rpc::{EnsureCaptureTargetResult, VcpValue, WireError};
@@ -103,6 +104,11 @@ pub trait LocalService: SnapshotProvider {
     fn hosts_put(
         &self,
         params: LocalHostsPutParams,
+    ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>>;
+    /// `hosts.put_endpoints`。
+    fn hosts_put_endpoints(
+        &self,
+        params: LocalHostsPutEndpointsParams,
     ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>>;
     /// `hosts.remove`。
     fn hosts_remove(
@@ -306,6 +312,13 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
         LocalMethod::HostsList => service.hosts_list().await.and_then(|r| encode_result(&r)),
         LocalMethod::HostsPut => match decode_required_params(req.params.as_ref()) {
             Ok(p) => service.hosts_put(p).await.and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::HostsPutEndpoints => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .hosts_put_endpoints(p)
+                .await
+                .and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
         },
         LocalMethod::HostsRemove => match decode_required_params(req.params.as_ref()) {
@@ -1211,8 +1224,8 @@ impl LocalIpcServer {
 mod tests {
     use super::*;
     use ws_proto::local::{
-        ClientKind, DeltaOp, DeltaOpKind, LocalBootstrapStatus, SnapshotChannels, SnapshotDisplays,
-        SnapshotHealth, SnapshotHosts, SnapshotTransfers,
+        ClientKind, DeltaOp, DeltaOpKind, LocalBootstrapStatus, LocalEndpointSpec, LocalLinkKind,
+        SnapshotChannels, SnapshotDisplays, SnapshotHealth, SnapshotHosts, SnapshotTransfers,
     };
     use ws_proto::wire::ids::RequestId;
     use ws_proto::wire::rpc::Delivery;
@@ -1222,6 +1235,7 @@ mod tests {
         cancel_notify: Option<Arc<Notify>>,
         cleanup_release: Option<Arc<Notify>>,
         next_progress: Option<Arc<Notify>>,
+        last_put_endpoints: StdMutex<Option<LocalHostsPutEndpointsParams>>,
     }
 
     impl FakeLocalService {
@@ -1231,6 +1245,7 @@ mod tests {
                 cancel_notify: None,
                 cleanup_release: None,
                 next_progress: None,
+                last_put_endpoints: StdMutex::new(None),
             }
         }
 
@@ -1241,6 +1256,7 @@ mod tests {
             }
         }
 
+        #[cfg(windows)]
         fn with_cleanup(cancel_notify: Arc<Notify>, cleanup_release: Arc<Notify>) -> Self {
             Self {
                 cancel_notify: Some(cancel_notify),
@@ -1285,6 +1301,16 @@ mod tests {
             _params: LocalHostsPutParams,
         ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
             Box::pin(async { Err(wire_err(ErrorCode::InvalidParams, "mock")) })
+        }
+        fn hosts_put_endpoints(
+            &self,
+            params: LocalHostsPutEndpointsParams,
+        ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
+            *self
+                .last_put_endpoints
+                .lock()
+                .expect("put endpoints params") = Some(params);
+            Box::pin(async { Err(wire_err(ErrorCode::InvalidParams, "mock endpoints")) })
         }
         fn hosts_remove(
             &self,
@@ -1545,6 +1571,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hosts_put_endpoints_dispatch_decodes_baseline_and_requires_params() {
+        let svc = FakeLocalService::new();
+        let baseline = LocalEndpointSpec {
+            id: "lan".into(),
+            priority: 4,
+            addr: "192.0.2.10:7443".into(),
+            kind_hint: LocalLinkKind::Wired,
+            via_host: None,
+            bind_local_ip: Some("192.0.2.2".into()),
+        };
+        let mut replacement = baseline.clone();
+        replacement.id = "tb".into();
+        replacement.priority = 0;
+        replacement.kind_hint = LocalLinkKind::Usb4Tb;
+        let params = LocalHostsPutEndpointsParams {
+            id: "mac-1".into(),
+            expected_spki_sha256: "ab".repeat(32),
+            expected_endpoints: vec![baseline],
+            endpoints: vec![replacement],
+        };
+        let resp = dispatch_request(
+            &svc,
+            LocalRequest {
+                request_id: RequestId::from([44u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::HostsPutEndpoints,
+                params: Some(encode_raw(&params).unwrap()),
+            },
+        )
+        .await;
+        assert_eq!(resp.method, LocalMethod::HostsPutEndpoints);
+        assert_eq!(resp.outcome.unwrap_err().code, ErrorCode::InvalidParams);
+        {
+            let captured = svc.last_put_endpoints.lock().expect("captured params");
+            let captured = captured.as_ref().expect("handler called");
+            assert_eq!(captured.id, "mac-1");
+            assert_eq!(captured.expected_spki_sha256, "ab".repeat(32));
+            assert_eq!(captured.expected_endpoints.len(), 1);
+            assert_eq!(
+                captured.expected_endpoints[0].bind_local_ip.as_deref(),
+                Some("192.0.2.2")
+            );
+            assert_eq!(captured.endpoints[0].id, "tb");
+            assert_eq!(captured.endpoints[0].priority, 0);
+        }
+
+        let missing = dispatch_request(
+            &svc,
+            LocalRequest {
+                request_id: RequestId::from([45u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::HostsPutEndpoints,
+                params: None,
+            },
+        )
+        .await;
+        assert_eq!(missing.method, LocalMethod::HostsPutEndpoints);
+        assert_eq!(missing.outcome.unwrap_err().code, ErrorCode::InvalidParams);
+    }
+
+    #[tokio::test]
     async fn subscriber_overflow_at_256_drops_deltas_sends_resync_required_and_fresh_snapshot() {
         let svc = Arc::new(FakeLocalService::new());
         let bc = StateBroadcaster::new();
@@ -1696,6 +1783,12 @@ mod tests {
                 p: LocalHostsPutParams,
             ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
                 self.inner.hosts_put(p)
+            }
+            fn hosts_put_endpoints(
+                &self,
+                p: LocalHostsPutEndpointsParams,
+            ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
+                self.inner.hosts_put_endpoints(p)
             }
             fn hosts_remove(
                 &self,

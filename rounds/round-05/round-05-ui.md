@@ -4,8 +4,11 @@
 
 ## 角色
 
-- 开发者：Devin Fusion（`gpt-6.2-sol (xhigh)` + `SWE-2.1 Medium`），所有者指定。
-- 审查者：独立只读 ChatGPT 会话，`ChatGPT 6.2 Sol XHigh`，非 Fusion 模式，所有者指定。本阶段采用独立会话与非 Fusion 执行模式，与开发者共享主模型，不宣称跨模型；执行器可用性与只读证据待验。
+- 开发者：
+  - 2026-12-03 初版至 `d16d50a`：Devin Fusion（`gpt-6.2-sol (xhigh)` + `SWE-2.1 Medium`），所有者指定。
+  - **2026-12-03 交接**：主控 Antigravity `Gemini 4 Neon (High)`（负责分发、验收与审查把关）；开发执行器 T3 驱动 `pi` + `cliproxy-dmit/yzrs/step-5`（`thinking: max`），所有者 2026-12-03 指定并授权进入无人值守推进模式。
+- 审查者：
+  - **2026-12-03 指定**：独立只读 T3 审查任务，执行器 `pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`，非 CLIProxy），跨模型独立于主控（`Gemini 4 Neon`）与开发者（`Step 5`）；已于 2026-12-03 通过只读连通性冒烟验证。
 
 ## 目标与前置
 
@@ -69,5 +72,24 @@
 - 候选探测编码保留已配置的 `via_host` / `bind_local_ip`，只接受含 `candidate_checked=true`、目标主机与候选 ID 匹配的结果；非 `reachable`、无 RTT 或旧版 agent 回包都不会显示绿色 RTT。该编码与回归夹具已编辑，尚未运行；这不是端点实机验收。
 - 端点只读界面草稿：画板 05／09 已接主机身份、现有端点、经由／绑定选择和测试按钮。探测未保存的组合不写盘；保存、接受与拖拽在新保存契约生效前保持禁用。该切片未构建或运行。
 - 现场清单数据边界：现有 `host.privacy_status` 返回待处理项，不返回清单总项数，不能用缺项或空列表推导通过率。先接只读重新检查与服务端真实待处理项；总数未知时保留现有进度位置但不填样例数字。复制仅开放有明确白名单的指令，不把远端返回的描述当命令执行或复制。
+- 批次 11（`hosts.put_endpoints` 端到端闭环 + `build.ps1` 修复 + Mac 跨平台门禁，主控接手后由 `pi` `step-5 (max)` 实施）：
+  - 后端（`ws-proto` / `ws-agent` / `ws-daemon`）：按 `02` 第 401/433 行实现 `hosts.put_endpoints`，支持探测前/提交前双次校验打开表单时的 SPKI 与端点基线、探测使用显式 `bind_local_ip` 且不提前登记临时绑定、原子写盘与 Actor 热协调并复用 `Hosts`/`Channels`/`Clipboard`/`Health` delta；`ws-daemon` 目录内返回 `not_supported`；修复 `local_ipc.rs` 测试辅助 `with_cleanup` 在非 Windows 下的 `#[cfg(windows)]` 门控。
+  - 前端（`client-odin/ipc/`）：接入 `hosts.put_endpoints` 编解码与完整端点编辑会话（`baseline_endpoints` / `working_endpoints` 拖拽重排、新增、编辑态候选探测、保存防重入、失败绝不回退 `hosts.put`、成功刷新基线、运行时 RTT/role 仅在配置一致时投影、关闭彻底释放零内存泄漏）；`client-odin/ui/` 未做任何布局或主题 token 改动。修复 `client-odin/build.ps1` 中 `Select-Object -First 1` 管道早停导致全新 PowerShell 进程 `$LASTEXITCODE` 为 `$null` 的问题。
+  - **ROG 门禁与构建（`CARGO_TARGET_DIR=D:\target-r5-ui`）**：
+    - `scripts/validate.sh` **7/7 全通过**（`fmt` / `clippy -D warnings` / `cargo test --workspace --locked` 345 passed / `cargo deny check` ok / `unsafe` 位置门 / `forbid(unsafe_code)` 门 / 画板索引一致性）；
+    - `odin test client-odin/ipc -collection:wsui_deps=client-odin/out/odin` **36/36 通过（0 内存泄漏）**；
+    - `odin test client-odin/ui -collection:wsui_deps=client-odin/out/odin` **7/7 通过（0 内存泄漏）**；
+    - `client-odin/build.ps1` 普通与 `-Diagnostics` 均 **0 警告 / 0 错误**；`dumpbin /imports` 与 `/directives` 验证静态 CRT（`LIBCMT`，无 `VCRUNTIME140` / `MSVCP140` / `ucrtbase`）；
+    - `ws-ui.exe --mock --smoke-recovery` **10/10 通过**（`exit_code=0`，`font=msyh`，`handles=1052` 全程恒定无泄漏，`private` 83.3 MB → 85.8 MB 稳定）。
+  - **Mac mini 隔离门禁（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`，不碰生产 `7443`）**：
+    - `cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；
+    - `cargo test --workspace --locked` 全通过（`ws-agent` 69+2、`ws-cli` 8、`ws-core`、`ws-daemon` 含 `dispatch` 16、`ws-proto` 6+80，0 failed）。
+  - **双机隔离实测与抓图（ROG `--root D:\target-r5-ui\e2e-r5-live --pipe-suffix r5-live-e2e` ↔ Mac mini 隔离 `/tmp/ws-r5-e2e-mac` 端口 `17446`，生产 `7443` PID `1257` 全程未触碰）**：
+    - 画板 01–06、09 浅/深色 12 张 mock 抓图 + 真实联调主窗口浅/深色 live 抓图（`--wait-snapshot`，`288 ms` / `290 ms`，2520×1575 @ 175% DPI）全部生成并校验像素非空（产物位于 gitignored `client-odin/out/diagnostics/r5-captures/`）；
+    - 双机雷电信道 `Active`（`10.0.0.2:17446`）；剪贴板设置与普通策略开关落盘并在重启 `ws-agent` 后保持一致；远端未授权 `allow_remote_display_sleep=false` 时 `policy.check_enable` 返回 `allowed=false`、`policy.set_enabled(true)` 返回 `not_supported`；
+    - 只读候选端点探测（`candidate_checked=true`，`tb=1ms` / `lan=1ms`，`hosts.toml` 未变）+ `hosts.put_endpoints` 热协调原子落盘成功 + 过时基线二提交返回 `invalid_params` 且 `hosts.toml` 不变；
+    - SSH 引导：`dry_run=true, progress=true` 按序返回安全步骤 `[0, 1, 2]`（`dry_run_ok`，无原始输出泄漏）；选项注入 `-oProxyCommand=calc` 在 step `0` 拒绝；空闲 `hosts.cancel_bootstrap` 返回 `cancelled=false`；
+    - 规则 7/8 负向检查：`--agent-exe cmd.exe` 拒连超时退出（未生成 BMP）；双机隔离日志零私钥 / PIN / `pairing_id` / 剪贴板正文泄漏；测试结束后已按精确 PID 停进程并清理双机临时目录。
+  - **待现场批次项（未做不宣称通过）**：原生 Win↔Mac 双向文本/图片实际复制粘贴与延迟渲染、敏感格式实机剪贴板条目过滤、传输峰值 RSS 实测、托盘交互与跨 DPI 拖动目视确认。
 
-待记录。单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。
+单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。

@@ -44,6 +44,8 @@ wire_enum! {
         HostsList = "hosts.list",
         /// 写入或更新主机。
         HostsPut = "hosts.put",
+        /// 按打开表单时的基线更新已启用主机的端点表。
+        HostsPutEndpoints = "hosts.put_endpoints",
         /// 删除主机。
         HostsRemove = "hosts.remove",
         /// 检查主机连通性。
@@ -909,6 +911,23 @@ wire_struct! {
             /// 可选启停状态。
             enabled: Option<bool> = "enabled",
         }
+    }
+}
+
+wire_struct! {
+    /// `hosts.put_endpoints` 参数；`expected_*` 仅用于并发基线校验，不是新的信任锚。
+    pub struct LocalHostsPutEndpointsParams {
+        req {
+            /// 目标主机 id。
+            id: String = "id",
+            /// 打开表单时观察到的 SPKI SHA-256，必须为 64 位小写十六进制。
+            expected_spki_sha256: String = "expected_spki_sha256",
+            /// 打开表单时观察到的完整端点表，允许为空。
+            expected_endpoints: Vec<LocalEndpointSpec> = "expected_endpoints",
+            /// 新的完整端点表，至少一条。
+            endpoints: Vec<LocalEndpointSpec> = "endpoints",
+        }
+        opt {}
     }
 }
 

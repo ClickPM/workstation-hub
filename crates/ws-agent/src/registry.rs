@@ -33,9 +33,10 @@ use ws_proto::error_code::ErrorCode;
 use ws_proto::local::{
     LocalChannelForceResult, LocalChannelSnapshot, LocalChannelState, LocalClipboardSettingsParams,
     LocalEndpointRole, LocalEndpointSpec, LocalEndpointSummary, LocalHostSummary,
-    LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult,
-    LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLinkKind, LocalOs, LocalTrustClient,
-    LocalTrustListResult, LocalTrustRemoveResult, SnapshotChannels, SnapshotHosts,
+    LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutEndpointsParams, LocalHostsPutParams,
+    LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLinkKind, LocalOs,
+    LocalTrustClient, LocalTrustListResult, LocalTrustRemoveResult, SnapshotChannels,
+    SnapshotHosts,
 };
 use ws_proto::wire::Capability;
 use ws_proto::wire::ids::{InstanceId, SessionId};
@@ -641,6 +642,147 @@ impl HostRegistry {
         })
     }
 
+    /// 按打开表单时的 SPKI / 端点基线更新已启用主机的端点表。
+    ///
+    /// `expected_*` 只用于检测并发修改，绝不替换信任锚。探测在锁外进行，且只使用
+    /// 候选端点各自的显式绑定；提交前再次核对基线，避免把旧身份或旧端点表的
+    /// 探测结果写回最新配置。
+    pub async fn put_host_endpoints(
+        &self,
+        params: LocalHostsPutEndpointsParams,
+    ) -> Result<LocalHostsPutResult, RegistryError> {
+        if params.expected_spki_sha256.len() != 64
+            || !params
+                .expected_spki_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(RegistryError::InvalidParams(
+                "expected_spki_sha256 must be 64 lowercase hex characters".into(),
+            ));
+        }
+        if params.expected_endpoints.len() > 32 {
+            return Err(RegistryError::InvalidParams(
+                "expected_endpoints supports at most 32 entries".into(),
+            ));
+        }
+        if !(1..=32).contains(&params.endpoints.len()) {
+            return Err(RegistryError::InvalidParams(
+                "endpoints requires 1 to 32 entries".into(),
+            ));
+        }
+
+        let expected_endpoints = parse_local_endpoints(&params.expected_endpoints)?;
+        let new_endpoints = parse_local_endpoints(&params.endpoints)?;
+        let expected_spki = params.expected_spki_sha256;
+
+        // 首次取锁：验证目标与打开表单时的基线，并构造仅替换端点的候选配置。
+        let (host_id, pinned_spki, original_os) = {
+            let st = self.state.lock().await;
+            let current = st
+                .file
+                .hosts
+                .iter()
+                .find(|h| h.id == params.id)
+                .ok_or_else(|| RegistryError::InvalidParams("target host does not exist".into()))?;
+            if !current.enabled {
+                return Err(RegistryError::InvalidParams(
+                    "target host must be enabled".into(),
+                ));
+            }
+            if current.pinned_spki_sha256.to_string() != expected_spki {
+                return Err(RegistryError::InvalidParams(
+                    "host SPKI does not match the opened baseline".into(),
+                ));
+            }
+            if !endpoint_tables_equal(&current.endpoints, &expected_endpoints) {
+                return Err(RegistryError::InvalidParams(
+                    "host endpoints do not match the opened baseline".into(),
+                ));
+            }
+
+            let mut candidate = st.file.clone();
+            let target = candidate
+                .hosts
+                .iter_mut()
+                .find(|h| h.id == params.id)
+                .expect("target host checked above");
+            target.endpoints.clone_from(&new_endpoints);
+            let host_id = target.id.clone();
+            let pinned_spki = HostId::from_bytes(*target.pinned_spki_sha256.as_bytes());
+            let original_os = target.os;
+            let _ = validate_and_serialize(&candidate)?;
+            (host_id, pinned_spki, original_os)
+        };
+
+        // 探测不登记临时绑定：check_host_endpoints 直接使用每个端点的 bind_local_ip。
+        // 不可达只影响随响应返回的诊断，不阻断保存，也不作为成功证据。
+        let check_res = check_host_endpoints(
+            &host_id,
+            pinned_spki,
+            &new_endpoints,
+            &self.cfg.identity,
+            self.cfg.env.clone(),
+            &self.cfg.check_options,
+        )
+        .await;
+
+        // 提交前二次取锁：只把端点应用到仍与打开时基线一致的最新配置上。
+        let mut st = self.state.lock().await;
+        let current = st
+            .file
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| RegistryError::InvalidParams("target host no longer exists".into()))?;
+        if !current.enabled {
+            return Err(RegistryError::InvalidParams(
+                "target host was disabled during probe".into(),
+            ));
+        }
+        if current.os != original_os {
+            return Err(RegistryError::InvalidParams(
+                "host OS changed during probe".into(),
+            ));
+        }
+        if current.pinned_spki_sha256.to_string() != expected_spki {
+            return Err(RegistryError::InvalidParams(
+                "host SPKI changed during probe".into(),
+            ));
+        }
+        if !endpoint_tables_equal(&current.endpoints, &expected_endpoints) {
+            return Err(RegistryError::InvalidParams(
+                "host endpoints changed during probe".into(),
+            ));
+        }
+
+        let mut final_file = st.file.clone();
+        let target = final_file
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == host_id)
+            .expect("target host checked above");
+        target.endpoints.clone_from(&new_endpoints);
+        let serialized = validate_and_serialize(&final_file)?;
+        self.write_hosts_toml(&serialized).await?;
+        st.last_good_toml = serialized;
+        self.reconcile_locked(&mut st, final_file).await;
+
+        let summary = build_host_summary(
+            st.file
+                .hosts
+                .iter()
+                .find(|h| h.id == host_id)
+                .expect("updated host"),
+            st.actors.get(&host_id),
+            self.cfg.env.as_ref(),
+        );
+        Ok(LocalHostsPutResult {
+            host: summary,
+            checks: check_res.endpoints,
+        })
+    }
+
     /// 移除已注册主机（`hosts.remove`）。
     ///
     /// **裁定门 #2 留钩子（当前未裁定，按保守默认执行）**：
@@ -1223,6 +1365,17 @@ fn parse_local_endpoints(
     Ok(out)
 }
 
+fn endpoint_tables_equal(current: &[EndpointConfig], expected: &[EndpointConfig]) -> bool {
+    if current.len() != expected.len() {
+        return false;
+    }
+    let mut current = current.to_vec();
+    let mut expected = expected.to_vec();
+    current.sort_by_key(|ep| ep.priority);
+    expected.sort_by_key(|ep| ep.priority);
+    current == expected
+}
+
 fn validate_and_serialize(file: &HostsFile) -> Result<String, RegistryError> {
     let serialized = file
         .to_toml_string()
@@ -1374,7 +1527,8 @@ pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String>
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
-    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex as StdMutex};
     use std::time::{Duration, Instant};
     use ws_core::server::{PeerInfo, ServerConfig, ServiceHandler, serve};
     use ws_core::tls::TrustStore;
@@ -1384,6 +1538,89 @@ mod tests {
 
     struct LeaseTrackerHandler {
         lease_ttls: StdMutex<Vec<Duration>>,
+    }
+
+    struct BlockingProbeEnvironment {
+        inner: ManualEnvironment,
+        armed: AtomicBool,
+        gate: StdMutex<(bool, bool)>,
+        gate_cv: Condvar,
+        register_calls: AtomicUsize,
+    }
+
+    impl BlockingProbeEnvironment {
+        fn new() -> Self {
+            Self {
+                inner: ManualEnvironment::new(),
+                armed: AtomicBool::new(false),
+                gate: StdMutex::new((false, false)),
+                gate_cv: Condvar::new(),
+                register_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn arm(&self) {
+            *self.gate.lock().unwrap() = (false, false);
+            self.armed.store(true, Ordering::SeqCst);
+        }
+
+        fn entered(&self) -> bool {
+            self.gate.lock().unwrap().0
+        }
+
+        fn release(&self) {
+            self.armed.store(false, Ordering::SeqCst);
+            self.gate.lock().unwrap().1 = true;
+            self.gate_cv.notify_all();
+        }
+    }
+
+    impl NetEnvironment for BlockingProbeEnvironment {
+        fn egress(&self, remote: SocketAddr) -> ws_core::channel::Egress {
+            self.inner.egress(remote)
+        }
+
+        fn egress_with_bind(
+            &self,
+            remote: SocketAddr,
+            bind: Option<IpAddr>,
+        ) -> ws_core::channel::Egress {
+            if self.armed.load(Ordering::SeqCst) && remote.port() == 17443 {
+                let mut gate = self.gate.lock().unwrap();
+                gate.0 = true;
+                self.gate_cv.notify_all();
+                while !gate.1 {
+                    gate = self.gate_cv.wait(gate).unwrap();
+                }
+            }
+            self.inner.egress_with_bind(remote, bind)
+        }
+
+        fn host_up(&self, host: &str) -> bool {
+            self.inner.host_up(host)
+        }
+
+        fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+            self.inner.changes()
+        }
+    }
+
+    impl RegistryEnvironment for BlockingProbeEnvironment {
+        fn register_bind_ip(&self, remote: SocketAddr, bind_local_ip: Option<IpAddr>) {
+            self.register_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.register_bind_ip(remote, bind_local_ip);
+        }
+
+        fn set_host_up(&self, host_id: &str, up: bool) {
+            self.inner.set_host_up(host_id, up);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ProbeRaceMutation {
+        Endpoints,
+        Spki,
+        Os,
     }
 
     impl Default for LeaseTrackerHandler {
@@ -1581,6 +1818,302 @@ mod tests {
         srv_a.shutdown().await;
         srv_b.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hosts_put_endpoints_hot_updates_only_target_and_atomically_persists() {
+        let (root, paths) = temp_paths("put-endpoints-hot");
+        let client_id = Identity::generate().unwrap();
+        let (srv_id, _handler, srv) = start_test_server(&client_id, 2).await;
+
+        let mut host = upsert_host(*srv_id.host_id().as_bytes(), Os::Macos);
+        host.enabled = true;
+        host.endpoints = vec![EndpointConfig {
+            id: "lan".into(),
+            priority: 0,
+            addr: srv.local_addrs()[0],
+            kind_hint: LinkKind::Wired,
+            via_host: None,
+            bind_local_ip: None,
+        }];
+        let mut other = upsert_host([9; 32], Os::Linux);
+        other.id = "other".into();
+        other.label = "Other".into();
+        let initial = HostsFile {
+            hosts: vec![host.clone(), other.clone()],
+        };
+        std::fs::write(paths.hosts_toml(), initial.to_toml_string().unwrap()).unwrap();
+
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths: paths.clone(),
+            identity: client_id,
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+        let handle = reg.channel_handle("mac").await.unwrap();
+        wait_for(|| handle.status().borrow().state == ChannelState::Active).await;
+
+        let new_endpoints = vec![
+            EndpointConfig {
+                id: "lan".into(),
+                priority: 0,
+                addr: srv.local_addrs()[0],
+                kind_hint: LinkKind::Wired,
+                via_host: None,
+                bind_local_ip: None,
+            },
+            EndpointConfig {
+                id: "tb".into(),
+                priority: 1,
+                addr: srv.local_addrs()[1],
+                kind_hint: LinkKind::Usb4Tb,
+                via_host: None,
+                bind_local_ip: None,
+            },
+        ];
+        let result = reg
+            .put_host_endpoints(put_endpoints_params(&host, &new_endpoints))
+            .await
+            .expect("put endpoints");
+        assert_eq!(result.host.id, "mac");
+        assert_eq!(result.host.endpoints.len(), 2);
+        assert_eq!(result.checks.len(), 2);
+        wait_for(|| handle.status().borrow().standby_endpoint_id() == Some("tb")).await;
+
+        let stored =
+            HostsFile::from_toml_str(&std::fs::read_to_string(paths.hosts_toml()).unwrap())
+                .unwrap();
+        let stored_host = stored.hosts.iter().find(|h| h.id == "mac").unwrap();
+        assert_eq!(stored_host.label, host.label);
+        assert_eq!(stored_host.os, host.os);
+        assert_eq!(stored_host.enabled, host.enabled);
+        assert_eq!(stored_host.pinned_spki_sha256, host.pinned_spki_sha256);
+        assert_eq!(stored_host.endpoints, new_endpoints);
+        assert_eq!(
+            stored.hosts.iter().find(|h| h.id == "other").unwrap(),
+            &other
+        );
+        assert!(crate::win32::atomic::backup_path_for(&paths.hosts_toml()).exists());
+
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hosts_put_endpoints_rejects_invalid_baselines_identity_and_limits_without_writes() {
+        let (root, paths) = temp_paths("put-endpoints-validation");
+        let client_id = Identity::generate().unwrap();
+        let (srv_id, _handler, srv) = start_test_server(&client_id, 1).await;
+        let mut host = upsert_host(*srv_id.host_id().as_bytes(), Os::Macos);
+        host.enabled = true;
+        host.endpoints[0].addr = srv.local_addrs()[0];
+        let mut disabled = upsert_host([8; 32], Os::Linux);
+        disabled.id = "disabled".into();
+        let file = HostsFile {
+            hosts: vec![host.clone(), disabled.clone()],
+        };
+        std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths: paths.clone(),
+            identity: client_id,
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+
+        let disk_before = std::fs::read(paths.hosts_toml()).unwrap();
+        let config_before = reg.get_host_config("mac").await.unwrap();
+        let base = put_endpoints_params(&host, &host.endpoints);
+        let mut cases = Vec::new();
+
+        let mut uppercase = base.clone();
+        uppercase.expected_spki_sha256 = "AB".repeat(32);
+        cases.push(uppercase);
+        let mut short = base.clone();
+        short.expected_spki_sha256 = "ab".repeat(31);
+        cases.push(short);
+        let mut wrong_pin = base.clone();
+        wrong_pin.expected_spki_sha256 = "00".repeat(32);
+        cases.push(wrong_pin);
+
+        let mut added = base.clone();
+        let mut extra = host.endpoints[0].clone();
+        extra.id = "extra".into();
+        extra.priority = 1;
+        added.expected_endpoints.push(local_endpoint_spec(&extra));
+        cases.push(added);
+        let mut removed = base.clone();
+        removed.expected_endpoints.clear();
+        cases.push(removed);
+        let mut changed_addr = base.clone();
+        changed_addr.expected_endpoints[0].addr = "192.0.2.10:7443".into();
+        cases.push(changed_addr);
+        let mut changed_priority = base.clone();
+        changed_priority.expected_endpoints[0].priority = 7;
+        cases.push(changed_priority);
+        let mut changed_via = base.clone();
+        changed_via.expected_endpoints[0].via_host = Some("other".into());
+        cases.push(changed_via);
+        let mut changed_bind = base.clone();
+        changed_bind.expected_endpoints[0].bind_local_ip = Some("192.0.2.2".into());
+        cases.push(changed_bind);
+
+        let mut too_many_expected = base.clone();
+        for i in 0..33 {
+            too_many_expected
+                .expected_endpoints
+                .push(LocalEndpointSpec {
+                    id: format!("extra-{i}"),
+                    priority: i + 1,
+                    addr: "192.0.2.10:7443".into(),
+                    kind_hint: LocalLinkKind::Wired,
+                    via_host: None,
+                    bind_local_ip: None,
+                });
+        }
+        cases.push(too_many_expected);
+        let mut empty_new = base.clone();
+        empty_new.endpoints.clear();
+        cases.push(empty_new);
+        let mut too_many_new = base.clone();
+        for i in 0..33 {
+            too_many_new.endpoints.push(LocalEndpointSpec {
+                id: format!("new-{i}"),
+                priority: i + 1,
+                addr: "192.0.2.10:7443".into(),
+                kind_hint: LocalLinkKind::Wired,
+                via_host: None,
+                bind_local_ip: None,
+            });
+        }
+        cases.push(too_many_new);
+        let mut duplicate_new = base.clone();
+        duplicate_new
+            .endpoints
+            .push(duplicate_new.endpoints[0].clone());
+        cases.push(duplicate_new);
+        cases.push(put_endpoints_params(&disabled, &disabled.endpoints));
+        let mut missing = base.clone();
+        missing.id = "missing".into();
+        cases.push(missing);
+
+        for params in cases {
+            assert!(matches!(
+                reg.put_host_endpoints(params).await,
+                Err(RegistryError::InvalidParams(_))
+            ));
+            assert_eq!(std::fs::read(paths.hosts_toml()).unwrap(), disk_before);
+            assert_eq!(reg.get_host_config("mac").await.unwrap(), config_before);
+        }
+
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    async fn assert_put_endpoints_probe_race_rejected(mutation: ProbeRaceMutation) {
+        let (root, paths) = temp_paths("put-endpoints-race");
+        let client_id = Identity::generate().unwrap();
+        let (srv_id, _handler, srv) = start_test_server(&client_id, 1).await;
+        let mut host = upsert_host(*srv_id.host_id().as_bytes(), Os::Macos);
+        host.enabled = true;
+        host.endpoints[0].addr = srv.local_addrs()[0];
+        let file = HostsFile {
+            hosts: vec![host.clone()],
+        };
+        std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+
+        let env = Arc::new(BlockingProbeEnvironment::new());
+        let candidate_addr: SocketAddr = "192.0.2.10:17443".parse().unwrap();
+        env.inner.set_egress(
+            candidate_addr,
+            ws_core::channel::Egress::NotReachableFromHere,
+        );
+        let reg = Arc::new(
+            HostRegistry::load_and_start(RegistryConfig {
+                paths: paths.clone(),
+                identity: client_id,
+                env: env.clone(),
+                channel_params: ChannelParams::default(),
+                capabilities: vec![],
+                check_options: CheckOptions::default(),
+                self_write_suppressor: None,
+                notifications: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let handle = reg.channel_handle("mac").await.unwrap();
+        wait_for(|| handle.status().borrow().state == ChannelState::Active).await;
+
+        let disk_before = std::fs::read(paths.hosts_toml()).unwrap();
+        let registers_before = env.register_calls.load(Ordering::SeqCst);
+        let mut replacement = host.endpoints[0].clone();
+        replacement.id = "candidate".into();
+        replacement.priority = 0;
+        replacement.addr = candidate_addr;
+        let params = put_endpoints_params(&host, std::slice::from_ref(&replacement));
+
+        env.arm();
+        let task_reg = reg.clone();
+        let task = tokio::spawn(async move { task_reg.put_host_endpoints(params).await });
+        wait_for(|| env.entered()).await;
+        assert_eq!(
+            env.register_calls.load(Ordering::SeqCst),
+            registers_before,
+            "probe must not register temporary bindings"
+        );
+        {
+            let mut st = reg.state.lock().await;
+            let target = st.file.hosts.iter_mut().find(|h| h.id == "mac").unwrap();
+            match mutation {
+                ProbeRaceMutation::Endpoints => {
+                    target.endpoints[0].addr = "127.0.0.1:1".parse().unwrap();
+                }
+                ProbeRaceMutation::Spki => {
+                    target.pinned_spki_sha256 = SpkiSha256::from_bytes([7; 32]);
+                }
+                ProbeRaceMutation::Os => target.os = Os::Linux,
+            }
+        }
+        env.release();
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(RegistryError::InvalidParams(_))
+        ));
+        assert_eq!(std::fs::read(paths.hosts_toml()).unwrap(), disk_before);
+        assert_eq!(
+            env.register_calls.load(Ordering::SeqCst),
+            registers_before,
+            "rejected save must not reconcile or register bindings"
+        );
+
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosts_put_endpoints_rejects_endpoint_change_during_probe() {
+        assert_put_endpoints_probe_race_rejected(ProbeRaceMutation::Endpoints).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosts_put_endpoints_rejects_identity_change_during_probe() {
+        assert_put_endpoints_probe_race_rejected(ProbeRaceMutation::Spki).await;
+        assert_put_endpoints_probe_race_rejected(ProbeRaceMutation::Os).await;
     }
 
     #[tokio::test]
@@ -1935,6 +2468,29 @@ mod tests {
                 bind_local_ip: None,
             }],
             clipboard: Default::default(),
+        }
+    }
+
+    fn local_endpoint_spec(ep: &EndpointConfig) -> LocalEndpointSpec {
+        LocalEndpointSpec {
+            id: ep.id.clone(),
+            priority: ep.priority,
+            addr: ep.addr.to_string(),
+            kind_hint: LocalLinkKind::from(ep.kind_hint),
+            via_host: ep.via_host.clone(),
+            bind_local_ip: ep.bind_local_ip.map(|ip| ip.to_string()),
+        }
+    }
+
+    fn put_endpoints_params(
+        host: &HostConfig,
+        endpoints: &[EndpointConfig],
+    ) -> LocalHostsPutEndpointsParams {
+        LocalHostsPutEndpointsParams {
+            id: host.id.clone(),
+            expected_spki_sha256: host.pinned_spki_sha256.to_string(),
+            expected_endpoints: host.endpoints.iter().map(local_endpoint_spec).collect(),
+            endpoints: endpoints.iter().map(local_endpoint_spec).collect(),
         }
     }
 

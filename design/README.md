@@ -29,15 +29,15 @@
 
 | 编号 | 名称（`canvas.json` 标题） | 页面 | 设计版本 | .dc.html | PNG | 状态 |
 |---|---|---|---|---|---|---|
-| 01 | 主窗口 · 主机概览（浅色） | 主窗口 | ws-ui-v2.1 | [`Main.dc.html`](ws-ui-v2.1/Main.dc.html) | [`Main.png`](ws-ui-v2.1/Main.png) | 未实现 |
-| 02 | 主窗口 · 主机概览（深色） | 主窗口 | ws-ui-v2.1 | [`MainDark.dc.html`](ws-ui-v2.1/MainDark.dc.html) | [`MainDark.png`](ws-ui-v2.1/MainDark.png) | 未实现 |
-| 03 | 快速切换浮层 Ctrl+K | 主窗口浮层 | ws-ui-v2.1 | [`Switcher.dc.html`](ws-ui-v2.1/Switcher.dc.html) | [`Switcher.png`](ws-ui-v2.1/Switcher.png) | 未实现 |
-| 04 | 添加主机 · SSH 引导（确认主机密钥） | 添加主机（模态） | ws-ui-v2.1 | [`AddHost.dc.html`](ws-ui-v2.1/AddHost.dc.html) | [`AddHost.png`](ws-ui-v2.1/AddHost.png) | 未实现 |
-| 05 | 添加主机 · 现场清单与端点建议 | 添加主机（模态） | ws-ui-v2.1 | [`AddHostDone.dc.html`](ws-ui-v2.1/AddHostDone.dc.html) | [`AddHostDone.png`](ws-ui-v2.1/AddHostDone.png) | 未实现 |
-| 06 | 设置 · 剪贴板 | 设置（模态） | ws-ui-v2.1 | [`Settings.dc.html`](ws-ui-v2.1/Settings.dc.html) | [`Settings.png`](ws-ui-v2.1/Settings.png) | 未实现 |
+| 01 | 主窗口 · 主机概览（浅色） | 主窗口 | ws-ui-v2.1 | [`Main.dc.html`](ws-ui-v2.1/Main.dc.html) | [`Main.png`](ws-ui-v2.1/Main.png) | 已实现（R4 / R5；文件剪贴板待 R6） |
+| 02 | 主窗口 · 主机概览（深色） | 主窗口 | ws-ui-v2.1 | [`MainDark.dc.html`](ws-ui-v2.1/MainDark.dc.html) | [`MainDark.png`](ws-ui-v2.1/MainDark.png) | 已实现（R4 / R5；文件剪贴板待 R6） |
+| 03 | 快速切换浮层 Ctrl+K | 主窗口浮层 | ws-ui-v2.1 | [`Switcher.dc.html`](ws-ui-v2.1/Switcher.dc.html) | [`Switcher.png`](ws-ui-v2.1/Switcher.png) | 已实现（R5；文件拉取待 R6） |
+| 04 | 添加主机 · SSH 引导（确认主机密钥） | 添加主机（模态） | ws-ui-v2.1 | [`AddHost.dc.html`](ws-ui-v2.1/AddHost.dc.html) | [`AddHost.png`](ws-ui-v2.1/AddHost.png) | 已实现（R5；局域网发现入口待 R6） |
+| 05 | 添加主机 · 现场清单与端点建议 | 添加主机（模态） | ws-ui-v2.1 | [`AddHostDone.dc.html`](ws-ui-v2.1/AddHostDone.dc.html) | [`AddHostDone.png`](ws-ui-v2.1/AddHostDone.png) | 已实现（R5；局域网发现入口待 R6） |
+| 06 | 设置 · 剪贴板 | 设置（模态） | ws-ui-v2.1 | [`Settings.dc.html`](ws-ui-v2.1/Settings.dc.html) | [`Settings.png`](ws-ui-v2.1/Settings.png) | 已实现（R5；文件传输下拉待 R6） |
 | 07 | 添加主机 · 局域网发现与 CPace 配对 | 添加主机（模态） | ws-ui-v2.1 | [`AddHostDiscover.dc.html`](ws-ui-v2.1/AddHostDiscover.dc.html) | [`AddHostDiscover.png`](ws-ui-v2.1/AddHostDiscover.png) | 未实现 |
 | 08 | 设置 · 环境策略编辑器 | 设置（模态） | ws-ui-v2.1 | [`SettingsPolicies.dc.html`](ws-ui-v2.1/SettingsPolicies.dc.html) | [`SettingsPolicies.png`](ws-ui-v2.1/SettingsPolicies.png) | 未实现 |
-| 09 | 添加主机 · 添加端点（展开态） | 添加主机（模态） | ws-ui-v2.1 | [`AddHostEndpoint.dc.html`](ws-ui-v2.1/AddHostEndpoint.dc.html) | [`AddHostEndpoint.png`](ws-ui-v2.1/AddHostEndpoint.png) | 未实现 |
+| 09 | 添加主机 · 添加端点（展开态） | 添加主机（模态） | ws-ui-v2.1 | [`AddHostEndpoint.dc.html`](ws-ui-v2.1/AddHostEndpoint.dc.html) | [`AddHostEndpoint.png`](ws-ui-v2.1/AddHostEndpoint.png) | 已实现（R5；局域网发现入口待 R6） |
 
 画布：Claude Design 项目「Workstation Hub · ws-ui 设计稿 v2.1」（导出包 `Workstation Hub · ws-ui 设计稿 v2.1-project.zip`，画布 URL 未随导出包提供，拿到后补在此处）。
 

@@ -335,6 +335,7 @@ live_handle_clipboard_privacy_response :: proc(c: ^Live_Client, resp: Response_E
 
 @(private)
 live_handle_response :: proc(c: ^Live_Client, resp: Response_Envelope) {
+	if live_endpoint_save_response(c,resp) do return
 	if live_endpoint_check_response(c,resp) do return
 	if live_endpoint_onsite_response(c,resp) do return
 	if live_handle_policy_preflight_response(c,resp) do return
@@ -871,6 +872,12 @@ live_client_handle_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 		live_send_frame(c, frame, ok)
 	case .Endpoints_Test:
 		live_endpoint_test(c,intent)
+	case .Endpoints_Move:
+		live_endpoint_move(c,intent)
+	case .Endpoints_Add:
+		live_endpoint_add(c,intent)
+	case .Endpoints_Save:
+		live_endpoint_save(c)
 	case .Endpoints_Draft_Reset:
 		live_endpoint_draft_reset(c)
 	case .Onsite_Recheck:

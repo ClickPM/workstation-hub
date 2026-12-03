@@ -126,15 +126,16 @@ mod daemon {
         LocalDisplayState, LocalEventEntry, LocalEventKind, LocalHealthEntry,
         LocalHostPrivacyStatusParams, LocalHostPrivacyStatusResult, LocalHostSummary,
         LocalHostsBootstrapParams, LocalHostsBootstrapResult, LocalHostsCheckParams,
-        LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult,
-        LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLeaseState, LocalOs, LocalOutlets,
-        LocalPolicyCheckEnableParams, LocalPolicyCheckEnableResult, LocalPolicyListResult,
-        LocalPolicyReloadResult, LocalPolicyRuleSummary, LocalPolicySetEnabledParams,
-        LocalStreamPairParams, LocalStreamPairResult, LocalStreamStartParams,
-        LocalStreamStartResult, LocalStreamStopParams, LocalStreamStopResult, LocalSunshineSummary,
-        LocalTrustListResult, LocalTrustRemoveParams, LocalTrustRemoveResult, SnapshotChannels,
-        SnapshotDisplays, SnapshotEvents, SnapshotHealth, SnapshotHosts, SnapshotPolicies,
-        SnapshotTransfers, StateDelta, StateSnapshot, Topic, encode_raw,
+        LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutEndpointsParams,
+        LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult,
+        LocalLeaseState, LocalOs, LocalOutlets, LocalPolicyCheckEnableParams,
+        LocalPolicyCheckEnableResult, LocalPolicyListResult, LocalPolicyReloadResult,
+        LocalPolicyRuleSummary, LocalPolicySetEnabledParams, LocalStreamPairParams,
+        LocalStreamPairResult, LocalStreamStartParams, LocalStreamStartResult,
+        LocalStreamStopParams, LocalStreamStopResult, LocalSunshineSummary, LocalTrustListResult,
+        LocalTrustRemoveParams, LocalTrustRemoveResult, SnapshotChannels, SnapshotDisplays,
+        SnapshotEvents, SnapshotHealth, SnapshotHosts, SnapshotPolicies, SnapshotTransfers,
+        StateDelta, StateSnapshot, Topic, encode_raw,
     };
     use ws_proto::local::{
         LocalClipboardCancelParams, LocalClipboardCancelResult, LocalClipboardSettingsParams,
@@ -541,6 +542,69 @@ mod daemon {
                 .map(|c| self.decorate_channel_snapshot(c))
                 .collect();
             SnapshotChannels { items }
+        }
+
+        /// `hosts.put` 与 `hosts.put_endpoints` 共用状态装饰和订阅增量发布。
+        async fn finish_hosts_put_result(&self, res: LocalHostsPutResult) -> LocalHostsPutResult {
+            if !res.host.enabled {
+                self.stop_stream_if_host_unavailable(&res.host.id).await;
+            }
+            let is_active = res.host.enabled && res.host.state == LocalChannelState::Active;
+            let prev_active = {
+                let mut guard = self.health.lock().expect("health");
+                let prev = guard.host_active.insert(res.host.id.clone(), is_active);
+                if !res.host.enabled {
+                    guard.remote_health.remove(&res.host.id);
+                }
+                prev
+            };
+            let mut ops = Vec::with_capacity(3);
+            let decorated_host = self.decorate_host_summary(res.host).await;
+            let decorated_host_id = decorated_host.id.clone();
+            let decorated_host_enabled = decorated_host.enabled;
+            if let Ok(raw) = encode_raw(&decorated_host) {
+                ops.push(DeltaOp {
+                    topic: Topic::Hosts,
+                    op: DeltaOpKind::Upsert,
+                    key: decorated_host.id.clone(),
+                    value: Some(raw),
+                });
+            }
+            let ch_snap = self.decorated_channel_snapshots().await;
+            if let Some(ch) = ch_snap
+                .items
+                .into_iter()
+                .find(|c| c.host_id == decorated_host.id)
+                && let Ok(raw) = encode_raw(&ch)
+            {
+                ops.push(DeltaOp {
+                    topic: Topic::Channels,
+                    op: DeltaOpKind::Upsert,
+                    key: ch.host_id,
+                    value: Some(raw),
+                });
+            }
+            self.emit_clipboard_upsert(&decorated_host.id).await;
+            if !decorated_host.enabled || prev_active != Some(is_active) {
+                let health_entry = self.health_entry_for(&decorated_host.id);
+                if let Ok(raw) = encode_raw(&health_entry) {
+                    ops.push(DeltaOp {
+                        topic: Topic::Health,
+                        op: DeltaOpKind::Upsert,
+                        key: decorated_host.id.clone(),
+                        value: Some(raw),
+                    });
+                }
+            }
+            self.emit_ops(ops);
+            if !decorated_host_enabled {
+                self.remove_host_displays_if_unavailable(&decorated_host_id)
+                    .await;
+            }
+            LocalHostsPutResult {
+                host: decorated_host,
+                checks: res.checks,
+            }
         }
 
         async fn emit_host_upsert(&self, host_id: &str) {
@@ -1281,65 +1345,21 @@ mod daemon {
                     .put_host(params)
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
-                if !res.host.enabled {
-                    self.stop_stream_if_host_unavailable(&res.host.id).await;
-                }
-                let is_active = res.host.enabled && res.host.state == LocalChannelState::Active;
-                let prev_active = {
-                    let mut guard = self.health.lock().expect("health");
-                    let prev = guard.host_active.insert(res.host.id.clone(), is_active);
-                    if !res.host.enabled {
-                        guard.remote_health.remove(&res.host.id);
-                    }
-                    prev
-                };
-                let mut ops = Vec::with_capacity(3);
-                let decorated_host = self.decorate_host_summary(res.host).await;
-                let decorated_host_id = decorated_host.id.clone();
-                let decorated_host_enabled = decorated_host.enabled;
-                if let Ok(raw) = encode_raw(&decorated_host) {
-                    ops.push(DeltaOp {
-                        topic: Topic::Hosts,
-                        op: DeltaOpKind::Upsert,
-                        key: decorated_host.id.clone(),
-                        value: Some(raw),
-                    });
-                }
-                let ch_snap = self.decorated_channel_snapshots().await;
-                if let Some(ch) = ch_snap
-                    .items
-                    .into_iter()
-                    .find(|c| c.host_id == decorated_host.id)
-                    && let Ok(raw) = encode_raw(&ch)
-                {
-                    ops.push(DeltaOp {
-                        topic: Topic::Channels,
-                        op: DeltaOpKind::Upsert,
-                        key: ch.host_id,
-                        value: Some(raw),
-                    });
-                }
-                self.emit_clipboard_upsert(&decorated_host.id).await;
-                if !decorated_host.enabled || prev_active != Some(is_active) {
-                    let health_entry = self.health_entry_for(&decorated_host.id);
-                    if let Ok(raw) = encode_raw(&health_entry) {
-                        ops.push(DeltaOp {
-                            topic: Topic::Health,
-                            op: DeltaOpKind::Upsert,
-                            key: decorated_host.id.clone(),
-                            value: Some(raw),
-                        });
-                    }
-                }
-                self.emit_ops(ops);
-                if !decorated_host_enabled {
-                    self.remove_host_displays_if_unavailable(&decorated_host_id)
-                        .await;
-                }
-                Ok(LocalHostsPutResult {
-                    host: decorated_host,
-                    checks: res.checks,
-                })
+                Ok(self.finish_hosts_put_result(res).await)
+            })
+        }
+
+        fn hosts_put_endpoints(
+            &self,
+            params: LocalHostsPutEndpointsParams,
+        ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
+            Box::pin(async move {
+                let res = self
+                    .registry
+                    .put_host_endpoints(params)
+                    .await
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
+                Ok(self.finish_hosts_put_result(res).await)
             })
         }
 
@@ -2260,9 +2280,9 @@ mod daemon {
             MAX_CONTROL_FRAME_LEN, decode_payload, encode_frame, parse_frame_header,
         };
         use ws_proto::local::{
-            ClientKind, LocalBootstrapStatus, LocalChannelSnapshot, LocalDisplayState, LocalHello,
-            LocalHostSummary, LocalMessage, LocalMethod, LocalRequest, LocalResponse,
-            LocalVcpReadback, Subscribe, decode_raw,
+            ClientKind, LocalBootstrapStatus, LocalChannelSnapshot, LocalDisplayState,
+            LocalEndpointSpec, LocalHello, LocalHostSummary, LocalLinkKind, LocalMessage,
+            LocalMethod, LocalRequest, LocalResponse, LocalVcpReadback, Subscribe, decode_raw,
         };
         use ws_proto::version::API_REVISION;
         use ws_proto::wire::event::{DisplayChanged, Event, EventBody, HealthChanged};
@@ -3526,6 +3546,132 @@ actions = [{ host = "mac", type = "display_wake" }]
                 && o.value.is_none()));
 
             let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn hosts_put_endpoints_emits_host_channel_clipboard_and_health_deltas() {
+            let (service, _state_client, shutdown_tx, root) = build_test_service().await;
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let server_task = tokio::spawn(serve_connection(
+                server,
+                service.clone(),
+                service.feed.broadcaster.clone(),
+                LocalIpcConfig::default(),
+                shutdown_tx.subscribe(),
+            ));
+            let hello = encode_frame(&LocalMessage::LocalHello(LocalHello {
+                api_revision: API_REVISION,
+                client_kind: ClientKind::Ui,
+                pid: std::process::id(),
+            }))
+            .unwrap();
+            client.write_all(&hello).await.unwrap();
+            let subscribe = encode_frame(&LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from([88u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::StateSubscribe,
+                params: Some(
+                    encode_raw(&Subscribe {
+                        topics: vec![
+                            Topic::Hosts,
+                            Topic::Channels,
+                            Topic::Clipboard,
+                            Topic::Health,
+                        ],
+                    })
+                    .unwrap(),
+                ),
+            }))
+            .unwrap();
+            client.write_all(&subscribe).await.unwrap();
+            assert!(matches!(
+                read_msg_timeout(&mut client, Duration::from_secs(2)).await,
+                Some(LocalMessage::Response(_))
+            ));
+            assert!(matches!(
+                read_msg_timeout(&mut client, Duration::from_secs(2)).await,
+                Some(LocalMessage::StateSnapshot(_))
+            ));
+
+            let host = service.registry.get_host_config("mac").await.unwrap();
+            let mut endpoints = host.endpoints.clone();
+            endpoints.push(EndpointConfig {
+                id: "candidate".into(),
+                priority: 11,
+                addr: "127.0.0.1:19992".parse().unwrap(),
+                kind_hint: LinkKind::Wifi,
+                via_host: None,
+                bind_local_ip: None,
+            });
+            let result = service
+                .hosts_put_endpoints(LocalHostsPutEndpointsParams {
+                    id: host.id.clone(),
+                    expected_spki_sha256: host.pinned_spki_sha256.to_string(),
+                    expected_endpoints: host
+                        .endpoints
+                        .iter()
+                        .map(|ep| LocalEndpointSpec {
+                            id: ep.id.clone(),
+                            priority: ep.priority,
+                            addr: ep.addr.to_string(),
+                            kind_hint: LocalLinkKind::from(ep.kind_hint),
+                            via_host: ep.via_host.clone(),
+                            bind_local_ip: ep.bind_local_ip.map(|ip| ip.to_string()),
+                        })
+                        .collect(),
+                    endpoints: endpoints
+                        .iter()
+                        .map(|ep| LocalEndpointSpec {
+                            id: ep.id.clone(),
+                            priority: ep.priority,
+                            addr: ep.addr.to_string(),
+                            kind_hint: LocalLinkKind::from(ep.kind_hint),
+                            via_host: ep.via_host.clone(),
+                            bind_local_ip: ep.bind_local_ip.map(|ip| ip.to_string()),
+                        })
+                        .collect(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(result.host.endpoints.len(), 2);
+            assert_eq!(result.checks.len(), 2);
+            assert!(result.host.sunshine.is_some());
+            assert!(result.host.stream.is_some());
+
+            let mut ops = Vec::new();
+            while let Some(LocalMessage::StateDelta(delta)) =
+                read_msg_timeout(&mut client, Duration::from_millis(100)).await
+            {
+                ops.extend(delta.ops);
+            }
+            assert!(ops.iter().any(|op| {
+                op.topic == Topic::Hosts
+                    && op.op == DeltaOpKind::Upsert
+                    && op.key == "mac"
+                    && decode_raw::<LocalHostSummary>(op.value.as_ref().unwrap())
+                        .unwrap()
+                        .endpoints
+                        .len()
+                        == 2
+            }));
+            assert!(ops.iter().any(|op| {
+                op.topic == Topic::Channels && op.op == DeltaOpKind::Upsert && op.key == "mac"
+            }));
+            assert!(
+                ops.iter()
+                    .any(|op| { op.topic == Topic::Clipboard && op.key == "mac" })
+            );
+            assert!(ops.iter().any(|op| {
+                op.topic == Topic::Health && op.op == DeltaOpKind::Upsert && op.key == "mac"
+            }));
+
+            let _ = shutdown_tx.send(true);
+            drop(client);
+            let _ = server_task.await;
+            service.stream.shutdown().await;
             service.policy.shutdown().await;
             service.registry.shutdown().await;
             let _ = std::fs::remove_dir_all(&root);

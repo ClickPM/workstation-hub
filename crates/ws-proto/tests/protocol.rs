@@ -606,6 +606,7 @@ fn local_method_catalog_complete() {
     let names = [
         "hosts.list",
         "hosts.put",
+        "hosts.put_endpoints",
         "hosts.remove",
         "hosts.check",
         "hosts.bootstrap",
@@ -1575,6 +1576,21 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
         endpoints: vec![ep_spec.clone()],
         label: Some("Mac".into()),
         enabled: Some(true),
+    });
+    rt(&LocalHostsPutEndpointsParams {
+        id: "mac-mini-m4".into(),
+        expected_spki_sha256: "ab".repeat(32),
+        expected_endpoints: vec![ep_spec.clone()],
+        endpoints: vec![LocalEndpointSpec {
+            priority: 0,
+            ..ep_spec.clone()
+        }],
+    });
+    rt(&LocalHostsPutEndpointsParams {
+        id: "mac-mini-m4".into(),
+        expected_spki_sha256: "ab".repeat(32),
+        expected_endpoints: vec![],
+        endpoints: vec![ep_spec.clone()],
     });
     rt(&LocalHostsPutResult {
         host: host_sum.clone(),
