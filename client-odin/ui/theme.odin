@@ -263,6 +263,216 @@ Cards_Bottom_Inset :: 8
 Cards_Content_Bottom :: 24
 Cards_Two_Column_Bottom :: 40
 
+Overlay_Side_W :: Sidebar_Width
+Overlay_Margin :: 16
+Overlay_W :: 1080
+Overlay_H :: 700
+Overlay_Close_Top :: 10
+Overlay_Close_Right :: 10
+Overlay_Close_W :: 32
+Overlay_Side_Pad :: 14
+Overlay_Tab_H :: 34
+Overlay_Tab_Gap :: 2
+Overlay_Field_Radius :: 6
+Overlay_Field_Pad :: 10
+Switcher_W :: 560
+Switcher_Top :: 150
+Switcher_Pad :: 6
+Switcher_Search_H :: 38
+Switcher_Group_H :: 28
+Switcher_Action_H :: 36
+Switcher_Footer_H :: 40
+Switcher_Group_Gap :: 4
+Switcher_Keycap_Pad_X :: 12
+Switcher_Keycap_Right :: 10
+Switcher_Keycap_H :: 18
+Switcher_Keycap_Radius :: 4
+Switcher_Keycap_Text_Y :: 6
+Switcher_Enter_Keycap_W :: 24
+Switcher_Input_Text_Y :: 7
+Switcher_Group_Icon_X :: 16
+Switcher_Group_Icon_Size :: 11
+Switcher_Group_Text_X :: 29
+Switcher_Group_Text_Y :: 6
+Switcher_Row_Icon_X :: 18
+Switcher_Row_Text_X :: 36
+Switcher_Row_Text_Y :: 7
+Switcher_Check_Right :: 22
+Switcher_Pending_Right :: 30
+Switcher_Pending_W :: 18
+Switcher_Pending_Text_Y :: 6
+Settings_Right_Pad :: 48
+Settings_Top :: 30
+Settings_Intro_H :: 66
+Settings_Gap :: 18
+Settings_Row_H :: 46
+Settings_Choice_W :: 150
+Settings_Badge_W :: 24
+Overlay_Input_Stroke :: 1
+Settings_Intro_Icon_W :: 36
+Settings_Intro_Pad :: 16
+Settings_Intro_Gap :: 10
+Settings_After_Intro :: 18
+Settings_Host_Title_Gap :: 26
+Settings_Host_Row_Gap :: 8
+Settings_Search_H :: 34
+Settings_File_H :: 30
+Settings_Badge_Gap :: 4
+Settings_Lock_Pad :: 6
+Settings_Section_Pad :: 14
+Settings_Text_X :: 10
+Settings_Icon_X :: 12
+Settings_Control_Right :: 12
+Settings_Row_Icon_Center_X :: 8
+Settings_Row_Label_X :: 28
+Settings_Intro_Icon_Size :: 18
+Settings_Intro_Arrow_Y_Offset :: 3
+Settings_Intro_Arrow_Thickness :: 1.8
+Settings_Host_Title_H :: 16
+Settings_Search_Icon_X :: 17
+Settings_Search_Text_X :: 30
+Settings_Search_Right :: 38
+Settings_Search_Text_Y :: 6
+Settings_Search_Gap :: 10
+Settings_Tab_Icon_X :: 18
+Settings_Tab_Text_X :: 36
+Settings_Title_H :: 24
+Settings_Row_Text_X :: 36
+Settings_Row_Text_Y :: 7
+Settings_Intro_Text_Gap :: 24
+Settings_File_Text_X :: 10
+Settings_File_Chevron_Right :: 16
+Settings_Lock_Right :: 24
+Settings_Host_Glyph_X :: 22
+Settings_Host_Text_X :: 42
+Settings_Host_Adjust_W :: 28
+Settings_Host_Adjust_Right :: 42
+Settings_Permission_Right :: 153
+Settings_Badge_Text_Right :: 123
+Settings_Badge_Image_Right :: 95
+Settings_Badge_File_Right :: 67
+Settings_Badge_Radius :: 5
+Settings_Badge_Icon_Size :: 13
+Settings_Intro_Well_Radius :: 8
+Settings_Intro_Arrow_W :: 19
+Settings_Intro_Arrow_Gap :: 26
+Settings_Text_Arrow_W :: 14
+Settings_Bottom_Pad :: 24
+
+Onboard_Tab_Top :: 16
+Onboard_Tab_H :: 36
+Onboard_Right_Pad :: 36
+Onboard_Top :: 28
+Onboard_Bottom :: 20
+Onboard_Gap :: 20
+Onboard_Footer_H :: 32
+Onboard_Field_H :: 36
+Onboard_Field_Min :: 280
+Onboard_Field_Gap_X :: 18
+Onboard_Field_Gap_Y :: 12
+Onboard_Step_D :: 20
+Onboard_Step_Stroke :: 2
+Onboard_Step_Gap :: 6
+Onboard_Host_Badge_H :: 24
+Onboard_Confirm_Pad_X :: 18
+Onboard_Confirm_Pad_Y :: 16
+Onboard_Confirm_Gap :: 12
+Onboard_Confirm_Cols_Gap :: 10
+Onboard_Confirm_Field_Min :: 300
+Onboard_Confirm_Field_H :: 44
+Onboard_Confirm_Action_H :: 34
+Onboard_Logs_Min :: 110
+Onboard_Logs_Pad_X :: 14
+Onboard_Logs_Pad_Y :: 10
+Onboard_Logs_Line_H :: 21
+Onboard_Button_H :: 32
+Onboard_Button_Pad_X :: 13
+Onboard_Button_Gap :: 8
+Onboard_Button_Icon_Gap :: 6
+Onboard_Input_Pad_X :: 10
+Onboard_Input_Text_Y :: 8
+Onboard_Title_H :: 24
+Onboard_Subtitle_H :: 18
+Onboard_Label_H :: 18
+Onboard_Card_Pad :: 16
+Onboard_Step_Line_W :: 18
+Onboard_Step_Row_H :: 24
+Onboard_Confirm_H :: 178
+Endpoint_Table_Min :: 640
+Endpoint_Table_Open_Min :: 700
+Endpoint_Header_H :: 34
+Endpoint_Row_H :: 44
+Endpoint_Draft_H :: 52
+Endpoint_Col_Priority :: 44
+Endpoint_Col_Address :: 188
+Endpoint_Col_Link :: 67
+Endpoint_Col_Via :: 126
+Endpoint_Col_Bind :: 122
+Endpoint_Col_RTT :: 75
+Endpoint_Action_W :: 30
+Endpoint_Action_Gap :: 6
+Endpoint_Draft_Line :: 3
+Endpoint_Draft_Field_W :: 176
+Endpoint_Combo_Via_W :: 116
+Endpoint_Combo_Bind_W :: 112
+Endpoint_Status_Pill_H :: 24
+Endpoint_Status_Pill_PAD_X :: 9
+Endpoint_Onsite_Progress_W :: 96
+Endpoint_Onsite_Progress_H :: 4
+Endpoint_Onsite_Row_H :: 36
+Endpoint_Onsite_Col_Min :: 320
+Endpoint_Table_Pad :: 12
+Endpoint_Small_Gap :: 8
+Endpoint_Tiny_Inset :: 4
+Endpoint_Control_Size :: 30
+Endpoint_Section_H :: 28
+Endpoint_Badge_Gap :: 8
+Endpoint_Badge_Y :: 1
+Endpoint_Badge_Pad_X :: 10
+Endpoint_Badge_Icon_Gap :: 6
+Endpoint_Header_Badges_Gap :: 12
+Endpoint_Table_Scrollbar_Allowance :: 10
+Endpoint_Bottom_Pad :: 8
+Endpoint_Onsite_Card_Pad :: 14
+Endpoint_Onsite_Header_H :: 44
+Endpoint_Onsite_Header_Gap :: 12
+Endpoint_Onsite_Progress_Y :: 18
+Endpoint_Onsite_Count_Y :: 12
+Endpoint_Onsite_Recheck_Y :: 8
+Endpoint_Onsite_Icon_X :: 12
+Endpoint_Onsite_Text_X :: 28
+Onboard_Checkbox_Box_W :: 18
+Onboard_Checkbox_Text_Gap :: 6
+Onboard_Checkbox_Gap :: 24
+Onboard_Step_Track_Stroke :: 2
+Onboard_Confirm_Title_Row_H :: 24
+Onboard_Copy_W :: 30
+Onboard_Content_Min_H :: 620
+Endpoint_Scrollbar_Allowance :: 12
+Onboard_Test_W :: 92
+Onboard_Save_W :: 72
+Onboard_Cancel_W :: 72
+Onboard_Target_Prefix_X :: 7
+Onboard_Target_Input_X :: 48
+Onboard_Target_Input_Right :: 58
+Onboard_Step_Block_H :: 58
+Onboard_Confirm_Title_Y :: 2
+Onboard_Confirm_Fields_Y :: 48
+Onboard_Confirm_Action_W :: 96
+Onboard_Logs_Bottom_Inset :: 4
+Onboard_LAN_Badge_Right :: 42
+Onboard_LAN_Badge_W :: 30
+Endpoint_Control_Half :: 15
+Endpoint_Link_Icon_X :: 20
+Endpoint_Link_Text_X :: 34
+Endpoint_RTT_Check_X :: 18
+Endpoint_RTT_Text_X :: 32
+Endpoint_Port_Suffix_Right :: 42
+Endpoint_Table_Header_Y :: 8
+Endpoint_Text_Y :: 7
+Endpoint_Grip_X :: 15
+Endpoint_Ordinal_X :: 28
+
 // Diagnostics-only IME probe geometry (not part of theme documents).
 Ime_X :: 24
 Ime_Y :: 24
@@ -277,6 +487,7 @@ Palette :: struct {
     track, shadow, logo_accent: u32,
     preview_base, preview_bar: u32,
     preview_window_back, preview_window_front, preview_shadow: u32,
+    dialog, dialog_side, scrim, quick_scrim, terminal_text: u32,
 }
 
 Light_Palette :: Palette{
@@ -307,6 +518,11 @@ Light_Palette :: Palette{
     preview_window_back = 0x1fffffff,
     preview_window_front = 0x2effffff,
     preview_shadow = 0x59000000,
+    dialog = 0xfff6f4f4,
+    dialog_side = 0xffeeebeb,
+    scrim = 0x8ce9e6e6,
+    quick_scrim = 0x1a181311,
+    terminal_text = 0xffd4d4d4,
 }
 
 Dark_Palette :: Palette{
@@ -337,6 +553,11 @@ Dark_Palette :: Palette{
     preview_window_back = 0x1fffffff,
     preview_window_front = 0x2effffff,
     preview_shadow = 0x59000000,
+    dialog = 0xff281f1b,
+    dialog_side = 0xff262626,
+    scrim = 0x8c1e1714,
+    quick_scrim = 0x73201814,
+    terminal_text = 0xffd4d4d4,
 }
 
 palette :: proc(a: Appearance) -> Palette {
@@ -378,6 +599,7 @@ Icon :: enum {
     Minimize, Maximize, Restore, Close, Network, Wifi, Theme, Sliders,
     Text_Kind, Picture, File, Arrow_Left, Arrow_Right, Lock, Terminal,
     External, Download, Moon, Sun, Usb,
+    Check, Chevron_Right, Chevron_Down, Shield, Eye_Off, Flag, Warning, Keyboard, Laptop, Adjustments, Sync_Arrows, Enter_Key, Host_Stack, Copy, Grip,
 }
 
 icon_rect_filled :: proc(d: ^im.DrawList, x0, y0, x1, y1: f32, c: u32, r: f32) {
@@ -420,6 +642,21 @@ paint_icon :: proc(d: ^im.DrawList, center: im.Vec2, size, scale: f32, c: u32, k
         icon_rect(d, x+4*s, y+5*s, x+20*s, y+16*s, c, 1.5*s, th)
         icon_hline(d, x+9*s, x+15*s, y+19*s, c, th)
         im.DrawList_AddLineV(d, x+12*s, y+16*s, y+19*s, c, th)
+    case .Host_Stack:
+        icon_rect(d, x+4*s, y+4*s, x+20*s, y+11*s, c, 1.5*s, th)
+        icon_rect(d, x+4*s, y+13*s, x+20*s, y+20*s, c, 1.5*s, th)
+        im.DrawList_AddCircleFilled(d, ip(x,y,8,7.5,s), 0.8*s, c, 0)
+        im.DrawList_AddCircleFilled(d, ip(x,y,8,16.5,s), 0.8*s, c, 0)
+    case .Laptop:
+        icon_rect(d, x+4*s, y+5*s, x+20*s, y+16*s, c, 1.5*s, th)
+        icon_hline(d, x+2*s, x+22*s, y+19*s, c, th)
+    case .Adjustments:
+        icon_hline(d, x+4*s, x+13*s, y+7*s, c, th)
+        icon_hline(d, x+17*s, x+20*s, y+7*s, c, th)
+        icon_hline(d, x+4*s, x+7*s, y+17*s, c, th)
+        icon_hline(d, x+11*s, x+20*s, y+17*s, c, th)
+        im.DrawList_AddCircle(d, ip(x,y,15,7,s), 2*s, c, 0, th)
+        im.DrawList_AddCircle(d, ip(x,y,9,17,s), 2*s, c, 0, th)
     case .Grid:
         for yy in 0..<2 do for xx in 0..<2 do icon_rect(d, x+f32(4+xx*9)*s, y+f32(4+yy*9)*s, x+f32(11+xx*9)*s, y+f32(11+yy*9)*s, c, 1.5*s, th)
     case .Play:
@@ -518,8 +755,7 @@ paint_icon :: proc(d: ^im.DrawList, center: im.Vec2, size, scale: f32, c: u32, k
         im.DrawList_AddLine(d, ip(x,y,19,12,s), ip(x,y,14,17,s), c, th)
     case .Lock:
         icon_rect(d, x+5*s, y+11*s, x+19*s, y+21*s, c, 2*s, th)
-        im.DrawList_AddLineV(d, x+8*s, y+7*s, y+11*s, c, th)
-        im.DrawList_AddBezierCubic(d, ip(x,y,8,7,s), ip(x,y,8,4,s), ip(x,y,12,3,s), ip(x,y,15.5,5,s), c, th, 0)
+        im.DrawList_AddBezierCubic(d, ip(x,y,8,11,s), ip(x,y,8,5,s), ip(x,y,16,5,s), ip(x,y,16,11,s), c, th, 0)
     case .Terminal:
         im.DrawList_AddLine(d, ip(x,y,5,7,s), ip(x,y,10,12,s), c, th)
         im.DrawList_AddLine(d, ip(x,y,10,12,s), ip(x,y,5,17,s), c, th)
@@ -560,12 +796,65 @@ paint_icon :: proc(d: ^im.DrawList, center: im.Vec2, size, scale: f32, c: u32, k
         im.DrawList_AddLine(d, ip(x,y,12,13,s), ip(x,y,17,10.5,s), c, th)
         im.DrawList_AddLineV(d, x+17*s, y+8*s, y+10.5*s, c, th)
         im.DrawList_AddCircleFilled(d, ip(x,y,12,20,s), 1.2*s, c, 0)
+    case .Check:
+        im.DrawList_AddLine(d, ip(x,y,5,12.5,s), ip(x,y,9.5,17,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,9.5,17,s), ip(x,y,19,7,s), c, th)
+    case .Chevron_Right:
+        im.DrawList_AddLine(d, ip(x,y,9,6,s), ip(x,y,15,12,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,15,12,s), ip(x,y,9,18,s), c, th)
+    case .Chevron_Down:
+        im.DrawList_AddLine(d, ip(x,y,6,9,s), ip(x,y,12,15,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,12,15,s), ip(x,y,18,9,s), c, th)
+    case .Shield:
+        im.DrawList_AddLine(d, ip(x,y,12,3,s), ip(x,y,5,6,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,5,6,s), ip(x,y,6,15,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,6,15,s), ip(x,y,12,21,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,12,21,s), ip(x,y,18,15,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,18,15,s), ip(x,y,19,6,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,19,6,s), ip(x,y,12,3,s), c, th)
+    case .Eye_Off:
+        im.DrawList_AddBezierCubic(d, ip(x,y,3,12,s), ip(x,y,6,6,s), ip(x,y,18,6,s), ip(x,y,21,12,s), c, th, 0)
+        im.DrawList_AddBezierCubic(d, ip(x,y,3,12,s), ip(x,y,6,18,s), ip(x,y,18,18,s), ip(x,y,21,12,s), c, th, 0)
+        im.DrawList_AddLine(d, ip(x,y,4,4,s), ip(x,y,20,20,s), c, th)
+    case .Flag:
+        im.DrawList_AddLineV(d, x+5*s, y+4*s, y+21*s, c, th)
+        icon_hline(d, x+5*s, x+16*s, y+4*s, c, th)
+        im.DrawList_AddLine(d, ip(x,y,16,4,s), ip(x,y,14,8,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,14,8,s), ip(x,y,16,12,s), c, th)
+        icon_hline(d, x+5*s, x+16*s, y+12*s, c, th)
+    case .Warning:
+        im.DrawList_AddLine(d, ip(x,y,12,4,s), ip(x,y,21,20,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,21,20,s), ip(x,y,3,20,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,3,20,s), ip(x,y,12,4,s), c, th)
+        im.DrawList_AddLineV(d, x+12*s, y+10*s, y+14*s, c, th)
+        im.DrawList_AddCircleFilled(d, ip(x,y,12,17,s), 0.8*s, c, 0)
+    case .Sync_Arrows:
+        icon_hline(d, x+3*s, x+20*s, y+8*s, c, th)
+        im.DrawList_AddLine(d, ip(x,y,17,4,s), ip(x,y,21,8,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,17,12,s), ip(x,y,21,8,s), c, th)
+        icon_hline(d, x+4*s, x+21*s, y+16*s, c, th)
+        im.DrawList_AddLine(d, ip(x,y,7,12,s), ip(x,y,3,16,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,7,20,s), ip(x,y,3,16,s), c, th)
+    case .Enter_Key:
+        im.DrawList_AddLineV(d, x+17*s, y+5*s, y+12*s, c, th)
+        icon_hline(d, x+8*s, x+17*s, y+12*s, c, th)
+        im.DrawList_AddLine(d, ip(x,y,11,8,s), ip(x,y,8,12,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,11,16,s), ip(x,y,8,12,s), c, th)
+    case .Keyboard:
+        icon_rect(d, x+3*s, y+6*s, x+21*s, y+18*s, c, 2*s, th)
+        for xx in 0..<3 do im.DrawList_AddCircleFilled(d, ip(x,y,f32(7+xx*4),10,s), 0.7*s, c, 0)
+        icon_hline(d, x+8*s, x+16*s, y+14*s, c, th)
+    case .Copy:
+        icon_rect(d, x+8*s, y+4*s, x+20*s, y+16*s, c, 2*s, th)
+        icon_rect(d, x+4*s, y+8*s, x+16*s, y+20*s, c, 2*s, th)
+    case .Grip:
+        for yy in 0..<3 do for xx in 0..<2 do im.DrawList_AddCircleFilled(d, ip(x,y,f32(9+xx*6),f32(6+yy*6),s), 1.1*s, c, 0)
     }
 }
 
 paint_host_glyph :: proc(d: ^im.DrawList, center: im.Vec2, size, scale: f32, c: u32, host: Host_Id) {
     if host == .Local {
-        paint_icon(d, center, size, scale, c, .Monitor)
+        paint_icon(d, center, size, scale, c, .Laptop)
         return
     }
     s := size / Icon_Viewbox

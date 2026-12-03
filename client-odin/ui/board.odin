@@ -173,8 +173,18 @@ draw_sidebar :: proc(l: Board_Layout, r: Rect) {
 
     ix := r.max.x - sc(l, Sidebar_Top_Right_W)
     draw_icon(l, d, {ix, y + sc(l, Sidebar_Brand_Inset)}, sc(l, Sidebar_Brand_Size), l.colors.muted, .Search)
-    draw_icon(l, d, {ix + sc(l, Sidebar_Command_Offset), y + sc(l, Sidebar_Brand_Inset)}, sc(l, Sidebar_Brand_Size), l.colors.muted, .Command)
-    draw_icon(l, d, {ix + sc(l, Sidebar_Plus_Offset), y + sc(l, Sidebar_Brand_Inset)}, sc(l, Sidebar_Brand_Size), l.colors.muted, .Plus)
+    bw := sc(l, Sidebar_Theme_W)
+    cmdc := im.Vec2{ix + sc(l, Sidebar_Command_Offset), y + sc(l, Sidebar_Brand_Inset)}
+    plusc := im.Vec2{ix + sc(l, Sidebar_Plus_Offset), y + sc(l, Sidebar_Brand_Inset)}
+    if l.view.overlay != nil {
+        cr := rect(cmdc.x-bw*0.5, cmdc.y-bw*0.5, bw, bw)
+        if icon_button(l, "##open-switcher", cr, .Command, "快速切换 · Ctrl+K") do open_overlay(l.view.overlay, .Switcher)
+        pr := rect(plusc.x-bw*0.5, plusc.y-bw*0.5, bw, bw)
+        if icon_button(l, "##open-ssh", pr, .Plus, "添加主机 · Ctrl+Shift+N") { open_overlay(l.view.overlay, .Ssh); l.emit({kind = .Bootstrap_Open}) }
+    } else {
+        draw_icon(l, d, cmdc, sc(l, Sidebar_Brand_Size), l.colors.muted, .Command)
+        draw_icon(l, d, plusc, sc(l, Sidebar_Brand_Size), l.colors.muted, .Plus)
+    }
 
     y += sc(l, Sidebar_Header_H)
     row_radius := sc(l, Sidebar_Row_Radius)
@@ -232,7 +242,14 @@ draw_sidebar :: proc(l: Board_Layout, r: Rect) {
     }
 
     by := r.max.y - sc(l, Sidebar_Bottom_H)
-    draw_icon(l, d, {r.min.x + sc(l, Sidebar_Bottom_Icon_X), by}, sc(l, Icon_Small_Size), l.colors.muted, .Sliders)
+    scenter := im.Vec2{r.min.x + sc(l, Sidebar_Bottom_Icon_X), by}
+    if l.view.overlay != nil {
+        bw2 := sc(l, Sidebar_Theme_W)
+        sr := rect(scenter.x-bw2*0.5, scenter.y-bw2*0.5, bw2, bw2)
+        if icon_button(l, "##open-settings", sr, .Sliders, "设置") do open_overlay(l.view.overlay, .Settings)
+    } else {
+        draw_icon(l, d, scenter, sc(l, Icon_Small_Size), l.colors.muted, .Sliders)
+    }
     draw_icon(l, d, {r.max.x - sc(l, Sidebar_Network_Right), by}, sc(l, Icon_Small_Size), l.colors.muted, .Network)
     tr := rect(r.max.x - sc(l, Sidebar_Theme_Right), by - sc(l, Sidebar_Theme_Y_Inset), sc(l, Sidebar_Theme_W), sc(l, Sidebar_Theme_H))
     im.PushIDInt(9)
@@ -351,6 +368,7 @@ dashed :: proc(d: ^im.DrawList, x0, x1, y: f32, c: u32, dash, gap, thick: f32) {
 
 link_icon :: proc(link: Link) -> Icon {
     switch link {
+    case .None: return .Network
     case .Thunderbolt: return .Bolt
     case .Ethernet: return .Network
     case .Wifi: return .Wifi
@@ -725,6 +743,7 @@ draw :: proc(state: Ui_State, view: Board_View, emit: Emit_Intent) {
         draw_header(l, header)
         draw_cards(l, Rect{{work.min.x, pos.y}, work.max})
         draw_status(l, Rect{{work.min.x, pos.y + size.y - sc(l, Status_H)}, work.max})
+        if l.view.overlay != nil do draw_overlay(l, Rect{pos, {pos.x + size.x, pos.y + size.y}})
     }
     im.End()
     im.PopStyleVar(2)
