@@ -255,6 +255,7 @@ struct RegistryState {
     file: HostsFile,
     last_good_toml: String,
     actors: HashMap<String, HostActorEntry>,
+    host_revisions: HashMap<String, u64>,
 }
 
 /// 主机注册表与每主机 Actor 协调器。
@@ -294,6 +295,7 @@ impl HostRegistry {
                 file: HostsFile { hosts: Vec::new() },
                 last_good_toml,
                 actors: HashMap::new(),
+                host_revisions: HashMap::new(),
             }),
         };
         {
@@ -554,6 +556,48 @@ impl HostRegistry {
         }
     }
 
+    /// 在注册表锁内复核主机提交代次后同步发布；用于丢弃删除或更新提交之后的过期结果。
+    pub async fn publish_if_host_revision(
+        &self,
+        host_id: &str,
+        expected_revision: u64,
+        publish: impl FnOnce(),
+    ) -> bool {
+        let st = self.state.lock().await;
+        if !st.file.hosts.iter().any(|host| host.id == host_id)
+            || st.host_revisions.get(host_id).copied().unwrap_or(0) != expected_revision
+        {
+            return false;
+        }
+        publish();
+        true
+    }
+
+    /// 剪贴板行发布的代际守卫：同时比对主机提交代次与 actor 租约。
+    pub async fn publish_clipboard_if_host_revision(
+        &self,
+        host_id: &str,
+        expected_revision: u64,
+        observed: Option<&ClipboardLease>,
+        publish: impl FnOnce(),
+    ) {
+        let st = self.state.lock().await;
+        if !st.file.hosts.iter().any(|host| host.id == host_id)
+            || st.host_revisions.get(host_id).copied().unwrap_or(0) != expected_revision
+        {
+            return;
+        }
+        let current = st.actors.get(host_id).map(|e| &e.clipboard_lease);
+        let matches = match (current, observed) {
+            (Some(c), Some(o)) => c.same(o),
+            (None, None) => true,
+            _ => false,
+        };
+        if matches {
+            publish();
+        }
+    }
+
     /// 更新已存在受信任主机的端点、标签或启停状态（`hosts.put`，04 § 二）。
     ///
     /// 严禁通过本接口凭空新增未信任主机或修改 `pinned_spki_sha256`。
@@ -561,6 +605,16 @@ impl HostRegistry {
         &self,
         params: LocalHostsPutParams,
     ) -> Result<LocalHostsPutResult, RegistryError> {
+        self.put_host_with_revision(params)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// `put_host` 的内部变体：返回本次提交的主机代次，供发布层丢弃过期结果。
+    pub async fn put_host_with_revision(
+        &self,
+        params: LocalHostsPutParams,
+    ) -> Result<(LocalHostsPutResult, u64), RegistryError> {
         let new_endpoints = parse_local_endpoints(&params.endpoints)?;
 
         // 先在锁内构造候选配置并完成全量 Schema 校验（不提前持锁做网络探测）。
@@ -626,6 +680,7 @@ impl HostRegistry {
         self.write_hosts_toml(&serialized).await?;
         st.last_good_toml = serialized;
         self.reconcile_locked(&mut st, final_file).await;
+        bump_host_revision(&mut st, &host_id);
 
         let summary = build_host_summary(
             st.file
@@ -636,10 +691,14 @@ impl HostRegistry {
             st.actors.get(&host_id),
             self.cfg.env.as_ref(),
         );
-        Ok(LocalHostsPutResult {
-            host: summary,
-            checks: check_res.endpoints,
-        })
+        let revision = st.host_revisions.get(&host_id).copied().unwrap_or(0);
+        Ok((
+            LocalHostsPutResult {
+                host: summary,
+                checks: check_res.endpoints,
+            },
+            revision,
+        ))
     }
 
     /// 按打开表单时的 SPKI / 端点基线更新已启用主机的端点表。
@@ -651,6 +710,16 @@ impl HostRegistry {
         &self,
         params: LocalHostsPutEndpointsParams,
     ) -> Result<LocalHostsPutResult, RegistryError> {
+        self.put_host_endpoints_with_revision(params)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// `put_host_endpoints` 的内部变体：返回本次提交的主机代次。
+    pub async fn put_host_endpoints_with_revision(
+        &self,
+        params: LocalHostsPutEndpointsParams,
+    ) -> Result<(LocalHostsPutResult, u64), RegistryError> {
         if params.expected_spki_sha256.len() != 64
             || !params
                 .expected_spki_sha256
@@ -767,6 +836,7 @@ impl HostRegistry {
         self.write_hosts_toml(&serialized).await?;
         st.last_good_toml = serialized;
         self.reconcile_locked(&mut st, final_file).await;
+        bump_host_revision(&mut st, &host_id);
 
         let summary = build_host_summary(
             st.file
@@ -777,10 +847,14 @@ impl HostRegistry {
             st.actors.get(&host_id),
             self.cfg.env.as_ref(),
         );
-        Ok(LocalHostsPutResult {
-            host: summary,
-            checks: check_res.endpoints,
-        })
+        let revision = st.host_revisions.get(&host_id).copied().unwrap_or(0);
+        Ok((
+            LocalHostsPutResult {
+                host: summary,
+                checks: check_res.endpoints,
+            },
+            revision,
+        ))
     }
 
     /// 移除已注册主机（`hosts.remove`）。
@@ -1082,6 +1156,13 @@ impl HostRegistry {
 
     async fn reconcile_locked(&self, st: &mut RegistryState, new_file: HostsFile) -> ReloadOutcome {
         let new_ids: HashSet<String> = new_file.hosts.iter().map(|h| h.id.clone()).collect();
+        let old_hosts: HashMap<String, HostConfig> = st
+            .file
+            .hosts
+            .iter()
+            .cloned()
+            .map(|host| (host.id.clone(), host))
+            .collect();
         let old_ids: Vec<String> = st.actors.keys().cloned().collect();
 
         let mut added = Vec::new();
@@ -1179,6 +1260,16 @@ impl HostRegistry {
             }
         }
 
+        for host in &new_file.hosts {
+            if old_hosts.get(&host.id) != Some(host) {
+                bump_host_revision(st, &host.id);
+            }
+        }
+        for host_id in old_hosts.keys() {
+            if !new_ids.contains(host_id) {
+                bump_host_revision(st, host_id);
+            }
+        }
         st.file = new_file;
         ReloadOutcome::Applied {
             added,
@@ -1313,6 +1404,12 @@ impl HostRegistry {
             clipboard_lease: ClipboardLease::new(),
         }
     }
+}
+
+fn bump_host_revision(st: &mut RegistryState, host_id: &str) {
+    let revision = st.host_revisions.get(host_id).copied().unwrap_or(0);
+    st.host_revisions
+        .insert(host_id.to_owned(), revision.saturating_add(1));
 }
 
 async fn stop_actor_entry(entry: HostActorEntry) {

@@ -1076,7 +1076,7 @@ host_label_by_id :: proc(c: ^Live_Client, id: string) -> string {
 @(private)
 live_project_quick_actions :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 	if !c.connected do return
-	max_actions := len(c.hosts)
+	max_actions := len(c.hosts)*2
 	disp := find_configured_display(c)
 	input_count := 0
 	if disp != nil && disp.ddc_capable do input_count = len(disp.inputs)
@@ -1113,6 +1113,14 @@ live_project_quick_actions :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 			title = temp_cstr(fmt.tprintf("串流 %s",h.label if len(h.label)>0 else h.id)),
 		}
 		count += 1
+		if valid_spki_pin(h.pinned_spki_sha256) {
+			actions[count] = {
+				kind = .Checklist,
+				host_index = i+1,
+				title = temp_cstr(fmt.tprintf("%s · 现场清单",h.label if len(h.label)>0 else h.id)),
+			}
+			count += 1
+		}
 	}
 	s.quick_actions = actions[:count]
 }

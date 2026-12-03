@@ -164,10 +164,14 @@ mock_snapshot :: proc(m: ^Mock, endpoint_text: string, via_choice, bind_choice: 
     s.clipboard_text = m.clip_text
     s.clipboard_image = m.clip_image
     s.clipboard_editable = mac_cards
+    s.clipboard_text_editable = mac_cards && m.clip_master
+    s.clipboard_image_editable = mac_cards && m.clip_master
     s.clipboard_settings_master = m.clip_master if m.agent_connected else false
     s.clipboard_settings_text = m.clip_text if m.agent_connected else false
     s.clipboard_settings_image = m.clip_image if m.agent_connected else false
     s.clipboard_settings_editable = m.agent_connected
+    s.clipboard_settings_text_editable = m.agent_connected && m.clip_master
+    s.clipboard_settings_image_editable = m.agent_connected && m.clip_master
     s.onboarding_available = true
     s.clipboard_entries = mock_clipboard_entries[:] if mac_cards else nil
     s.has_policies = mac_cards

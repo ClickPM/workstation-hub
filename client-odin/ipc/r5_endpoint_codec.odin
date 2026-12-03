@@ -380,3 +380,46 @@ decode_candidate_result :: proc(raw: []u8, host_id, endpoint_id, via_host: strin
 	if r.pos != len(r.data) || !have_marker || !marker || !have_results do return
 	return out, true
 }
+
+decode_candidate_table_result :: proc(
+	raw: []u8,
+	host_id: string,
+	endpoints: []Endpoint_Candidate,
+) -> (checks: [32]Candidate_Check, mask: [32]bool, ok: bool) {
+	if !candidate_text_bounded(host_id, 128) || len(endpoints) < 1 || len(endpoints) > 32 do return
+	r := cbor_reader_init(raw)
+	n, map_ok := cbor_read_map_len(&r)
+	if !map_ok do return
+	have_marker, have_results: bool
+	host_raw: []u8
+	for _ in 0..<n {
+		key, key_ok := cbor_read_text(&r)
+		if !key_ok do return
+		switch key {
+		case "candidate_checked":
+			if have_marker do return
+			marker, marker_ok := cbor_read_bool(&r)
+			if !marker_ok || !marker do return
+			have_marker = true
+		case "results":
+			if have_results do return
+			have_results = true
+			count, results_ok := cbor_read_array_len(&r)
+			if !results_ok || count != 1 do return
+			item, item_ok := cbor_read_raw_slice(&r)
+			if !item_ok do return
+			host_raw = item
+		case:
+			if !cbor_skip_item(&r) do return
+		}
+	}
+	if r.pos != len(r.data) || !have_marker || !have_results do return
+	for ep, i in endpoints {
+		check, check_ok := scan_candidate_host_result(host_raw, host_id, ep.id, ep.via_host)
+		if !check_ok do return
+		checks[i] = check
+		mask[i] = true
+	}
+	ok = true
+	return
+}

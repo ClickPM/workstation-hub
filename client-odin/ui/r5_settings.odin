@@ -120,7 +120,8 @@ draw_clipboard_settings :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
                 kind := Intent_Kind.Clipboard_Text if i == 0 else Intent_Kind.Clipboard_Image
                 cr := rect(rr.max.x-sc(l, Settings_Control_Right+Toggle_W), center_y(rr)-sc(l, Toggle_H*0.5), sc(l, Toggle_W), sc(l, Toggle_H))
                 im.PushIDInt(820+i32(i))
-                if toggle_button(l, "##kind", cr, l.state.clipboard_settings_editable && l.state.clipboard_settings_master, val, "同步") do l.emit({kind=kind, enabled=!val, clipboard_settings=true})
+                kind_editable := l.state.clipboard_settings_text_editable if i == 0 else l.state.clipboard_settings_image_editable
+                if toggle_button(l, "##kind", cr, kind_editable, val, "同步") do l.emit({kind=kind, enabled=!val, clipboard_settings=true})
                 im.PopID()
             } else if i == 2 {
                 fr := rect(rr.max.x-sc(l, Settings_Control_Right+Settings_Choice_W), center_y(rr)-sc(l, Settings_File_H*0.5), sc(l, Settings_Choice_W), sc(l, Settings_File_H))
@@ -148,7 +149,7 @@ draw_clipboard_settings :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
             if idx == 0 do hline(cd, rx, rx+rw, hr.max.y, l.colors.line, sc(l, Hairline))
             hid := Host_Id.Mac if idx == 0 else Host_Id.Arch
             paint_host_glyph(cd, {hr.min.x+sc(l, Settings_Host_Glyph_X), center_y(hr)}, sc(l, Icon_Normal_Size), l.scale, l.colors.muted if h.supported else l.colors.faint, hid)
-            name_right := hr.max.x-sc(l, Settings_Badge_File_Right+Settings_Badge_W+8) if h.supported else hr.max.x-sc(l, 58)
+            name_right := hr.max.x-sc(l, Settings_Badge_File_Right+Settings_Badge_W+Settings_Host_Name_Gap) if h.supported else hr.max.x-sc(l, Settings_Unsupported_Right)
             text_clip(l, Rect{{hr.min.x,hr.min.y},{name_right,hr.max.y}}, {hr.min.x+sc(l, Settings_Host_Text_X), center_y(hr)-sc(l, Settings_Row_Text_Y)}, l.colors.text if h.supported else l.colors.faint, h.name, Small_Font_Size)
             if h.supported {
                 pic := Icon.Warning if h.permission != .Granted else Icon.Check

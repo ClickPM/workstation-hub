@@ -116,6 +116,7 @@ mod daemon {
     use ws_agent::win32::watch::{ConfigDirWatcher, SelfWriteSuppressor, WatchConfig};
     use ws_core::channel::{ChannelEvent, ChannelParams};
     use ws_proto::config::displays::DisplaysFile;
+    use ws_proto::config::hosts::EndpointConfig;
     use ws_proto::error_code::ErrorCode;
     use ws_proto::local::{
         DeltaOp, DeltaOpKind, LocalBootstrapStatus, LocalCancelBootstrapParams,
@@ -123,19 +124,20 @@ mod daemon {
         LocalChannelSnapshot, LocalChannelState, LocalCheckStatus,
         LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams, LocalDisplayListResult,
         LocalDisplayReadVcpParams, LocalDisplaySetVcpParams, LocalDisplaySetVcpResult,
-        LocalDisplayState, LocalEventEntry, LocalEventKind, LocalHealthEntry,
-        LocalHostPrivacyStatusParams, LocalHostPrivacyStatusResult, LocalHostSummary,
-        LocalHostsBootstrapParams, LocalHostsBootstrapResult, LocalHostsCheckParams,
-        LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutEndpointsParams,
-        LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult,
-        LocalLeaseState, LocalOs, LocalOutlets, LocalPolicyCheckEnableParams,
-        LocalPolicyCheckEnableResult, LocalPolicyListResult, LocalPolicyReloadResult,
-        LocalPolicyRuleSummary, LocalPolicySetEnabledParams, LocalStreamPairParams,
-        LocalStreamPairResult, LocalStreamStartParams, LocalStreamStartResult,
-        LocalStreamStopParams, LocalStreamStopResult, LocalSunshineSummary, LocalTrustListResult,
-        LocalTrustRemoveParams, LocalTrustRemoveResult, SnapshotChannels, SnapshotDisplays,
-        SnapshotEvents, SnapshotHealth, SnapshotHosts, SnapshotPolicies, SnapshotTransfers,
-        StateDelta, StateSnapshot, Topic, encode_raw,
+        LocalDisplayState, LocalEndpointCheck, LocalEndpointSummary, LocalEventEntry,
+        LocalEventKind, LocalHealthEntry, LocalHostPrivacyStatusParams,
+        LocalHostPrivacyStatusResult, LocalHostSummary, LocalHostsBootstrapParams,
+        LocalHostsBootstrapResult, LocalHostsCheckParams, LocalHostsCheckResult,
+        LocalHostsListResult, LocalHostsPutEndpointsParams, LocalHostsPutParams,
+        LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLeaseState,
+        LocalOs, LocalOutlets, LocalPolicyCheckEnableParams, LocalPolicyCheckEnableResult,
+        LocalPolicyListResult, LocalPolicyReloadResult, LocalPolicyRuleSummary,
+        LocalPolicySetEnabledParams, LocalStreamPairParams, LocalStreamPairResult,
+        LocalStreamStartParams, LocalStreamStartResult, LocalStreamStopParams,
+        LocalStreamStopResult, LocalSunshineSummary, LocalTrustListResult, LocalTrustRemoveParams,
+        LocalTrustRemoveResult, SnapshotChannels, SnapshotDisplays, SnapshotEvents, SnapshotHealth,
+        SnapshotHosts, SnapshotPolicies, SnapshotTransfers, StateDelta, StateSnapshot, Topic,
+        encode_raw,
     };
     use ws_proto::local::{
         LocalClipboardCancelParams, LocalClipboardCancelResult, LocalClipboardSettingsParams,
@@ -155,11 +157,42 @@ mod daemon {
         }
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct EndpointFingerprint {
+        addr: String,
+        via_host: Option<String>,
+        bind_local_ip: Option<String>,
+    }
+
+    impl EndpointFingerprint {
+        fn from_summary(endpoint: &LocalEndpointSummary) -> Self {
+            Self {
+                addr: endpoint.addr.clone(),
+                via_host: endpoint.via_host.clone(),
+                bind_local_ip: endpoint.bind_local_ip.clone(),
+            }
+        }
+
+        fn from_config(endpoint: &EndpointConfig) -> Self {
+            Self {
+                addr: endpoint.addr.to_string(),
+                via_host: endpoint.via_host.clone(),
+                bind_local_ip: endpoint.bind_local_ip.map(|ip| ip.to_string()),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct CachedEndpointRtt {
+        fingerprint: EndpointFingerprint,
+        rtt_ms: u32,
+    }
+
     #[derive(Clone, Default)]
     struct CachedHostMeta {
         os_version: Option<String>,
         sunshine: Option<SunshineStatus>,
-        endpoint_rtts: HashMap<String, u32>,
+        endpoint_rtts: HashMap<String, CachedEndpointRtt>,
     }
 
     struct HealthTracker {
@@ -484,15 +517,21 @@ mod daemon {
             if let Some(ref m) = meta {
                 host.os_version = m.os_version.clone();
                 for ep in &mut host.endpoints {
-                    if let Some(&rtt) = m.endpoint_rtts.get(&ep.id) {
-                        ep.rtt_ms = Some(rtt);
-                    }
+                    let fingerprint = EndpointFingerprint::from_summary(ep);
+                    ep.rtt_ms = m
+                        .endpoint_rtts
+                        .get(&ep.id)
+                        .filter(|cached| cached.fingerprint == fingerprint)
+                        .map(|cached| cached.rtt_ms);
                 }
-                if let Some(ref active_id) = host.active_endpoint_id
-                    && let Some(&rtt) = m.endpoint_rtts.get(active_id)
-                {
-                    host.rtt_ms = Some(rtt);
-                }
+                host.rtt_ms = host.active_endpoint_id.as_ref().and_then(|active_id| {
+                    let endpoint = host.endpoints.iter().find(|ep| &ep.id == active_id)?;
+                    let fingerprint = EndpointFingerprint::from_summary(endpoint);
+                    m.endpoint_rtts
+                        .get(active_id)
+                        .filter(|cached| cached.fingerprint == fingerprint)
+                        .map(|cached| cached.rtt_ms)
+                });
             }
             let paired = self.stream.is_paired(&host.id).await;
             host.sunshine = match meta.and_then(|m| m.sunshine) {
@@ -515,12 +554,30 @@ mod daemon {
             host
         }
 
-        fn decorate_channel_snapshot(&self, mut ch: LocalChannelSnapshot) -> LocalChannelSnapshot {
-            if let Some(ref active_id) = ch.active_endpoint_id
-                && let Some(m) = self.host_meta.lock().expect("host_meta").get(&ch.host_id)
-                && let Some(&rtt) = m.endpoint_rtts.get(active_id)
+        async fn decorate_channel_snapshot(
+            &self,
+            mut ch: LocalChannelSnapshot,
+        ) -> LocalChannelSnapshot {
+            ch.rtt_ms = None;
+            let Some(active_id) = ch.active_endpoint_id.as_deref() else {
+                return ch;
+            };
+            let Some(config) = self.registry.get_host_config(&ch.host_id).await else {
+                return ch;
+            };
+            let Some(endpoint) = config.endpoints.iter().find(|ep| ep.id == active_id) else {
+                return ch;
+            };
+            let fingerprint = EndpointFingerprint::from_config(endpoint);
+            if let Some(cached) = self
+                .host_meta
+                .lock()
+                .expect("host_meta")
+                .get(&ch.host_id)
+                .and_then(|meta| meta.endpoint_rtts.get(active_id))
+                .filter(|cached| cached.fingerprint == fingerprint)
             {
-                ch.rtt_ms = Some(rtt);
+                ch.rtt_ms = Some(cached.rtt_ms);
             }
             ch
         }
@@ -536,28 +593,103 @@ mod daemon {
 
         async fn decorated_channel_snapshots(&self) -> SnapshotChannels {
             let raw = self.registry.channel_snapshots().await;
-            let items = raw
-                .items
-                .into_iter()
-                .map(|c| self.decorate_channel_snapshot(c))
-                .collect();
+            let mut items = Vec::with_capacity(raw.items.len());
+            for channel in raw.items {
+                items.push(self.decorate_channel_snapshot(channel).await);
+            }
             SnapshotChannels { items }
         }
 
+        fn cache_endpoint_rtts(
+            &self,
+            host_id: &str,
+            endpoints: &[(String, EndpointFingerprint)],
+            checks: &[LocalEndpointCheck],
+        ) -> bool {
+            let mut meta = self.host_meta.lock().expect("host_meta");
+            let entry = meta.entry(host_id.to_owned()).or_default();
+            let mut changed = false;
+            for (endpoint_id, fingerprint) in endpoints {
+                let check = checks.iter().find(|check| {
+                    check.endpoint_id == *endpoint_id
+                        && check.addr == fingerprint.addr
+                        && check.via_host.as_deref().unwrap_or("")
+                            == fingerprint.via_host.as_deref().unwrap_or("")
+                });
+                match check {
+                    Some(check)
+                        if check.status == LocalCheckStatus::Reachable
+                            && check.rtt_ms.is_some() =>
+                    {
+                        let rtt_ms = check.rtt_ms.expect("reachable RTT checked above");
+                        let replace = entry.endpoint_rtts.get(endpoint_id).is_none_or(|cached| {
+                            cached.fingerprint != *fingerprint || cached.rtt_ms != rtt_ms
+                        });
+                        if replace {
+                            entry.endpoint_rtts.insert(
+                                endpoint_id.clone(),
+                                CachedEndpointRtt {
+                                    fingerprint: fingerprint.clone(),
+                                    rtt_ms,
+                                },
+                            );
+                            changed = true;
+                        }
+                    }
+                    _ => {
+                        if entry.endpoint_rtts.remove(endpoint_id).is_some() {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            let live_ids: HashSet<&str> = endpoints
+                .iter()
+                .map(|(endpoint_id, _)| endpoint_id.as_str())
+                .collect();
+            let stale_ids: Vec<String> = entry
+                .endpoint_rtts
+                .keys()
+                .filter(|endpoint_id| !live_ids.contains(endpoint_id.as_str()))
+                .cloned()
+                .collect();
+            for endpoint_id in stale_ids {
+                entry.endpoint_rtts.remove(&endpoint_id);
+                changed = true;
+            }
+            changed
+        }
+
+        fn cache_put_endpoint_rtts(&self, result: &LocalHostsPutResult) {
+            let endpoints: Vec<(String, EndpointFingerprint)> = result
+                .host
+                .endpoints
+                .iter()
+                .map(|endpoint| {
+                    (
+                        endpoint.id.clone(),
+                        EndpointFingerprint::from_summary(endpoint),
+                    )
+                })
+                .collect();
+            self.cache_endpoint_rtts(&result.host.id, &endpoints, &result.checks);
+        }
+
         /// `hosts.put` 与 `hosts.put_endpoints` 共用状态装饰和订阅增量发布。
-        async fn finish_hosts_put_result(&self, res: LocalHostsPutResult) -> LocalHostsPutResult {
+        async fn finish_hosts_put_result(
+            &self,
+            res: LocalHostsPutResult,
+            revision: u64,
+        ) -> LocalHostsPutResult {
             if !res.host.enabled {
                 self.stop_stream_if_host_unavailable(&res.host.id).await;
             }
+            self.registry
+                .publish_if_host_revision(&res.host.id, revision, || {
+                    self.cache_put_endpoint_rtts(&res);
+                })
+                .await;
             let is_active = res.host.enabled && res.host.state == LocalChannelState::Active;
-            let prev_active = {
-                let mut guard = self.health.lock().expect("health");
-                let prev = guard.host_active.insert(res.host.id.clone(), is_active);
-                if !res.host.enabled {
-                    guard.remote_health.remove(&res.host.id);
-                }
-                prev
-            };
             let mut ops = Vec::with_capacity(3);
             let decorated_host = self.decorate_host_summary(res.host).await;
             let decorated_host_id = decorated_host.id.clone();
@@ -584,20 +716,54 @@ mod daemon {
                     value: Some(raw),
                 });
             }
-            self.emit_clipboard_upsert(&decorated_host.id).await;
-            if !decorated_host.enabled || prev_active != Some(is_active) {
-                let health_entry = self.health_entry_for(&decorated_host.id);
-                if let Ok(raw) = encode_raw(&health_entry) {
-                    ops.push(DeltaOp {
-                        topic: Topic::Health,
-                        op: DeltaOpKind::Upsert,
-                        key: decorated_host.id.clone(),
-                        value: Some(raw),
-                    });
-                }
-            }
-            self.emit_ops(ops);
-            if !decorated_host_enabled {
+            let published = self
+                .registry
+                .publish_if_host_revision(&decorated_host_id, revision, || {
+                    let prev_active = {
+                        let mut guard = self.health.lock().expect("health");
+                        let prev = guard
+                            .host_active
+                            .insert(decorated_host_id.clone(), is_active);
+                        if !decorated_host_enabled {
+                            guard.remote_health.remove(&decorated_host_id);
+                        }
+                        prev
+                    };
+                    if !decorated_host_enabled || prev_active != Some(is_active) {
+                        let health_entry = self.health_entry_for(&decorated_host_id);
+                        if let Ok(raw) = encode_raw(&health_entry) {
+                            ops.push(DeltaOp {
+                                topic: Topic::Health,
+                                op: DeltaOpKind::Upsert,
+                                key: decorated_host_id.clone(),
+                                value: Some(raw),
+                            });
+                        }
+                    }
+                    self.emit_ops(ops);
+                })
+                .await;
+
+            let (clipboard_row, clipboard_lease) =
+                self.clipboard.snapshot_row(&decorated_host_id).await;
+            let clipboard_encoded = clipboard_row.and_then(|row| encode_raw(&row).ok());
+            let clipboard_key = decorated_host_id.clone();
+            self.registry
+                .publish_clipboard_if_host_revision(
+                    &decorated_host_id,
+                    revision,
+                    clipboard_lease.as_ref(),
+                    || {
+                        if let Some(raw) = clipboard_encoded {
+                            self.emit_topic_upsert(Topic::Clipboard, clipboard_key, Some(raw));
+                        } else {
+                            self.emit_topic_remove(Topic::Clipboard, clipboard_key);
+                        }
+                    },
+                )
+                .await;
+
+            if published && !decorated_host_enabled {
                 self.remove_host_displays_if_unavailable(&decorated_host_id)
                     .await;
             }
@@ -1340,12 +1506,12 @@ mod daemon {
             params: LocalHostsPutParams,
         ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
             Box::pin(async move {
-                let res = self
+                let (res, revision) = self
                     .registry
-                    .put_host(params)
+                    .put_host_with_revision(params)
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
-                Ok(self.finish_hosts_put_result(res).await)
+                Ok(self.finish_hosts_put_result(res, revision).await)
             })
         }
 
@@ -1354,12 +1520,12 @@ mod daemon {
             params: LocalHostsPutEndpointsParams,
         ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
             Box::pin(async move {
-                let res = self
+                let (res, revision) = self
                     .registry
-                    .put_host_endpoints(params)
+                    .put_host_endpoints_with_revision(params)
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
-                Ok(self.finish_hosts_put_result(res).await)
+                Ok(self.finish_hosts_put_result(res, revision).await)
             })
         }
 
@@ -1424,28 +1590,49 @@ mod daemon {
                         .await
                         .map_err(|e| wire_err(e.error_code(), e.to_string()));
                 }
+                let probe_baseline: HashMap<String, Vec<EndpointFingerprint>> = self
+                    .registry
+                    .hosts_snapshot()
+                    .await
+                    .items
+                    .into_iter()
+                    .map(|host| {
+                        let endpoints = host
+                            .endpoints
+                            .iter()
+                            .map(EndpointFingerprint::from_summary)
+                            .collect();
+                        (host.id, endpoints)
+                    })
+                    .collect();
                 let res = self
                     .registry
                     .check_hosts(params.host_id.as_deref())
                     .await
                     .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
                 let mut updated_hosts = Vec::new();
-                {
-                    let mut meta_guard = self.host_meta.lock().expect("host_meta");
-                    for h in &res.results {
-                        let entry = meta_guard.entry(h.host_id.clone()).or_default();
-                        let mut any_rtt = false;
-                        for ep in &h.endpoints {
-                            if ep.status == LocalCheckStatus::Reachable
-                                && let Some(rtt) = ep.rtt_ms
-                            {
-                                entry.endpoint_rtts.insert(ep.endpoint_id.clone(), rtt);
-                                any_rtt = true;
-                            }
-                        }
-                        if any_rtt {
-                            updated_hosts.push(h.host_id.clone());
-                        }
+                for h in &res.results {
+                    let Some(config) = self.registry.get_host_config(&h.host_id).await else {
+                        continue;
+                    };
+                    let endpoints: Vec<(String, EndpointFingerprint)> = config
+                        .endpoints
+                        .iter()
+                        .map(|endpoint| {
+                            (
+                                endpoint.id.clone(),
+                                EndpointFingerprint::from_config(endpoint),
+                            )
+                        })
+                        .collect();
+                    let current_fingerprints: Vec<EndpointFingerprint> = endpoints
+                        .iter()
+                        .map(|(_, fingerprint)| fingerprint.clone())
+                        .collect();
+                    if probe_baseline.get(&h.host_id) == Some(&current_fingerprints)
+                        && self.cache_endpoint_rtts(&h.host_id, &endpoints, &h.endpoints)
+                    {
+                        updated_hosts.push(h.host_id.clone());
                     }
                 }
                 if !updated_hosts.is_empty() {
@@ -3678,6 +3865,163 @@ actions = [{ host = "mac", type = "display_wake" }]
         }
 
         #[tokio::test]
+        async fn stale_hosts_put_result_does_not_resurrect_removed_host() {
+            let (service, mut client, shutdown_tx, root) = build_test_service().await;
+            let host = service.registry.get_host_config("mac").await.unwrap();
+            let (result, revision) = service
+                .registry
+                .put_host_with_revision(LocalHostsPutParams {
+                    id: "mac".into(),
+                    label: Some("Mac updated".into()),
+                    enabled: Some(true),
+                    endpoints: host
+                        .endpoints
+                        .iter()
+                        .map(|ep| LocalEndpointSpec {
+                            id: ep.id.clone(),
+                            priority: ep.priority,
+                            addr: ep.addr.to_string(),
+                            kind_hint: LocalLinkKind::from(ep.kind_hint),
+                            via_host: ep.via_host.clone(),
+                            bind_local_ip: ep.bind_local_ip.map(|ip| ip.to_string()),
+                        })
+                        .collect(),
+                })
+                .await
+                .unwrap();
+
+            let removed = service
+                .hosts_remove(LocalHostsRemoveParams {
+                    id: "mac".into(),
+                    confirm_streaming: None,
+                })
+                .await
+                .unwrap();
+            assert!(removed.removed);
+            let mut removal_ops = Vec::new();
+            while let Some(LocalMessage::StateDelta(delta)) =
+                read_msg_timeout(&mut client, Duration::from_millis(100)).await
+            {
+                removal_ops.extend(delta.ops);
+            }
+            assert!(removal_ops.iter().any(|op| {
+                op.topic == Topic::Hosts && op.op == DeltaOpKind::Remove && op.key == "mac"
+            }));
+
+            service.finish_hosts_put_result(result, revision).await;
+            assert!(
+                read_msg_timeout(&mut client, Duration::from_millis(150))
+                    .await
+                    .is_none(),
+                "a stale put result must not emit any delta after Hosts Remove"
+            );
+            assert!(service.registry.get_host_config("mac").await.is_none());
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn endpoint_rtt_is_not_reused_after_same_id_address_replacement() {
+            let (service, _client, shutdown_tx, root) = build_test_service().await;
+            let host = service.registry.get_host_config("mac").await.unwrap();
+            let old_endpoint = host.endpoints[0].clone();
+            service.host_meta.lock().expect("host_meta").insert(
+                "mac".into(),
+                CachedHostMeta {
+                    endpoint_rtts: HashMap::from([(
+                        old_endpoint.id.clone(),
+                        CachedEndpointRtt {
+                            fingerprint: EndpointFingerprint::from_config(&old_endpoint),
+                            rtt_ms: 9,
+                        },
+                    )]),
+                    ..CachedHostMeta::default()
+                },
+            );
+            let before = service
+                .decorate_host_summary(service.registry.list_hosts().await.hosts.remove(0))
+                .await;
+            assert_eq!(before.endpoints[0].rtt_ms, Some(9));
+            let channel_before = service
+                .decorate_channel_snapshot(LocalChannelSnapshot {
+                    host_id: "mac".into(),
+                    state: LocalChannelState::Active,
+                    active_endpoint_id: Some("lan".into()),
+                    standby_endpoint_id: None,
+                    forced_endpoint_id: None,
+                    active_kind: None,
+                    rtt_ms: None,
+                })
+                .await;
+            assert_eq!(channel_before.rtt_ms, Some(9));
+
+            let replacement = EndpointConfig {
+                addr: "127.0.0.1:19992".parse().unwrap(),
+                ..old_endpoint.clone()
+            };
+            let result = service
+                .hosts_put_endpoints(LocalHostsPutEndpointsParams {
+                    id: host.id.clone(),
+                    expected_spki_sha256: host.pinned_spki_sha256.to_string(),
+                    expected_endpoints: host
+                        .endpoints
+                        .iter()
+                        .map(|ep| LocalEndpointSpec {
+                            id: ep.id.clone(),
+                            priority: ep.priority,
+                            addr: ep.addr.to_string(),
+                            kind_hint: LocalLinkKind::from(ep.kind_hint),
+                            via_host: ep.via_host.clone(),
+                            bind_local_ip: ep.bind_local_ip.map(|ip| ip.to_string()),
+                        })
+                        .collect(),
+                    endpoints: vec![LocalEndpointSpec {
+                        id: replacement.id.clone(),
+                        priority: replacement.priority,
+                        addr: replacement.addr.to_string(),
+                        kind_hint: LocalLinkKind::from(replacement.kind_hint),
+                        via_host: replacement.via_host.clone(),
+                        bind_local_ip: replacement.bind_local_ip.map(|ip| ip.to_string()),
+                    }],
+                })
+                .await
+                .unwrap();
+            assert!(
+                result
+                    .checks
+                    .iter()
+                    .all(|check| { check.status != LocalCheckStatus::Reachable })
+            );
+            assert!(result.host.endpoints[0].rtt_ms.is_none());
+            assert!(result.host.rtt_ms.is_none());
+
+            let after = service
+                .decorate_host_summary(service.registry.list_hosts().await.hosts.remove(0))
+                .await;
+            assert!(after.endpoints[0].rtt_ms.is_none());
+            let channel_after = service
+                .decorate_channel_snapshot(LocalChannelSnapshot {
+                    host_id: "mac".into(),
+                    state: LocalChannelState::Active,
+                    active_endpoint_id: Some("lan".into()),
+                    standby_endpoint_id: None,
+                    forced_endpoint_id: None,
+                    active_kind: None,
+                    rtt_ms: None,
+                })
+                .await;
+            assert!(channel_after.rtt_ms.is_none());
+
+            let _ = shutdown_tx.send(true);
+            service.policy.shutdown().await;
+            service.registry.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
         async fn r3_1_hosts_put_disable_reload_and_bootstrap_sync_health_tracker() {
             let (service, mut client, shutdown_tx, root) = build_test_service().await;
 
@@ -5048,7 +5392,17 @@ hpd_on_switch_away = "kept"
 
             let mut meta_map = HashMap::new();
             let mut rtts = HashMap::new();
-            rtts.insert("tb".to_owned(), 2u32);
+            rtts.insert(
+                "tb".to_owned(),
+                CachedEndpointRtt {
+                    fingerprint: EndpointFingerprint {
+                        addr: "10.0.0.2:7443".into(),
+                        via_host: None,
+                        bind_local_ip: None,
+                    },
+                    rtt_ms: 2,
+                },
+            );
             meta_map.insert(
                 "mac".to_owned(),
                 CachedHostMeta {
@@ -5296,7 +5650,10 @@ hpd_on_switch_away = "kept"
                     .is_some_and(|s| s.running && s.paired)
             );
             assert!(put_res.host.stream.is_some());
-            assert_eq!(put_res.host.endpoints[0].rtt_ms, Some(2));
+            assert!(
+                put_res.host.endpoints[0].rtt_ms.is_none(),
+                "unreachable put probe must invalidate the seeded RTT instead of reusing it"
+            );
             let mut saw_decorated_put = false;
             while let Some(LocalMessage::StateDelta(delta)) =
                 read_msg_timeout(&mut client, Duration::from_millis(100)).await

@@ -112,7 +112,7 @@ Endpoint_Row_View :: struct { id, address, via, binding, rtt: cstring, link: Lin
 Endpoint_Choice_View :: struct { id, label: cstring }
 Endpoint_Draft_View :: struct { rtt, checked_addr, checked_via, checked_bind: cstring, link: Link, reachable, has_link: bool }
 Onsite_Row_View :: struct { title, command: cstring, ready: bool }
-Onboarding_View :: struct { ssh: Ssh_View, host_name: cstring, has_spki, has_sunshine, endpoint_available, endpoint_editable, endpoint_checking, onsite_available, onsite_has_total: bool, endpoints: []Endpoint_Row_View, via_choices, bind_choices: []Endpoint_Choice_View, draft: Endpoint_Draft_View, onsite: []Onsite_Row_View }
+Onboarding_View :: struct { ssh: Ssh_View, host_name, endpoint_save_tip: cstring, has_spki, has_sunshine, endpoint_available, endpoint_editable, endpoint_checking, onsite_available, onsite_has_total: bool, endpoints: []Endpoint_Row_View, via_choices, bind_choices: []Endpoint_Choice_View, draft: Endpoint_Draft_View, onsite: []Onsite_Row_View }
 
 Ui_State :: struct {
     hosts: []Host_View,
@@ -135,6 +135,7 @@ Ui_State :: struct {
     stream_action_tip: cstring,
     has_stream: bool,
     has_clipboard, clipboard_master, clipboard_text, clipboard_image, clipboard_editable: bool,
+    clipboard_text_editable, clipboard_image_editable: bool,
     clipboard_entries: []Clipboard_Entry_View,
     has_policies, has_events: bool,
     policies: []Policy_Row_View,
@@ -143,6 +144,7 @@ Ui_State :: struct {
     clipboard_hosts: []Clipboard_Host_View,
     clipboard_peer: cstring,
     clipboard_settings_master, clipboard_settings_text, clipboard_settings_image, clipboard_settings_editable: bool,
+    clipboard_settings_text_editable, clipboard_settings_image_editable: bool,
     onboarding_available: bool,
     onboarding: Onboarding_View,
 }

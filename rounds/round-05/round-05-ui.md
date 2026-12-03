@@ -49,7 +49,24 @@
 
 ## 代码审查
 
-未发起；前两轮 `--scope branch`，第 3 轮起 `--scope since --base <上次已审 SHA>`。审查前后核对工作树与 HEAD 未变，逐项回填和复审，0 high 且采纳项复审收敛至 0 findings。执行器硬失败记录证据并停，不换模型。
+前两轮 `--scope branch`（`main...HEAD`），第 3 轮起 `--scope since --base <上次已审 SHA>`。审查前后核对工作树与 HEAD 未变，逐项回填和复审，0 high 且采纳项复审收敛至 0 findings。执行器硬失败记录证据并停，不换模型。
+
+### 第 1 轮（全量 `main...HEAD`，基线 `a60fa70`，2026-12-04）
+
+- **执行器**：独立只读 T3 审查任务，`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`，非 CLIProxy）；审查前后核验 `HEAD=a60fa705919de9bc8921c8d9a9e9386a10b8636d`、`git status --porcelain` 均为空。
+- **结论**：`findings: 12（high 7 / P2 5 / P3 0）` — 采纳整改 11 条（7 high + 4 P2），第 12 条（P2 目标机实测）拆分处理（补测隔离在途 SSH 取消，其余按任务卡边界保留在待现场批次）。
+  1. `[high]` `crates/ws-agent/src/policy.rs:304` 热重载可绕过熄屏规则实时授权检查 → **采纳** → `reload_from_disk` 对新增或由关转开的含 `display_sleep` 规则在锁外复用 `sleep_targets_allowed` 校验，未授权则拒绝重载保留旧规则；补测 `reload_rechecks_newly_enabled_display_sleep_rules`。
+  2. `[high]` `crates/ws-agent/src/policy.rs:646` 快速禁用再启用让旧策略继续执行 → **采纳** → `PolicyState` 新增 `rule_generations`，禁用/变更递增代次，`run_actions` 步间复核代次阻止旧触发续跑；补测 `disable_reenable_invalidates_in_flight_rule_actions`。
+  3. `[high]` `crates/ws-agent/src/main.rs:548` 端点保存可在主机移除后发布旧主机并复活 → **采纳** → `HostRegistry` 维护主机提交代次，`finish_hosts_put_result` 在注册表序列化边界内核对当前存在与代次后再发增量，过期结果不发 `Upsert`；补测 `stale_hosts_put_result_does_not_resurrect_removed_host`。
+  4. `[high]` `crates/ws-agent/src/main.rs:487` 替换同 ID 端点后新地址显示旧 RTT → **采纳** → `endpoint_rtts` 绑定 `(addr, via_host, bind_local_ip)` 配置指纹，变更或探测失败即失效旧记录；补测 `endpoint_rtt_is_not_reused_after_same_id_address_replacement`。
+  5. `[high]` `crates/ws-agent/src/stream.rs:397,2273` 便携 INI 目录清理跨主机碰撞 → **采纳** → `host_portable_dir` 加 `blake3(host_id)` 确定性后缀区分特殊字符与大小写，单主机清理仅触及唯一目录；补测 `host_portable_dirs_do_not_fold_distinct_host_ids`、`cleanup_portable_ini_only_touches_its_unique_host_dir`。
+  6. `[high]` `crates/ws-agent/src/stream.rs:1263,1288` 首次配对排队后仍用入队前 Active 地址 → **采纳** → 取得 `first_pair_lock` 与 `portable_lock` 后重读 `active_endpoint`；补测 `pair_rereads_active_endpoint_after_first_pair_lock`、`pair_returns_not_reachable_when_active_endpoint_disappears_while_queued`。
+  7. `[high]` `client-odin/ipc/r5_endpoint_view.odin:385,436` 无效地址进入工作表且保存失败静默 → **采纳** → 新增 `valid_endpoint_addr`（与后端 `normalize_endpoint_addr` 对齐）在草稿行拦截非法地址不入表不清空输入，保存失败经保存按钮既有 tooltip 提示错误并保留工作表编辑内容（不改画板布局与 token）；补测 `r5_endpoint_addr_validation_rejects_invalid_drafts`、`r5_endpoint_save_error_tip_preserves_working_rows_and_clears_on_edit`。
+  8. `[P2]` `client-odin/ipc/r5_endpoint_view.odin:297,468` 收起态「测试端点」丢弃未保存工作表探测结果 → **采纳** → 区分整表候选探测与草稿探测，解码并投影匹配工作表的 `reachable` RTT/kind，编辑后清零；补测 `r5_endpoint_table_probe_projects_results_and_invalidates_on_edit`。
+  9. `[P2]` `client-odin/ipc/client.odin:1077` 实时快速切换缺少画板 03 现场清单入口 → **采纳** → 为已启用且 SPKI 有效的远端主机生成 `.Checklist` 快捷项（`badge=nil` 不填伪造计数）复用既有处理器；补测 `r5_quick_actions_projection_and_routing`。
+  10. `[P2]` `client-odin/ipc/r5_state.odin:595,827` Mac 临时离线时无法关闭已启用的剪贴板同步 → **采纳** → 已配置的 macOS 主机在离线且已启用时允许关闭（总开关与已开子开关），开启与传输仍要求 `supported`；补测 `r5_offline_enabled_mac_clipboard_can_only_be_turned_off`。
+  11. `[P2]` `client-odin/ui/r5_settings.odin:151` 布局尺寸字面量 `8`/`58` 绕过主题模块 → **采纳** → 迁入 `client-odin/ui/theme.odin`（`Settings_Host_Name_Gap` / `Settings_Unsupported_Right`），像素零变化。
+  12. `[P2]` `rounds/round-05/round-05-ui.md:90,93` 原生剪贴板与正式 SSH 安装取消缺目标机证据 → **拆分处置** → ① 已在 ROG 上针对本地阻滞 TCP 端口补测真实 `hosts.bootstrap(progress=true)` 进入 step 1 后同连接 `hosts.cancel_bootstrap` 实时终止与连接恢复（不触碰 Mac 生产配置/服务）；② 原生 Win↔Mac 双向剪贴板复制粘贴/延迟渲染/敏感格式过滤与正式安装到生产主机，按本任务卡「验收/禁止」段明确归入待现场批次（不改生产状态、不污染现场剪贴板、不把未做当通过），不在无人模式越界执行。
 
 ## 实测与现场批次
 
@@ -90,6 +107,10 @@
     - 只读候选端点探测（`candidate_checked=true`，`tb=1ms` / `lan=1ms`，`hosts.toml` 未变）+ `hosts.put_endpoints` 热协调原子落盘成功 + 过时基线二提交返回 `invalid_params` 且 `hosts.toml` 不变；
     - SSH 引导：`dry_run=true, progress=true` 按序返回安全步骤 `[0, 1, 2]`（`dry_run_ok`，无原始输出泄漏）；选项注入 `-oProxyCommand=calc` 在 step `0` 拒绝；空闲 `hosts.cancel_bootstrap` 返回 `cancelled=false`；
     - 规则 7/8 负向检查：`--agent-exe cmd.exe` 拒连超时退出（未生成 BMP）；双机隔离日志零私钥 / PIN / `pairing_id` / 剪贴板正文泄漏；测试结束后已按精确 PID 停进程并清理双机临时目录。
-  - **待现场批次项（未做不宣称通过）**：原生 Win↔Mac 双向文本/图片实际复制粘贴与延迟渲染、敏感格式实机剪贴板条目过滤、传输峰值 RSS 实测、托盘交互与跨 DPI 拖动目视确认。
+  - **第 1 轮审查整改后复测（2026-12-04）**：
+    - ROG：`scripts/validate.sh` **7/7 通过**（`cargo test --workspace --locked` **353 passed**，含全部 11 项整改新增回归单测）；`odin test client-odin/ipc` **40/40（0 泄漏）**、`odin test client-odin/ui` **7/7（0 泄漏）**；`client-odin/build.ps1` 普通与 `-Diagnostics` 均 **0 警告 / 0 错误**；
+    - Mac mini 隔离副本（`/tmp/ws-r5-ui-verify`，`CARGO_TARGET_DIR=/tmp/ws-r5-ui-target-r5`）：`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、`cargo test --workspace --locked` 全通过（`ws-agent` 75+2、`ws-cli` 8、`ws-core`、`ws-daemon`、`ws-proto` 6+80，0 failed）；
+    - ROG 隔离 SSH 在途取消实测（本地阻滞 TCP 端口 `127.0.0.1:57779`，`--root D:\target-r5-ui\e2e-ssh-cancel --pipe-suffix r5-ssh-cancel`）：`hosts.bootstrap(dry_run=true, progress=true)` 按序推送安全步骤 `[0, 1]`，进入 step 1 并接受连接后同连接发送 `hosts.cancel_bootstrap {}`，返回 `cancelled=true`，`hosts.bootstrap` 在 `0 ms` 内返回 `status=cancelled`（仅含安全阶段摘要），同连接后续 `hosts.list` 正常恢复，零残留进程、未触碰 Mac 生产配置。
+  - **待现场批次项（未做不宣称通过）**：原生 Win↔Mac 双向文本/图片实际复制粘贴与延迟渲染、敏感格式实机剪贴板条目过滤、正式 SSH 安装到目标机的在途取消/回滚、传输峰值 RSS 实测、托盘交互与跨 DPI 拖动目视确认。
 
 单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。

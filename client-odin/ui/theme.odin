@@ -345,6 +345,8 @@ Settings_File_Chevron_Right :: 16
 Settings_Lock_Right :: 24
 Settings_Host_Glyph_X :: 22
 Settings_Host_Text_X :: 42
+Settings_Host_Name_Gap :: f32(8)
+Settings_Unsupported_Right :: f32(58)
 Settings_Host_Adjust_W :: 28
 Settings_Host_Adjust_Right :: 42
 Settings_Permission_Right :: 153

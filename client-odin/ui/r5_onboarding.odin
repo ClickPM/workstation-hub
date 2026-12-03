@@ -95,8 +95,14 @@ onboard_footer :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
         sr := rect(r.max.x-sc(l,Onboard_Right_Pad+Onboard_Save_W),center_y(r)-sc(l,Onboard_Button_H*0.5),sc(l,Onboard_Save_W),sc(l,Onboard_Button_H))
         tr := rect(r.min.x+sc(l,Onboard_Right_Pad),sr.min.y,sc(l,Onboard_Test_W),sc(l,Onboard_Button_H))
         editable := l.state.onboarding.endpoint_editable
-        if onboard_button(l,"##endpoint-save",sr,"保存",.Check,true,editable,nil if editable else "暂不可保存") do l.emit({kind=.Endpoints_Save})
-        test_enabled := l.state.onboarding.endpoint_available && !l.state.onboarding.endpoint_checking && (!o.endpoint_open || len(endpoint_address_text(o)) > 0)
+        save_tip: cstring
+        if editable {
+            save_tip = l.state.onboarding.endpoint_save_tip
+        } else {
+            save_tip = "暂不可保存"
+        }
+        if onboard_button(l,"##endpoint-save",sr,"保存",.Check,true,editable,save_tip) do l.emit({kind=.Endpoints_Save})
+        test_enabled := l.state.onboarding.endpoint_available && !l.state.onboarding.endpoint_checking && (!o.endpoint_open || valid_endpoint_addr(endpoint_address_text(o)))
         if onboard_button(l,"##endpoint-test",tr,"测试端点",.Sync,false,test_enabled) {
             if o.endpoint_open {
                 l.emit({kind=.Endpoints_Test,text=cstring(&o.endpoint_address[0]),via_id=endpoint_choice_id(l.state.onboarding.via_choices,o.via_choice),bind_ip=endpoint_choice_id(l.state.onboarding.bind_choices,o.bind_choice)})

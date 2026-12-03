@@ -592,12 +592,15 @@ project_clipboard :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 	row := selected_clipboard_host(c)
 	row_host := find_host_summary(c,c.selected_host_id)
 	if row != nil && row_host != nil && row_host.os == .Macos && c.connected {
-		editable := row.supported && configured_enabled_mac(c,row.host_id)
+		configured := configured_enabled_mac(c,row.host_id)
+		editable := row.supported && configured
 		s.has_clipboard = true
 		s.clipboard_master = row.enabled
 		s.clipboard_text = row.text
 		s.clipboard_image = row.image
 		s.clipboard_editable = editable
+		s.clipboard_text_editable = configured && row.enabled && (row.supported || row.text)
+		s.clipboard_image_editable = configured && row.enabled && (row.supported || row.image)
 		entries := make([]ui.Clipboard_Entry_View,row.recent_len,context.temp_allocator)
 		for i in 0..<row.recent_len {
 			entry := row.recent[i]
@@ -615,10 +618,15 @@ project_clipboard :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 	}
 
 	chosen := settings_clipboard_host(c)
-	s.clipboard_settings_editable = c.connected && chosen != nil && chosen.supported && configured_enabled_mac(c,chosen.host_id)
+	configured := chosen != nil && configured_enabled_mac(c,chosen.host_id)
+	s.clipboard_settings_editable = c.connected && configured && (chosen.supported || chosen.enabled)
 	s.clipboard_settings_master = chosen.enabled if chosen != nil else false
 	s.clipboard_settings_text = chosen.text if chosen != nil else false
 	s.clipboard_settings_image = chosen.image if chosen != nil else false
+	if chosen != nil {
+		s.clipboard_settings_text_editable = s.clipboard_settings_editable && chosen.enabled && (chosen.supported || chosen.text)
+		s.clipboard_settings_image_editable = s.clipboard_settings_editable && chosen.enabled && (chosen.supported || chosen.image)
+	}
 	if chosen != nil {
 		host := find_host_summary(c,chosen.host_id)
 		label := chosen.host_id
@@ -822,9 +830,10 @@ live_handle_policy_preflight_response :: proc(c: ^Live_Client, resp: Response_En
 	return true
 }
 
-clipboard_write_host :: proc(c: ^Live_Client, settings_source: bool) -> ^Clipboard_Host_State {
+clipboard_write_host :: proc(c: ^Live_Client, settings_source, enabled: bool) -> ^Clipboard_Host_State {
 	row := settings_clipboard_host(c) if settings_source else selected_clipboard_host(c)
-	if row == nil || !row.supported || !configured_enabled_mac(c,row.host_id) do return nil
+	if row == nil || !configured_enabled_mac(c,row.host_id) do return nil
+	if !row.supported && (enabled || !row.enabled) do return nil
 	return row
 }
 
@@ -832,7 +841,7 @@ live_handle_r5_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 	if !c.connected do return
 	#partial switch intent.kind {
 	case .Clipboard_Master, .Clipboard_Text, .Clipboard_Image:
-		row := clipboard_write_host(c,intent.clipboard_settings)
+		row := clipboard_write_host(c,intent.clipboard_settings,intent.enabled)
 		if row == nil do return
 		setting: Clipboard_Setting
 		#partial switch intent.kind {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package ipc
 
+import "core:fmt"
 import "core:testing"
 import ui "../ui"
 
@@ -119,6 +120,139 @@ onsite_result_fixture :: proc(host_id, item: string, include_item: bool) -> []u8
 	cbor_write_text(&w, "privacy")
 	cbor_write_map(&w, 0)
 	return w.buf[:]
+}
+
+endpoint_table_result_fixture :: proc(host_id: string, endpoints: []Endpoint_Candidate, include_marker, reachable: bool) -> []u8 {
+	w := cbor_writer_init(context.temp_allocator)
+	cbor_write_map(&w, 2 if include_marker else 1)
+	if include_marker {
+		cbor_write_text(&w, "candidate_checked")
+		cbor_write_bool(&w, true)
+	}
+	cbor_write_text(&w, "results")
+	cbor_write_array(&w, 1)
+	cbor_write_map(&w, 2)
+	cbor_write_text(&w, "host_id")
+	cbor_write_text(&w, host_id)
+	cbor_write_text(&w, "endpoints")
+	cbor_write_array(&w, len(endpoints))
+	for ep, i in endpoints {
+		fields := 5
+		if len(ep.via_host) > 0 do fields += 1
+		cbor_write_map(&w, fields)
+		cbor_write_text(&w, "endpoint_id"); cbor_write_text(&w, ep.id)
+		cbor_write_text(&w, "addr"); cbor_write_text(&w, ep.addr)
+		cbor_write_text(&w, "status"); cbor_write_text(&w, "reachable" if reachable else "timeout")
+		cbor_write_text(&w, "rtt_ms"); cbor_write_uint(&w, u64(i+3))
+		cbor_write_text(&w, "runtime_kind"); cbor_write_text(&w, "wifi" if i%2 == 0 else "wired")
+		if len(ep.via_host) > 0 {
+			cbor_write_text(&w, "via_host"); cbor_write_text(&w, ep.via_host)
+		}
+	}
+	return w.buf[:]
+}
+
+@(test)
+r5_endpoint_addr_validation_rejects_invalid_drafts :: proc(t: ^testing.T) {
+	for addr in ([]string{"mac.local", "10.0.0.1:0", "999.0.0.1", "10.0.0.1:65536", " 10.0.0.1", "[::1]", "[::1]:0"}) {
+		testing.expect(t, !valid_endpoint_addr(addr), fmt.tprintf("invalid endpoint address must be rejected: %s", addr))
+	}
+	for addr in ([]string{"10.0.0.1", "10.0.0.1:7443", "::1", "[::1]:7443"}) {
+		testing.expect(t, valid_endpoint_addr(addr), fmt.tprintf("valid endpoint address must be accepted: %s", addr))
+	}
+
+	c := endpoint_view_test_client()
+	defer r5_test_cleanup(&c)
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+	testing.expect(t, live_open_endpoints(&c))
+	for addr in ([]string{"mac.local", "10.0.0.1:0", "999.0.0.1"}) {
+		live_client_handle_intent(&c, {kind=.Endpoints_Add, text=temp_cstr(addr)})
+		testing.expect_value(t, len(c.endpoint_view.working_endpoints), 1)
+	}
+	live_client_handle_intent(&c, {kind=.Endpoints_Add, text="198.51.100.20:7443"})
+	testing.expect_value(t, len(c.endpoint_view.working_endpoints), 2)
+	testing.expect_value(t, c.endpoint_view.working_endpoints[1].addr, "198.51.100.20:7443")
+}
+
+@(test)
+r5_endpoint_save_error_tip_preserves_working_rows_and_clears_on_edit :: proc(t: ^testing.T) {
+	c := endpoint_view_two_client()
+	defer r5_test_cleanup(&c)
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+	testing.expect(t, live_open_endpoints(&c))
+	live_client_handle_intent(&c, {kind=.Endpoints_Move, from_index=0, to_index=1})
+	live_client_handle_intent(&c, {kind=.Endpoints_Save})
+	req := c.endpoint_view.save_request
+	live_handle_response(&c, Response_Envelope{method="hosts.put_endpoints", request_id=req, ok=false, err_code="invalid_params"})
+	testing.expect_value(t, c.endpoint_view.save_error, .Invalid_Params)
+	testing.expect_value(t, len(c.endpoint_view.working_endpoints), 2)
+	view := live_client_snapshot(&c)
+	testing.expect(t, view.onboarding.endpoint_save_tip != nil)
+	testing.expect_value(t, string(view.onboarding.endpoint_save_tip), "参数冲突，请重新检查端点后保存")
+	for frame in cap.frames {
+		method, _, _, ok := decode_request_envelope(frame)
+		if ok do testing.expect(t, method != "hosts.put")
+	}
+
+	live_client_handle_intent(&c, {kind=.Endpoints_Move, from_index=1, to_index=0})
+	testing.expect_value(t, c.endpoint_view.save_error, .None)
+	testing.expect(t, live_client_snapshot(&c).onboarding.endpoint_save_tip == nil)
+	live_client_handle_intent(&c, {kind=.Endpoints_Save})
+	req = c.endpoint_view.save_request
+	live_handle_response(&c, Response_Envelope{method="hosts.put_endpoints", request_id=req, ok=false, err_code="not_supported"})
+	testing.expect_value(t, c.endpoint_view.save_error, .Unsupported)
+	testing.expect_value(t, string(live_client_snapshot(&c).onboarding.endpoint_save_tip), "当前 Agent 不支持保存端点，请升级后重试")
+	live_close_endpoints(&c)
+	testing.expect_value(t, c.endpoint_view.save_error, .None)
+}
+
+@(test)
+r5_endpoint_table_probe_projects_results_and_invalidates_on_edit :: proc(t: ^testing.T) {
+	c := endpoint_view_two_client()
+	defer r5_test_cleanup(&c)
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+	testing.expect(t, live_open_endpoints(&c))
+	live_client_handle_intent(&c, {kind=.Endpoints_Move, from_index=0, to_index=1})
+	live_client_handle_intent(&c, {kind=.Endpoints_Test})
+	testing.expect(t, c.endpoint_view.table_probe)
+	req := c.endpoint_view.request
+	raw := endpoint_table_result_fixture("mac-1", c.endpoint_view.working_endpoints[:], true, true)
+	live_handle_response(&c, Response_Envelope{method="hosts.check", request_id=req, ok=true, result_raw=raw})
+	view := live_client_snapshot(&c)
+	if len(view.onboarding.endpoints) == 2 {
+		testing.expect_value(t, string(view.onboarding.endpoints[0].rtt), "3 ms")
+		testing.expect_value(t, string(view.onboarding.endpoints[1].rtt), "4 ms")
+		testing.expect(t, view.onboarding.endpoints[0].has_link)
+		testing.expect(t, view.onboarding.endpoints[1].has_link)
+	}
+
+	live_client_handle_intent(&c, {kind=.Endpoints_Move, from_index=1, to_index=0})
+	for present in c.endpoint_view.table_check_mask do testing.expect(t, !present)
+	view = live_client_snapshot(&c)
+	for row in view.onboarding.endpoints do testing.expect(t, row.rtt == nil)
+
+	live_client_handle_intent(&c, {kind=.Endpoints_Test})
+	req = c.endpoint_view.request
+	raw = endpoint_table_result_fixture("mac-1", c.endpoint_view.working_endpoints[:], false, true)
+	live_handle_response(&c, Response_Envelope{method="hosts.check", request_id=req, ok=true, result_raw=raw})
+	view = live_client_snapshot(&c)
+	for row in view.onboarding.endpoints do testing.expect(t, row.rtt == nil)
+
+	live_client_handle_intent(&c, {kind=.Endpoints_Test})
+	req = c.endpoint_view.request
+	raw = endpoint_table_result_fixture("mac-1", c.endpoint_view.working_endpoints[:], true, false)
+	live_handle_response(&c, Response_Envelope{method="hosts.check", request_id=req, ok=true, result_raw=raw})
+	view = live_client_snapshot(&c)
+	for row in view.onboarding.endpoints do testing.expect(t, row.rtt == nil)
 }
 
 @(test)

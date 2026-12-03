@@ -395,9 +395,16 @@ pub fn prepare_host_portable_dir(
 }
 
 fn host_portable_dir(moonlight_dir: &Path, host_id: &str) -> PathBuf {
-    moonlight_dir
-        .join("hosts")
-        .join(sanitize_host_dir_name(host_id))
+    let hash = blake3::hash(host_id.as_bytes());
+    let prefix = sanitize_host_dir_name(host_id);
+    let mut dir_name = String::with_capacity(prefix.len() + 17);
+    dir_name.push_str(&prefix);
+    dir_name.push('-');
+    for byte in &hash.as_bytes()[..8] {
+        dir_name.push(char::from_digit((byte >> 4) as u32, 16).expect("hex digit"));
+        dir_name.push(char::from_digit((byte & 0x0f) as u32, 16).expect("hex digit"));
+    }
+    moonlight_dir.join("hosts").join(dir_name)
 }
 
 fn portable_ini_path(host_dir: &Path) -> PathBuf {
@@ -1259,13 +1266,6 @@ impl StreamManager {
                 "host '{host_id}' not found"
             )));
         }
-        let (endpoint_id, active_addr) = self
-            .remote
-            .active_endpoint(&host_id)
-            .await
-            .ok_or_else(|| StreamError::NotReachable(host_id.clone()))?;
-        let target_ip = active_addr.ip();
-
         let (exe, _ver) = self
             .resolve_moonlight_exe()
             .await
@@ -1303,6 +1303,13 @@ impl StreamManager {
                 "host '{host_id}' not found"
             )));
         }
+        // 排队期间 Active 端点可能已切换；必须拿锁后重新读取，绝不使用入队前地址。
+        let (endpoint_id, active_addr) = self
+            .remote
+            .active_endpoint(&host_id)
+            .await
+            .ok_or_else(|| StreamError::NotReachable(host_id.clone()))?;
+        let target_ip = active_addr.ip();
 
         let pair_gen = self.gen_counter.fetch_add(1, Ordering::Relaxed);
         let pair_cancel = Arc::new(tokio::sync::Notify::new());
@@ -2430,6 +2437,138 @@ mod tests {
     }
 
     #[test]
+    fn host_portable_dirs_do_not_fold_distinct_host_ids() {
+        let dir = TempDir::new("portable-dir-collisions");
+        assert_ne!(
+            host_portable_dir(&dir.0, "desk:a"),
+            host_portable_dir(&dir.0, "desk?a")
+        );
+        assert_ne!(
+            host_portable_dir(&dir.0, "HostA"),
+            host_portable_dir(&dir.0, "hosta")
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_portable_ini_only_touches_its_unique_host_dir() {
+        let dir = TempDir::new("portable-cleanup-isolation");
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let mgr = StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote,
+            MockRunner::new(),
+            None,
+        );
+        let ini_a = portable_ini_path(&host_portable_dir(&dir.0, "desk:a"));
+        let ini_b = portable_ini_path(&host_portable_dir(&dir.0, "desk?a"));
+        for ini in [&ini_a, &ini_b] {
+            std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+            std::fs::write(ini, b"managed").unwrap();
+        }
+        {
+            let mut inner = mgr.inner.lock().await;
+            let session = HostStreamSession {
+                generation: 7,
+                ..HostStreamSession::default()
+            };
+            inner.sessions.insert("desk:a".into(), session);
+        }
+
+        mgr.cleanup_portable_ini_if_gen("desk:a", 7).await.unwrap();
+        assert!(!ini_a.exists());
+        assert!(
+            ini_b.exists(),
+            "cleaning A must never remove B's managed INI"
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_rereads_active_endpoint_after_first_pair_lock() {
+        let dir = TempDir::new("pair-queued-active");
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let inner_runner = MockRunner::new();
+        let (runner, locate_started, locate_release) =
+            BlockingLocateRunner::new(inner_runner.clone());
+        let mgr = Arc::new(StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote.clone(),
+            runner,
+            None,
+        ));
+        let first_pair_guard = mgr.first_pair_lock.lock().await;
+        let pair_task = tokio::spawn({
+            let mgr = mgr.clone();
+            async move {
+                mgr.pair(LocalStreamPairParams {
+                    host_id: "mac-mini-m4".into(),
+                    timeout_s: Some(15),
+                })
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), locate_started.notified())
+            .await
+            .expect("pair must reach Moonlight lookup before queueing");
+        let new_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 100, 169)), 7443);
+        remote
+            .st
+            .lock()
+            .unwrap()
+            .endpoints
+            .insert("mac-mini-m4".into(), ("lan".into(), new_addr));
+        locate_release.send(()).unwrap();
+        drop(first_pair_guard);
+
+        let result = pair_task.await.unwrap().unwrap();
+        assert_eq!(result.endpoint_id, "lan");
+        assert_eq!(
+            inner_runner.spawned_pair_ips.lock().unwrap().as_slice(),
+            &[IpAddr::V4(Ipv4Addr::new(192, 168, 100, 169))]
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_returns_not_reachable_when_active_endpoint_disappears_while_queued() {
+        let dir = TempDir::new("pair-queued-unreachable");
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let inner_runner = MockRunner::new();
+        let (runner, locate_started, locate_release) =
+            BlockingLocateRunner::new(inner_runner.clone());
+        let mgr = Arc::new(StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote.clone(),
+            runner,
+            None,
+        ));
+        let first_pair_guard = mgr.first_pair_lock.lock().await;
+        let pair_task = tokio::spawn({
+            let mgr = mgr.clone();
+            async move {
+                mgr.pair(LocalStreamPairParams {
+                    host_id: "mac-mini-m4".into(),
+                    timeout_s: Some(15),
+                })
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), locate_started.notified())
+            .await
+            .expect("pair must reach Moonlight lookup before queueing");
+        remote.st.lock().unwrap().endpoints.clear();
+        locate_release.send(()).unwrap();
+        drop(first_pair_guard);
+
+        assert!(matches!(
+            pair_task.await.unwrap(),
+            Err(StreamError::NotReachable(host_id)) if host_id == "mac-mini-m4"
+        ));
+        assert_eq!(inner_runner.spawned_pair_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn build_stream_args_omits_absolute_mouse_by_default() {
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let opts = StreamLaunchOpts {
@@ -2649,6 +2788,7 @@ mod tests {
         killed_pids: Arc<StdMutex<Vec<u32>>>,
         spawned_streams: StdMutex<Vec<(u32, IpAddr, PathBuf, StreamLaunchOpts)>>,
         spawned_pair_count: AtomicUsize,
+        spawned_pair_ips: StdMutex<Vec<IpAddr>>,
         spawned_pair_uniqueids: StdMutex<Vec<String>>,
         stream_notifications: StdMutex<Vec<Arc<Notify>>>,
         placed_windows: StdMutex<Vec<(u32, String, bool)>>,
@@ -2661,6 +2801,7 @@ mod tests {
                 killed_pids: Arc::new(StdMutex::new(Vec::new())),
                 spawned_streams: StdMutex::new(Vec::new()),
                 spawned_pair_count: AtomicUsize::new(0),
+                spawned_pair_ips: StdMutex::new(Vec::new()),
                 spawned_pair_uniqueids: StdMutex::new(Vec::new()),
                 stream_notifications: StdMutex::new(Vec::new()),
                 placed_windows: StdMutex::new(Vec::new()),
@@ -2681,6 +2822,7 @@ mod tests {
             _pin: &PairPin,
         ) -> Result<Box<dyn SpawnedProcess>, StreamError> {
             self.spawned_pair_count.fetch_add(1, Ordering::SeqCst);
+            self.spawned_pair_ips.lock().unwrap().push(target_ip);
             let pid = self.next_pid.fetch_add(1, Ordering::Relaxed) as u32;
             // 模拟 Moonlight.exe pair 写入配对身份与 srvcert 到便携目录的 Moonlight.ini。
             let ini_path = cwd
@@ -2752,6 +2894,65 @@ mod tests {
                 .unwrap()
                 .push((pid, device_name.to_owned(), borderless));
             Ok(true)
+        }
+    }
+
+    struct BlockingLocateRunner {
+        inner: Arc<MockRunner>,
+        started: Arc<Notify>,
+        release: StdMutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl BlockingLocateRunner {
+        fn new(inner: Arc<MockRunner>) -> (Arc<Self>, Arc<Notify>, std::sync::mpsc::Sender<()>) {
+            let started = Arc::new(Notify::new());
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            (
+                Arc::new(Self {
+                    inner,
+                    started: started.clone(),
+                    release: StdMutex::new(release_rx),
+                }),
+                started,
+                release_tx,
+            )
+        }
+    }
+
+    impl MoonlightProcessBackend for BlockingLocateRunner {
+        fn locate_and_version(&self) -> Option<(PathBuf, String)> {
+            self.started.notify_one();
+            let _ = self.release.lock().unwrap().recv();
+            self.inner.locate_and_version()
+        }
+
+        fn spawn_pair(
+            &self,
+            exe: &Path,
+            cwd: &Path,
+            target_ip: IpAddr,
+            pin: &PairPin,
+        ) -> Result<Box<dyn SpawnedProcess>, StreamError> {
+            self.inner.spawn_pair(exe, cwd, target_ip, pin)
+        }
+
+        fn spawn_stream(
+            &self,
+            exe: &Path,
+            cwd: &Path,
+            target_ip: IpAddr,
+            opts: &StreamLaunchOpts,
+        ) -> Result<Box<dyn SpawnedProcess>, StreamError> {
+            self.inner.spawn_stream(exe, cwd, target_ip, opts)
+        }
+
+        fn place_window(
+            &self,
+            pid: u32,
+            device_name: &str,
+            borderless: bool,
+        ) -> Result<bool, String> {
+            self.inner.place_window(pid, device_name, borderless)
         }
     }
 
@@ -2852,7 +3053,7 @@ mod tests {
         assert_eq!(summary.addr.as_deref(), Some("192.168.100.169"));
         assert_eq!(summary.moonlight_version.as_deref(), Some("6.2.0"));
 
-        let cwd = dir.0.join("hosts").join("mac-mini-m4");
+        let cwd = host_portable_dir(&dir.0, "mac-mini-m4");
         let ini_after_failover = std::fs::read_to_string(
             cwd.join("Moonlight Game Streaming Project")
                 .join("Moonlight.ini"),

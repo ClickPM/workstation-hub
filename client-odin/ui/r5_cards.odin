@@ -42,17 +42,18 @@ clipboard_card :: proc(l: Board_Layout, r: Rect) {
     y := r.min.y + sc(l, Card_Action_Y)
     aw := sc(l, Clipboard_Action_W)
     pitch := sc(l, Clipboard_Icon_Pitch)
-    editable := l.state.clipboard_master && l.state.clipboard_editable
+    text_editable := l.state.clipboard_master && l.state.clipboard_text_editable
+    image_editable := l.state.clipboard_master && l.state.clipboard_image_editable
     file_r := rect(x - aw, y, aw, sc(l, Card_Action_Size))
     _ = clipboard_control(l, "##clip-file", file_r, .File, "文件 · R6 暂未开放", false, false)
     x -= pitch
     image_r := rect(x - aw, y, aw, sc(l, Card_Action_Size))
-    if clipboard_control(l, "##clip-image", image_r, .Picture, "图片同步", editable, l.state.clipboard_image) {
+    if clipboard_control(l, "##clip-image", image_r, .Picture, "图片同步", image_editable, l.state.clipboard_image) {
         l.emit({kind = .Clipboard_Image, enabled = !l.state.clipboard_image})
     }
     x -= pitch
     text_r := rect(x - aw, y, aw, sc(l, Card_Action_Size))
-    if clipboard_control(l, "##clip-text", text_r, .Text_Kind, "文本同步", editable, l.state.clipboard_text) {
+    if clipboard_control(l, "##clip-text", text_r, .Text_Kind, "文本同步", text_editable, l.state.clipboard_text) {
         l.emit({kind = .Clipboard_Text, enabled = !l.state.clipboard_text})
     }
 

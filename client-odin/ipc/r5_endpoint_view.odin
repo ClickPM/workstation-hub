@@ -4,15 +4,21 @@ package ipc
 import "core:fmt"
 import ui "../ui"
 
+Endpoint_Save_Error :: enum { None, Invalid_Params, Unsupported, Failed }
+
 Endpoint_View_Session :: struct {
 	host_id, host_pin: string,
 	baseline_endpoints: [dynamic]Endpoint_Candidate,
 	working_endpoints: [dynamic]Endpoint_Candidate,
 	dirty: bool,
 	saving: bool,
+	save_error: Endpoint_Save_Error,
 	save_request: [16]u8,
 	request: [16]u8,
 	checking: bool,
+	table_probe: bool,
+	table_checks: [32]Candidate_Check,
+	table_check_mask: [32]bool,
 	probe_id, addr, via, bind: string,
 	result: Candidate_Check,
 	onsite_request: [16]u8,
@@ -21,7 +27,14 @@ Endpoint_View_Session :: struct {
 	onsite_count: int,
 }
 
+clear_endpoint_table_probe :: proc(e: ^Endpoint_View_Session) {
+	e.table_probe = false
+	e.table_checks = {}
+	e.table_check_mask = {}
+}
+
 clear_endpoint_probe :: proc(e: ^Endpoint_View_Session) {
+	clear_endpoint_table_probe(e)
 	delete(e.probe_id)
 	delete(e.addr)
 	delete(e.via)
@@ -183,11 +196,8 @@ endpoint_bind_known_in_candidates :: proc(endpoints: []Endpoint_Candidate, bind:
 	return false
 }
 
-endpoint_address_nonempty :: proc(addr: string) -> bool {
-	for ch in addr {
-		if ch != ' ' do return true
-	}
-	return false
+valid_endpoint_addr :: proc(addr: string) -> bool {
+	return ui.valid_endpoint_addr(addr)
 }
 
 endpoint_draft_identity :: proc(endpoints: []Endpoint_Candidate) -> (id: string, priority: u32, ok: bool) {
@@ -299,6 +309,7 @@ live_endpoint_test :: proc(c: ^Live_Client, intent: ui.Intent) {
 				return
 			}
 			e.checking = true
+			e.table_probe = true
 			frame,ok := encode_candidate_check_frame(e.request,h.id,e.working_endpoints[:],context.temp_allocator)
 			if !ok do clear_endpoint_probe(e)
 			live_send_frame(c,frame,ok)
@@ -314,7 +325,7 @@ live_endpoint_test :: proc(c: ^Live_Client, intent: ui.Intent) {
 
 	via := endpoint_intent_text(intent.via_id)
 	bind := endpoint_intent_text(intent.bind_ip)
-	valid := valid_bounded_text(addr,255,true) && endpoint_address_nonempty(addr) && len(e.working_endpoints) < 32
+	valid := valid_bounded_text(addr,255,true) && valid_endpoint_addr(addr) && len(e.working_endpoints) < 32
 	if valid && len(via) > 0 {
 		via_host := find_host_summary(c,via)
 		valid = via_host != nil && via_host.id != h.id
@@ -378,6 +389,7 @@ live_endpoint_move :: proc(c: ^Live_Client, intent: ui.Intent) {
 	e.working_endpoints[to] = row
 	normalize_endpoint_priorities(&e.working_endpoints)
 	e.dirty = true
+	e.save_error = .None
 	clear_endpoint_probe(e)
 	c.dirty = true
 }
@@ -390,7 +402,7 @@ live_endpoint_add :: proc(c: ^Live_Client, intent: ui.Intent) {
 	addr := endpoint_intent_text(intent.text)
 	via := endpoint_intent_text(intent.via_id)
 	bind := endpoint_intent_text(intent.bind_ip)
-	if !valid_bounded_text(addr,255,true) || !endpoint_address_nonempty(addr) do return
+	if !valid_bounded_text(addr,255,true) || !valid_endpoint_addr(addr) do return
 	if len(via) > 0 {
 		via_host := find_host_summary(c,via)
 		if via_host == nil || via_host.id == h.id do return
@@ -408,6 +420,7 @@ live_endpoint_add :: proc(c: ^Live_Client, intent: ui.Intent) {
 	})
 	normalize_endpoint_priorities(&e.working_endpoints)
 	e.dirty = true
+	e.save_error = .None
 	clear_endpoint_probe(e)
 	c.dirty = true
 }
@@ -417,6 +430,8 @@ live_endpoint_save :: proc(c: ^Live_Client) {
 	if !live_endpoint_editable(c,h) do return
 	e := &c.endpoint_view
 	if len(e.working_endpoints) < 1 || len(e.working_endpoints) > 32 do return
+	e.save_error = .None
+	clear_endpoint_probe(e)
 	req := gen_request_id()
 	frame,ok := encode_put_endpoints_frame(
 		req,
@@ -443,7 +458,17 @@ live_endpoint_save_response :: proc(c: ^Live_Client, resp: Response_Envelope) ->
 		c.dirty = true
 		return true
 	}
-	if resp.ok {
+	e.save_error = .None
+	if !resp.ok {
+		switch resp.err_code {
+		case "invalid_params":
+			e.save_error = .Invalid_Params
+		case "unknown_method", "not_supported":
+			e.save_error = .Unsupported
+		case:
+			e.save_error = .Failed
+		}
+	} else {
 		result,ok := decode_put_endpoints_result(resp.result_raw,e.host_id,e.host_pin,e.working_endpoints[:])
 		if ok {
 			clear_endpoint_candidates(&e.baseline_endpoints)
@@ -453,6 +478,8 @@ live_endpoint_save_response :: proc(c: ^Live_Client, resp: Response_Envelope) ->
 			sort_endpoint_candidates(&e.baseline_endpoints)
 			sort_endpoint_candidates(&e.working_endpoints)
 			e.dirty = false
+		} else {
+			e.save_error = .Failed
 		}
 		host_summary_destroy(&result.host)
 	}
@@ -461,6 +488,7 @@ live_endpoint_save_response :: proc(c: ^Live_Client, resp: Response_Envelope) ->
 }
 
 live_endpoint_draft_reset :: proc(c: ^Live_Client) {
+	c.endpoint_view.save_error = .None
 	clear_endpoint_probe(&c.endpoint_view)
 	c.dirty = true
 }
@@ -470,6 +498,18 @@ live_endpoint_check_response :: proc(c: ^Live_Client, resp: Response_Envelope) -
 	if resp.method != "hosts.check" || !e.checking || resp.request_id != e.request do return false
 	e.checking = false
 	e.result = {}
+	if e.table_probe {
+		e.table_checks = {}
+		e.table_check_mask = {}
+		if resp.ok && live_endpoint_host(c) != nil {
+			checks,mask,ok := decode_candidate_table_result(resp.result_raw,e.host_id,e.working_endpoints[:])
+			if ok {
+				e.table_checks = checks
+				e.table_check_mask = mask
+			}
+		}
+		e.table_probe = false
+	}
 	if resp.ok && len(e.probe_id) > 0 && live_endpoint_host(c) != nil {
 		check,ok := decode_candidate_result(resp.result_raw,e.host_id,e.probe_id,e.via)
 		if ok do e.result = check
@@ -512,6 +552,16 @@ endpoint_runtime_match :: proc(h: ^Host_Summary, candidate: Endpoint_Candidate) 
 	return nil
 }
 
+endpoint_save_error_tip :: proc(err: Endpoint_Save_Error) -> cstring {
+	switch err {
+	case .Invalid_Params: return "参数冲突，请重新检查端点后保存"
+	case .Unsupported: return "当前 Agent 不支持保存端点，请升级后重试"
+	case .Failed: return "保存失败，未保存的编辑已保留"
+	case .None: return nil
+	}
+	return nil
+}
+
 live_project_endpoint_view :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 	h := live_endpoint_host(c)
 	if h == nil do return
@@ -522,6 +572,7 @@ live_project_endpoint_view :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 	s.onboarding.endpoint_available = true
 	s.onboarding.endpoint_editable = live_endpoint_editable(c,h)
 	s.onboarding.endpoint_checking = e.checking
+	s.onboarding.endpoint_save_tip = endpoint_save_error_tip(e.save_error)
 	s.onboarding.onsite_available = !e.onsite_checking
 
 	rows := make([]ui.Endpoint_Row_View,len(e.working_endpoints),context.temp_allocator)
@@ -539,8 +590,19 @@ live_project_endpoint_view :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 			via = temp_cstr(via_text),
 			binding = temp_cstr(bind_text),
 		}
-		if runtime := endpoint_runtime_match(h,ep); runtime != nil {
-			rows[i].role = endpoint_role_view(runtime^)
+		runtime := endpoint_runtime_match(h,ep)
+		if runtime != nil do rows[i].role = endpoint_role_view(runtime^)
+		if i < len(e.table_check_mask) && e.table_check_mask[i] {
+			check := e.table_checks[i]
+			if check.reachable {
+				rows[i].rtt = temp_cstr(fmt.tprintf("%d ms",check.rtt_ms))
+				if check.has_kind {
+					link,has_link := endpoint_view_link(check.kind)
+					rows[i].link = link
+					rows[i].has_link = has_link
+				}
+			}
+		} else if runtime != nil {
 			if runtime.has_runtime_kind {
 				link,has_link := endpoint_view_link(runtime.runtime_kind)
 				rows[i].link = link

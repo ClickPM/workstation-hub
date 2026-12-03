@@ -2,10 +2,54 @@
 package ui
 
 import "core:fmt"
+import "core:net"
 import "core:strings"
 import im "wsui_deps:imgui"
 
 endpoint_address_text :: proc(o: ^Overlay_View) -> string { return string(cstring(&o.endpoint_address[0])) }
+
+valid_endpoint_addr :: proc(addr: string) -> bool {
+	if len(addr) == 0 || len(addr) > 255 do return false
+	for ch in addr {
+		if ch <= ' ' do return false
+	}
+
+	host := addr
+	port_text := ""
+	has_port := false
+	if strings.has_prefix(addr, "[") {
+		close := strings.index(addr, "]")
+		if close <= 1 || close+1 >= len(addr) || addr[close+1] != ':' do return false
+		host = addr[1:close]
+		port_text = addr[close+2:]
+		has_port = true
+		if !strings.contains(host, ":") do return false
+	} else if strings.count(addr, ":") == 1 {
+		colon := strings.index(addr, ":")
+		if colon <= 0 do return false
+		host = addr[:colon]
+		port_text = addr[colon+1:]
+		has_port = true
+	}
+
+	if has_port {
+		if len(port_text) == 0 do return false
+		port := 0
+		for b in port_text {
+			if b < '0' || b > '9' do return false
+			port = port*10 + int(b-'0')
+			if port > 65535 do return false
+		}
+		if port == 0 do return false
+	}
+
+	if strings.contains(host, ":") {
+		_, ok := net.parse_ip6_address(host)
+		return ok
+	}
+	_, ok := net.parse_ip4_address(host)
+	return ok
+}
 
 reset_endpoint_draft :: proc(o: ^Overlay_View) {
     o.endpoint_address = {}
@@ -168,9 +212,10 @@ draw_endpoint_draft :: proc(l: Board_Layout, o: ^Overlay_View, x,y,w: f32) {
         l.emit({kind=.Endpoints_Draft_Reset})
         reset_endpoint_draft(o)
     }
-    valid := len(endpoint_address_text(o)) > 0
+    valid := valid_endpoint_addr(endpoint_address_text(o))
     can_accept := l.state.onboarding.endpoint_editable && valid
-    if onboard_button(l,"##endpoint-accept",accept,nil,.Check,true,can_accept) || (submit && can_accept) {
+    accept_tip: cstring = nil if valid else "请输入有效 IP 或 IP:端口"
+    if onboard_button(l,"##endpoint-accept",accept,nil,.Check,true,can_accept,accept_tip) || (submit && can_accept) {
         l.emit({kind=.Endpoints_Add,text=cstring(&o.endpoint_address[0]),via_id=via_id,bind_ip=bind_ip})
         reset_endpoint_draft(o)
     }

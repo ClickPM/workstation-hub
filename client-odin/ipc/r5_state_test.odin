@@ -459,6 +459,63 @@ r5_intent_rpc_targets_and_sleep_guard :: proc(t: ^testing.T) {
 }
 
 @(test)
+r5_offline_enabled_mac_clipboard_can_only_be_turned_off :: proc(t: ^testing.T) {
+	c: Live_Client
+	c.connected = true
+	c.initialized = true
+	c.selected_host_id = clone_str("mac-1")
+	defer r5_test_cleanup(&c)
+	append(&c.hosts, Host_Summary{id=clone_str("mac-1"),label=clone_str("Mac mini M4"),os=.Macos,enabled=true,state=.Disconnected})
+	append(&c.clipboard, Clipboard_Host_State{host_id=clone_str("mac-1"),enabled=true,text=true,image=true,supported=false})
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+
+	s := live_client_snapshot(&c)
+	testing.expect(t, s.clipboard_text_editable && s.clipboard_image_editable, "offline enabled overview sub-switches can be turned off")
+	testing.expect(t, s.clipboard_settings_editable, "offline enabled master switch can be turned off")
+	testing.expect(t, s.clipboard_settings_text_editable && s.clipboard_settings_image_editable, "offline enabled settings sub-switches can be turned off")
+
+	live_client_handle_intent(&c,{kind=.Clipboard_Master,enabled=false,clipboard_settings=true})
+	testing.expect_value(t,len(cap.frames),1)
+	if len(cap.frames) == 1 {
+		req := decode_r5_request(cap.frames[0])
+		testing.expect_value(t,req.method,"clipboard.settings")
+		testing.expect(t,req.has_enabled && !req.enabled,"offline master disable is sent")
+	}
+	live_client_handle_intent(&c,{kind=.Clipboard_Text,enabled=false,clipboard_settings=true})
+	live_client_handle_intent(&c,{kind=.Clipboard_Image,enabled=false,clipboard_settings=true})
+	testing.expect_value(t,len(cap.frames),3)
+	if len(cap.frames) == 3 {
+		text_req := decode_r5_request(cap.frames[1])
+		image_req := decode_r5_request(cap.frames[2])
+		testing.expect(t,text_req.has_text && !text_req.text,"offline enabled text disable is sent")
+		testing.expect(t,image_req.has_image && !image_req.image,"offline enabled image disable is sent")
+	}
+
+	c.clipboard[0].enabled = false
+	c.clipboard[0].text = false
+	c.clipboard[0].image = false
+	s = live_client_snapshot(&c)
+	testing.expect(t,!s.clipboard_settings_editable,"offline disabled master cannot be enabled")
+	testing.expect(t,!s.clipboard_text_editable && !s.clipboard_image_editable,"offline disabled overview sub-switches cannot be enabled")
+	before := len(cap.frames)
+	live_client_handle_intent(&c,{kind=.Clipboard_Master,enabled=true,clipboard_settings=true})
+	live_client_handle_intent(&c,{kind=.Clipboard_Text,enabled=true,clipboard_settings=true})
+	live_client_handle_intent(&c,{kind=.Clipboard_Image,enabled=true,clipboard_settings=true})
+	testing.expect_value(t,len(cap.frames),before)
+
+	c.clipboard[0].enabled = true
+	s = live_client_snapshot(&c)
+	testing.expect(t,!s.clipboard_settings_text_editable && !s.clipboard_settings_image_editable,"offline closed sub-switches cannot be enabled")
+	before = len(cap.frames)
+	live_client_handle_intent(&c,{kind=.Clipboard_Text,enabled=true,clipboard_settings=true})
+	live_client_handle_intent(&c,{kind=.Clipboard_Image,enabled=true,clipboard_settings=true})
+	testing.expect_value(t,len(cap.frames),before)
+}
+
+@(test)
 r5_subscribe_modern_and_legacy_fallback_once :: proc(t: ^testing.T) {
 	modern, mok := encode_subscribe_frame(gen_request_id(),context.temp_allocator,false)
 	testing.expect(t,mok,"modern subscribe encodes")
@@ -668,6 +725,7 @@ r5_quick_actions_projection_and_routing :: proc(t: ^testing.T) {
 	defer r5_test_cleanup(&c)
 	append(&c.hosts,Host_Summary{
 		id=clone_str("mac-1"),label=clone_str("Mac mini M4"),os=.Macos,enabled=true,state=.Active,
+		pinned_spki_sha256=clone_str(BOOTSTRAP_TEST_PIN),
 		has_sunshine=true,sunshine=Sunshine_Summary{running=true,paired=true},
 		has_stream=true,stream=Stream_Summary{state=.Idle},
 	})
@@ -679,7 +737,7 @@ r5_quick_actions_projection_and_routing :: proc(t: ^testing.T) {
 	append(&c.displays,d)
 
 	s := live_client_snapshot(&c)
-	testing.expect_value(t,len(s.quick_actions),3)
+	testing.expect_value(t,len(s.quick_actions),4)
 	testing.expect_value(t,s.quick_actions[0].kind,ui.Quick_Action_Kind.Input)
 	testing.expect_value(t,s.quick_actions[0].host_index,0)
 	testing.expect(t,s.quick_actions[0].current,"local input current")
@@ -687,11 +745,17 @@ r5_quick_actions_projection_and_routing :: proc(t: ^testing.T) {
 	testing.expect_value(t,s.quick_actions[1].input_index,1)
 	testing.expect_value(t,s.quick_actions[2].kind,ui.Quick_Action_Kind.Stream)
 	testing.expect_value(t,string(s.quick_actions[2].title),"串流 Mac mini M4")
-
+	testing.expect_value(t,s.quick_actions[3].kind,ui.Quick_Action_Kind.Checklist)
+	testing.expect_value(t,s.quick_actions[3].host_index,1)
+	testing.expect_value(t,string(s.quick_actions[3].title),"Mac mini M4 · 现场清单")
 	cap: Captured_Frames
 	defer delete(cap.frames)
 	c.test_send_fn = capture_test_send
 	c.test_send_ctx = &cap
+	testing.expect(t,live_open_endpoints(&c,s.quick_actions[3].host_index),"checklist quick action binds endpoint view")
+	testing.expect_value(t,c.endpoint_view.host_id,"mac-1")
+	live_close_endpoints(&c)
+	clear(&cap.frames)
 	live_client_handle_intent(&c,{kind=.Quick_Action,quick_action=s.quick_actions[1]})
 	testing.expect_value(t,len(cap.frames),1)
 	if len(cap.frames) == 1 {
@@ -735,6 +799,12 @@ r5_quick_actions_projection_and_routing :: proc(t: ^testing.T) {
 	disabled_projection := live_client_snapshot(&c)
 	testing.expect_value(t,len(disabled_projection.quick_actions),1)
 	testing.expect_value(t,disabled_projection.quick_actions[0].host_index,0)
+
+	c.hosts[0].enabled = true
+	delete(c.hosts[0].pinned_spki_sha256)
+	c.hosts[0].pinned_spki_sha256 = clone_str("invalid-pin")
+	untrusted_projection := live_client_snapshot(&c)
+	for action in untrusted_projection.quick_actions do testing.expect(t, action.kind != .Checklist)
 }
 
 privacy_result_frame :: proc(host_id,policy: string, include_policy: bool) -> []u8 {
