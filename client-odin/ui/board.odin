@@ -86,7 +86,16 @@ text_right :: proc(l: Board_Layout, r: Rect, c: u32, text: cstring, size: f32 = 
 }
 
 press :: proc(l: Board_Layout, id: cstring, r: Rect, tip: cstring = nil, enabled: bool = true) -> Button_State {
-    if !enabled do return {}
+    if !enabled {
+        if tip == nil do return {}
+        im.BeginDisabled()
+        im.SetCursorScreenPos(r.min)
+        _ = im.InvisibleButton(id, {r.max.x - r.min.x, r.max.y - r.min.y}, {.EnableNav})
+        hovered := im.IsItemHovered({.AllowWhenDisabled})
+        if hovered do im.SetTooltip("%s", tip)
+        im.EndDisabled()
+        return {}
+    }
     im.SetCursorScreenPos(r.min)
     pressed := im.InvisibleButton(id, {r.max.x - r.min.x, r.max.y - r.min.y}, {.EnableNav})
     out := Button_State{pressed, im.IsItemHovered(), im.IsItemFocused()}
@@ -291,7 +300,7 @@ draw_header :: proc(l: Board_Layout, r: Rect) {
 
     mr := rect(r.max.x - sc(l, Header_Action_Right), cy - sc(l, Header_Action_W * 0.5), sc(l, Header_Action_W), sc(l, Header_Action_W))
     im.PushIDInt(311)
-    _ = icon_button(l, "##more", mr, .More, "更多操作", false, false)
+    _ = icon_button(l, "##more", mr, .More, "更多操作 · 暂未开放", false, false)
     im.PopID()
 }
 
@@ -635,7 +644,28 @@ draw_cards :: proc(l: Board_Layout, work: Rect) {
             if row_h > 0 do y2 += row_h + gap
             if l.state.has_stream {
                 stream_card(l, rect(ox, y2, cw, sc(l, Stream_Card_H)))
-                content = y2 - oy + sc(l, Stream_Card_H + Cards_Two_Column_Bottom)
+            }
+            if l.state.has_clipboard {
+                clipboard_card(l, rect(ox + cw + gap, y2, cw, sc(l, Clipboard_Card_H)))
+            }
+            stream_h := sc(l, Stream_Card_H) if l.state.has_stream else f32(0)
+            clipboard_h := sc(l, Clipboard_Card_H) if l.state.has_clipboard else f32(0)
+            row2_h := max(stream_h, clipboard_h)
+            y3 := y2
+            if row2_h > 0 do y3 += row2_h + gap
+            if l.state.has_policies {
+                policy_card(l, rect(ox, y3, cw, sc(l, Policy_Card_H)))
+            }
+            if l.state.has_events {
+                events_card(l, rect(ox + cw + gap, y3, cw, sc(l, Events_Card_H)))
+            }
+            policy_h := sc(l, Policy_Card_H) if l.state.has_policies else f32(0)
+            events_h := sc(l, Events_Card_H) if l.state.has_events else f32(0)
+            row3_h := max(policy_h, events_h)
+            if row3_h > 0 {
+                content = y3 - oy + row3_h + sc(l, Cards_Two_Column_Bottom)
+            } else if row2_h > 0 {
+                content = y2 - oy + row2_h + sc(l, Cards_Two_Column_Bottom)
             } else {
                 content = y2 - oy + sc(l, Cards_Content_Bottom)
             }
@@ -652,6 +682,18 @@ draw_cards :: proc(l: Board_Layout, work: Rect) {
             if l.state.has_stream {
                 stream_card(l, rect(ox, yy, cw, sc(l, Stream_Card_H)))
                 yy += sc(l, Stream_Card_H + Card_Gap)
+            }
+            if l.state.has_clipboard {
+                clipboard_card(l, rect(ox, yy, cw, sc(l, Clipboard_Card_H)))
+                yy += sc(l, Clipboard_Card_H + Card_Gap)
+            }
+            if l.state.has_policies {
+                policy_card(l, rect(ox, yy, cw, sc(l, Policy_Card_H)))
+                yy += sc(l, Policy_Card_H + Card_Gap)
+            }
+            if l.state.has_events {
+                events_card(l, rect(ox, yy, cw, sc(l, Events_Card_H)))
+                yy += sc(l, Events_Card_H + Card_Gap)
             }
             content = yy - oy + sc(l, Cards_Content_Bottom)
         }

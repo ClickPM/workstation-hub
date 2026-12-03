@@ -7,6 +7,8 @@ Mock :: struct {
     input: Video_Input,
     mode: Stream_Mode,
     agent_connected: bool,
+    clip_master, clip_text, clip_image: bool,
+    rules_enabled: [3]bool,
 }
 
 mock_new :: proc(offline: bool) -> Mock {
@@ -16,6 +18,10 @@ mock_new :: proc(offline: bool) -> Mock {
         input = .Hdmi_1,
         mode = .Windowed,
         agent_connected = !offline,
+        clip_master = true,
+        clip_text = true,
+        clip_image = true,
+        rules_enabled = {true, true, false},
     }
 }
 
@@ -24,6 +30,22 @@ arch_entries := [?]Nav{.Stream, .Checklist}
 local_entries := [?]Nav{.Display}
 mock_hosts: [3]Host_View
 mock_inputs: [2]Display_Input_View
+mock_clipboard_entries := [?]Clipboard_Entry_View{
+    {kind = .Text, direction = .Received, size = "26 B", age = "2 分钟", hash_prefix = "a1b2c3d4"},
+    {kind = .Image, direction = .Sent, size = "1.2 MB", age = "6 分钟", hash_prefix = nil},
+}
+mock_policy_rows := [?]Policy_Row_View{
+    {id = "usb-to-local", trigger = "USB Hub 到达", action = "切到本机", trigger_icon = .Usb, action_icon = .Monitor, can_enable = true},
+    {id = "unlock-wake", trigger = "本机解锁", action = "唤醒 Mac", trigger_icon = .Lock, action_icon = .Sun, can_enable = true},
+    {id = "display-off-sleep", trigger = "本机熄屏", action = "Mac 熄屏", trigger_icon = .Moon, action_icon = .Moon, can_enable = false, display_sleep = true},
+}
+mock_event_rows := [?]Event_Row_View{
+    {category = .Channel, time = "10:42:07", summary = "有线 → 雷电"},
+    {category = .Display, time = "10:41:55", summary = "视频源 = Mac mini M4"},
+    {category = .Clipboard, time = "10:36:20", summary = "PNG · 1.2 MB → Mac"},
+    {category = .Policy, time = "10:30:02", summary = "本机解锁 → 唤醒 Mac"},
+    {category = .Host, time = "10:29:58", summary = "Arch Linux 130 清单 6/8"},
+}
 
 mock_snapshot :: proc(m: Mock) -> Ui_State {
     s: Ui_State
@@ -87,6 +109,21 @@ mock_snapshot :: proc(m: Mock) -> Ui_State {
     s.stream_mode = m.mode
     s.stream_action_tip = "开始串流"
     s.has_stream = s.selected != .Local
+
+    mac_cards := m.agent_connected && s.selected == .Mac
+    s.has_clipboard = mac_cards
+    s.clipboard_master = m.clip_master
+    s.clipboard_text = m.clip_text
+    s.clipboard_image = m.clip_image
+    s.clipboard_editable = mac_cards
+    s.clipboard_entries = mock_clipboard_entries[:] if mac_cards else nil
+    s.has_policies = mac_cards
+    s.has_events = mac_cards
+    for row, i in mock_policy_rows {
+        mock_policy_rows[i].enabled = m.rules_enabled[i]
+    }
+    s.policies = mock_policy_rows[:] if mac_cards else nil
+    s.events = mock_event_rows[:] if mac_cards else nil
     return s
 }
 
@@ -108,6 +145,20 @@ mock_apply :: proc(m: ^Mock, i: Intent) {
         m.input = .Hdmi_1
     case .Stream_Mode:
         m.mode = i.mode
+    case .Clipboard_Master:
+        if m.agent_connected && m.selected == .Mac do m.clip_master = i.enabled
+    case .Clipboard_Text:
+        if m.agent_connected && m.selected == .Mac do m.clip_text = i.enabled
+    case .Clipboard_Image:
+        if m.agent_connected && m.selected == .Mac do m.clip_image = i.enabled
+    case .Set_Policy:
+        if m.agent_connected && m.selected == .Mac {
+            for row, idx in mock_policy_rows {
+                if string(row.id) == string(i.rule_id) && (i.enabled == false || row.can_enable) {
+                    m.rules_enabled[idx] = i.enabled
+                }
+            }
+        }
     case:
     }
 }

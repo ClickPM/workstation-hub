@@ -59,6 +59,24 @@ Display_Input_View :: struct {
     selected: bool,
 }
 
+Clipboard_Kind :: enum { Text, Image }
+Clipboard_Direction :: enum { Received, Sent }
+Clipboard_Entry_View :: struct {
+    kind: Clipboard_Kind,
+    direction: Clipboard_Direction,
+    size, age, hash_prefix: cstring,
+}
+Policy_Row_View :: struct {
+    id, trigger, action: cstring,
+    trigger_icon, action_icon: Icon,
+    enabled, can_enable, display_sleep: bool,
+}
+Event_Category :: enum { Channel, Display, Clipboard, Policy, Host, Warning }
+Event_Row_View :: struct {
+    category: Event_Category,
+    time, summary: cstring,
+}
+
 Ui_State :: struct {
     hosts: []Host_View,
     selected_index: int,
@@ -79,6 +97,11 @@ Ui_State :: struct {
     stream_mode: Stream_Mode,
     stream_action_tip: cstring,
     has_stream: bool,
+    has_clipboard, clipboard_master, clipboard_text, clipboard_image, clipboard_editable: bool,
+    clipboard_entries: []Clipboard_Entry_View,
+    has_policies, has_events: bool,
+    policies: []Policy_Row_View,
+    events: []Event_Row_View,
 }
 
 Intent_Kind :: enum {
@@ -90,6 +113,10 @@ Intent_Kind :: enum {
     Resync_Input,
     Play,
     Stream_Mode,
+    Clipboard_Master,
+    Clipboard_Text,
+    Clipboard_Image,
+    Set_Policy,
     Start_Agent,
     Toggle_Theme,
     Minimize,
@@ -105,6 +132,8 @@ Intent :: struct {
     input: Video_Input,
     input_index: int,
     mode: Stream_Mode,
+    enabled: bool,
+    rule_id: cstring,
 }
 
 Emit_Intent :: #type proc(intent: Intent)

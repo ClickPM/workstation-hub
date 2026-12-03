@@ -112,6 +112,43 @@ Card_Action_Y :: 7
 Channel_Card_H :: 164
 Display_Card_H :: 164
 Stream_Card_H :: 175
+Clipboard_Card_H :: Stream_Card_H
+Policy_Card_H :: 188
+Events_Card_H :: Policy_Card_H
+R5_Card_Body_Y :: 43
+Clipboard_Row_H :: 34
+Clipboard_Time_W :: 56
+Clipboard_Icon_Pitch :: 34
+Clipboard_Action_W :: 30
+Clipboard_Action_Gap :: 4
+R5_Row_Gap :: 8
+Policy_Row_H :: 42
+Policy_Chip_H :: 26
+Policy_Chip_Pad :: 9
+Toggle_W :: 36
+Toggle_H :: 20
+Toggle_Knob_W :: 16
+Toggle_Pad :: 2
+Event_Row_H :: 21
+Event_Time_W :: 67
+Event_Category_W :: 54
+Clipboard_Max_Rows :: 3
+Clipboard_Row_Icon_X :: 8
+Clipboard_Row_Text_X :: 24
+Clipboard_Meta_Gap :: 8
+Clipboard_Direction_Inset :: 12
+Clipboard_Meta_Right_Inset :: 24
+R5_Action_Inset :: 2
+R5_Action_Inset_Y :: 4
+Policy_Max_Rows :: 3
+Policy_Arrow_W :: 26
+Policy_Right_Inset :: 28
+Policy_Chip_Gap :: 6
+Policy_Chip_Text_X :: Policy_Chip_Pad + Icon_Small_Size + Policy_Chip_Gap
+Policy_Chip_Width_Extra :: Policy_Chip_Text_X + Policy_Chip_Pad
+Policy_Lock_X :: 13
+Events_Max_Rows :: 5
+Event_Summary_Gap :: 4
 
 // Channel card topology.
 Channel_End_W :: 76
@@ -339,6 +376,8 @@ Icon :: enum {
     Logo, Menu, Search, Command, Plus, Host, Grid, Monitor, Play, Clipboard,
     Checklist, Bolt, Pencil, Sync, More, Windowed, Borderless,
     Minimize, Maximize, Restore, Close, Network, Wifi, Theme, Sliders,
+    Text_Kind, Picture, File, Arrow_Left, Arrow_Right, Lock, Terminal,
+    External, Download, Moon, Sun, Usb,
 }
 
 icon_rect_filled :: proc(d: ^im.DrawList, x0, y0, x1, y1: f32, c: u32, r: f32) {
@@ -450,6 +489,77 @@ paint_icon :: proc(d: ^im.DrawList, center: im.Vec2, size, scale: f32, c: u32, k
             icon_hline(d, x+4*s, x+20*s, yy, c, th)
             im.DrawList_AddCircleFilled(d, {x+f32(8+i*5)*s, yy}, 2*s, c, 0)
         }
+    case .Text_Kind:
+        icon_hline(d, x+5*s, x+19*s, y+6*s, c, th)
+        im.DrawList_AddLineV(d, x+12*s, y+6*s, y+19*s, c, th)
+    case .Picture:
+        icon_rect(d, x+3*s, y+5*s, x+21*s, y+19*s, c, 2*s, th)
+        im.DrawList_AddCircle(d, ip(x,y,9,10,s), 1.5*s, c, 0, th)
+        im.DrawList_AddLine(d, ip(x,y,21,16,s), ip(x,y,16,11,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,16,11,s), ip(x,y,8,19,s), c, th)
+    case .File:
+        im.DrawList_AddLine(d, ip(x,y,14,3,s), ip(x,y,7,3,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,7,3,s), ip(x,y,6,4,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,6,4,s), ip(x,y,6,20,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,6,20,s), ip(x,y,7,21,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,7,21,s), ip(x,y,17,21,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,17,21,s), ip(x,y,18,20,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,18,20,s), ip(x,y,18,7,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,18,7,s), ip(x,y,14,3,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,14,3,s), ip(x,y,14,7,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,14,7,s), ip(x,y,18,7,s), c, th)
+    case .Arrow_Left:
+        icon_hline(d, x+5*s, x+19*s, y+12*s, c, th)
+        im.DrawList_AddLine(d, ip(x,y,10,7,s), ip(x,y,5,12,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,5,12,s), ip(x,y,10,17,s), c, th)
+    case .Arrow_Right:
+        icon_hline(d, x+5*s, x+19*s, y+12*s, c, th)
+        im.DrawList_AddLine(d, ip(x,y,14,7,s), ip(x,y,19,12,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,19,12,s), ip(x,y,14,17,s), c, th)
+    case .Lock:
+        icon_rect(d, x+5*s, y+11*s, x+19*s, y+21*s, c, 2*s, th)
+        im.DrawList_AddLineV(d, x+8*s, y+7*s, y+11*s, c, th)
+        im.DrawList_AddBezierCubic(d, ip(x,y,8,7,s), ip(x,y,8,4,s), ip(x,y,12,3,s), ip(x,y,15.5,5,s), c, th, 0)
+    case .Terminal:
+        im.DrawList_AddLine(d, ip(x,y,5,7,s), ip(x,y,10,12,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,10,12,s), ip(x,y,5,17,s), c, th)
+        icon_hline(d, x+12*s, x+19*s, y+17*s, c, th)
+    case .External:
+        icon_hline(d, x+14*s, x+20*s, y+4*s, c, th)
+        im.DrawList_AddLineV(d, x+20*s, y+4*s, y+10*s, c, th)
+        im.DrawList_AddLine(d, ip(x,y,20,4,s), ip(x,y,11,13,s), c, th)
+        im.DrawList_AddLineV(d, x+18*s, y+14*s, y+19*s, c, th)
+        icon_hline(d, x+5*s, x+18*s, y+19*s, c, th)
+        im.DrawList_AddLineV(d, x+5*s, y+7*s, y+19*s, c, th)
+        icon_hline(d, x+5*s, x+10*s, y+7*s, c, th)
+    case .Download:
+        im.DrawList_AddLineV(d, x+12*s, y+4*s, y+14*s, c, th)
+        im.DrawList_AddLine(d, ip(x,y,7,10,s), ip(x,y,12,15,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,17,10,s), ip(x,y,12,15,s), c, th)
+        icon_hline(d, x+5*s, x+19*s, y+19*s, c, th)
+    case .Moon:
+        im.DrawList_AddBezierCubic(d, ip(x,y,20,14.5,s), ip(x,y,15,20,s), ip(x,y,8,18,s), ip(x,y,6,12,s), c, th, 0)
+        im.DrawList_AddBezierCubic(d, ip(x,y,6,12,s), ip(x,y,5,7,s), ip(x,y,7,4,s), ip(x,y,9.5,4,s), c, th, 0)
+        im.DrawList_AddBezierCubic(d, ip(x,y,9.5,4,s), ip(x,y,9,9,s), ip(x,y,13,14,s), ip(x,y,20,14.5,s), c, th, 0)
+    case .Sun:
+        im.DrawList_AddCircle(d, center, 4*s, c, 0, th)
+        im.DrawList_AddLineV(d, x+12*s, y+3*s, y+5*s, c, th)
+        im.DrawList_AddLineV(d, x+12*s, y+19*s, y+21*s, c, th)
+        icon_hline(d, x+3*s, x+5*s, y+12*s, c, th)
+        icon_hline(d, x+19*s, x+21*s, y+12*s, c, th)
+        im.DrawList_AddLine(d, ip(x,y,5.6,5.6,s), ip(x,y,7,7,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,17,17,s), ip(x,y,18.4,18.4,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,5.6,18.4,s), ip(x,y,7,17,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,17,7,s), ip(x,y,18.4,5.6,s), c, th)
+    case .Usb:
+        im.DrawList_AddLineV(d, x+12*s, y+4*s, y+20*s, c, th)
+        im.DrawList_AddLine(d, ip(x,y,9.5,6.5,s), ip(x,y,12,4,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,12,4,s), ip(x,y,14.5,6.5,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,12,16,s), ip(x,y,7,13.5,s), c, th)
+        im.DrawList_AddLineV(d, x+7*s, y+10*s, y+13.5*s, c, th)
+        im.DrawList_AddLine(d, ip(x,y,12,13,s), ip(x,y,17,10.5,s), c, th)
+        im.DrawList_AddLineV(d, x+17*s, y+8*s, y+10.5*s, c, th)
+        im.DrawList_AddCircleFilled(d, ip(x,y,12,20,s), 1.2*s, c, 0)
     }
 }
 
