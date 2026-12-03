@@ -58,7 +58,7 @@ const PAIR_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// agent 专属便携目录归属标记；批量清理绝不把它与通用 `portable.dat` 混为一谈。
 const MANAGED_PORTABLE_MARKER_FILE: &str = ".ws-agent-managed";
 const MANAGED_PORTABLE_MARKER_CONTENT: &[u8] = b"workstation-hub-managed-portable-v1\n";
-const MANAGED_STAGING_DIR_PREFIX: &str = ".init-";
+const MANAGED_STAGING_ROOT_DIR: &str = "staging";
 
 /// 异步 Future 别名。
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -410,6 +410,30 @@ fn ensure_safe_managed_dir(path: &Path) -> Result<(), StreamError> {
     }
 }
 
+/// 以独占创建方式写入新的暂存文件，绝不覆盖已有文件。
+fn write_new_staging_file(path: &Path, bytes: &[u8]) -> Result<(), StreamError> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| {
+            StreamError::Internal(format!("create managed staging file failed: {err}"))
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| {
+                StreamError::Internal(format!(
+                    "set managed staging file permissions failed: {err}"
+                ))
+            })?;
+    }
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|err| StreamError::Internal(format!("write managed staging file failed: {err}")))
+}
+
 /// 为指定主机准备隔离便携工作目录，并原子写入锁定到 `target_ip` 的 `Moonlight.ini`。
 pub fn prepare_host_portable_dir(
     moonlight_dir: &Path,
@@ -459,9 +483,18 @@ pub fn prepare_host_portable_dir(
 
     match std::fs::symlink_metadata(&host_dir) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let staging_dir = hosts_dir.join(format!(
-                "{}-{}-{}",
-                MANAGED_STAGING_DIR_PREFIX,
+            let staging_root = moonlight_dir.join(MANAGED_STAGING_ROOT_DIR);
+            ensure_safe_managed_dir(&staging_root)?;
+            let staging_root_canonical = std::fs::canonicalize(&staging_root).map_err(|err| {
+                StreamError::Internal(format!("canonicalize managed staging root failed: {err}"))
+            })?;
+            if !staging_root_canonical.starts_with(&root_canonical) {
+                return Err(StreamError::Internal(
+                    "managed staging root escaped managed Moonlight root".into(),
+                ));
+            }
+            let staging_dir = staging_root.join(format!(
+                "init-{}-{}",
                 std::process::id(),
                 rand::random::<u64>()
             ));
@@ -471,30 +504,6 @@ pub fn prepare_host_portable_dir(
                 ))
             })?;
 
-            let write_new_staging_file = |path: &Path, bytes: &[u8]| -> Result<(), StreamError> {
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                    .map_err(|err| {
-                        StreamError::Internal(format!("create managed staging file failed: {err}"))
-                    })?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                        .map_err(|err| {
-                            StreamError::Internal(format!(
-                                "set managed staging file permissions failed: {err}"
-                            ))
-                        })?;
-                }
-                file.write_all(bytes)
-                    .and_then(|()| file.sync_all())
-                    .map_err(|err| {
-                        StreamError::Internal(format!("write managed staging file failed: {err}"))
-                    })
-            };
             if let Err(err) = write_new_staging_file(
                 &staging_dir.join(MANAGED_PORTABLE_MARKER_FILE),
                 MANAGED_PORTABLE_MARKER_CONTENT,
@@ -754,23 +763,23 @@ fn remove_managed_portable_ini(moonlight_dir: &Path, host_dir: &Path) -> Result<
     }
 }
 
-/// 回收只含预期初始化产物的 agent 托管 `.init-*` 暂存目录。
+/// 回收只含预期初始化产物的 agent 托管 `init-*` 暂存目录。
 /// 任何额外条目、非空子目录、符号链接/重解析点或非 UTF-8 名称都令目录原样保留。
 fn remove_managed_staging_dir(moonlight_dir: &Path, staging_dir: &Path) -> Result<(), StreamError> {
     if !verify_managed_moonlight_root(moonlight_dir) {
         return Ok(());
     }
-    let hosts_dir = moonlight_dir.join("hosts");
-    let hosts_meta = match std::fs::symlink_metadata(&hosts_dir) {
+    let staging_root = moonlight_dir.join(MANAGED_STAGING_ROOT_DIR);
+    let staging_root_meta = match std::fs::symlink_metadata(&staging_root) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => {
             return Err(StreamError::Internal(format!(
-                "inspect managed hosts dir failed: {err}"
+                "inspect managed staging root failed: {err}"
             )));
         }
     };
-    if !is_safe_managed_dir(&hosts_meta) {
+    if !is_safe_managed_dir(&staging_root_meta) {
         return Ok(());
     }
     let root_canonical = match std::fs::canonicalize(moonlight_dir) {
@@ -782,7 +791,7 @@ fn remove_managed_staging_dir(moonlight_dir: &Path, staging_dir: &Path) -> Resul
             )));
         }
     };
-    if staging_dir.parent() != Some(hosts_dir.as_path()) {
+    if staging_dir.parent() != Some(staging_root.as_path()) {
         return Ok(());
     }
     let staging_meta = match std::fs::symlink_metadata(staging_dir) {
@@ -937,9 +946,12 @@ fn remove_managed_staging_dir(moonlight_dir: &Path, staging_dir: &Path) -> Resul
     match std::fs::remove_dir(staging_dir) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(StreamError::Internal(format!(
-            "remove managed staging dir failed: {err}"
-        ))),
+        Err(err) => {
+            let _ = write_new_staging_file(&marker_path, MANAGED_PORTABLE_MARKER_CONTENT);
+            Err(StreamError::Internal(format!(
+                "remove managed staging dir failed: {err}"
+            )))
+        }
     }
 }
 
@@ -1039,63 +1051,103 @@ fn try_acquire_managed_dir_lock(moonlight_dir: &Path) -> Option<std::fs::File> {
     }
 }
 
-/// 清理所有带 agent 专属标记的托管便携目录中的明文 INI，并回收只含预期初始化产物的 `.init-*` 暂存目录。
+/// 清理所有带 agent 专属标记的托管便携目录中的明文 INI，并回收只含预期初始化产物的 `init-*` 暂存目录。
 /// 只扫描一层目录，且绝不跟随符号链接或重解析点；通用 `portable.dat` 不能证明目录归属，历史无标记目录一律保留。
 fn cleanup_all_managed_portable_inis(moonlight_dir: &Path) -> Result<(), StreamError> {
     if !verify_managed_moonlight_root(moonlight_dir) {
         return Ok(());
     }
-    let hosts_dir = moonlight_dir.join("hosts");
-    let hosts_meta = match std::fs::symlink_metadata(&hosts_dir) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    let mut first_err = None;
+
+    let scan_hosts = match std::fs::symlink_metadata(moonlight_dir.join("hosts")) {
+        Ok(meta) => is_safe_managed_dir(&meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => {
-            return Err(StreamError::Internal(format!(
+            first_err = Some(StreamError::Internal(format!(
                 "inspect managed hosts dir failed: {err}"
             )));
+            false
         }
     };
-    if !is_safe_managed_dir(&hosts_meta) {
-        return Ok(());
-    }
-    let entries = match std::fs::read_dir(&hosts_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(StreamError::Internal(format!(
-                "read managed hosts dir failed: {err}"
-            )));
-        }
-    };
-    let mut first_err = None;
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
+    if scan_hosts {
+        match std::fs::read_dir(moonlight_dir.join("hosts")) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(StreamError::Internal(format!(
+                                    "read managed host entry failed: {err}"
+                                )));
+                            }
+                            continue;
+                        }
+                    };
+                    if let Err(err) = remove_managed_portable_ini(moonlight_dir, &entry.path())
+                        && first_err.is_none()
+                    {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 if first_err.is_none() {
                     first_err = Some(StreamError::Internal(format!(
-                        "read managed host entry failed: {err}"
+                        "read managed hosts dir failed: {err}"
                     )));
                 }
-                continue;
             }
-        };
-        let path = entry.path();
-        let is_staging_dir = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(MANAGED_STAGING_DIR_PREFIX));
-        let result = if is_staging_dir {
-            remove_managed_staging_dir(moonlight_dir, &path)
-        } else {
-            remove_managed_portable_ini(moonlight_dir, &path)
-        };
-        if let Err(err) = result
-            && first_err.is_none()
-        {
-            first_err = Some(err);
         }
     }
+
+    let staging_root = moonlight_dir.join(MANAGED_STAGING_ROOT_DIR);
+    let scan_staging = match std::fs::symlink_metadata(&staging_root) {
+        Ok(meta) => is_safe_managed_dir(&meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            if first_err.is_none() {
+                first_err = Some(StreamError::Internal(format!(
+                    "inspect managed staging root failed: {err}"
+                )));
+            }
+            false
+        }
+    };
+    if scan_staging {
+        match std::fs::read_dir(&staging_root) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(StreamError::Internal(format!(
+                                    "read managed staging entry failed: {err}"
+                                )));
+                            }
+                            continue;
+                        }
+                    };
+                    if let Err(err) = remove_managed_staging_dir(moonlight_dir, &entry.path())
+                        && first_err.is_none()
+                    {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(StreamError::Internal(format!(
+                        "read managed staging root failed: {err}"
+                    )));
+                }
+            }
+        }
+    }
+
     match first_err {
         Some(err) => Err(err),
         None => Ok(()),
@@ -3464,8 +3516,8 @@ mod tests {
     #[test]
     fn orphaned_unmarked_staging_dir_does_not_block_prepare_and_is_preserved() {
         let dir = TempDir::new("portable-staging-publish");
-        let hosts_dir = dir.0.join("hosts");
-        let orphaned_staging_dir = hosts_dir.join(".init-orphaned");
+        let staging_root = dir.0.join(MANAGED_STAGING_ROOT_DIR);
+        let orphaned_staging_dir = staging_root.join("init-orphaned");
         std::fs::create_dir_all(&orphaned_staging_dir).unwrap();
         std::fs::write(orphaned_staging_dir.join("unfinished"), b"stale").unwrap();
 
@@ -3495,15 +3547,9 @@ mod tests {
         );
         assert!(portable_ini_path(&host_dir).is_file());
 
-        let staging_dirs: Vec<_> = std::fs::read_dir(&hosts_dir)
+        let staging_dirs: Vec<_> = std::fs::read_dir(&staging_root)
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.file_name().is_some_and(|name| {
-                    name.to_string_lossy()
-                        .starts_with(MANAGED_STAGING_DIR_PREFIX)
-                })
-            })
             .collect();
         assert_eq!(staging_dirs, vec![orphaned_staging_dir]);
 
@@ -3523,9 +3569,9 @@ mod tests {
     #[test]
     fn cleanup_reclaims_marked_staging_dir_only_when_contents_are_expected() {
         let dir = TempDir::new("portable-cleanup-staging");
-        let hosts_dir = dir.0.join("hosts");
+        let staging_root = dir.0.join(MANAGED_STAGING_ROOT_DIR);
 
-        let valid = hosts_dir.join(".init-abandoned-valid");
+        let valid = staging_root.join("init-abandoned-valid");
         std::fs::create_dir_all(valid.join("Moonlight Game Streaming Project")).unwrap();
         std::fs::write(
             valid.join(MANAGED_PORTABLE_MARKER_FILE),
@@ -3534,12 +3580,12 @@ mod tests {
         .unwrap();
         std::fs::write(valid.join("portable.dat"), b"1").unwrap();
 
-        let unmarked = hosts_dir.join(".init-abandoned-unmarked");
+        let unmarked = staging_root.join("init-abandoned-unmarked");
         std::fs::create_dir_all(unmarked.join("Moonlight Game Streaming Project")).unwrap();
         std::fs::write(unmarked.join("portable.dat"), b"1").unwrap();
         std::fs::write(unmarked.join("unfinished"), b"stale").unwrap();
 
-        let unexpected = hosts_dir.join(".init-abandoned-unexpected");
+        let unexpected = staging_root.join("init-abandoned-unexpected");
         std::fs::create_dir_all(unexpected.join("Moonlight Game Streaming Project")).unwrap();
         std::fs::write(
             unexpected.join(MANAGED_PORTABLE_MARKER_FILE),
@@ -3594,6 +3640,89 @@ mod tests {
             b"user-data"
         );
         assert!(unexpected.join("Moonlight Game Streaming Project").is_dir());
+    }
+
+    #[test]
+    fn cleanup_cleans_ini_for_host_id_starting_with_dot_init() {
+        let dir = TempDir::new("portable-cleanup-dot-init-host");
+        let host_dir = host_portable_dir(&dir.0, ".init-mac");
+        prepare_host_portable_dir(
+            &dir.0,
+            ".init-mac",
+            None,
+            None,
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            47989,
+        )
+        .unwrap();
+        let ini = portable_ini_path(&host_dir);
+        let marker = host_dir.join(MANAGED_PORTABLE_MARKER_FILE);
+        assert!(ini.is_file());
+
+        cleanup_all_managed_portable_inis(&dir.0).unwrap();
+
+        assert!(!ini.exists(), "managed host INI must be cleaned");
+        assert_eq!(
+            std::fs::read(marker).unwrap().as_slice(),
+            MANAGED_PORTABLE_MARKER_CONTENT
+        );
+    }
+
+    #[test]
+    fn cleanup_restores_marker_and_retries_when_staging_remove_dir_fails() {
+        let dir = TempDir::new("portable-cleanup-staging-locked");
+        let staging_root = dir.0.join(MANAGED_STAGING_ROOT_DIR);
+        let staging_dir = staging_root.join("init-locked");
+        std::fs::create_dir_all(staging_dir.join("Moonlight Game Streaming Project")).unwrap();
+        std::fs::write(
+            staging_dir.join(MANAGED_PORTABLE_MARKER_FILE),
+            MANAGED_PORTABLE_MARKER_CONTENT,
+        )
+        .unwrap();
+        std::fs::write(staging_dir.join("portable.dat"), b"1").unwrap();
+        let marker_path = staging_dir.join(MANAGED_PORTABLE_MARKER_FILE);
+
+        #[cfg(windows)]
+        let locked_dir = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0x0200_0000)
+                .share_mode(0x3)
+                .open(&staging_dir)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staging_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&staging_root, std::fs::Permissions::from_mode(0o500))
+                .unwrap();
+        }
+
+        let err = cleanup_all_managed_portable_inis(&dir.0).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("remove managed staging dir failed"),
+            "expected the final staging directory removal to fail: {err}"
+        );
+        assert!(staging_dir.is_dir());
+        assert_eq!(
+            std::fs::read(&marker_path).unwrap().as_slice(),
+            MANAGED_PORTABLE_MARKER_CONTENT
+        );
+
+        #[cfg(windows)]
+        drop(locked_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staging_root, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+
+        cleanup_all_managed_portable_inis(&dir.0).unwrap();
+        assert!(!staging_dir.exists());
     }
 
     #[test]
