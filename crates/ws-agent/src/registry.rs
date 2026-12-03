@@ -257,6 +257,15 @@ struct RegistryState {
     actors: HashMap<String, HostActorEntry>,
     host_revisions: HashMap<String, u64>,
     next_host_revision: u64,
+    actor_generations: HashMap<String, u64>,
+    next_actor_generation: u64,
+}
+
+/// 主机行发布代际门禁结果。
+pub enum PublishOutcome {
+    Published,
+    ActorChanged,
+    RevisionStale,
 }
 
 /// 主机注册表与每主机 Actor 协调器。
@@ -298,6 +307,8 @@ impl HostRegistry {
                 actors: HashMap::new(),
                 host_revisions: HashMap::new(),
                 next_host_revision: 1,
+                actor_generations: HashMap::new(),
+                next_actor_generation: 1,
             }),
         };
         {
@@ -591,6 +602,61 @@ impl HostRegistry {
         }
         publish();
         true
+    }
+
+    /// 在单次注册表锁内同时采样主机行、信道行、结构代次与 Actor 代次。
+    pub async fn host_and_channel_snapshot(
+        &self,
+        host_id: &str,
+    ) -> Option<(u64, u64, LocalHostSummary, LocalChannelSnapshot)> {
+        let st = self.state.lock().await;
+        let host = st.file.hosts.iter().find(|host| host.id == host_id)?;
+        let actor = st.actors.get(host_id);
+        Some((
+            st.host_revisions.get(host_id).copied().unwrap_or(0),
+            st.actor_generations.get(host_id).copied().unwrap_or(0),
+            build_host_summary(host, actor, self.cfg.env.as_ref()),
+            build_channel_snapshot(host, actor),
+        ))
+    }
+
+    /// 在注册表锁内同时复核主机结构代次与 Actor 代次后同步发布。
+    pub async fn publish_if_host_and_actor_match(
+        &self,
+        host_id: &str,
+        expected_rev: u64,
+        expected_actor_gen: u64,
+        publish: impl FnOnce(),
+    ) -> PublishOutcome {
+        let st = self.state.lock().await;
+        if !st.file.hosts.iter().any(|host| host.id == host_id)
+            || st.host_revisions.get(host_id).copied().unwrap_or(0) != expected_rev
+        {
+            return PublishOutcome::RevisionStale;
+        }
+        if st.actor_generations.get(host_id).copied().unwrap_or(0) != expected_actor_gen {
+            return PublishOutcome::ActorChanged;
+        }
+        publish();
+        PublishOutcome::Published
+    }
+
+    /// 在注册表状态锁内逐主机复核代次，只把仍匹配的主机交给发布闭包。
+    pub async fn publish_for_matching_host_revisions(
+        &self,
+        expected_revisions: &HashMap<String, u64>,
+        publish: impl FnOnce(&HashSet<String>),
+    ) {
+        let st = self.state.lock().await;
+        let matching: HashSet<String> = expected_revisions
+            .iter()
+            .filter(|(host_id, expected_revision)| {
+                st.file.hosts.iter().any(|host| &host.id == *host_id)
+                    && st.host_revisions.get(*host_id).copied().unwrap_or(0) == **expected_revision
+            })
+            .map(|(host_id, _)| host_id.clone())
+            .collect();
+        publish(&matching);
     }
 
     /// 剪贴板行发布的代际守卫：同时比对主机提交代次与 actor 租约。
@@ -1221,6 +1287,8 @@ impl HostRegistry {
                 entry.clipboard_lease.invalidate();
                 stop_actor_entry(entry).await;
                 self.cfg.env.set_host_up(&id, false);
+                bump_actor_generation(st, &id);
+                st.actor_generations.remove(&id);
                 removed.push(id);
             }
         }
@@ -1291,10 +1359,12 @@ impl HostRegistry {
                 }
                 let new_entry = self.spawn_actor_entry(host.clone());
                 st.actors.insert(host.id.clone(), new_entry);
+                bump_actor_generation(st, &host.id);
                 updated.push(host.id.clone());
             } else {
                 let entry = self.spawn_actor_entry(host.clone());
                 st.actors.insert(host.id.clone(), entry);
+                bump_actor_generation(st, &host.id);
                 added.push(host.id.clone());
             }
         }
@@ -1308,6 +1378,8 @@ impl HostRegistry {
             }
         }
         st.host_revisions
+            .retain(|host_id, _| new_ids.contains(host_id));
+        st.actor_generations
             .retain(|host_id, _| new_ids.contains(host_id));
         st.file = new_file;
         ReloadOutcome::Applied {
@@ -1459,6 +1531,12 @@ fn bump_host_revision(st: &mut RegistryState, host_id: &str) {
     let revision = st.next_host_revision;
     st.next_host_revision = st.next_host_revision.saturating_add(1);
     st.host_revisions.insert(host_id.to_owned(), revision);
+}
+
+fn bump_actor_generation(st: &mut RegistryState, host_id: &str) {
+    let generation = st.next_actor_generation;
+    st.next_actor_generation = st.next_actor_generation.saturating_add(1);
+    st.actor_generations.insert(host_id.to_owned(), generation);
 }
 
 async fn stop_actor_entry(entry: HostActorEntry) {

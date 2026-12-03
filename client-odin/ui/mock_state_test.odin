@@ -109,15 +109,48 @@ test_mock_endpoint_draft_requires_default_binding :: proc(t: ^testing.T) {
     testing.expect(t,!altered.onboarding.draft.reachable && altered.onboarding.draft.rtt == nil,"altered binding must not reuse green sample probe")
 }
 
+endpoint_test_emit_count: int
+endpoint_test_emit_kind: Intent_Kind
+endpoint_test_emit_text: [80]u8
+endpoint_test_emit_text_len: int
+
+capture_endpoint_test_intent :: proc(intent: Intent) {
+    endpoint_test_emit_count += 1
+    endpoint_test_emit_kind = intent.kind
+    source := string(intent.text)
+    endpoint_test_emit_text_len = min(len(source), len(endpoint_test_emit_text)-1)
+    for i in 0..<endpoint_test_emit_text_len do endpoint_test_emit_text[i] = source[i]
+    endpoint_test_emit_text[endpoint_test_emit_text_len] = 0
+}
+
 @(test)
-test_endpoint_unspecified_draft_validation_preserves_input :: proc(t: ^testing.T) {
-    for sample in ([]string{"0.0.0.0", "0.0.0.0:7443", "::", "[::]:7443"}) {
+test_endpoint_draft_submission_preserves_rejected_input :: proc(t: ^testing.T) {
+    for sample in ([]string{"0.0.0.0", "0.0.0.0:7443", "::", "[::]:7443", "mac.local"}) {
         overlay: Overlay_View
         overlay.endpoint_open = true
         for i in 0..<len(sample) do overlay.endpoint_address[i] = sample[i]
         before := overlay.endpoint_address
-        testing.expect(t, !valid_endpoint_addr(endpoint_address_text(&overlay)), "unspecified endpoint draft must be rejected")
+        endpoint_test_emit_count = 0
+        endpoint_test_emit_kind = .Select_Host
+        endpoint_test_emit_text = {}
+        endpoint_test_emit_text_len = 0
+
+        accepted := try_accept_endpoint_draft(&overlay,true,capture_endpoint_test_intent,"wifi","10.0.0.1")
+        testing.expect(t, !accepted, "invalid endpoint draft must be rejected by the production submit path")
+        testing.expect(t, endpoint_test_emit_count == 0, "rejected draft must not emit Endpoints_Add")
         testing.expect(t, overlay.endpoint_address == before, "rejected draft must remain editable instead of being cleared")
         testing.expect(t, overlay.endpoint_open, "rejected draft must keep the endpoint editor open")
     }
+
+    overlay: Overlay_View
+    overlay.endpoint_open = true
+    sample := "10.0.0.2:7443"
+    for i in 0..<len(sample) do overlay.endpoint_address[i] = sample[i]
+    endpoint_test_emit_count = 0
+    accepted := try_accept_endpoint_draft(&overlay,true,capture_endpoint_test_intent,"wifi","10.0.0.1")
+    testing.expect(t, accepted, "valid endpoint draft must be accepted by the production submit path")
+    testing.expect(t, endpoint_test_emit_count == 1 && endpoint_test_emit_kind == .Endpoints_Add, "valid draft must emit exactly one Endpoints_Add")
+    testing.expect(t, string(cstring(&endpoint_test_emit_text[0])) == sample, "emitted endpoint must preserve the submitted address")
+    testing.expect(t, overlay.endpoint_address == {}, "accepted draft must clear the input buffer")
+    testing.expect(t, !overlay.endpoint_open, "accepted draft must close the endpoint editor")
 }

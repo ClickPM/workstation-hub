@@ -60,6 +60,13 @@ reset_endpoint_draft :: proc(o: ^Overlay_View) {
     o.focus_endpoint = false
 }
 
+try_accept_endpoint_draft :: proc(o: ^Overlay_View, editable: bool, emit: proc(Intent), via_id, bind_ip: cstring) -> bool {
+    if !editable || !valid_endpoint_addr(endpoint_address_text(o)) do return false
+    emit({kind=.Endpoints_Add,text=cstring(&o.endpoint_address[0]),via_id=via_id,bind_ip=bind_ip})
+    reset_endpoint_draft(o)
+    return true
+}
+
 endpoint_column_x :: proc(l: Board_Layout, x: f32) -> [6]f32 {
     return {
         x+sc(l,Endpoint_Col_Priority),
@@ -216,8 +223,7 @@ draw_endpoint_draft :: proc(l: Board_Layout, o: ^Overlay_View, x,y,w: f32) {
     can_accept := l.state.onboarding.endpoint_editable && valid
     accept_tip: cstring = nil if valid else "请输入有效 IP 或 IP:端口"
     if onboard_button(l,"##endpoint-accept",accept,nil,.Check,true,can_accept,accept_tip) || (submit && can_accept) {
-        l.emit({kind=.Endpoints_Add,text=cstring(&o.endpoint_address[0]),via_id=via_id,bind_ip=bind_ip})
-        reset_endpoint_draft(o)
+        _ = try_accept_endpoint_draft(o,l.state.onboarding.endpoint_editable,l.emit,via_id,bind_ip)
     }
     im.PopID()
     hline(d,x,x+w,rr.max.y,l.colors.line,sc(l,Hairline))

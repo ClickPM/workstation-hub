@@ -419,13 +419,25 @@ fn remove_portable_ini(host_dir: &Path) -> Result<(), StreamError> {
     let bak = crate::win32::atomic::backup_path_for(&ini);
     let mut first_err = None;
     for path in [ini, bak] {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta)
+                if meta.is_file() && !meta.file_type().is_symlink() && !is_reparse_point(&meta) =>
+            {
+                if let Err(err) = std::fs::remove_file(&path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                    && first_err.is_none()
+                {
+                    first_err = Some(StreamError::Internal(format!(
+                        "remove portable INI failed: {err}"
+                    )));
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
                 if first_err.is_none() {
                     first_err = Some(StreamError::Internal(format!(
-                        "remove portable INI failed: {e}"
+                        "inspect portable INI failed: {err}"
                     )));
                 }
             }
@@ -449,8 +461,86 @@ fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
+fn is_safe_managed_dir(meta: &std::fs::Metadata) -> bool {
+    meta.is_dir() && !meta.file_type().is_symlink() && !is_reparse_point(meta)
+}
+
+fn is_safe_managed_file(meta: &std::fs::Metadata) -> bool {
+    meta.is_file() && !meta.file_type().is_symlink() && !is_reparse_point(meta)
+}
+
+/// 校验托管根目录自身为真实目录（非符号链接/重解析点），不误拒 macOS `/var` 等系统级符号链接祖先。
+fn verify_managed_moonlight_root(moonlight_dir: &Path) -> bool {
+    let Ok(root_meta) = std::fs::symlink_metadata(moonlight_dir) else {
+        return false;
+    };
+    is_safe_managed_dir(&root_meta)
+}
+
+fn is_managed_portable_marker(path: &Path) -> Result<bool, StreamError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "inspect portable marker failed: {err}"
+            )));
+        }
+    };
+    if !is_safe_managed_file(&meta) || meta.len() != 1 {
+        return Ok(false);
+    }
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .map_err(|err| StreamError::Internal(format!("open portable marker failed: {err}")))?;
+    let mut bytes = Vec::with_capacity(2);
+    file.take(2)
+        .read_to_end(&mut bytes)
+        .map_err(|err| StreamError::Internal(format!("read portable marker failed: {err}")))?;
+    Ok(bytes.as_slice() == b"1")
+}
+
+/// 仅独占持有托管目录锁的实例可执行批量清理；锁文件本身也必须是真实常规文件。
+fn try_acquire_managed_dir_lock(moonlight_dir: &Path) -> Option<std::fs::File> {
+    if !verify_managed_moonlight_root(moonlight_dir) {
+        return None;
+    }
+    let lock_path = moonlight_dir.join(".ws-agent.lock");
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) if is_safe_managed_file(&meta) => {}
+        Ok(_) => return None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to inspect managed Moonlight directory lock");
+            return None;
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !is_safe_managed_file(&meta) {
+        return None;
+    }
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to lock managed Moonlight directory");
+            None
+        }
+    }
+}
+
 /// 清理所有旧版/现行托管便携目录中的明文 INI；只扫描一层目录，且绝不跟随符号链接或重解析点。
 fn cleanup_all_managed_portable_inis(moonlight_dir: &Path) -> Result<(), StreamError> {
+    if !verify_managed_moonlight_root(moonlight_dir) {
+        return Ok(());
+    }
     let hosts_dir = moonlight_dir.join("hosts");
     let hosts_meta = match std::fs::symlink_metadata(&hosts_dir) {
         Ok(meta) => meta,
@@ -461,9 +551,18 @@ fn cleanup_all_managed_portable_inis(moonlight_dir: &Path) -> Result<(), StreamE
             )));
         }
     };
-    if !hosts_meta.is_dir() || is_reparse_point(&hosts_meta) {
+    if !is_safe_managed_dir(&hosts_meta) {
         return Ok(());
     }
+    let root_canonical = match std::fs::canonicalize(moonlight_dir) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "canonicalize managed Moonlight root failed: {err}"
+            )));
+        }
+    };
 
     let entries = match std::fs::read_dir(&hosts_dir) {
         Ok(entries) => entries,
@@ -500,25 +599,22 @@ fn cleanup_all_managed_portable_inis(moonlight_dir: &Path) -> Result<(), StreamE
                 continue;
             }
         };
-        if !meta.is_dir() || is_reparse_point(&meta) {
+        if !is_safe_managed_dir(&meta) {
             continue;
         }
         let marker = host_dir.join("portable.dat");
-        let managed = match std::fs::symlink_metadata(&marker) {
-            Ok(meta) => meta.is_file() && !is_reparse_point(&meta),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        let managed = match is_managed_portable_marker(&marker) {
+            Ok(managed) => managed,
             Err(err) => {
                 if first_err.is_none() {
-                    first_err = Some(StreamError::Internal(format!(
-                        "inspect portable marker failed: {err}"
-                    )));
+                    first_err = Some(err);
                 }
                 false
             }
         };
         let sub_dir = host_dir.join("Moonlight Game Streaming Project");
         let sub_safe = match std::fs::symlink_metadata(&sub_dir) {
-            Ok(meta) => meta.is_dir() && !is_reparse_point(&meta),
+            Ok(meta) => is_safe_managed_dir(&meta),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => {
                 if first_err.is_none() {
@@ -529,8 +625,11 @@ fn cleanup_all_managed_portable_inis(moonlight_dir: &Path) -> Result<(), StreamE
                 false
             }
         };
+        let canonical_sub_safe = sub_safe
+            && std::fs::canonicalize(&sub_dir)
+                .is_ok_and(|canonical| canonical.starts_with(&root_canonical));
         if managed
-            && sub_safe
+            && canonical_sub_safe
             && let Err(err) = remove_portable_ini(&host_dir)
             && first_err.is_none()
         {
@@ -1148,6 +1247,7 @@ pub struct StreamManager {
     first_pair_lock: TokioMutex<()>,
     owner_events: TokioMutex<()>,
     portable_lock: Arc<TokioMutex<()>>,
+    dir_lock: std::sync::Mutex<Option<std::fs::File>>,
     inner: Arc<TokioMutex<ManagerInner>>,
 }
 
@@ -1161,7 +1261,10 @@ impl StreamManager {
         on_change: Option<StreamChangeCallback>,
     ) -> Self {
         let persisted = load_persisted_state(&moonlight_dir);
-        if let Err(err) = cleanup_all_managed_portable_inis(&moonlight_dir) {
+        let dir_lock = std::sync::Mutex::new(try_acquire_managed_dir_lock(&moonlight_dir));
+        if dir_lock.lock().expect("managed dir lock").is_some()
+            && let Err(err) = cleanup_all_managed_portable_inis(&moonlight_dir)
+        {
             tracing::warn!(error = %err, "failed to clean legacy managed Moonlight INIs");
         }
         Self {
@@ -1176,6 +1279,7 @@ impl StreamManager {
             first_pair_lock: TokioMutex::new(()),
             owner_events: TokioMutex::new(()),
             portable_lock: Arc::new(TokioMutex::new(())),
+            dir_lock,
             inner: Arc::new(TokioMutex::new(ManagerInner {
                 persisted,
                 sessions: HashMap::new(),
@@ -2063,7 +2167,8 @@ impl StreamManager {
                     | LocalStreamState::Failover
             )
         });
-        if !has_active_session {
+        let owns_dir_lock = self.dir_lock.lock().expect("managed dir lock").is_some();
+        if !has_active_session && owns_dir_lock {
             let moonlight_dir = self.moonlight_dir.clone();
             match tokio::task::spawn_blocking(move || {
                 cleanup_all_managed_portable_inis(&moonlight_dir)
@@ -2078,6 +2183,9 @@ impl StreamManager {
                     tracing::warn!(error = %err, "failed to join managed Moonlight INI cleanup at shutdown");
                 }
             }
+        }
+        if owns_dir_lock {
+            *self.dir_lock.lock().expect("managed dir lock") = None;
         }
     }
 
@@ -2670,6 +2778,158 @@ mod tests {
         );
         assert!(unmanaged_ini.exists());
         assert!(unmanaged_bak.exists());
+    }
+
+    #[tokio::test]
+    async fn second_instance_without_dir_lock_never_cleans_first_instance_ini() {
+        let dir = TempDir::new("portable-cleanup-dir-lock");
+        let remote = MockRemote::with_mac(Ipv4Addr::new(10, 0, 0, 2), false);
+        let first = StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote.clone(),
+            MockRunner::new(),
+            None,
+        );
+        assert!(first.dir_lock.lock().unwrap().is_some());
+
+        let host_dir = host_portable_dir(&dir.0, "mac-mini-m4");
+        let ini = portable_ini_path(&host_dir);
+        std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        std::fs::write(host_dir.join("portable.dat"), b"1").unwrap();
+        std::fs::write(&ini, b"in-use").unwrap();
+
+        let second = StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote.clone(),
+            MockRunner::new(),
+            None,
+        );
+        assert!(second.dir_lock.lock().unwrap().is_none());
+        second.shutdown().await;
+        assert!(
+            std::fs::read(&ini).unwrap().as_slice() == b"in-use",
+            "a rejected second instance must not clean the first instance's INI"
+        );
+
+        first.shutdown().await;
+        assert!(!ini.exists(), "the lock owner must clean its managed INI");
+        assert!(first.dir_lock.lock().unwrap().is_none());
+
+        let third = StreamManager::new(
+            dir.0.clone(),
+            "CKROG14AIR".into(),
+            remote,
+            MockRunner::new(),
+            None,
+        );
+        assert!(
+            third.dir_lock.lock().unwrap().is_some(),
+            "shutdown must release the exclusive directory lock"
+        );
+        third.shutdown().await;
+    }
+
+    #[test]
+    fn cleanup_requires_exact_agent_portable_marker_contents() {
+        let dir = TempDir::new("portable-cleanup-marker");
+        let markers: [Option<&[u8]>; 4] = [None, Some(b""), Some(b"0"), Some(b"true")];
+        for (index, marker) in markers.iter().enumerate() {
+            let host_dir = dir.0.join("hosts").join(format!("host-{index}"));
+            let ini = portable_ini_path(&host_dir);
+            std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+            std::fs::write(&ini, b"user-or-unmanaged").unwrap();
+            if let Some(contents) = marker {
+                std::fs::write(host_dir.join("portable.dat"), contents).unwrap();
+            }
+        }
+
+        cleanup_all_managed_portable_inis(&dir.0).unwrap();
+        for index in 0..markers.len() {
+            let ini = portable_ini_path(&dir.0.join("hosts").join(format!("host-{index}")));
+            assert!(
+                ini.exists(),
+                "marker case {index} must not be treated as agent-owned"
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_skips_symlinked_managed_ini() {
+        let dir = TempDir::new("portable-cleanup-ini-symlink");
+        let host_dir = dir.0.join("hosts").join("host");
+        let ini = portable_ini_path(&host_dir);
+        std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        std::fs::write(host_dir.join("portable.dat"), b"1").unwrap();
+        let outside = dir.0.join("outside.ini");
+        std::fs::write(&outside, b"user-data").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &ini).unwrap();
+        #[cfg(windows)]
+        match std::os::windows::fs::symlink_file(&outside, &ini) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("create test symlink failed: {err}"),
+        }
+
+        cleanup_all_managed_portable_inis(&dir.0).unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap().as_slice(), b"user-data");
+        assert!(
+            std::fs::symlink_metadata(&ini)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink itself must remain untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_skips_symlinked_moonlight_root() {
+        let dir = TempDir::new("portable-cleanup-root-symlink");
+        let outside = dir.0.join("outside");
+        let host_dir = outside.join("hosts").join("host");
+        let ini = portable_ini_path(&host_dir);
+        std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        std::fs::write(host_dir.join("portable.dat"), b"1").unwrap();
+        std::fs::write(&ini, b"user-data").unwrap();
+        let linked_root = dir.0.join("linked-moonlight");
+        std::os::unix::fs::symlink(&outside, &linked_root).unwrap();
+
+        cleanup_all_managed_portable_inis(&linked_root).unwrap();
+        assert_eq!(std::fs::read(&ini).unwrap().as_slice(), b"user-data");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_skips_junction_moonlight_root() {
+        let dir = TempDir::new("portable-cleanup-root-junction");
+        let outside = dir.0.join("outside");
+        let host_dir = outside.join("hosts").join("host");
+        let ini = portable_ini_path(&host_dir);
+        std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        std::fs::write(host_dir.join("portable.dat"), b"1").unwrap();
+        std::fs::write(&ini, b"user-data").unwrap();
+        let linked_root = dir.0.join("linked-moonlight");
+        let output = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&linked_root)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        cleanup_all_managed_portable_inis(&linked_root).unwrap();
+        assert_eq!(std::fs::read(&ini).unwrap().as_slice(), b"user-data");
+        std::fs::remove_dir(&linked_root).unwrap();
     }
 
     #[tokio::test]

@@ -220,7 +220,8 @@ struct PolicyState {
     next_rule_generation: u64,
     unverified_sleep_rules: HashSet<String>,
     last_triggered_at: HashMap<String, String>,
-    pending_display_off: HashMap<String, tokio::task::AbortHandle>,
+    pending_display_off: HashMap<String, (u64, tokio::task::AbortHandle)>,
+    next_pending_token: u64,
     last_master_state: Option<MasterState>,
     last_display_state: Option<u32>,
     last_lid_open: Option<bool>,
@@ -245,6 +246,7 @@ impl PolicyState {
             unverified_sleep_rules,
             last_triggered_at: HashMap::new(),
             pending_display_off: HashMap::new(),
+            next_pending_token: 1,
             last_master_state: None,
             last_display_state: None,
             last_lid_open: None,
@@ -338,7 +340,7 @@ impl PolicyEngine {
 
         let current_ids: HashSet<String> = new_file.rules.iter().map(|r| r.id.clone()).collect();
         let mut st = self.state.lock().await;
-        for (_, h) in st.pending_display_off.drain() {
+        for (_, (_, h)) in st.pending_display_off.drain() {
             h.abort();
         }
         st.last_triggered_at
@@ -442,7 +444,7 @@ impl PolicyEngine {
         .map_err(|e| PolicyError::Io(format!("policies.toml write join error: {e}")))??;
 
         let mut st = self.state.lock().await;
-        if let Some(handle) = st.pending_display_off.remove(id) {
+        if let Some((_, handle)) = st.pending_display_off.remove(id) {
             handle.abort();
         }
         update_rule_generations(&mut st, &before_for_check, &after);
@@ -576,8 +578,8 @@ impl PolicyEngine {
                 let mut st = self.state.lock().await;
                 st.last_display_state = Some(state);
                 if state == 1 {
-                    // 显示器重新亮起：立即取消尚在 coalesce_ms 窗口内的熄屏防抖任务。
-                    for (_, h) in st.pending_display_off.drain() {
+                    // 显示器重新亮起：立即取消尚在 coalesce_ms 窗口或授权等待中的熄屏防抖任务。
+                    for (_, (_, h)) in st.pending_display_off.drain() {
                         h.abort();
                     }
                 }
@@ -585,7 +587,7 @@ impl PolicyEngine {
             SensorEvent::SessionUnlocked => {
                 let matched = {
                     let mut st = self.state.lock().await;
-                    for (_, h) in st.pending_display_off.drain() {
+                    for (_, (_, h)) in st.pending_display_off.drain() {
                         h.abort();
                     }
                     st.file
@@ -651,7 +653,7 @@ impl PolicyEngine {
     /// 优雅停止全部尚未触发的防抖定时器。
     pub async fn shutdown(&self) {
         let mut st = self.state.lock().await;
-        for (_, h) in st.pending_display_off.drain() {
+        for (_, (_, h)) in st.pending_display_off.drain() {
             h.abort();
         }
     }
@@ -662,26 +664,28 @@ impl PolicyEngine {
         let on_trigger = self.on_trigger.clone();
         let rule_id = rule.id.clone();
 
-        {
-            let st = self.state.lock().await;
+        let token = {
+            let mut st = self.state.lock().await;
             if !rule_is_current_enabled(&st, &rule)
                 || st.rule_generations.get(&rule.id).copied().unwrap_or(0) != expected_gen
             {
                 return;
             }
-        }
+            let token = st.next_pending_token;
+            st.next_pending_token = st.next_pending_token.saturating_add(1);
+            token
+        };
         let task_rule = rule.clone();
         let task = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            let should_run = {
-                let mut st = state_ref.lock().await;
-                st.pending_display_off.remove(&task_rule.id);
-                rule_is_current_enabled(&st, &task_rule)
-                    && st.rule_generations.get(&task_rule.id).copied().unwrap_or(0) == expected_gen
-            };
-            if should_run
-                && prepare_rule_execution(&state_ref, executor.as_ref(), &task_rule, expected_gen)
-                    .await
+            if prepare_rule_execution(
+                &state_ref,
+                executor.as_ref(),
+                &task_rule,
+                expected_gen,
+                Some(token),
+            )
+            .await
             {
                 if let Some(observer) = &on_trigger {
                     observer(&task_rule.id);
@@ -697,13 +701,24 @@ impl PolicyEngine {
             task.abort();
             return;
         }
-        if let Some(prev) = st.pending_display_off.insert(rule_id, task.abort_handle()) {
+        if let Some((_, prev)) = st
+            .pending_display_off
+            .insert(rule_id, (token, task.abort_handle()))
+        {
             prev.abort();
         }
     }
 
     async fn execute_rule(&self, rule: &Rule, expected_gen: u64) {
-        if prepare_rule_execution(&self.state, self.executor.as_ref(), rule, expected_gen).await {
+        if prepare_rule_execution(
+            &self.state,
+            self.executor.as_ref(),
+            rule,
+            expected_gen,
+            None,
+        )
+        .await
+        {
             if let Some(observer) = &self.on_trigger {
                 observer(&rule.id);
             }
@@ -717,15 +732,30 @@ async fn prepare_rule_execution(
     executor: &dyn PolicyExecutor,
     rule: &Rule,
     expected_gen: u64,
+    pending_token: Option<u64>,
 ) -> bool {
     {
         let mut st = state.lock().await;
         if !rule_is_current_enabled(&st, rule)
             || st.rule_generations.get(&rule.id).copied().unwrap_or(0) != expected_gen
+            || pending_token.is_some_and(|token| {
+                st.pending_display_off
+                    .get(&rule.id)
+                    .map(|(current, _)| *current)
+                    != Some(token)
+            })
         {
             return false;
         }
         if !st.unverified_sleep_rules.contains(&rule.id) {
+            if let Some(token) = pending_token
+                && st
+                    .pending_display_off
+                    .get(&rule.id)
+                    .is_some_and(|(current, _)| *current == token)
+            {
+                st.pending_display_off.remove(&rule.id);
+            }
             st.last_triggered_at
                 .insert(rule.id.clone(), now_rfc3339_utc());
             return true;
@@ -733,14 +763,45 @@ async fn prepare_rule_execution(
     }
 
     if !sleep_targets_allowed(executor, rule).await {
+        if let Some(token) = pending_token {
+            let mut st = state.lock().await;
+            if st
+                .pending_display_off
+                .get(&rule.id)
+                .is_some_and(|(current, _)| *current == token)
+            {
+                st.pending_display_off.remove(&rule.id);
+            }
+        }
         return false;
     }
 
     let mut st = state.lock().await;
-    if !rule_is_current_enabled(&st, rule)
-        || st.rule_generations.get(&rule.id).copied().unwrap_or(0) != expected_gen
-    {
+    let current = rule_is_current_enabled(&st, rule)
+        && st.rule_generations.get(&rule.id).copied().unwrap_or(0) == expected_gen;
+    let token_matches = pending_token.is_none_or(|token| {
+        st.pending_display_off
+            .get(&rule.id)
+            .is_some_and(|(current, _)| *current == token)
+    });
+    if !current || !token_matches {
+        if pending_token.is_some()
+            && st
+                .pending_display_off
+                .get(&rule.id)
+                .is_some_and(|(current, _)| Some(*current) == pending_token)
+        {
+            st.pending_display_off.remove(&rule.id);
+        }
         return false;
+    }
+    if let Some(token) = pending_token
+        && st
+            .pending_display_off
+            .get(&rule.id)
+            .is_some_and(|(current, _)| *current == token)
+    {
+        st.pending_display_off.remove(&rule.id);
     }
     st.unverified_sleep_rules.remove(&rule.id);
     st.last_triggered_at
@@ -1161,6 +1222,74 @@ mod tests {
         }
     }
 
+    struct AuthorizationBlockingExecutor {
+        calls: StdMutex<Vec<RecordedCall>>,
+        authorization_started: Arc<tokio::sync::Notify>,
+        authorization_release: Arc<tokio::sync::Notify>,
+    }
+
+    impl AuthorizationBlockingExecutor {
+        fn new() -> Self {
+            Self {
+                calls: StdMutex::new(Vec::new()),
+                authorization_started: Arc::new(tokio::sync::Notify::new()),
+                authorization_release: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+    }
+
+    impl PolicyExecutor for AuthorizationBlockingExecutor {
+        fn ddc_switch(
+            &self,
+            monitor_id: &str,
+            target_host: &str,
+        ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+            self.calls.lock().unwrap().push(RecordedCall::DdcSwitch {
+                monitor_id: monitor_id.to_owned(),
+                target_host: target_host.to_owned(),
+            });
+            Box::pin(async { Ok(()) })
+        }
+
+        fn exec_action(
+            &self,
+            host_id: &str,
+            action: PowerAction,
+            hook_name: Option<String>,
+            delivery: Delivery,
+        ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+            self.calls.lock().unwrap().push(RecordedCall::ExecAction {
+                host_id: host_id.to_owned(),
+                action,
+                hook_name,
+                delivery,
+            });
+            Box::pin(async { Ok(()) })
+        }
+
+        fn report_master_state(
+            &self,
+            _host_id: &str,
+            _state: MasterState,
+        ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn active_hosts(&self) -> BoxFuture<'_, Vec<String>> {
+            Box::pin(async { Vec::new() })
+        }
+
+        fn display_sleep_allowed(&self, _host_id: &str) -> BoxFuture<'_, bool> {
+            let started = self.authorization_started.clone();
+            let release = self.authorization_release.clone();
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                true
+            })
+        }
+    }
+
     const SAMPLE_POLICIES: &str = r#"
 [[rules]]
 id = "usb-hub-switch-to-master"
@@ -1188,6 +1317,77 @@ id = "custom-lock-hook"
 trigger = "master_session_locked"
 actions = [{ host = "arch-130", type = "custom_hook", name = "pause-jobs", delivery = "at_most_once" }]
 "#;
+
+    #[tokio::test]
+    async fn display_off_authorization_wait_remains_cancellable_by_wake_or_unlock() {
+        const POLICIES: &str = r#"
+[[rules]]
+id = "guarded-display-off"
+trigger = "master_display_off"
+enabled = true
+coalesce_ms = 20
+actions = [
+  { type = "ddc_switch", monitor_id = "main-4k", target_host = "master-windows" },
+  { host = "mac-mini-m4", type = "display_sleep" },
+]
+"#;
+
+        for unlock in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "wsh-pol-auth-cancel-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let exec = Arc::new(AuthorizationBlockingExecutor::new());
+            let engine = PolicyEngine::from_file(
+                AgentPaths::from_root(&root),
+                PoliciesFile::from_toml_str(POLICIES).unwrap(),
+                exec.clone(),
+            );
+            engine
+                .on_sensor_event(SensorEvent::DisplayState {
+                    state: 0,
+                    initial: false,
+                })
+                .await;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                exec.authorization_started.notified(),
+            )
+            .await
+            .expect("display-off task must reach authorization");
+
+            if unlock {
+                engine.on_sensor_event(SensorEvent::SessionUnlocked).await;
+            } else {
+                engine
+                    .on_sensor_event(SensorEvent::DisplayState {
+                        state: 1,
+                        initial: false,
+                    })
+                    .await;
+            }
+            exec.authorization_release.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            assert!(
+                !exec.calls.lock().unwrap().iter().any(|call| matches!(
+                    call,
+                    RecordedCall::DdcSwitch { .. }
+                        | RecordedCall::ExecAction {
+                            action: PowerAction::DisplaySleep,
+                            ..
+                        }
+                )),
+                "wake/unlock during authorization must cancel every display-off action"
+            );
+            assert!(
+                engine.state.lock().await.pending_display_off.is_empty(),
+                "cancelled pending display-off entry must be removed"
+            );
+            engine.shutdown().await;
+        }
+    }
 
     #[tokio::test]
     async fn initial_sensor_events_are_strictly_suppressed() {
