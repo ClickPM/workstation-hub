@@ -450,97 +450,112 @@ pub fn prepare_host_portable_dir(
     let hosts_dir = moonlight_dir.join("hosts");
     ensure_safe_managed_dir(&hosts_dir)?;
     let host_dir = host_portable_dir(moonlight_dir, host_id);
-    ensure_safe_managed_dir(&host_dir)?;
     if host_dir.parent() != Some(hosts_dir.as_path()) {
         return Err(StreamError::Internal(
             "managed host directory escaped hosts directory".into(),
         ));
     }
 
+    let marker_path = host_dir.join(MANAGED_PORTABLE_MARKER_FILE);
+    match std::fs::create_dir(&host_dir) {
+        Ok(()) => {
+            let host_meta = std::fs::symlink_metadata(&host_dir).map_err(|err| {
+                StreamError::Internal(format!("inspect managed host directory failed: {err}"))
+            })?;
+            if !is_safe_managed_dir(&host_meta) {
+                return Err(StreamError::Internal(format!(
+                    "unsafe managed host directory: {}",
+                    host_dir.display()
+                )));
+            }
+
+            if let Err(err) =
+                atomic_write_bytes(&marker_path, MANAGED_PORTABLE_MARKER_CONTENT, false)
+            {
+                let _ = std::fs::remove_dir(&host_dir);
+                return Err(err);
+            }
+            atomic_write_bytes(&host_dir.join("portable.dat"), b"1", true)?;
+
+            let sub_dir = host_dir.join("Moonlight Game Streaming Project");
+            ensure_safe_managed_dir(&sub_dir)?;
+            let sub_canonical = std::fs::canonicalize(&sub_dir).map_err(|err| {
+                StreamError::Internal(format!("canonicalize portable subdirectory failed: {err}"))
+            })?;
+            if !sub_canonical.starts_with(&root_canonical) {
+                return Err(StreamError::Internal(
+                    "portable subdirectory escaped managed Moonlight root".into(),
+                ));
+            }
+
+            let ini_path = portable_ini_path(&host_dir);
+            let ini_content = render_pinned_moonlight_ini(client, host, target_ip, target_port);
+            atomic_write_bytes(&ini_path, ini_content.as_bytes(), false)?;
+            return Ok(host_dir);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let host_meta = std::fs::symlink_metadata(&host_dir).map_err(|err| {
+                StreamError::Internal(format!("inspect managed host directory failed: {err}"))
+            })?;
+            if !is_safe_managed_dir(&host_meta) {
+                return Err(StreamError::Internal(format!(
+                    "unsafe managed host directory: {}",
+                    host_dir.display()
+                )));
+            }
+
+            match std::fs::symlink_metadata(&marker_path) {
+                Ok(meta) if is_safe_managed_file(&meta) => {}
+                Ok(_) => {
+                    return Err(StreamError::Internal(format!(
+                        "unsafe agent managed marker: {}",
+                        marker_path.display()
+                    )));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(StreamError::Internal(format!(
+                        "host directory is not agent-managed: {}",
+                        host_dir.display()
+                    )));
+                }
+                Err(err) => {
+                    return Err(StreamError::Internal(format!(
+                        "inspect agent managed marker failed: {err}"
+                    )));
+                }
+            }
+            if !is_agent_managed_marker(&marker_path)? {
+                return Err(StreamError::Internal(format!(
+                    "host directory is not agent-managed: {}",
+                    host_dir.display()
+                )));
+            }
+        }
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "create managed host directory failed: {err}"
+            )));
+        }
+    }
+
     let sub_dir = host_dir.join("Moonlight Game Streaming Project");
-    let sub_dir_exists = match std::fs::symlink_metadata(&sub_dir) {
-        Ok(meta) if is_safe_managed_dir(&meta) => true,
+    match std::fs::symlink_metadata(&sub_dir) {
+        Ok(meta) if is_safe_managed_dir(&meta) => {}
         Ok(_) => {
             return Err(StreamError::Internal(format!(
                 "unsafe portable subdirectory: {}",
                 sub_dir.display()
             )));
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ensure_safe_managed_dir(&sub_dir)?;
+        }
         Err(err) => {
             return Err(StreamError::Internal(format!(
                 "inspect portable subdirectory failed: {err}"
             )));
         }
-    };
-    if sub_dir_exists {
-        let sub_canonical = std::fs::canonicalize(&sub_dir).map_err(|err| {
-            StreamError::Internal(format!("canonicalize portable subdirectory failed: {err}"))
-        })?;
-        if !sub_canonical.starts_with(&root_canonical) {
-            return Err(StreamError::Internal(
-                "portable subdirectory escaped managed Moonlight root".into(),
-            ));
-        }
     }
-
-    let marker_path = host_dir.join(MANAGED_PORTABLE_MARKER_FILE);
-    match std::fs::symlink_metadata(&marker_path) {
-        Ok(meta) if is_safe_managed_file(&meta) => {}
-        Ok(_) => {
-            return Err(StreamError::Internal(format!(
-                "unsafe agent managed marker: {}",
-                marker_path.display()
-            )));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(StreamError::Internal(format!(
-                "inspect agent managed marker failed: {err}"
-            )));
-        }
-    }
-    let already_managed = is_agent_managed_marker(&marker_path)?;
-    let portable_marker = host_dir.join("portable.dat");
-    let ini_path = portable_ini_path(&host_dir);
-    let bak_path = crate::win32::atomic::backup_path_for(&ini_path);
-    if !already_managed {
-        for path in [&ini_path, &bak_path] {
-            match std::fs::symlink_metadata(path) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Ok(_) => {
-                    return Err(StreamError::Internal(format!(
-                        "refusing to overwrite unmanaged portable path: {}",
-                        path.display()
-                    )));
-                }
-                Err(err) => {
-                    return Err(StreamError::Internal(format!(
-                        "inspect unmanaged portable path failed: {err}"
-                    )));
-                }
-            }
-        }
-    }
-    for path in [&ini_path, &portable_marker] {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if is_safe_managed_file(&meta) => {}
-            Ok(_) => {
-                return Err(StreamError::Internal(format!(
-                    "unsafe managed portable file: {}",
-                    path.display()
-                )));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(StreamError::Internal(format!(
-                    "inspect managed portable file failed: {err}"
-                )));
-            }
-        }
-    }
-
-    ensure_safe_managed_dir(&sub_dir)?;
     let sub_canonical = std::fs::canonicalize(&sub_dir).map_err(|err| {
         StreamError::Internal(format!("canonicalize portable subdirectory failed: {err}"))
     })?;
@@ -550,25 +565,40 @@ pub fn prepare_host_portable_dir(
         ));
     }
 
-    match std::fs::symlink_metadata(&portable_marker) {
-        Ok(meta) if is_safe_managed_file(&meta) => {}
+    let portable_marker = host_dir.join("portable.dat");
+    let ini_path = portable_ini_path(&host_dir);
+    let portable_marker_exists = match std::fs::symlink_metadata(&portable_marker) {
+        Ok(meta) if is_safe_managed_file(&meta) => true,
         Ok(_) => {
             return Err(StreamError::Internal(format!(
                 "unsafe managed portable marker: {}",
                 portable_marker.display()
             )));
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            atomic_write_bytes(&portable_marker, b"1", true)?;
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => {
             return Err(StreamError::Internal(format!(
                 "inspect managed portable marker failed: {err}"
             )));
         }
+    };
+    match std::fs::symlink_metadata(&ini_path) {
+        Ok(meta) if is_safe_managed_file(&meta) => {}
+        Ok(_) => {
+            return Err(StreamError::Internal(format!(
+                "unsafe managed portable INI: {}",
+                ini_path.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(StreamError::Internal(format!(
+                "inspect managed portable INI failed: {err}"
+            )));
+        }
     }
-    if !already_managed {
-        atomic_write_bytes(&marker_path, MANAGED_PORTABLE_MARKER_CONTENT, false)?;
+    if !portable_marker_exists {
+        atomic_write_bytes(&portable_marker, b"1", true)?;
     }
 
     let ini_content = render_pinned_moonlight_ini(client, host, target_ip, target_port);
@@ -3171,6 +3201,30 @@ mod tests {
             b"user-owned-backup"
         );
         assert_eq!(runner.spawned_pair_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn prepare_rejects_preexisting_empty_unmanaged_host_dir() {
+        let dir = TempDir::new("portable-unmanaged-empty-host");
+        let host_dir = host_portable_dir(&dir.0, "mac-mini-m4");
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        assert!(
+            prepare_host_portable_dir(
+                &dir.0,
+                "mac-mini-m4",
+                None,
+                None,
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                47989,
+            )
+            .is_err(),
+            "a pre-existing unmanaged host directory must never be claimed"
+        );
+        assert!(host_dir.is_dir());
+        assert!(!host_dir.join(MANAGED_PORTABLE_MARKER_FILE).exists());
+        assert!(!host_dir.join("portable.dat").exists());
+        assert!(!portable_ini_path(&host_dir).exists());
     }
 
     #[test]

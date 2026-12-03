@@ -4,7 +4,7 @@
 
 **本文只留未关闭条目。** 已处理的连同结论压成一行移到 [`BACKLOG-CLOSED.md`](BACKLOG-CLOSED.md)；
 实现与画板不一致的地方收在 [`design/DIVERGENCE.md`](../design/DIVERGENCE.md)，本文不重备一份（AGENTS.md 规则 3）。
-当前 **29 条未关闭项**。
+当前 **30 条未关闭项**。
 
 ## 怎么读这份表
 
@@ -21,8 +21,8 @@
 | **P2 功能缺口** | 3 | 该有没有的能力。**全部需所有者裁定**，界面类还要先补画板（规则 3）。 |
 | **P3 设计稿欠账** | — | 不用：实现与画板的偏离记 `design/DIVERGENCE.md`。 |
 | **P4 平台与分发** | 3 | 安装、签名、打包、三平台构建链、现场清单。 |
-| **P5 内部工程与验收** | 19 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
-| | **29** | |
+| **P5 内部工程与验收** | 20 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
+| | **30** | |
 
 **新增条目**：挑一档追在该档末尾，照同样的三行格式写；不新开档位，一条只进一档。
 **只收本项目自己的问题**：出在上游（Sunshine、moonlight-qt、Dear ImGui、OS）的不进本表；实现因此与画板对不上的，记 `design/DIVERGENCE.md`。
@@ -72,7 +72,7 @@
   - **产品**：全仓声明 GPL-3.0-or-later，但仓库里没有许可证全文，下游拿到源码或二进制时看不到条款。
   - **技术**：各 crate 的 `Cargo.toml` 已写 `license = "GPL-3.0-or-later"`，仓库根没有 `LICENSE` / `COPYING`。最小修法是放入 GPL-3.0 全文；属于纯文档，由所有者决定放进哪个分支。（R1，2026-12-01）
 
-## P5 · 内部工程与验收（19）
+## P5 · 内部工程与验收（20）
 
 - **标题**：Sunshine 长时间压测
   - **产品**：长时间 4K60 串流是否稳定（掉帧、编码器异常、内存）还没有数据。
@@ -131,3 +131,6 @@
 - **标题**：R4 旧版崩溃遗留的无专属标记便携 Moonlight 目录不在升级时启发式自动清理
   - **产品**：仅当用户曾运行过未引入 `.ws-agent-managed` 的 R4 旧版并在串流期间异常崩溃时，旧托管子目录里残留的便携 `Moonlight.ini` 不会被 R5 批量清理自动删除；R5 自身创建的所有便携目录均带 `.ws-agent-managed` 专属标记并在配对/退出/启动/关停时全量清理。
   - **技术**：`crates/ws-agent/src/stream.rs` 按规则 9（绝不误删归属不明文件）取消了「净化名 + 通用 `portable.dat`」的启发式放行，只清理带专属 `.ws-agent-managed` 常规标记的目录；若后续确需一次性迁移清理历史无标记目录，须设计明确归属凭据后再评估。（R5 阶段二审查第 5 轮，2026-12-04）
+- **标题**：便携 Moonlight 目录校验与原子写之间存在同用户进程级文件系统 TOCTOU 窗口
+  - **产品**：仅当同一 Windows 用户下的恶意或并发外部进程在微秒级窗口内将 `%LOCALAPPDATA%\workstation-hub\moonlight\hosts\<hash>\Moonlight Game Streaming Project` 替换为指向托管根外的 junction 时，才会绕过写入前路径校验；同用户进程原本即可直接访问 DPAPI `moonlight.state.dpapi` 与本机命名管道。
+  - **技术**：`crates/ws-agent/src/stream.rs` 的 `prepare_host_portable_dir` 已在写入前逐层校验托管根/`hosts`/主机目录/子目录及 canonical 前缀并独占 `.ws-agent.lock`；彻底消除同用户文件系统 TOCTOU 需引入目录句柄绑定写入与替换（Windows `CreateFileW` + `SetFileInformationByHandle(FileRenameInfoEx)` / Unix `openat` + `renameat`）的新 `unsafe` FFI 或新依赖，超出当前威胁模型及规则 1/6 与审查边界，留待所有者按需立项评估。（R5 阶段二审查第 8 轮，2026-12-04）
