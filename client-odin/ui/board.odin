@@ -180,7 +180,8 @@ draw_sidebar :: proc(l: Board_Layout, r: Rect) {
         cr := rect(cmdc.x-bw*0.5, cmdc.y-bw*0.5, bw, bw)
         if icon_button(l, "##open-switcher", cr, .Command, "快速切换 · Ctrl+K") do open_overlay(l.view.overlay, .Switcher)
         pr := rect(plusc.x-bw*0.5, plusc.y-bw*0.5, bw, bw)
-        if icon_button(l, "##open-ssh", pr, .Plus, "添加主机 · Ctrl+Shift+N") { open_overlay(l.view.overlay, .Ssh); l.emit({kind = .Bootstrap_Open}) }
+        onboarding_tip: cstring = "添加主机 · Ctrl+Shift+N" if l.state.onboarding_available else "暂未开放"
+        if icon_button(l, "##open-ssh", pr, .Plus, onboarding_tip, l.state.onboarding_available) { open_overlay(l.view.overlay, .Ssh); l.emit({kind = .Bootstrap_Open}) }
     } else {
         draw_icon(l, d, cmdc, sc(l, Sidebar_Brand_Size), l.colors.muted, .Command)
         draw_icon(l, d, plusc, sc(l, Sidebar_Brand_Size), l.colors.muted, .Plus)

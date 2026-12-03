@@ -72,6 +72,7 @@ mark_dirty :: proc(frames := 2) {
 }
 
 draw_board :: proc() {
+    old_page := app.overlay.page
     state := ui.mock_snapshot(&app.mock,string(cstring(&app.overlay.endpoint_address[0])),app.overlay.via_choice,app.overlay.bind_choice) if app.use_mock else ipc.live_client_snapshot(&app.live)
     view := ui.Board_View{
         appearance = app.appearance,
@@ -79,9 +80,13 @@ draw_board :: proc() {
         maximized = win32.IsZoomed(app.hwnd) != win32.FALSE,
         strong_font = app.strong_font,
         mono_font = app.mono_font,
-        overlay = &app.overlay if app.use_mock else nil,
+        overlay = &app.overlay,
     }
     ui.draw(state, view, handle_ui_intent)
+    if !app.use_mock && old_page != .Settings && app.overlay.page == .Settings {
+        ipc.live_request_clipboard_privacy(&app.live)
+        mark_dirty()
+    }
 }
 
 handle_ui_intent :: proc(intent: ui.Intent) {

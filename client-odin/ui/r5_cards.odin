@@ -128,11 +128,12 @@ policy_card :: proc(l: Board_Layout, r: Rect) {
         draw_icon(l, im.GetWindowDrawList(), {c1.max.x + sc(l, Policy_Arrow_W * 0.5), center_y(rr)}, sc(l, Icon_Small_Size), l.colors.faint, .Arrow_Right)
         c2 := rect(c1.max.x + sc(l, Policy_Arrow_W), c1.min.y, c2_w, sc(l, Policy_Chip_H))
         policy_chip(l, c2, row.action_icon, row.action)
-        inhibited := row.display_sleep && !row.can_enable
-        can_toggle := !inhibited || row.enabled
+        can_toggle := row.can_enable || row.enabled
         tip: cstring
-        if inhibited {
+        if row.display_sleep && !row.can_enable {
             tip = "熄屏不锁屏；请先在 Mac 本机确认并开启 allow_remote_display_sleep"
+        } else if !row.can_enable {
+            tip = "当前规则信息不足"
         } else {
             tip = "启用规则"
         }

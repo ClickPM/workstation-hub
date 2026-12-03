@@ -56,4 +56,6 @@
 
 - 批次 7（2A mock-only 画板 03/04/05/06/09，隔离工作树）：实现并返修 03 Switcher、06 剪贴板设置、04 SSH 引导、05/09 端点与现场清单的固定样例视图；不触碰真实 SSH、剪贴板 payload、IPC、Rust、硬件或配置。返修后 04 使用响应式目标/checkbox、连续 0–7 进度、主机指纹确认卡、固定安全摘要、纵向滚动_extent 与固定 footer；05/09 使用数据驱动 draft probe、动态序号、横向 table scrolling、右侧裁剪标题/badges、Active accent pill、动态 onsite ready/total 与 scoped copy id。ROG `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./client-odin/build.ps1 -Diagnostics` 通过（0 警告 / 0 错误）；`odin test client-odin/ui -collection:wsui_deps=client-odin/out/odin` 7/7 通过（含 endpoint reorder/add-owned、reject 后 retry、altered binding 不沿用绿色 sample probe）；`git diff --check` exit 0。已生成 light/dark mock capture：`r5-2a-ssh-*`、`r5-2a-endpoints-*`、`r5-2a-endpoint-add-*`，并以 diagnostics-only `--capture-size 900 650` 生成 `r5-2a-ssh-small-light` / `r5-2a-endpoints-small-light` 证明窄窗口纵向与 table 横向滚动；截图仅位于 ignored `client-odin/out/diagnostics`。未记录 2A 收口 SHA，独立审查仍 pending。
 
+- 批次 8（2B 第一绑定切片，隔离工作树）：仅在 Odin CBOR fixtures / `test_send_fn` 下接入 clipboard settings 与元数据、policies 普通切换、有界脱敏 events、03 quick actions、06 Settings privacy permission；不包含真实 SSH/endpoint wiring，远端熄屏授权仍未 shipped，live tests pending，不声明端到端通过。
+
 待记录。单项针对性整改两次仍失败则写 `BLOCKED.md` 并停止该验收，不降低标准。

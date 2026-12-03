@@ -105,7 +105,7 @@ draw_clipboard_settings :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
         }
         tr := rect(intro.max.x-sc(l, Settings_Intro_Pad+Toggle_W), center_y(intro)-sc(l, Toggle_H*0.5), sc(l, Toggle_W), sc(l, Toggle_H))
         im.PushIDInt(810)
-        if toggle_button(l, "##master", tr, l.state.clipboard_settings_editable, l.state.clipboard_master, "启用剪贴板同步") do l.emit({kind=.Clipboard_Master, enabled=!l.state.clipboard_master, clipboard_settings=true})
+        if toggle_button(l, "##master", tr, l.state.clipboard_settings_editable, l.state.clipboard_settings_master, "启用剪贴板同步") do l.emit({kind=.Clipboard_Master, enabled=!l.state.clipboard_settings_master, clipboard_settings=true})
         im.PopID()
 
         yy := intro.max.y+sc(l, Settings_After_Intro)
@@ -116,11 +116,11 @@ draw_clipboard_settings :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
             settings_row_base(l, rr, icons[i], rows[i], i < 3)
             if i < 4 do hline(cd, rx, rx+rw, rr.max.y, l.colors.line, sc(l, Hairline))
             if i == 0 || i == 1 {
-                val := l.state.clipboard_text if i == 0 else l.state.clipboard_image
+                val := l.state.clipboard_settings_text if i == 0 else l.state.clipboard_settings_image
                 kind := Intent_Kind.Clipboard_Text if i == 0 else Intent_Kind.Clipboard_Image
                 cr := rect(rr.max.x-sc(l, Settings_Control_Right+Toggle_W), center_y(rr)-sc(l, Toggle_H*0.5), sc(l, Toggle_W), sc(l, Toggle_H))
                 im.PushIDInt(820+i32(i))
-                if toggle_button(l, "##kind", cr, l.state.clipboard_settings_editable && l.state.clipboard_master, val, "同步") do l.emit({kind=kind, enabled=!val, clipboard_settings=true})
+                if toggle_button(l, "##kind", cr, l.state.clipboard_settings_editable && l.state.clipboard_settings_master, val, "同步") do l.emit({kind=kind, enabled=!val, clipboard_settings=true})
                 im.PopID()
             } else if i == 2 {
                 fr := rect(rr.max.x-sc(l, Settings_Control_Right+Settings_Choice_W), center_y(rr)-sc(l, Settings_File_H*0.5), sc(l, Settings_Choice_W), sc(l, Settings_File_H))

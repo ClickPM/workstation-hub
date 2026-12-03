@@ -179,9 +179,9 @@ draw_switcher :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
         hline(cd, x, x+width, yy, l.colors.line, sc(l, Hairline))
         yy += sc(l, Switcher_Group_Gap)
         fr := rect(x, yy, width, sc(l, Switcher_Footer_H))
-        fsts := overlay_press(l, "##sw-add", fr, nil, true)
+        fsts := overlay_press(l, "##sw-add", fr, nil if l.state.onboarding_available else "暂未开放", l.state.onboarding_available)
         if fsts.hovered && (im.GetIO().MouseDelta.x != 0 || im.GetIO().MouseDelta.y != 0) do o.switch_selected = count
-        if fsts.pressed { switcher_open_ssh(o); l.emit({kind = .Bootstrap_Open}) }
+        if fsts.pressed && l.state.onboarding_available { switcher_open_ssh(o); l.emit({kind = .Bootstrap_Open}) }
         if count == o.switch_selected do fill(cd, fr, l.colors.hover, sc(l, Overlay_Field_Radius))
         draw_icon(l, cd, {fr.min.x+sc(l, Switcher_Row_Icon_X), center_y(fr)}, sc(l, Icon_Normal_Size), l.colors.muted, .Plus)
         text_clip(l, fr, {fr.min.x+sc(l, Switcher_Row_Text_X), center_y(fr)-sc(l, Switcher_Row_Text_Y)}, l.colors.faint, "添加主机", Small_Font_Size)
@@ -193,11 +193,13 @@ draw_switcher :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
     im.EndChild()
     if activate < 0 && (submit || (!im.IsAnyItemActive() && im.IsKeyPressed(.Enter, false))) {
         if strings.has_prefix(query, "ssh://") {
-            switcher_open_ssh(o)
-            l.emit({kind = .Bootstrap_Open})
+            if l.state.onboarding_available {
+                switcher_open_ssh(o)
+                l.emit({kind = .Bootstrap_Open})
+            }
         } else if o.switch_selected < count && o.switch_selected < written {
             activate = ordered[o.switch_selected]
-        } else if o.switch_selected == count {
+        } else if o.switch_selected == count && l.state.onboarding_available {
             switcher_open_ssh(o)
             l.emit({kind = .Bootstrap_Open})
         }
@@ -230,7 +232,7 @@ draw_overlay :: proc(l: Board_Layout, screen: Rect) {
     o := l.view.overlay
     if o == nil do return
     io := im.GetIO()
-    if io.KeyCtrl && io.KeyShift && im.IsKeyPressed(.N, false) && (o.page == .None || o.page == .Switcher) {
+    if l.state.onboarding_available && io.KeyCtrl && io.KeyShift && im.IsKeyPressed(.N, false) && (o.page == .None || o.page == .Switcher) {
         o.ssh_target = {}
         open_overlay(o, .Ssh)
         l.emit({kind = .Bootstrap_Open})
@@ -258,7 +260,7 @@ draw_overlay :: proc(l: Board_Layout, screen: Rect) {
         wp := im.GetWindowPos(); ws := im.GetWindowSize()
         r := Rect{wp, {wp.x+ws.x, wp.y+ws.y}}
         stroke(im.GetWindowDrawList(), r, l.colors.line, sc(l, Card_Radius), sc(l, Hairline))
-        if im.IsKeyPressed(.Escape, false) && !im.IsAnyItemActive() && !o.endpoint_combo_open && im.IsWindowFocused(im.FOCUSED_FLAGS_ROOT_AND_CHILD_WINDOWS) {
+        if im.IsKeyPressed(.Escape, false) && (o.page == .Switcher || (!im.IsAnyItemActive() && !o.endpoint_combo_open)) && im.IsWindowFocused(im.FOCUSED_FLAGS_ROOT_AND_CHILD_WINDOWS) {
             if o.page == .Ssh || o.page == .Endpoints { onboarding_close(l, o) } else { o.page = .None; im.CloseCurrentPopup() }
         }
         #partial switch o.page {

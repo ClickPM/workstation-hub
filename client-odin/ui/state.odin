@@ -142,7 +142,8 @@ Ui_State :: struct {
     quick_actions: []Quick_Action_View,
     clipboard_hosts: []Clipboard_Host_View,
     clipboard_peer: cstring,
-    clipboard_settings_editable: bool,
+    clipboard_settings_master, clipboard_settings_text, clipboard_settings_image, clipboard_settings_editable: bool,
+    onboarding_available: bool,
     onboarding: Onboarding_View,
 }
 
