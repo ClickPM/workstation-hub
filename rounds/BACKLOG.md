@@ -135,5 +135,5 @@
   - **产品**：仅当同一 Windows 用户下的恶意或并发外部进程在微秒级窗口内将 `%LOCALAPPDATA%\workstation-hub\moonlight\hosts\<hash>\Moonlight Game Streaming Project` 替换为指向托管根外的 junction 时，才会绕过写入前路径校验；同用户进程原本即可直接访问 DPAPI `moonlight.state.dpapi` 与本机命名管道。
   - **技术**：`crates/ws-agent/src/stream.rs` 的 `prepare_host_portable_dir` 已在写入前逐层校验托管根/`hosts`/主机目录/子目录及 canonical 前缀并独占 `.ws-agent.lock`；彻底消除同用户文件系统 TOCTOU 需引入目录句柄绑定写入与替换（Windows `CreateFileW` + `SetFileInformationByHandle(FileRenameInfoEx)` / Unix `openat` + `renameat`）的新 `unsafe` FFI 或新依赖，超出当前威胁模型及规则 1/6 与审查边界，留待所有者按需立项评估。（R5 阶段二审查第 8 轮，2026-12-04）
 - **标题**：特制 ACL 同时允许删除标记文件却禁止删除空暂存目录及重建标记时，可能残留 0 字节空暂存目录
-  - **产品**：极端定制 ACL 下（允许删 `staging/init-*/.ws-agent-managed`，同时禁止删除该空目录与在其中新建文件），仅在权限恢复前残留一个 0 字节空目录；不含任何凭据或用户文件，不影响主机配对或串流。
+  - **产品**：极端定制 ACL 下（允许删 `staging/init-*/.ws-agent-managed`，同时禁止删除该空目录与在其中新建文件），可能残留一个不含文件的空目录；权限恢复后也不会自动清理，但不含任何凭据或用户文件，不影响主机配对或串流。
   - **技术**：`crates/ws-agent/src/stream.rs` 的 `remove_managed_staging_dir` 须先清空目录方可执行 `remove_dir`，失败时已按 `create_new` 尝试恢复 `.ws-agent-managed` 并向上报告恢复失败错误；因文件系统原语限制无法在目录内同时保持非空与可删，且不可放宽无标记目录校验，按审查边界记录于此待所有者评估。（R5 阶段二审查第 12 轮，2026-12-04）

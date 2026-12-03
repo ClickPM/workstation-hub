@@ -1,6 +1,6 @@
 # Round 05 — 阶段二：ws-ui 完整界面与 Devin Review 收口
 
-> 状态：进行中　里程碑：M2　分支：`round-05-ui`　基线：`58243d5b5704fd9806c62096b85faf69cf2814a9`（含 PR #5 / #6）
+> 状态：已完成开发、双机隔离验收与独立审查收口（2026-12-04，待现场验收、推送与合并授权）　里程碑：M2　分支：`round-05-ui`　基线：`58243d5b5704fd9806c62096b85faf69cf2814a9`（含 PR #5 / #6）
 
 ## 角色
 
@@ -165,6 +165,12 @@
 - **结论**：`findings: 2（high 2 / P2 0 / P3 0）` — 采纳整改 #1 及 #2 错误透出，特制 ACL 原语边界记 BACKLOG。
   1. `[high]` `crates/ws-agent/src/stream.rs:1133` `staging/` 扫描未限定 `init-*` 前缀可能回收用户复制到 `staging/backup` 的备份目录 → **采纳** → `MANAGED_STAGING_DIR_PREFIX = "init-"` 同时用于 `staging/` 扫描与 `remove_managed_staging_dir` 内部防线，`hosts/` 保持不做前缀分流；在 `cleanup_reclaims_marked_staging_dir_only_when_contents_are_expected` 中补充 `staging/backup` 保留回归断言。
   2. `[high]` `crates/ws-agent/src/stream.rs:937–953` 恢复 `.ws-agent-managed` 标记失败时错误被丢弃、特制 ACL 下无法同时保持非空与可删 → **采纳错误透出 + 原语边界记 BACKLOG** → 不再静默丢弃 `write_new_staging_file` 恢复错误，在返回错误中同时携带删除错误与恢复错误；定制 Windows ACL 同时允许删标记却禁止 `remove_dir` 与 `create_new` 属文件系统原语边界（最坏仅遗留 0 字节空目录且零凭据/用户数据风险），按审查边界记入 `rounds/BACKLOG.md`（P5）。
+
+### 第 13 轮（整改 diff `d34864b..HEAD`，基线 `390af90`，2026-12-04）— 审查收口
+
+- **执行器**：独立只读 T3 审查任务，`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`，非 CLIProxy）；审查前后核验 `HEAD=390af90c807bb8b0cca482a667902f5b35aeb40d`、`git status --porcelain` 均为空。
+- **结论**：`findings: 1（high 0 / P2 1 / P3 0）` — **代码 0 findings、high 清零，达到收口标准**。
+  1. `[P2]` `rounds/BACKLOG.md:138` 新增 ACL 边界条目误称「仅在权限恢复前残留」 → **采纳（纯文档修正）** → 按最小修复改为「可能残留一个不含文件的空目录；权限恢复后也不会自动清理」（未改代码；按 `AGENTS.md` 纯文档改动不再发复审）。
 
 ## 实测与现场批次
 
