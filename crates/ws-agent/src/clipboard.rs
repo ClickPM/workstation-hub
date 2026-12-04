@@ -335,6 +335,9 @@ type TransferObserver = Arc<dyn Fn(&str, &LocalClipboardEntry) + Send + Sync>;
 type CompletionNotifyHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[cfg(test)]
+type SnapshotHostHook = Arc<dyn Fn(usize) + Send + Sync>;
+
+#[cfg(test)]
 struct FileConfirmGate {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -405,7 +408,7 @@ pub struct ClipboardCoordinator {
     inner: Arc<StdMutex<Inner>>,
     /// 当前在途任务 `(host_id, job lease)`；与 registry 租约相互独立。
     active: StdMutex<Option<(String, ClipboardLease)>>,
-    /// 文件缓存操作门禁；锁屏清理等待在途写入退出后再执行。
+    /// 文件缓存操作门禁；锁屏磁盘清理等待在途写入退出后再执行。
     cache_lock: Arc<TokioMutex<()>>,
     jobs_tx: mpsc::Sender<Job>,
     jobs_rx: StdMutex<Option<mpsc::Receiver<Job>>>,
@@ -424,6 +427,8 @@ pub struct ClipboardCoordinator {
     platform_task_done_hook: StdMutex<Option<CompletionNotifyHook>>,
     #[cfg(test)]
     cache_maintenance_gate: StdMutex<Option<Arc<CacheMaintenanceGate>>>,
+    #[cfg(test)]
+    snapshot_host_hook: StdMutex<Option<SnapshotHostHook>>,
 }
 
 impl ClipboardCoordinator {
@@ -477,6 +482,8 @@ impl ClipboardCoordinator {
             platform_task_done_hook: StdMutex::new(None),
             #[cfg(test)]
             cache_maintenance_gate: StdMutex::new(None),
+            #[cfg(test)]
+            snapshot_host_hook: StdMutex::new(None),
         })
     }
 
@@ -503,36 +510,34 @@ impl ClipboardCoordinator {
         }
     }
 
-    /// Windows 锁屏：立即拒绝新任务并失效在途任务；缓存清空等待写入门禁释放。
+    /// Windows 锁屏：立即拒绝新任务、失效在途任务并清空内存元数据；
+    /// 磁盘缓存清空等待写入门禁释放，绝不提前清空活跃文件提交保护。
     pub fn on_session_locked(&self) {
         self.shutdown();
         {
             let mut inner = self.inner.lock().expect("clipboard inner");
             inner.session_locked = true;
+            inner.files.clear();
+            inner.recent.clear();
+            inner.high_water.clear();
+            inner.outbound_files.clear();
         }
         let root = self.registry.paths().clipboard_cache_dir();
         if let Ok(_guard) = self.cache_lock.try_lock() {
-            Self::clear_locked_cache(&root, &self.inner);
+            Self::clear_locked_cache_disk(&root);
         } else {
             let cache_lock = self.cache_lock.clone();
-            let inner = self.inner.clone();
             tokio::spawn(async move {
                 let _guard = cache_lock.lock().await;
-                Self::clear_locked_cache(&root, &inner);
+                Self::clear_locked_cache_disk(&root);
             });
         }
     }
 
-    fn clear_locked_cache(root: &std::path::Path, inner: &StdMutex<Inner>) {
+    fn clear_locked_cache_disk(root: &std::path::Path) {
         if let Err(error) = clipboard_cache::clear(root) {
             tracing::warn!(%error, "failed to clear clipboard cache on session lock");
         }
-        let mut inner = inner.lock().expect("clipboard inner");
-        inner.files.clear();
-        inner.active_file_commits.clear();
-        inner.recent.clear();
-        inner.high_water.clear();
-        inner.outbound_files.clear();
     }
 
     /// Windows 解锁：恢复自动拉取与手动拉取；缓存仍保持锁屏时的空状态。
@@ -871,6 +876,25 @@ impl ClipboardCoordinator {
                 auto_fetch_files: Some(host.clipboard.auto_fetch_files),
                 pending_files: Some(pending_files),
             });
+            #[cfg(test)]
+            {
+                let hook = self
+                    .snapshot_host_hook
+                    .lock()
+                    .expect("clipboard snapshot host hook")
+                    .clone();
+                if let Some(hook) = hook {
+                    hook(items.len());
+                }
+            }
+        }
+        // 路由遍历可能跨越锁屏：已收集的主机行也必须清除锁屏前元数据，
+        // 但保留主机身份与用户设置，供 UI 继续渲染。
+        if self.inner.lock().expect("clipboard inner").session_locked {
+            for item in &mut items {
+                item.recent.clear();
+                item.pending_files = Some(Vec::new());
+            }
         }
         trim_snapshot_file_budget(&mut items);
         SnapshotClipboard { items }

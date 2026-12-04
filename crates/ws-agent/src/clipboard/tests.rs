@@ -491,8 +491,10 @@ async fn locked_snapshot_is_empty_while_cache_cleanup_waits_for_maintenance() {
     {
         let inner = coord.inner.lock().unwrap();
         assert!(inner.session_locked);
-        assert_eq!(inner.recent.get("mac").unwrap().1.len(), 1);
-        assert_eq!(inner.files.get("mac").unwrap().len(), 1);
+        assert!(inner.recent.is_empty());
+        assert!(inner.files.is_empty());
+        assert!(inner.high_water.is_empty());
+        assert!(inner.outbound_files.is_empty());
     }
     let snapshot = tokio::time::timeout(Duration::from_secs(1), coord.snapshot(Some("mac")))
         .await
@@ -511,20 +513,87 @@ async fn locked_snapshot_is_empty_while_cache_cleanup_waits_for_maintenance() {
         .await
         .expect("cache maintenance must finish after release")
         .expect("cache maintenance join");
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let cleared = {
-                let inner = coord.inner.lock().unwrap();
-                inner.recent.is_empty() && inner.files.is_empty()
-            };
-            if cleared {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn full_snapshot_clears_metadata_when_lock_crosses_host_routes() {
+    let (root, reg, coord, peer, session, instance) =
+        setup_file_test_coord("snapshot-cross-host-lock").await;
+    let mut host_b = reg.get_host_config("mac").await.unwrap();
+    host_b.id = "mac-b".into();
+    host_b.label = "Mac B".into();
+    host_b.pinned_spki_sha256 = [2u8; 32].into();
+    host_b.ssh_bootstrap_target = "mac-b".into();
+    host_b.clipboard.text = false;
+    host_b.clipboard.image = true;
+    host_b.clipboard.auto_fetch_files = true;
+    reg.upsert_trusted_host(host_b).await.unwrap();
+
+    let lease_a = reg
+        .clipboard_hosts()
+        .await
+        .into_iter()
+        .find(|(host, _, _)| host.id == "mac")
+        .unwrap()
+        .2;
+    coord.record_entry("mac", &peer, &lease_a, test_entry(1));
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(81, 1, "before-lock.txt", 1),
+    );
+    assert_eq!(
+        coord
+            .inner
+            .lock()
+            .unwrap()
+            .recent
+            .get("mac")
+            .unwrap()
+            .1
+            .len(),
+        1
+    );
+    assert_eq!(
+        coord.inner.lock().unwrap().files.get("mac").unwrap().len(),
+        1
+    );
+
+    // 主机按配置顺序遍历；读完 A 后、读取 B 前触发锁屏，复现跨路由快照竞态。
+    let weak = Arc::downgrade(&coord);
+    *coord.snapshot_host_hook.lock().unwrap() = Some(Arc::new(move |hosts_read| {
+        if hosts_read == 1 {
+            weak.upgrade().expect("coordinator").on_session_locked();
         }
-    })
-    .await
-    .expect("lock cleanup must finish after cache maintenance releases its lock");
+    }));
+    let snapshot = coord.snapshot(None).await;
+    *coord.snapshot_host_hook.lock().unwrap() = None;
+
+    assert_eq!(snapshot.items.len(), 2);
+    let a = &snapshot.items[0];
+    assert_eq!(a.host_id, "mac");
+    assert!(a.enabled);
+    assert!(a.text);
+    assert!(a.image);
+    assert!(!a.supported);
+    assert_eq!(a.auto_fetch_files, Some(false));
+    assert!(a.recent.is_empty());
+    assert_eq!(a.pending_files, Some(Vec::new()));
+
+    let b = &snapshot.items[1];
+    assert_eq!(b.host_id, "mac-b");
+    assert!(b.enabled);
+    assert!(!b.text);
+    assert!(b.image);
+    assert!(!b.supported);
+    assert_eq!(b.auto_fetch_files, Some(true));
+    assert!(b.recent.is_empty());
+    assert_eq!(b.pending_files, Some(Vec::new()));
+
     reg.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
@@ -1220,6 +1289,125 @@ mod coord_dispatch_tests {
     }
 
     #[tokio::test]
+    async fn delayed_lock_cleanup_preserves_offer_received_after_unlock() {
+        let (root, reg, coord, _port, _seq, peer_id, route, _handler, srv) =
+            setup_live_clipboard_coord("lock-cleanup-post-unlock-offer").await;
+        let old_offer = file_offer(72, 1, "old.txt", 1);
+        let old_id = old_offer.offer_id;
+        coord.offer(
+            "mac".into(),
+            peer_id,
+            route.session_id,
+            route.instance_id,
+            old_offer,
+        );
+        let lease = reg
+            .clipboard_hosts()
+            .await
+            .into_iter()
+            .find(|(host, _, _)| host.id == "mac")
+            .unwrap()
+            .2;
+        coord.record_entry("mac", &peer_id, &lease, test_entry(1));
+        let cache = reg.paths().clipboard_cache_dir();
+        let old_dir = clipboard_cache::offer_dir(&cache, &peer_id, old_id);
+        std::fs::create_dir_all(clipboard_cache::files_dir(&old_dir)).unwrap();
+        std::fs::write(
+            clipboard_cache::files_dir(&old_dir).join("old.txt.part"),
+            b"x",
+        )
+        .unwrap();
+
+        let gate = Arc::new(CacheMaintenanceGate {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        *coord.cache_maintenance_gate.lock().unwrap() = Some(gate.clone());
+        let maintenance_coord = coord.clone();
+        let maintenance = tokio::spawn(async move {
+            maintenance_coord.maintain_cache().await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+            .await
+            .expect("cache maintenance must hold the cache lock");
+
+        // 锁屏只清对外元数据；仍在提交的文件必须由 RAII guard 继续保护。
+        let active_guard = ActiveFileGuard::new(&coord.inner, (peer_id, old_id));
+        coord.on_session_locked();
+        {
+            let inner = coord.inner.lock().unwrap();
+            assert!(inner.session_locked);
+            assert!(inner.files.is_empty());
+            assert!(inner.recent.is_empty());
+            assert!(inner.high_water.is_empty());
+            assert!(inner.outbound_files.is_empty());
+            assert!(inner.active_file_commits.contains(&(peer_id, old_id)));
+        }
+
+        coord.on_session_unlocked();
+        let new_offer = file_offer(73, 2, "new.txt", 1);
+        let new_id = new_offer.offer_id;
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(1),
+            coord.offer_authenticated(
+                "mac".into(),
+                peer_id,
+                route.session_id,
+                route.instance_id,
+                new_offer,
+            ),
+        )
+        .await
+        .expect("authenticated offer must not wait for cache maintenance");
+        assert!(accepted);
+        assert!(
+            coord
+                .inner
+                .lock()
+                .unwrap()
+                .files
+                .get("mac")
+                .unwrap()
+                .iter()
+                .any(|record| record.offer.offer_id == new_id)
+        );
+
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), maintenance)
+            .await
+            .expect("cache maintenance must finish after release")
+            .expect("cache maintenance join");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while old_dir.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("deferred lock cleanup must clear the old disk cache");
+        // 重新取得门禁证明延后的清理任务已完整退出，而不是仅在清盘后仍要继续改内存。
+        let cleanup_barrier = tokio::time::timeout(
+            Duration::from_secs(2),
+            coord.cache_lock.clone().lock_owned(),
+        )
+        .await
+        .expect("deferred lock cleanup must release the cache lock");
+        drop(cleanup_barrier);
+
+        let snapshot = coord.snapshot(Some("mac")).await;
+        let pending = snapshot.items[0].pending_files.as_ref().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].offer_id, new_id);
+        assert_eq!(pending[0].state, LocalClipboardFileState::Pending);
+        assert!(snapshot.items[0].recent.is_empty());
+
+        drop(active_guard);
+        assert!(coord.inner.lock().unwrap().active_file_commits.is_empty());
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn clipboard_delayed_offer_baseline_not_resampled() {
         let (root, reg, coord, port, seq, peer_id, route, handler, srv) =
             setup_live_clipboard_coord("baseline").await;
@@ -1906,27 +2094,22 @@ mod coord_dispatch_tests {
             std::fs::write(clipboard_cache::files_dir(dir).join("file.txt"), b"x").unwrap();
         }
         Arc::get_mut(&mut coord).unwrap().cache_max_bytes = 0;
-        // 清理任务先在门禁外发起；随后 offer 才进入 ActiveFileGuard。maintain_cache
+        // 清理 future 先在门禁外发起；随后 offer 才进入 ActiveFileGuard。maintain_cache
         // 必须等待门禁后在门禁内重新采样活跃集合，不能使用发起时的旧快照。
         let cache_guard = coord.cache_lock.clone().lock_owned().await;
-        let cleanup_coord = coord.clone();
-        let cleanup = tokio::spawn(async move {
-            cleanup_coord.maintain_cache().await;
-        });
-        let mut cleanup = pin!(cleanup);
+        let mut cleanup = pin!(coord.maintain_cache());
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
         assert!(
             matches!(cleanup.as_mut().poll(&mut context), Poll::Pending),
-            "cleanup task must be polled into the cache-lock wait before the active guard exists"
+            "cleanup future must be polled into the cache-lock wait before the active guard exists"
         );
         let guard = ActiveFileGuard::new(&coord.inner, (peer, active_id));
         assert!(coord.active_file_ids().contains(&(peer, active_id)));
         drop(cache_guard);
         tokio::time::timeout(Duration::from_secs(2), cleanup)
             .await
-            .expect("cache cleanup must wait for the writer gate")
-            .expect("cache cleanup join");
+            .expect("cache cleanup must wait for the writer gate");
         assert!(
             active_dir.exists(),
             "completed offer remains protected during finish"
