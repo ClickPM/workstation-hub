@@ -1123,13 +1123,14 @@ mod tests {
         let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let validation_ran = ran.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
         let mut started_tx = Some(started_tx);
         let validate = move || {
             let blocking_thread = std::thread::current().id();
             if let Some(tx) = started_tx.take() {
                 tx.send(blocking_thread).unwrap();
             }
-            std::thread::sleep(Duration::from_millis(120));
+            release_rx.recv().unwrap();
             validation_ran.fetch_add(1, Ordering::Relaxed);
             Ok(())
         };
@@ -1142,17 +1143,12 @@ mod tests {
         let blocking_thread = started_rx.await.unwrap();
         assert_ne!(blocking_thread, worker_thread);
 
-        // The current-thread runtime must keep progressing while the blocking pool sleeps.
+        // The current-thread runtime must keep progressing while validation is still blocked.
         let bypass = tokio::spawn(async { 42u8 });
-        assert_eq!(
-            tokio::time::timeout(Duration::from_millis(100), bypass)
-                .await
-                .expect("Tokio worker must not be blocked by validation")
-                .unwrap(),
-            42
-        );
+        assert_eq!(bypass.await.unwrap(), 42);
         assert_eq!(ran.load(Ordering::Relaxed), 0);
         assert!(!validation.is_finished());
+        release_tx.send(()).unwrap();
         drop(validation.await.unwrap().unwrap());
         assert_eq!(ran.load(Ordering::Relaxed), 1);
 

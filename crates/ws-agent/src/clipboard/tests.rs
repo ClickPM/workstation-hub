@@ -862,6 +862,8 @@ mod coord_dispatch_tests {
         pull_gate: StdMutex<Option<Arc<PullGate>>>,
         file_data: StdMutex<Option<Vec<u8>>>,
         data_connections: AtomicUsize,
+        read_applied: AtomicBool,
+        applied_gate: StdMutex<Option<Arc<PullGate>>>,
     }
 
     impl ServiceHandler for PullCounterHandler {
@@ -923,7 +925,16 @@ mod coord_dispatch_tests {
                 Arc::new(ws_core::clipboard_files::MemoryFile::new(data));
             let sources = vec![source];
             let _ = ws_core::clipboard_files::send_file_stream(&mut send, &sources, 0).await;
-            let _ = ws_core::clipboard::wait_applied(&mut recv).await;
+            if self.read_applied.load(Ordering::Acquire) {
+                let _ = ws_core::clipboard::wait_applied(&mut recv).await;
+            } else {
+                let gate = self.applied_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
+                conn.close(0u32.into(), b"test skip applied ack");
+            }
         }
     }
 
@@ -957,6 +968,8 @@ mod coord_dispatch_tests {
             pull_gate: StdMutex::new(None),
             file_data: StdMutex::new(None),
             data_connections: AtomicUsize::new(0),
+            read_applied: AtomicBool::new(true),
+            applied_gate: StdMutex::new(None),
         });
         let srv = serve(
             ServerConfig {
@@ -1409,6 +1422,235 @@ mod coord_dispatch_tests {
         reg.shutdown().await;
         srv.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn queued_manual_file_offer_expires_before_notification() {
+        let (root, reg, coord, _port, _seq, peer_id, route, _handler, srv) =
+            setup_live_clipboard_coord("queued-manual-expiry").await;
+        let offer = file_offer(31, 1, "a.txt", 1);
+        coord.offer(
+            "mac".into(),
+            peer_id,
+            route.session_id,
+            route.instance_id,
+            offer.clone(),
+        );
+        {
+            let mut inner = coord.inner.lock().unwrap();
+            let record = &mut inner.files.get_mut("mac").unwrap()[0];
+            record.state = LocalClipboardFileState::Failed;
+            record.expires = Instant::now() - Duration::from_millis(1);
+        }
+        let host = reg.get_host_config("mac").await.unwrap();
+        let handle = reg.active_channel_handle("mac").await.unwrap();
+        let registry_lease = reg
+            .clipboard_hosts()
+            .await
+            .into_iter()
+            .find(|(host, _, _)| host.id == "mac")
+            .unwrap()
+            .2;
+        let (notify_tx, mut notify_rx) = mpsc::channel(4);
+        coord
+            .process_file_offer(
+                OfferJob {
+                    host_id: "mac".into(),
+                    peer: peer_id,
+                    session: route.session_id,
+                    instance: route.instance_id,
+                    offer,
+                    expected_os_seq: 100,
+                },
+                &host,
+                &handle,
+                &route,
+                &registry_lease,
+                &notify_tx,
+            )
+            .await;
+        assert_eq!(
+            coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+            LocalClipboardFileState::Expired
+        );
+        assert_eq!(notify_rx.try_recv().ok().as_deref(), Some("mac"));
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn file_pull_refresh_expiry_is_terminal_expired_not_failure() {
+        let (root, reg, coord, port, _seq, peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("refresh-expiry").await;
+        let offer = file_offer(32, 1, "a.txt", 1);
+        coord.offer(
+            "mac".into(),
+            peer_id,
+            route.session_id,
+            route.instance_id,
+            offer,
+        );
+        let record = {
+            let mut inner = coord.inner.lock().unwrap();
+            let record = &mut inner.files.get_mut("mac").unwrap()[0];
+            record.state = LocalClipboardFileState::Pulling;
+            record.expires = Instant::now() - Duration::from_millis(1);
+            record.clone()
+        };
+        let handle = reg.active_channel_handle("mac").await.unwrap();
+        let registry_lease = reg
+            .clipboard_hosts()
+            .await
+            .into_iter()
+            .find(|(host, _, _)| host.id == "mac")
+            .unwrap()
+            .2;
+        let job_lease = ClipboardLease::new();
+        let (notify_tx, mut notify_rx) = mpsc::channel(4);
+        let completed = coord
+            .transfer_file_inner(
+                "mac",
+                &peer_id,
+                record,
+                &handle,
+                &route,
+                &registry_lease,
+                &job_lease,
+                port.sequence(),
+                &notify_tx,
+            )
+            .await;
+        assert!(!completed);
+        assert_eq!(
+            coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+            LocalClipboardFileState::Expired
+        );
+        assert_eq!(notify_rx.try_recv().ok().as_deref(), Some("mac"));
+        assert_eq!(handler.pulls.load(Ordering::SeqCst), 0);
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn file_apply_commit_survives_timeout_during_slow_finish() {
+        let (root, reg, _coord, _port, seq, peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("apply-timeout").await;
+        *handler.file_data.lock().unwrap() = Some(b"abcd".to_vec());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(crate::win32::clipboard::TestApplyGate {
+            started: StdMutex::new(Some(started_tx)),
+            release: StdMutex::new(Some(release_rx)),
+        });
+        let port = ClipboardPort::new_mock_with_apply_gate(seq, gate);
+        let mut coord = ClipboardCoordinator::new(reg.clone(), Some(port));
+        Arc::get_mut(&mut coord).unwrap().file_transfer_timeout = Duration::from_secs(1);
+        let offer = file_offer(33, 1, "a.bin", 4);
+        let offer_id = offer.offer_id;
+        coord.offer(
+            "mac".into(),
+            peer_id,
+            route.session_id,
+            route.instance_id,
+            offer,
+        );
+        let (notify_tx, mut notify_rx) = mpsc::channel(8);
+        let task_coord = coord.clone();
+        let task = tokio::spawn(async move {
+            task_coord
+                .process_file_pull("mac", offer_id, 100, &notify_tx)
+                .await;
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || started_rx.recv()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        // 提交事实已置位，但平台收尾仍被阻塞；让原传输截止时间明确过去。
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(!task.is_finished());
+        assert_eq!(
+            coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+            LocalClipboardFileState::Completed
+        );
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let record = coord.inner.lock().unwrap().files.get("mac").unwrap()[0].clone();
+        assert_eq!(record.state, LocalClipboardFileState::Completed);
+        assert_eq!(record.bytes_done, 4);
+        assert_eq!(notify_rx.try_recv().ok().as_deref(), Some("mac"));
+        assert_eq!(notify_rx.try_recv().ok().as_deref(), Some("mac"));
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn file_local_completion_survives_quic_confirmation_failure() {
+        let (root, reg, coord, port, _seq, peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("confirm-failure").await;
+        *handler.file_data.lock().unwrap() = Some(b"abc".to_vec());
+        handler.read_applied.store(false, Ordering::Release);
+        let applied_gate = Arc::new(PullGate {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        *handler.applied_gate.lock().unwrap() = Some(applied_gate.clone());
+        let confirm_gate = Arc::new(FileConfirmGate {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        *coord.file_confirm_gate.lock().unwrap() = Some(confirm_gate.clone());
+        let offer = file_offer(34, 1, "a.txt", 3);
+        let offer_id = offer.offer_id;
+        coord.offer(
+            "mac".into(),
+            peer_id,
+            route.session_id,
+            route.instance_id,
+            offer,
+        );
+        let (notify_tx, mut notify_rx) = mpsc::channel(8);
+        let task_coord = coord.clone();
+        let task = tokio::spawn(async move {
+            task_coord
+                .process_file_pull("mac", offer_id, port.sequence(), &notify_tx)
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), applied_gate.entered.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), confirm_gate.entered.notified())
+            .await
+            .unwrap();
+        let record = coord.inner.lock().unwrap().files.get("mac").unwrap()[0].clone();
+        assert_eq!(record.state, LocalClipboardFileState::Completed);
+        assert_eq!(record.bytes_done, 3);
+        assert_eq!(notify_rx.try_recv().ok().as_deref(), Some("mac"));
+        assert_eq!(notify_rx.try_recv().ok().as_deref(), Some("mac"));
+
+        // 确认尚未完成时先断开数据连接，再放行客户端确认；失败不得回写本地终态。
+        applied_gate.release.notify_one();
+        confirm_gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+            LocalClipboardFileState::Completed
+        );
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

@@ -703,12 +703,35 @@ mod tests {
         assert_eq!(items.len(), MAX_MDNS_DISCOVERED_PREFIXES);
     }
 
-    #[test]
-    fn aggregation_ignores_unavailable_ipv4_before_prefix_budget() {
-        let backend = FakeBackend {
-            interfaces: Vec::new(),
-            results: BTreeMap::new(),
-        };
+    #[tokio::test]
+    async fn scan_ignores_unavailable_ipv4_before_prefix_budget() {
+        use crate::check::CheckOptions;
+        use crate::paths::AgentPaths;
+        use crate::registry::RegistryConfig;
+        use ws_core::channel::{ChannelParams, ManualEnvironment};
+        use ws_core::identity::Identity;
+
+        let root = std::env::temp_dir().join(format!(
+            "wsh-discover-prefix-budget-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let registry = Arc::new(
+            HostRegistry::load_and_start(RegistryConfig {
+                paths,
+                identity: Identity::generate().unwrap(),
+                env: Arc::new(ManualEnvironment::new()),
+                channel_params: ChannelParams::default(),
+                capabilities: vec![],
+                check_options: CheckOptions::default(),
+                self_write_suppressor: None,
+                notifications: None,
+            })
+            .await
+            .unwrap(),
+        );
         let mut raw = BTreeMap::new();
         for index in 0..(MAX_MDNS_DISCOVERED_PREFIXES + 6) {
             let ip = if index % 2 == 0 {
@@ -725,10 +748,28 @@ mod tests {
             "ffffffffffffffff".into(),
             BTreeSet::from([SocketAddr::from((Ipv4Addr::new(192, 168, 2, 9), 7443))]),
         );
-        let items = aggregate_discoveries(raw, |addr| backend.classify(addr));
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].spki_prefix, "ffffffffffffffff");
-        assert_eq!(items[0].addrs[0].addr, "192.168.2.9:7443");
+        let service = DiscoveryService::with_backend(
+            registry.clone(),
+            Arc::new(FakeBackend {
+                interfaces: vec![crate::win32::egress::LocalIpv4Interface {
+                    ip: Ipv4Addr::new(192, 168, 2, 2),
+                    name: "Ethernet".into(),
+                    kind: LinkKind::Wired,
+                }],
+                results: raw,
+            }),
+        );
+        let result = service
+            .scan(&LocalDiscoverScanParams {
+                timeout_ms: Some(250),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].spki_prefix, "ffffffffffffffff");
+        assert_eq!(result.items[0].addrs[0].addr, "192.168.2.9:7443");
+        registry.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

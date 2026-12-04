@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{Mutex as TokioMutex, mpsc};
+use tokio::sync::{Mutex as TokioMutex, OwnedMutexGuard, mpsc};
 use ws_core::HostId;
 use ws_core::channel::{ChannelHandle, ClipboardRoute};
 use ws_core::client::connect_data;
@@ -248,6 +248,13 @@ struct Inner {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilePullRefresh {
+    Ready,
+    Expired,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilePullMode {
     Automatic,
     Manual,
@@ -297,8 +304,17 @@ enum Job {
     },
 }
 
-enum FileTransferOutcome {
-    Completed { bytes_done: u64 },
+struct PreparedFileApply<S> {
+    paths: Vec<PathBuf>,
+    send: S,
+    conn: ws_core::clipboard::DataConnection,
+    write_route: ClipboardRoute,
+    bytes_done: u64,
+    cache_guard: OwnedMutexGuard<()>,
+}
+
+enum FileTransferOutcome<S> {
+    Prepared(Box<PreparedFileApply<S>>),
     Expired { bytes_done: u64 },
 }
 
@@ -312,6 +328,12 @@ pub struct ClipboardPullError {
 }
 
 type TransferObserver = Arc<dyn Fn(&str, &LocalClipboardEntry) + Send + Sync>;
+
+#[cfg(test)]
+struct FileConfirmGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
 
 /// 当前任务租约的 RAII 清理：无论完成 / 超时 / 取消 / abort 路径退出，
 /// `active` 都被清空，绝不把失效任务留给下一次判定。
@@ -348,6 +370,10 @@ pub struct ClipboardCoordinator {
     on_transfer: Option<TransferObserver>,
     /// worker 启动后填入，用于把文件终态主动推给 UI。
     state_notify: StdMutex<Option<mpsc::Sender<String>>>,
+    #[cfg(test)]
+    file_transfer_timeout: Duration,
+    #[cfg(test)]
+    file_confirm_gate: StdMutex<Option<Arc<FileConfirmGate>>>,
 }
 
 impl ClipboardCoordinator {
@@ -388,6 +414,10 @@ impl ClipboardCoordinator {
             jobs_rx: StdMutex::new(Some(jobs_rx)),
             on_transfer: observer,
             state_notify: StdMutex::new(None),
+            #[cfg(test)]
+            file_transfer_timeout: FILE_TRANSFER_TIMEOUT,
+            #[cfg(test)]
+            file_confirm_gate: StdMutex::new(None),
         })
     }
 
@@ -1040,6 +1070,7 @@ impl ClipboardCoordinator {
     ) {
         let auto = should_auto_fetch(host, &job.offer);
         if !auto {
+            self.expire_file_if_due(&job.host_id, job.offer.offer_id);
             let _ = notify.send(job.host_id.clone()).await;
             return;
         }
@@ -1203,6 +1234,28 @@ impl ClipboardCoordinator {
         changed
     }
 
+    fn expire_file_if_due(&self, host_id: &str, offer_id: OfferId) -> bool {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().expect("clipboard inner");
+        let Some(record) = inner.files.get_mut(host_id).and_then(|records| {
+            records
+                .iter_mut()
+                .find(|record| record.offer.offer_id == offer_id)
+        }) else {
+            return false;
+        };
+        if record.expires > now
+            || !matches!(
+                record.state,
+                LocalClipboardFileState::Pending | LocalClipboardFileState::Failed
+            )
+        {
+            return false;
+        }
+        record.state = LocalClipboardFileState::Expired;
+        true
+    }
+
     fn try_set_file_pull_state(
         &self,
         host_id: &str,
@@ -1240,20 +1293,30 @@ impl ClipboardCoordinator {
         true
     }
 
-    fn refresh_file_pull_state(&self, host_id: &str, offer_id: OfferId, bytes_done: u64) -> bool {
+    fn refresh_file_pull_state(
+        &self,
+        host_id: &str,
+        offer_id: OfferId,
+        bytes_done: u64,
+    ) -> FilePullRefresh {
         let mut inner = self.inner.lock().expect("clipboard inner");
         let Some(record) = inner.files.get_mut(host_id).and_then(|records| {
             records
                 .iter_mut()
                 .find(|record| record.offer.offer_id == offer_id)
         }) else {
-            return false;
+            return FilePullRefresh::Unavailable;
         };
-        if record.expires <= Instant::now() || record.state != LocalClipboardFileState::Pulling {
-            return false;
+        if record.state != LocalClipboardFileState::Pulling {
+            return FilePullRefresh::Unavailable;
+        }
+        if record.expires <= Instant::now() {
+            record.state = LocalClipboardFileState::Expired;
+            record.bytes_done = bytes_done;
+            return FilePullRefresh::Expired;
         }
         record.bytes_done = bytes_done;
-        true
+        FilePullRefresh::Ready
     }
 
     fn set_file_state(
@@ -1396,18 +1459,40 @@ impl ClipboardCoordinator {
             }
             return false;
         }
-        if !self.refresh_file_pull_state(host_id, record.offer.offer_id, offset) {
-            let _ = notify.send(host_id.to_owned()).await;
-            return false;
+        match self.refresh_file_pull_state(host_id, record.offer.offer_id, offset) {
+            FilePullRefresh::Ready => {}
+            FilePullRefresh::Expired => {
+                self.set_file_state(
+                    host_id,
+                    record.offer.offer_id,
+                    LocalClipboardFileState::Expired,
+                    offset,
+                );
+                let _ = notify.send(host_id.to_owned()).await;
+                self.maintain_cache().await;
+                return false;
+            }
+            FilePullRefresh::Unavailable => {
+                let _ = notify.send(host_id.to_owned()).await;
+                return false;
+            }
         }
         let _ = notify.send(host_id.to_owned()).await;
         let registry2 = registry_lease.clone();
         let job2 = job_lease.clone();
-        let deadline = Instant::now() + FILE_TRANSFER_TIMEOUT;
+        let deadline = Instant::now() + {
+            #[cfg(test)]
+            {
+                self.file_transfer_timeout
+            }
+            #[cfg(not(test))]
+            {
+                FILE_TRANSFER_TIMEOUT
+            }
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         let applied = Arc::new(AtomicBool::new(false));
         let op_cancel = cancel.clone();
-        let op_applied = applied.clone();
         let op = async {
             crash::suppress_memory_dumps_for_clipboard();
             if port.sequence() != expected_seq || !registry2.live() || !job2.live() {
@@ -1510,57 +1595,14 @@ impl ClipboardCoordinator {
             {
                 return None;
             }
-            let apply_conn = conn.clone();
-            let apply_port = port.clone();
-            let apply_registry = registry2.clone();
-            let apply_job = job2.clone();
-            let apply_paths = paths.clone();
-            let apply_cancel = op_cancel.clone();
-            let apply_completed = op_applied.clone();
-            let (applied, cache_guard) = tokio::task::spawn_blocking(move || {
-                if apply_cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    return (false, cache_guard);
-                }
-                let apply_check = || {
-                    if Instant::now() >= deadline
-                        || apply_conn.close_reason().is_some()
-                        || !write_route.is_live()
-                        || apply_port.sequence() != expected_seq
-                    {
-                        return None;
-                    }
-                    let registry_guard = apply_registry.lock_live()?;
-                    let job_guard = apply_job.lock_live()?;
-                    Some((registry_guard, job_guard, write_route))
-                };
-                let applied = apply_port.apply_files(expected_seq, &apply_paths, apply_check);
-                if applied {
-                    apply_completed.store(true, Ordering::Release);
-                }
-                (applied, cache_guard)
-            })
-            .await
-            .ok()?;
-            let _cache_guard = cache_guard;
-            if !applied {
-                for path in paths {
-                    let _ = std::fs::remove_file(path);
-                }
-                return None;
-            }
-            let entry = LocalClipboardEntry {
-                kind: ws_proto::local::LocalClipboardEntryKind::File,
-                direction: ClipboardDirection::Incoming,
-                timestamp_ms: now_ms(),
-                total_bytes: record.offer.total_bytes,
-                hash_prefix: None,
-            };
-            self.record_entry(host_id, peer, registry_lease, entry);
-            let _ = send_applied(&mut send).await;
-            let _ = confirm_sent(&mut send).await;
-            Some(FileTransferOutcome::Completed {
+            Some(FileTransferOutcome::Prepared(Box::new(PreparedFileApply {
+                paths,
+                send,
+                conn,
+                write_route,
                 bytes_done: received,
-            })
+                cache_guard,
+            })))
         };
         let outcome = tokio::select! {
             biased;
@@ -1568,49 +1610,141 @@ impl ClipboardCoordinator {
             _ = registry_lease.invalidated() => None,
             _ = job_lease.invalidated() => None,
         };
-        let completed = matches!(outcome, Some(FileTransferOutcome::Completed { .. }))
-            || applied.load(Ordering::Acquire);
-        if !completed {
-            cancel.store(true, Ordering::Release);
-        }
-        if completed {
-            let bytes_done = match outcome {
-                Some(FileTransferOutcome::Completed { bytes_done }) => bytes_done,
-                _ => record.offer.total_bytes,
-            };
-            self.set_file_state(
-                host_id,
-                record.offer.offer_id,
-                LocalClipboardFileState::Completed,
-                bytes_done,
-            );
-            let _ = notify.send(host_id.to_owned()).await;
-            let mut active = self.active_file_ids();
-            active.insert((*peer, record.offer.offer_id));
-            let _ = clipboard_cache::cleanup(&root, &active, std::time::SystemTime::now());
-        } else {
-            match outcome {
-                Some(FileTransferOutcome::Expired { bytes_done }) => {
-                    if self.set_file_state(
-                        host_id,
-                        record.offer.offer_id,
-                        LocalClipboardFileState::Expired,
-                        bytes_done,
-                    ) {
-                        let _ = notify.send(host_id.to_owned()).await;
+        match outcome {
+            Some(FileTransferOutcome::Prepared(prepared)) => {
+                let PreparedFileApply {
+                    paths,
+                    mut send,
+                    conn,
+                    write_route,
+                    bytes_done,
+                    cache_guard,
+                } = *prepared;
+                let apply_conn = conn.clone();
+                let apply_port = port.clone();
+                let apply_registry = registry2.clone();
+                let apply_job = job2.clone();
+                let apply_paths = paths.clone();
+                let apply_cancel = cancel.clone();
+                let apply_completed = applied.clone();
+                let commit_inner = self.inner.clone();
+                let commit_host = host_id.to_owned();
+                let commit_offer = record.offer.offer_id;
+                let on_applied = move || {
+                    let mut inner = commit_inner.lock().expect("clipboard inner");
+                    if let Some(record) = inner.files.get_mut(&commit_host).and_then(|records| {
+                        records
+                            .iter_mut()
+                            .find(|record| record.offer.offer_id == commit_offer)
+                    }) {
+                        record.state = LocalClipboardFileState::Completed;
+                        record.bytes_done = bytes_done;
                     }
-                }
-                None => {
+                };
+                // 平台提交一旦开始就必须等待其退出：外层超时 / 取消只能停止等待，
+                // 绝不能把仍在提交或已经写入 OS 的传输误判为 Failed。
+                let (apply_returned, _cache_guard) = match tokio::task::spawn_blocking(move || {
+                    if apply_cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        return (false, cache_guard);
+                    }
+                    let apply_check = || {
+                        if Instant::now() >= deadline
+                            || apply_conn.close_reason().is_some()
+                            || !write_route.is_live()
+                            || apply_port.sequence() != expected_seq
+                        {
+                            return None;
+                        }
+                        let registry_guard = apply_registry.lock_live()?;
+                        let job_guard = apply_job.lock_live()?;
+                        Some((registry_guard, job_guard, write_route))
+                    };
+                    let applied = apply_port.apply_files(
+                        expected_seq,
+                        &apply_paths,
+                        &apply_completed,
+                        on_applied,
+                        apply_check,
+                    );
+                    (applied, cache_guard)
+                })
+                .await
+                {
+                    Ok((applied, guard)) => (applied, Some(guard)),
+                    Err(_) => (false, None),
+                };
+                let completed = apply_returned || applied.load(Ordering::Acquire);
+                if !completed {
+                    cancel.store(true, Ordering::Release);
+                    for path in paths {
+                        let _ = std::fs::remove_file(path);
+                    }
                     self.ensure_file_failure(host_id, record.offer.offer_id, notify)
                         .await;
+                    self.maintain_cache().await;
+                    return false;
                 }
-                Some(FileTransferOutcome::Completed { .. }) => unreachable!("completed above"),
+
+                // 本地终态与通知先于任何 QUIC 确认；确认失败 / 超时不得改写 Completed。
+                self.set_file_state(
+                    host_id,
+                    record.offer.offer_id,
+                    LocalClipboardFileState::Completed,
+                    bytes_done,
+                );
+                let _ = notify.send(host_id.to_owned()).await;
+                let entry = LocalClipboardEntry {
+                    kind: ws_proto::local::LocalClipboardEntryKind::File,
+                    direction: ClipboardDirection::Incoming,
+                    timestamp_ms: now_ms(),
+                    total_bytes: record.offer.total_bytes,
+                    hash_prefix: None,
+                };
+                self.record_entry(host_id, peer, registry_lease, entry);
+                let mut active = self.active_file_ids();
+                active.insert((*peer, record.offer.offer_id));
+                let _ = clipboard_cache::cleanup(&root, &active, std::time::SystemTime::now());
+                if Instant::now() < deadline {
+                    #[cfg(test)]
+                    let confirm_gate = self
+                        .file_confirm_gate
+                        .lock()
+                        .expect("clipboard confirm gate")
+                        .clone();
+                    #[cfg(test)]
+                    if let Some(gate) = confirm_gate {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
+                    let _ =
+                        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+                            let _ = send_applied(&mut send).await;
+                            let _ = confirm_sent(&mut send).await;
+                        })
+                        .await;
+                }
+                true
+            }
+            Some(FileTransferOutcome::Expired { bytes_done }) => {
+                if self.set_file_state(
+                    host_id,
+                    record.offer.offer_id,
+                    LocalClipboardFileState::Expired,
+                    bytes_done,
+                ) {
+                    let _ = notify.send(host_id.to_owned()).await;
+                }
+                self.maintain_cache().await;
+                false
+            }
+            None => {
+                cancel.store(true, Ordering::Release);
+                self.ensure_file_failure(host_id, record.offer.offer_id, notify)
+                    .await;
+                self.maintain_cache().await;
+                false
             }
         }
-        if !completed {
-            self.maintain_cache().await;
-        }
-        completed
     }
 
     #[allow(clippy::too_many_arguments)]

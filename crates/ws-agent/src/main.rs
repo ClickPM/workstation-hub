@@ -1352,9 +1352,9 @@ mod daemon {
                         .host_active
                         .insert(host_id.clone(), active);
                     if !active {
-                        self.clipboard
-                            .on_control_disconnected_and_notify(&host_id)
-                            .await;
+                        // 文件终态同步更新；下面复用 emit_clipboard_upsert 广播，
+                        // 不再向剪贴板通知队列重复发送并承担其背压。
+                        self.clipboard.on_control_disconnected(&host_id);
                         let mut meta_guard = self.host_meta.lock().expect("host_meta");
                         if let Some(entry) = meta_guard.get_mut(&host_id)
                             && let Some(ref mut ss) = entry.sunshine

@@ -10,6 +10,7 @@
 //! 5. 同表示回环抑制统一走 [`is_recent`] 助手；测试必须走同一调用缝。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
@@ -69,6 +70,15 @@ pub struct ClipboardPort {
     pub state: Arc<StdMutex<WinWriteState>>,
     #[cfg(test)]
     test_seq: Option<Arc<std::sync::atomic::AtomicU32>>,
+    #[cfg(test)]
+    test_apply_gate: Option<Arc<TestApplyGate>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestApplyGate {
+    pub(crate) started: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
+    pub(crate) release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl ClipboardPort {
@@ -83,6 +93,8 @@ impl ClipboardPort {
             state,
             #[cfg(test)]
             test_seq: None,
+            #[cfg(test)]
+            test_apply_gate: None,
         }
     }
 
@@ -94,6 +106,22 @@ impl ClipboardPort {
             changes,
             state: Default::default(),
             test_seq: Some(seq),
+            test_apply_gate: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_mock_with_apply_gate(
+        seq: Arc<std::sync::atomic::AtomicU32>,
+        gate: Arc<TestApplyGate>,
+    ) -> Self {
+        let (_tx, changes) = watch::channel(seq.load(std::sync::atomic::Ordering::Relaxed));
+        Self {
+            hwnd_raw: 0,
+            changes,
+            state: Default::default(),
+            test_seq: Some(seq),
+            test_apply_gate: Some(gate),
         }
     }
 
@@ -140,9 +168,11 @@ impl ClipboardPort {
         &self,
         expected: u32,
         paths: &[PathBuf],
+        applied: &AtomicBool,
+        on_applied: impl FnOnce(),
         allowed: impl FnOnce() -> Option<G>,
     ) -> bool {
-        imp::apply_files(self, expected, paths, allowed)
+        imp::apply_files(self, expected, paths, applied, on_applied, allowed)
     }
 
     /// 阻塞式原子应用远端载荷；调用方必须在 `spawn_blocking` 中使用。
@@ -1116,11 +1146,26 @@ pub(crate) mod imp {
         port: &ClipboardPort,
         expected: u32,
         paths: &[PathBuf],
+        applied: &AtomicBool,
+        on_applied: impl FnOnce(),
         allowed: impl FnOnce() -> Option<G>,
     ) -> bool {
         #[cfg(test)]
         if port.test_seq.is_some() {
-            return allowed().is_some();
+            if allowed().is_none() {
+                return false;
+            }
+            applied.store(true, Ordering::Release);
+            on_applied();
+            if let Some(gate) = &port.test_apply_gate {
+                if let Some(tx) = gate.started.lock().ok().and_then(|mut tx| tx.take()) {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = gate.release.lock().ok().and_then(|mut rx| rx.take()) {
+                    let _ = rx.recv();
+                }
+            }
+            return true;
         }
         let Some(body) = encode_hdrop(paths) else {
             return false;
@@ -1160,6 +1205,9 @@ pub(crate) mod imp {
         {
             return false;
         }
+        // OS 已实际接收 CF_HDROP；后续元数据 / 防回环收尾不得撤销这一提交事实。
+        applied.store(true, Ordering::Release);
+        on_applied();
         let seq = sequence_number();
         drop(_guard);
         let entries: Vec<ClipEntry> = paths

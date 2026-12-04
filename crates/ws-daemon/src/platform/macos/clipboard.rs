@@ -609,6 +609,36 @@ fn read_xattr(path: &Path, name: &str) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// 在 AppKit 主线程提交文件发布；`changeCount()` 返回后必须再次检查同一截止时间，
+/// 避免同步查询跨越截止后仍执行破坏性的 `clearContents()`。
+fn commit_file_publish<N, C, W, R>(
+    expected: i64,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    now: N,
+    change_count: C,
+    clear_contents: W,
+    write_objects: R,
+) -> bool
+where
+    N: Fn() -> Instant,
+    C: FnOnce() -> i64,
+    W: FnOnce(),
+    R: FnOnce() -> bool,
+{
+    if now() >= deadline || cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    if change_count() != expected {
+        return false;
+    }
+    if now() >= deadline || cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    clear_contents();
+    write_objects()
+}
+
 /// 全部文件落盘并打来源标记后，在 AppKit 主线程发布 `public.file-url` 与私有 origin 标记。
 /// 临写前由服务层撤销守卫包裹最后一次 changeCount 复核。
 pub(crate) async fn publish_files(
@@ -655,17 +685,17 @@ pub(crate) async fn publish_files(
                 .collect::<Vec<_>>();
             let objects = NSArray::<ProtocolObject<dyn NSPasteboardWriting>>::from_slice(&refs);
             let mut write = || {
-                if Instant::now() >= deadline || cancel.load(Ordering::Acquire) {
-                    return false;
-                }
-                if pb.changeCount() as i64 != expected {
-                    return false;
-                }
-                pb.clearContents();
-                if !pb.writeObjects(&objects) {
-                    return false;
-                }
-                true
+                commit_file_publish(
+                    expected,
+                    deadline,
+                    &cancel,
+                    Instant::now,
+                    || pb.changeCount() as i64,
+                    || {
+                        pb.clearContents();
+                    },
+                    || pb.writeObjects(&objects),
+                )
             };
             if !commit(&mut write) {
                 return false;
@@ -805,6 +835,62 @@ mod tests {
         .await;
         assert!(!applied);
         assert!(!called.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn file_publish_rechecks_deadline_after_change_count() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let now = std::cell::Cell::new(Instant::now());
+        let cleared = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicBool::new(false));
+        let clear_flag = cleared.clone();
+        let write_flag = written.clone();
+        let applied = commit_file_publish(
+            7,
+            deadline,
+            &AtomicBool::new(false),
+            || now.get(),
+            || {
+                now.set(deadline);
+                7
+            },
+            || clear_flag.store(true, Ordering::Release),
+            || {
+                write_flag.store(true, Ordering::Release);
+                true
+            },
+        );
+        assert!(!applied);
+        assert!(!cleared.load(Ordering::Acquire));
+        assert!(!written.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn file_publish_rechecks_cancel_after_change_count() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cleared = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicBool::new(false));
+        let clear_flag = cleared.clone();
+        let write_flag = written.clone();
+        let query_cancel = cancel.clone();
+        let applied = commit_file_publish(
+            9,
+            Instant::now() + Duration::from_secs(1),
+            &cancel,
+            Instant::now,
+            || {
+                query_cancel.store(true, Ordering::Release);
+                9
+            },
+            || clear_flag.store(true, Ordering::Release),
+            || {
+                write_flag.store(true, Ordering::Release);
+                true
+            },
+        );
+        assert!(!applied);
+        assert!(!cleared.load(Ordering::Acquire));
+        assert!(!written.load(Ordering::Acquire));
     }
 
     #[test]
