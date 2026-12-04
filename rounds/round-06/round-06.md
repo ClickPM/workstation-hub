@@ -223,6 +223,19 @@
   12. `[P2]` 发送端阻塞校验测试顺序等待导致假通过 → **采纳** → 改为单线程 Tokio runtime 下验证旁路任务在 120 ms 阻塞期间完成且线程 ID 独立于 worker。
   13. `[P2]` macOS `.offer-meta` 落盘清理与发布前指纹重采样在 Tokio worker 同步执行 → **采纳** → 移入 `spawn_blocking` 且缓存修改阶段携带 owned permit。
 
+### 第 5 轮（整改 diff `1e8b972..HEAD`，基线 `0f3ebd6`，2026-12-04）
+
+- **执行器与只读核验**：`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`），任务书 `.review/runs/20261204-231603-1219-review.prompt.md`；审查前后核验 `HEAD = 0f3ebd6176ce7fd6887ae3dba750490daddf24b1`、`git status --porcelain` 均为空。
+- **结论**：`findings: 8（high 5 / P2 3 / P3 0）`（Odin 侧 0 finding）— 全部 8 条均采纳做最小精准修复并补回归单测，整改提交 `fd5debb`（R5-A Rust）：
+  1. `[high]` Windows 已写入 `CF_HDROP` 后在返回前超时被外层误判 `Failed` → **采纳** → `CF_HDROP` 写入成功瞬间置 `applied` 并同步落本地 `Completed`，平台提交移出可取消 `select!` 等已开始阻塞任务退出后再判定。
+  2. `[high]` Windows 本地 `Completed` 被推迟到 QUIC 确认之后 → **采纳** → 本地 `Completed` 与完成通知先于 QUIC 确认落定，QUIC 确认改为有截止的尽力发送且不回写本地终态。
+  3. `[high]` Windows 两个到期路径漏写 `Expired` → **采纳** → 手动出队分支与 `refresh_file_pull_state` 均把已到期 `Pending`/`Failed`/`Pulling` 显式转为 `Expired`（保留已有终态）。
+  4. `[high]` macOS `changeCount()` 查询跨过发布截止后仍执行写入 → **采纳** → 抽取 `commit_file_publish` 在 `changeCount()` 返回后、`clearContents()` 前复核同一 `deadline` 与取消标记。
+  5. `[high]` macOS LRU 淘汰其他 peer 目录误清当前 peer 内存 `published` 记录 → **采纳** → 仅当被淘汰路径精确等于 `self.offer_dir(offer_id)` 时才移除内存记录。
+  6. `[P2]` Windows 断连重复通知并给注册表桥接施加背压 → **采纳** → 断连分支同步更新文件状态后复用分支已有 `emit_clipboard_upsert`，移除重复 `send().await`。
+  7. `[P2]` mDNS 跨接口前缀配额测试未走 `DiscoveryService::scan` → **采纳** → 改为经 fake backend + `DiscoveryService::scan` 喂入 70 个无效前缀与 1 个合法 LAN 前缀验证。
+  8. `[P2]` 单线程 Tokio 阻塞校验测试依赖 120 ms 墙钟睡眠 → **采纳** → 改为 `oneshot + std::sync::mpsc` 确定性信号同步与线程 ID 断言。
+
 ## 失败处理
 
 同一验收项针对性整改后连续 2 次验证仍不过 → 写 `rounds/round-06/BLOCKED.md` 停下呼人，禁止放宽验收标准。
@@ -270,6 +283,10 @@
 - **第 4 轮审查整改后三平台全量复测（2026-12-04，提交 `003be19` / `e12811d`）**：
   - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**494 passed / 0 failed**）；`odin test client-odin/ipc` **63/63 通过（0 泄漏）**；`odin test client-odin/ui` **16/16 通过（0 泄漏）**；`client-odin/build.ps1` 普通与 `-Diagnostics` 均 **0 warnings / 0 errors**；Diagnostics smoke **10/10 通过**；`client-odin/ui/theme.odin` 相对 4A 收口 SHA `173df51` 为 **0 行 diff**。
   - **Mac mini (macOS)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**662 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
+  - **Arch Linux 130 (Linux x86_64)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**613 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
+- **第 5 轮审查整改后三平台全量复测（2026-12-04，提交 `fd5debb`）**：
+  - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**498 passed / 0 failed**）；Odin 未变动（延续 `003be19` 验证：IPC 63/63、UI 16/16、0 泄漏、构建 0 warning、smoke 10/10、`theme.odin` 0 diff）。
+  - **Mac mini (macOS)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**665 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
   - **Arch Linux 130 (Linux x86_64)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**613 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
 - **待现场批次（需真人在双机桌面前完成，不把未做当通过）**：
   - Win ↔ Mac 桌面资源管理器 / Finder 原生 `CF_HDROP` / `public.file-url` 真实文件复制粘贴、大文件断点续传中断恢复、`Zone.Identifier` / `com.apple.quarantine` 实机右键/属性检查及真机锁屏清空验证；
