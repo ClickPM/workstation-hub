@@ -520,6 +520,10 @@ live_policy_editor_degrade_deleted :: proc(c: ^Live_Client) {
 live_policy_editor_preserve_dirty :: proc(c: ^Live_Client) -> bool {
 	e := &c.policy_editor
 	if !e.dirty do return false
+	// A snapshot taken during an in-flight save may legitimately omit the old
+	// id (for example after a rename). Wait for the matching put response before
+	// deciding that the remote deleted the draft's target.
+	if e.saving do return true
 	if e.is_new || find_policy(c, e.selected_id) != nil do return true
 	live_policy_editor_degrade_deleted(c)
 	return true
@@ -930,6 +934,7 @@ live_handle_r6_policy_response :: proc(c: ^Live_Client, resp: Response_Envelope)
 				policy_state_destroy(&summary)
 				e.validation = .Invalid
 				policy_editor_set_message(e, "保存响应无效，草稿已保留")
+				if c.seq != 0 do live_policy_editor_reconcile_snapshot(c)
 			}
 		} else {
 			e.validation = .Invalid
@@ -938,6 +943,10 @@ live_handle_r6_policy_response :: proc(c: ^Live_Client, resp: Response_Envelope)
 			} else {
 				policy_editor_set_message(e, "保存失败，草稿已保留")
 			}
+			// The snapshot that followed resync may already have removed the old
+			// target. Reconcile only now that the save request has settled and a
+			// post-resync snapshot is available.
+			if c.seq != 0 do live_policy_editor_reconcile_snapshot(c)
 		}
 		c.dirty = true
 		return true

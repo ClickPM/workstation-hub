@@ -302,18 +302,20 @@ r6_policy_resync_preserves_dirty_draft_and_refreshes_baseline :: proc(t: ^testin
 	c.policy_editor.debounce_text = clone_str("700")
 	c.policy_editor.dirty = true
 	c.policy_editor.validating = true
-	c.policy_editor.validate_request = {}
-	c.policy_editor.validate_request[0] = 9
+	validate_request := c.policy_editor.validate_request
+	validate_request[0] = 9
+	c.policy_editor.validate_request = validate_request
 	c.policy_editor.saving = true
-	c.policy_editor.request = {}
-	c.policy_editor.request[0] = 8
+	request := c.policy_editor.request
+	request[0] = 8
+	c.policy_editor.request = request
 
 	testing.expect(t, live_client_handle_frame(&c, r6_resync_fixture()), "resync applies")
 	testing.expect_value(t, len(c.policies), 0)
 	testing.expect(t, c.policy_editor.dirty && !c.policy_editor.draft.enabled, "resync preserves unsaved edits")
 	testing.expect_value(t, c.policy_editor.debounce_text, "700")
-	testing.expect(t, !c.policy_editor.validating && !c.policy_editor.saving, "resync clears in-flight sync markers")
-	testing.expect(t, c.policy_editor.validate_request == [16]u8{} && c.policy_editor.request == [16]u8{}, "resync clears stale request ids")
+	testing.expect(t, c.policy_editor.validating && c.policy_editor.saving, "resync preserves in-flight sync markers on the same pipe")
+	testing.expect(t, c.policy_editor.validate_request == validate_request && c.policy_editor.request == request, "resync preserves in-flight request ids")
 
 	updated_raw := r6_policy_summary_fixture_with_coalesce("selected-rule", "master_usb_arrived", true, 900)
 	updated_snapshot := r6_policy_snapshot_fixture(2, [][]u8{updated_raw})
@@ -323,6 +325,11 @@ r6_policy_resync_preserves_dirty_draft_and_refreshes_baseline :: proc(t: ^testin
 	testing.expect_value(t, c.policy_editor.debounce_text, "700")
 	testing.expect_value(t, c.policies[0].coalesce_ms, u64(900))
 
+	// Simulate the preserved requests settling before resetting the draft.
+	c.policy_editor.validating = false
+	c.policy_editor.saving = false
+	c.policy_editor.validate_request = {}
+	c.policy_editor.request = {}
 	live_policy_editor_reset(&c)
 	testing.expect(t, !c.policy_editor.dirty && c.policy_editor.draft.enabled, "reset uses the refreshed snapshot baseline")
 	testing.expect_value(t, c.policy_editor.debounce_text, "900")
@@ -379,6 +386,119 @@ r6_policy_resync_deleted_target_preserves_draft_as_new :: proc(t: ^testing.T) {
 	testing.expect(t, !c.policy_editor.draft.enabled, "deleted-target fallback preserves user fields")
 	testing.expect_value(t, c.policy_editor.debounce_text, "800")
 	testing.expect(t, strings.contains(c.policy_editor.message, "远端删除") && strings.contains(c.policy_editor.message, "草稿已保留"), "deleted-target fallback explains the safe state")
+}
+
+@(test)
+r6_policy_rename_put_survives_resync_snapshot :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	c.policy_page_open = true
+	initial_reader := cbor_reader_init(r6_policy_summary_fixture("old-rule", "master_usb_arrived", true))
+	initial, initial_ok := decode_policy_state(&initial_reader)
+	testing.expect(t, initial_ok, "initial policy fixture decodes")
+	append(&c.policies, initial)
+	policy_editor_load_state(&c, &c.policies[0])
+
+	delete(c.policy_editor.draft.id)
+	c.policy_editor.draft.id = clone_str("renamed-rule")
+	c.policy_editor.draft.enabled = false
+	c.policy_editor.dirty = true
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+
+	live_policy_editor_put(&c)
+	request := c.policy_editor.request
+	testing.expect(t, c.policy_editor.saving, "rename save is in flight")
+	testing.expect(t, live_client_handle_frame(&c, r6_resync_fixture()), "resync applies")
+	testing.expect(t, c.policy_editor.saving && c.policy_editor.request == request, "resync keeps the save response associated")
+
+	renamed_raw := r6_policy_summary_fixture("renamed-rule", "master_usb_arrived", false)
+	testing.expect(t, live_client_handle_frame(&c, r6_policy_snapshot_fixture(2, [][]u8{renamed_raw})), "renamed snapshot applies")
+	testing.expect_value(t, len(c.policies), 1)
+	testing.expect_value(t, c.policies[0].id, "renamed-rule")
+	testing.expect_value(t, c.policy_editor.selected_id, "old-rule")
+	testing.expect_value(t, c.policy_editor.draft.id, "renamed-rule")
+	testing.expect(t, c.policy_editor.saving && c.policy_editor.dirty, "snapshot defers deletion fallback until put settles")
+	testing.expect(t, !strings.contains(c.policy_editor.message, "远端删除"), "no premature remote-deletion report")
+
+	live_handle_response(&c, Response_Envelope{request_id = request, method = "policy.put", ok = true, result_raw = renamed_raw})
+	testing.expect_value(t, c.policy_editor.selected_id, "renamed-rule")
+	testing.expect_value(t, c.policy_editor.original_id, "renamed-rule")
+	testing.expect_value(t, c.policy_editor.draft.id, "renamed-rule")
+	testing.expect(t, !c.policy_editor.dirty && !c.policy_editor.saving && !c.policy_editor.is_new, "successful rename becomes the clean selected baseline")
+	testing.expect_value(t, c.policy_editor.message, "")
+	testing.expect_value(t, len(c.policies), 1)
+}
+
+@(test)
+r6_policy_failed_put_after_resync_reconciles_deleted_target :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	c.policy_page_open = true
+	initial_reader := cbor_reader_init(r6_policy_summary_fixture("old-rule", "master_usb_arrived", true))
+	initial, initial_ok := decode_policy_state(&initial_reader)
+	testing.expect(t, initial_ok, "initial policy fixture decodes")
+	append(&c.policies, initial)
+	policy_editor_load_state(&c, &c.policies[0])
+
+	delete(c.policy_editor.draft.id)
+	c.policy_editor.draft.id = clone_str("renamed-rule")
+	c.policy_editor.draft.enabled = false
+	delete(c.policy_editor.debounce_text)
+	c.policy_editor.debounce_text = clone_str("800")
+	c.policy_editor.dirty = true
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+
+	live_policy_editor_put(&c)
+	request := c.policy_editor.request
+	testing.expect(t, live_client_handle_frame(&c, r6_resync_fixture()), "resync applies")
+	other_raw := r6_policy_summary_fixture("other-rule", "master_lid_closed", true)
+	testing.expect(t, live_client_handle_frame(&c, r6_policy_snapshot_fixture(2, [][]u8{other_raw})), "snapshot without the original target applies")
+	testing.expect(t, c.policy_editor.saving && !c.policy_editor.is_new, "failed save has not settled yet")
+	testing.expect_value(t, c.policy_editor.selected_id, "old-rule")
+	testing.expect(t, !strings.contains(c.policy_editor.message, "远端删除"), "deletion fallback remains deferred")
+
+	live_handle_response(&c, Response_Envelope{request_id = request, method = "policy.put", ok = false, err_code = "conflict"})
+	testing.expect(t, !c.policy_editor.saving && c.policy_editor.request == [16]u8{}, "failed put settles the request")
+	testing.expect(t, c.policy_editor.is_new && c.policy_editor.dirty && c.policy_editor.editable, "failed put reconciles the missing original as a preserved new draft")
+	testing.expect_value(t, c.policy_editor.selected_id, "")
+	testing.expect_value(t, c.policy_editor.original_id, "")
+	testing.expect_value(t, c.policy_editor.draft.id, "renamed-rule")
+	testing.expect(t, !c.policy_editor.draft.enabled, "failed put preserves edited fields")
+	testing.expect_value(t, c.policy_editor.debounce_text, "800")
+	testing.expect(t, strings.contains(c.policy_editor.message, "远端删除") && strings.contains(c.policy_editor.message, "草稿已保留"), "failed put reports the confirmed remote deletion")
+	testing.expect_value(t, len(c.policies), 1)
+	testing.expect_value(t, c.policies[0].id, "other-rule")
+}
+
+@(test)
+r6_policy_disconnect_clears_in_flight_save :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	initial_reader := cbor_reader_init(r6_policy_summary_fixture("selected-rule", "master_usb_arrived", true))
+	initial, initial_ok := decode_policy_state(&initial_reader)
+	testing.expect(t, initial_ok, "initial policy fixture decodes")
+	append(&c.policies, initial)
+	policy_editor_load_state(&c, &c.policies[0])
+	c.policy_editor.draft.enabled = false
+	c.policy_editor.dirty = true
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+
+	live_policy_editor_put(&c)
+	testing.expect(t, c.policy_editor.saving, "save is in flight before disconnect")
+	live_client_handle_disconnect(&c)
+	testing.expect(t, !c.connected, "disconnect marks the client offline")
+	testing.expect(t, !c.policy_editor.saving && !c.policy_editor.deleting && !c.policy_editor.reloading, "disconnect clears all busy request state")
+	testing.expect(t, c.policy_editor.request == [16]u8{} && c.policy_editor.validate_request == [16]u8{}, "disconnect clears stale request ids")
+	testing.expect_value(t, c.policy_editor.draft.id, "")
 }
 
 @(test)

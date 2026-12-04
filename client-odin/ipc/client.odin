@@ -246,7 +246,9 @@ live_client_handle_frame :: proc(c: ^Live_Client, payload: []u8) -> bool {
 		live_clear_r5(c)
 		live_clear_r6_discover(c)
 		live_clear_r6_clipboard(c)
-		live_reset_r6_policy_sync(c)
+		// A resync is subscription-cache invalidation on the same live pipe, not a
+		// disconnect: keep policy mutation/validation request associations alive so
+		// their responses can still settle. True disconnects clear them below.
 		live_clear_clipboard_privacy(c)
 		live_invalidate_endpoint_evidence(c)
 		c.seq = 0
