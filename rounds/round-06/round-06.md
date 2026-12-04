@@ -258,6 +258,16 @@
   3. `[high]` 准备阶段超时后脱离等待的任务仍持有 `cache_guard` → **采纳** → `cache_guard` 保留在异步外层，赢得 `Preparing -> Aborted` CAS 后立即释放门禁；补回归测试验证旧准备任务保持阻塞时锁屏清理立即取得门禁清空缓存。
   4. `[high]` 并发 LRU 清理仍可用旧快照误删提交收尾中的目录 → **采纳** → `maintain_cache` 先取得 `cache_lock` 再采样最新活跃集合并将 owned 门禁移入 `spawn_blocking`，消除唯一重入调用点，补旧快照回归测试。
 
+### 第 8 轮（整改 diff `4f7d8b3..HEAD`，基线 `1b9527b`，2026-12-05）
+
+- **执行器与只读核验**：`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`），任务书 `.review/runs/20261205-003747-381-review.prompt.md`；审查前后核验 `HEAD = 1b9527b95cb8bf2ea1a0f019f98a9ffedac18b74`、`git status --porcelain` 均为空。
+- **结论**：`findings: 5（high 2 / P2 3 / P3 0）` — 全部 5 条均采纳整改（提交 `600c741`，仅涉及 `crates/ws-agent/src/clipboard.rs` 与 `clipboard/tests.rs`）：
+  1. `[high]` 缓存门禁把整个 registry 通知桥和同连接取消请求堵在文件传输后面 → **采纳** → 移除 `offer_authenticated` 与 `pull_file` 对 `maintain_cache().await` 的同步等待，保留启动、周期及写入结束后的维护，补持锁立即返回回归测试。
+  2. `[high]` 空闲 LRU 扫描与锁屏重叠时 UI 快照仍返回旧剪贴板状态 → **采纳** → 在 `recent_and_pending_file_offers` 同一次 `Inner` 加锁内检查 `session_locked`，锁屏时立即返回空 `recent` 与空 `pending_files`，补锁屏与真实 `maintain_cache` 重叠回归测试。
+  3. `[P2]` 租约释放回归会先卡死快照到达不了超时探测 → **采纳** → 先跑带超时租约探测（超时先放行平台线程再 panic），确认释放后再在慢收尾仍阻塞时读快照。
+  4. `[P2]` 准备超时测试未等脱离任务退出即读提交计数 → **采纳** → 增测试钩子 `platform_task_done_hook`，有界等待阻塞任务退出后再断言零提交。
+  5. `[P2]` LRU 回归测试未严格证明清理任务已停在等门禁处 → **采纳** → 持门禁期间以 `pin!` 显式轮询一次 `cleanup.as_mut().poll(...)` 确认 `Poll::Pending` 后再创建 `ActiveFileGuard`。
+
 ## 失败处理
 
 同一验收项针对性整改后连续 2 次验证仍不过 → 写 `rounds/round-06/BLOCKED.md` 停下呼人，禁止放宽验收标准。
@@ -318,6 +328,9 @@
   - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**502 passed / 0 failed**）；Odin 未变动（延续 `003be19` 验证：IPC 63/63、UI 16/16、0 泄漏、构建 0 warning、smoke 10/10、`theme.odin` 0 diff）。
   - **Mac mini (macOS)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**665 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443` PID `1257`）。
   - **Arch Linux 130 (Linux x86_64)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**613 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
+- **第 8 轮审查整改后复测（2026-12-05，提交 `600c741`，仅改 `crates/ws-agent/src/clipboard.rs` 与 `clipboard/tests.rs`）**：
+  - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（含剪贴板定向测试 **58/58 通过**）；Odin 未变动（延续 `003be19` 验证：IPC 63/63、UI 16/16、0 泄漏、构建 0 warning、smoke 10/10、`theme.odin` 0 diff）。
+  - **Mac mini / Arch Linux 130**：本轮仅改动 Windows `ws-agent` 剪贴板两文件（`ws-daemon` / `ws-core` / `ws-proto` 0 改动），且执行时 ROG 已离开办公室网段（处于家庭 WLAN `192.168.3.186`、Tailscale 停止），`192.168.100.169` 与 `192.168.100.130` SSH 不可达；两台非 Windows 目标机延续第 7 轮提交 `254949d` 的全绿实测记录（Mac 665 passed / Linux 613 passed），后续回到办公室网段或连回 Tailscale 后可顺手补跑一轮最终确认。
 - **待现场批次（需真人在双机桌面前完成，不把未做当通过）**：
   - Win ↔ Mac 桌面资源管理器 / Finder 原生 `CF_HDROP` / `public.file-url` 真实文件复制粘贴、大文件断点续传中断恢复、`Zone.Identifier` / `com.apple.quarantine` 实机右键/属性检查及真机锁屏清空验证；
   - 真实桌面 `ws-ui.exe` 画板 07/08 交互点击与跨机 CPace 完整 UI 联调体验确认。
