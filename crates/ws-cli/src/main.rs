@@ -34,10 +34,15 @@ commands:
   ws trust remove <spki>
   ws pair open [--ttl <sec>]
   ws pair close
+  ws discover [--timeout <250..5000>]
   ws clipboard status [host_id]
   ws clipboard recent [host_id]
-  ws clipboard settings <host_id> [--enabled true|false] [--text true|false] [--image true|false]
+  ws clipboard settings <host_id> [--enabled true|false] [--text true|false] [--image true|false] [--auto-fetch-files true|false]
+  ws clipboard pull <host_id> <offer_id>
   ws clipboard cancel <host_id>
+  ws policy list
+  ws policy reload
+  ws policy delete <id>
   ws stream pair <host_id> [--timeout <1..30>]
   ws stream start <host_id> [--mode windowed|borderless] [--resolution <WxH>] [--fps <N>] [--bitrate <kbps>] [--absolute-mouse] [--monitor <id>]
   ws stream stop <host_id> [--end-remote]
@@ -86,12 +91,21 @@ enum Command {
         ttl_s: u32,
     },
     PairClose,
+    Discover {
+        timeout_ms: Option<u32>,
+    },
     ClipboardStatus {
         host_id: Option<String>,
         recent_only: bool,
     },
     ClipboardSettings(ws_proto::local::LocalClipboardSettingsParams),
     ClipboardCancel(ws_proto::local::LocalClipboardCancelParams),
+    ClipboardPull(ws_proto::local::LocalClipboardPullParams),
+    PolicyList,
+    PolicyReload,
+    PolicyDelete {
+        id: String,
+    },
     StreamPair {
         host_id: String,
         timeout_s: Option<u32>,
@@ -156,6 +170,8 @@ fn parse_cli(args: &[String]) -> Result<(GlobalOpts, Command), String> {
         "trust" => parse_trust(&rest[1..])?,
         "pair" => parse_pair(&rest[1..])?,
         "clipboard" => parse_clipboard(&rest[1..])?,
+        "discover" => parse_discover(&rest[1..])?,
+        "policy" => parse_policy(&rest[1..])?,
         "stream" => parse_stream(&rest[1..])?,
         "-h" | "--help" => Command::Help,
         other => return Err(format!("unknown command '{other}'\n{USAGE}")),
@@ -167,6 +183,23 @@ fn valid_host_id(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('-')
 }
 
+fn decode_offer_id(value: &str) -> Result<[u8; 16], String> {
+    if value.len() != 32 {
+        return Err("offer_id must be 32 hex characters".into());
+    }
+    let mut out = [0u8; 16];
+    for (index, byte) in out.iter_mut().enumerate() {
+        if !value.as_bytes()[index * 2].is_ascii_hexdigit()
+            || !value.as_bytes()[index * 2 + 1].is_ascii_hexdigit()
+        {
+            return Err("offer_id must be 32 hex characters".into());
+        }
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|_| "invalid offer_id".to_owned())?;
+    }
+    Ok(out)
+}
+
 fn parse_bool_flag(flag: &str, val: &str) -> Result<bool, String> {
     match val {
         "true" => Ok(true),
@@ -174,6 +207,35 @@ fn parse_bool_flag(flag: &str, val: &str) -> Result<bool, String> {
         other => Err(format!(
             "invalid {flag} value '{other}' (expected true|false)"
         )),
+    }
+}
+
+fn parse_discover(args: &[String]) -> Result<Command, String> {
+    match args {
+        [] => Ok(Command::Discover { timeout_ms: None }),
+        [flag, value] if flag == "--timeout" => {
+            let timeout_ms = value
+                .parse::<u32>()
+                .map_err(|_| "--timeout requires an integer in 250..=5000".to_owned())?;
+            if !(250..=5000).contains(&timeout_ms) {
+                return Err("--timeout must be in 250..=5000".into());
+            }
+            Ok(Command::Discover {
+                timeout_ms: Some(timeout_ms),
+            })
+        }
+        _ => Err("usage: ws discover [--timeout <250..5000>]".into()),
+    }
+}
+
+fn parse_policy(args: &[String]) -> Result<Command, String> {
+    match args {
+        [sub] if sub == "list" => Ok(Command::PolicyList),
+        [sub] if sub == "reload" => Ok(Command::PolicyReload),
+        [sub, id] if sub == "delete" && valid_host_id(id) => {
+            Ok(Command::PolicyDelete { id: id.clone() })
+        }
+        _ => Err("usage: ws policy list|reload|delete <id>".into()),
     }
 }
 
@@ -203,6 +265,7 @@ fn parse_clipboard(args: &[String]) -> Result<Command, String> {
             let mut enabled = None;
             let mut text = None;
             let mut image = None;
+            let mut auto_fetch_files = None;
             let mut i = 1usize;
             while i < rest.len() {
                 let flag = rest[i].as_str();
@@ -210,6 +273,7 @@ fn parse_clipboard(args: &[String]) -> Result<Command, String> {
                     "--enabled" => (&mut enabled, "--enabled"),
                     "--text" => (&mut text, "--text"),
                     "--image" => (&mut image, "--image"),
+                    "--auto-fetch-files" => (&mut auto_fetch_files, "--auto-fetch-files"),
                     other => {
                         return Err(format!(
                             "unknown flag for clipboard settings: {other}\n{USAGE}"
@@ -225,9 +289,10 @@ fn parse_clipboard(args: &[String]) -> Result<Command, String> {
                 *slot = Some(parse_bool_flag(name, val)?);
                 i += 2;
             }
-            if enabled.is_none() && text.is_none() && image.is_none() {
+            if enabled.is_none() && text.is_none() && image.is_none() && auto_fetch_files.is_none()
+            {
                 return Err(format!(
-                    "clipboard settings requires at least one of --enabled/--text/--image\n{USAGE}"
+                    "clipboard settings requires at least one setting flag\n{USAGE}"
                 ));
             }
             Ok(Command::ClipboardSettings(
@@ -236,10 +301,22 @@ fn parse_clipboard(args: &[String]) -> Result<Command, String> {
                     enabled,
                     text,
                     image,
-                    auto_fetch_files: None,
+                    auto_fetch_files,
                 },
             ))
         }
+        "pull" => match rest {
+            [host_id, offer_id] if valid_host_id(host_id) && valid_host_id(offer_id) => {
+                let offer_id = ws_proto::wire::ids::OfferId::from(decode_offer_id(offer_id)?);
+                Ok(Command::ClipboardPull(
+                    ws_proto::local::LocalClipboardPullParams {
+                        host_id: host_id.clone(),
+                        offer_id,
+                    },
+                ))
+            }
+            _ => Err("usage: ws clipboard pull <host_id> <offer_id>".into()),
+        },
         "cancel" => match rest {
             [id] if valid_host_id(id) => Ok(Command::ClipboardCancel(
                 ws_proto::local::LocalClipboardCancelParams {
@@ -1657,9 +1734,34 @@ mod win_client {
                 match res {
                     Ok(state) => {
                         println!(
-                            "{} enabled={} text={} image={} supported={}",
-                            state.host_id, state.enabled, state.text, state.image, state.supported
+                            "{} enabled={} text={} image={} auto_fetch_files={} supported={}",
+                            state.host_id,
+                            state.enabled,
+                            state.text,
+                            state.image,
+                            state.auto_fetch_files.unwrap_or(false),
+                            state.supported
                         );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::ClipboardPull(params) => {
+                let res = encode_params!(&params).and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::ClipboardPull,
+                        Some(raw),
+                        ws_proto::local::LocalClipboardPullResult
+                    )
+                });
+                match res {
+                    Ok(result) => {
+                        println!("offer={:?} status={:?}", result.offer_id, result.status);
                         0
                     }
                     Err(e) => {
@@ -1681,6 +1783,102 @@ mod win_client {
                     Ok(res) => {
                         println!("cancelled={}", res.cancelled);
                         0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::Discover { timeout_ms } => {
+                let res = encode_params!(&ws_proto::local::LocalDiscoverScanParams { timeout_ms })
+                    .and_then(|raw| {
+                        call_decode!(
+                            &mut client,
+                            LocalMethod::DiscoverScan,
+                            Some(raw),
+                            ws_proto::local::LocalDiscoverResult
+                        )
+                    });
+                match res {
+                    Ok(result) => {
+                        for item in result.items {
+                            let bound = item.bound_host_id.as_deref().unwrap_or("unbound");
+                            println!("{} bound={bound}", item.spki_prefix);
+                            for addr in item.addrs {
+                                println!(
+                                    "  {} {:?} {}",
+                                    addr.addr,
+                                    addr.runtime_kind,
+                                    addr.egress_interface.unwrap_or_default()
+                                );
+                            }
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::PolicyList => {
+                match call_decode!(
+                    &mut client,
+                    LocalMethod::PolicyList,
+                    None,
+                    ws_proto::local::LocalPolicyListResult
+                ) {
+                    Ok(result) => {
+                        for rule in result.rules {
+                            println!(
+                                "{} trigger={} enabled={} actions={}",
+                                rule.id,
+                                rule.trigger,
+                                rule.enabled.unwrap_or(false),
+                                rule.actions_count
+                            );
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::PolicyReload => {
+                match call_decode!(
+                    &mut client,
+                    LocalMethod::PolicyReload,
+                    None,
+                    ws_proto::local::LocalPolicyReloadResult
+                ) {
+                    Ok(result) => {
+                        println!("rules_loaded={}", result.rules_loaded);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::PolicyDelete { id } => {
+                let res =
+                    encode_params!(&ws_proto::local::LocalPolicyDeleteParams { id: id.clone() })
+                        .and_then(|raw| {
+                            call_decode!(
+                                &mut client,
+                                LocalMethod::PolicyDelete,
+                                Some(raw),
+                                ws_proto::local::LocalPolicyDeleteResult
+                            )
+                        });
+                match res {
+                    Ok(result) => {
+                        println!("deleted={} id={id}", result.deleted);
+                        if result.deleted { 0 } else { 1 }
                     }
                     Err(e) => {
                         eprintln!("ws: {e}");
@@ -1926,6 +2124,52 @@ mod tests {
         assert_eq!(
             parse_cli(&args(&["pair", "close"])).unwrap().1,
             Command::PairClose
+        );
+    }
+
+    #[test]
+    fn parse_cli_r6_discover_clipboard_and_policy_commands() {
+        assert_eq!(
+            parse_cli(&args(&["discover"])).unwrap().1,
+            Command::Discover { timeout_ms: None }
+        );
+        assert_eq!(
+            parse_cli(&args(&["discover", "--timeout", "250"]))
+                .unwrap()
+                .1,
+            Command::Discover {
+                timeout_ms: Some(250)
+            }
+        );
+        assert!(parse_cli(&args(&["discover", "--timeout", "249"])).is_err());
+        assert!(parse_cli(&args(&["discover", "--timeout", "5001"])).is_err());
+        let offer = "0123456789abcdef0123456789abcdef";
+        assert!(matches!(
+            parse_cli(&args(&["clipboard", "pull", "mac", offer]))
+                .unwrap()
+                .1,
+            Command::ClipboardPull(_)
+        ));
+        assert!(parse_cli(&args(&["clipboard", "pull", "mac", "bad"])).is_err());
+        assert!(matches!(
+            parse_cli(&args(&["clipboard", "settings", "mac", "--auto-fetch-files", "true"])).unwrap().1,
+            Command::ClipboardSettings(params) if params.auto_fetch_files == Some(true)
+        ));
+        assert_eq!(
+            parse_cli(&args(&["policy", "list"])).unwrap().1,
+            Command::PolicyList
+        );
+        assert_eq!(
+            parse_cli(&args(&["policy", "reload"])).unwrap().1,
+            Command::PolicyReload
+        );
+        assert_eq!(
+            parse_cli(&args(&["policy", "delete", "lid-rule"]))
+                .unwrap()
+                .1,
+            Command::PolicyDelete {
+                id: "lid-rule".into()
+            }
         );
     }
 

@@ -8,8 +8,8 @@
 //! 3. **256 有界订阅队列与溢出重同步**：每订阅者维护长度上限为 [`SUBSCRIBER_QUEUE_LEN`]（256）的
 //!    增量队列；溢出时清空积压增量，按顺序下发 [`ResyncRequired`] 与最新全量 [`StateSnapshot`]，
 //!    慢速 UI 客户端绝不反压阻塞 `ws-agent`。
-//! 4. **R4 / R5 方法路由边界**：`stream.*`（R4）与 `clipboard.status|settings|cancel`（R5）已接入 `LocalService`；R6（`clipboard.pull`、`trust.pair_open`）及
-//!    daemon 专属 `trust.add_client` 一律返回 `ErrorCode::NotSupported`；未知方法返回 `UnknownMethod`。
+//! 4. **R4–R6 方法路由边界**：`stream.*`、`clipboard.*`、`discover.*`、`hosts.pair_cpace` 与
+//!    策略编辑方法均接入 `LocalService`；daemon 专属 `trust.add_client` / `trust.pair_*` 返回 `not_supported`。
 
 use crate::bootstrap::BootstrapObserver;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -27,16 +27,19 @@ use ws_proto::frame::{MAX_CONTROL_FRAME_LEN, decode_payload, encode_frame, parse
 use ws_proto::local::{
     LocalBootstrapProgress, LocalCancelBootstrapParams, LocalCancelBootstrapResult,
     LocalChannelForceParams, LocalChannelForceResult, LocalClipboardCancelParams,
-    LocalClipboardCancelResult, LocalClipboardSettingsParams, LocalClipboardState,
-    LocalClipboardStatusParams, LocalClipboardStatusResult, LocalDisplayEnsureCaptureTargetParams,
-    LocalDisplayListParams, LocalDisplayListResult, LocalDisplayReadVcpParams,
-    LocalDisplaySetVcpParams, LocalDisplaySetVcpResult, LocalHello, LocalHostPrivacyStatusParams,
-    LocalHostPrivacyStatusResult, LocalHostsBootstrapParams, LocalHostsBootstrapResult,
-    LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult,
-    LocalHostsPutEndpointsParams, LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams,
-    LocalHostsRemoveResult, LocalMessage, LocalMethod, LocalPolicyCheckEnableParams,
-    LocalPolicyCheckEnableResult, LocalPolicyListResult, LocalPolicyReloadResult,
-    LocalPolicyRuleSummary, LocalPolicySetEnabledParams, LocalRequest, LocalResponse,
+    LocalClipboardCancelResult, LocalClipboardPullParams, LocalClipboardPullResult,
+    LocalClipboardSettingsParams, LocalClipboardState, LocalClipboardStatusParams,
+    LocalClipboardStatusResult, LocalDiscoverResult, LocalDiscoverScanParams,
+    LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams, LocalDisplayListResult,
+    LocalDisplayReadVcpParams, LocalDisplaySetVcpParams, LocalDisplaySetVcpResult, LocalHello,
+    LocalHostPrivacyStatusParams, LocalHostPrivacyStatusResult, LocalHostsBootstrapParams,
+    LocalHostsBootstrapResult, LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult,
+    LocalHostsPairCpaceParams, LocalHostsPairCpaceResult, LocalHostsPutEndpointsParams,
+    LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult,
+    LocalMessage, LocalMethod, LocalPolicyCheckEnableParams, LocalPolicyCheckEnableResult,
+    LocalPolicyDeleteParams, LocalPolicyDeleteResult, LocalPolicyListResult, LocalPolicyPutParams,
+    LocalPolicyReloadResult, LocalPolicyRuleSummary, LocalPolicySetEnabledParams,
+    LocalPolicyValidateParams, LocalPolicyValidateResult, LocalRequest, LocalResponse,
     LocalStreamPairParams, LocalStreamPairResult, LocalStreamStartParams, LocalStreamStartResult,
     LocalStreamStopParams, LocalStreamStopResult, LocalSubscribeResult, LocalTrustListResult,
     LocalTrustRemoveParams, LocalTrustRemoveResult, ResyncRequired, SUBSCRIBER_QUEUE_LEN,
@@ -100,6 +103,29 @@ pub trait SnapshotProvider: Send + Sync {
 pub trait LocalService: SnapshotProvider {
     /// `hosts.list`。
     fn hosts_list(&self) -> BoxFuture<'_, Result<LocalHostsListResult, WireError>>;
+    /// `discover.scan`（R6，默认未接线）。
+    fn discover_scan(
+        &self,
+        _params: LocalDiscoverScanParams,
+    ) -> BoxFuture<'_, Result<LocalDiscoverResult, WireError>> {
+        Box::pin(async { Err(wire_err(ErrorCode::NotSupported, "discover.scan not wired")) })
+    }
+    /// `discover.list`（R6，默认未接线）。
+    fn discover_list(&self) -> BoxFuture<'_, Result<LocalDiscoverResult, WireError>> {
+        Box::pin(async { Err(wire_err(ErrorCode::NotSupported, "discover.list not wired")) })
+    }
+    /// `hosts.pair_cpace`（R6，默认未接线）。
+    fn hosts_pair_cpace(
+        &self,
+        _params: LocalHostsPairCpaceParams,
+    ) -> BoxFuture<'_, Result<LocalHostsPairCpaceResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "hosts.pair_cpace not wired",
+            ))
+        })
+    }
     /// `hosts.put`。
     fn hosts_put(
         &self,
@@ -217,6 +243,32 @@ pub trait LocalService: SnapshotProvider {
             ))
         })
     }
+    /// `policy.validate`（R6，默认未接线）。
+    fn policy_validate(
+        &self,
+        _params: LocalPolicyValidateParams,
+    ) -> BoxFuture<'_, Result<LocalPolicyValidateResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "policy.validate not wired",
+            ))
+        })
+    }
+    /// `policy.put`（R6，默认未接线）。
+    fn policy_put(
+        &self,
+        _params: LocalPolicyPutParams,
+    ) -> BoxFuture<'_, Result<LocalPolicyRuleSummary, WireError>> {
+        Box::pin(async { Err(wire_err(ErrorCode::NotSupported, "policy.put not wired")) })
+    }
+    /// `policy.delete`（R6，默认未接线）。
+    fn policy_delete(
+        &self,
+        _params: LocalPolicyDeleteParams,
+    ) -> BoxFuture<'_, Result<LocalPolicyDeleteResult, WireError>> {
+        Box::pin(async { Err(wire_err(ErrorCode::NotSupported, "policy.delete not wired")) })
+    }
     /// `trust.list`。
     fn trust_list(&self) -> BoxFuture<'_, Result<LocalTrustListResult, WireError>>;
     /// `trust.remove`。
@@ -257,6 +309,18 @@ pub trait LocalService: SnapshotProvider {
             Err(wire_err(
                 ErrorCode::NotSupported,
                 "clipboard.cancel not wired",
+            ))
+        })
+    }
+    /// `clipboard.pull`（R6，默认返回 `not_supported`）。
+    fn clipboard_pull(
+        &self,
+        _params: LocalClipboardPullParams,
+    ) -> BoxFuture<'_, Result<LocalClipboardPullResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "clipboard.pull not wired",
             ))
         })
     }
@@ -310,6 +374,32 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
     let method = req.method;
     let outcome: Result<RawCbor, WireError> = match method {
         LocalMethod::HostsList => service.hosts_list().await.and_then(|r| encode_result(&r)),
+        LocalMethod::DiscoverScan => {
+            let parsed = match req.params.as_ref() {
+                Some(raw) => decode_raw::<LocalDiscoverScanParams>(raw).map_err(|e| {
+                    wire_err(ErrorCode::InvalidParams, format!("invalid params: {e}"))
+                }),
+                None => Ok(LocalDiscoverScanParams { timeout_ms: None }),
+            };
+            match parsed {
+                Ok(p) => service
+                    .discover_scan(p)
+                    .await
+                    .and_then(|r| encode_result(&r)),
+                Err(e) => Err(e),
+            }
+        }
+        LocalMethod::DiscoverList => service
+            .discover_list()
+            .await
+            .and_then(|r| encode_result(&r)),
+        LocalMethod::HostsPairCpace => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .hosts_pair_cpace(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
         LocalMethod::HostsPut => match decode_required_params(req.params.as_ref()) {
             Ok(p) => service.hosts_put(p).await.and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
@@ -439,6 +529,24 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
                 .and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
         },
+        LocalMethod::PolicyValidate => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .policy_validate(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::PolicyPut => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service.policy_put(p).await.and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::PolicyDelete => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .policy_delete(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
         LocalMethod::TrustList => service.trust_list().await.and_then(|r| encode_result(&r)),
         LocalMethod::TrustRemove => match decode_required_params(req.params.as_ref()) {
             Ok(p) => service
@@ -476,6 +584,13 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
                 .and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
         },
+        LocalMethod::ClipboardPull => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .clipboard_pull(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
         LocalMethod::StreamPair => match decode_required_params(req.params.as_ref()) {
             Ok(p) => service.stream_pair(p).await.and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
@@ -491,20 +606,13 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
             Ok(p) => service.stream_stop(p).await.and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
         },
-        // 02 § 4.1 明确约定：R6 方法及 daemon 专属方法在 R5 agent 侧返回 not_supported。
-        LocalMethod::DiscoverScan
-        | LocalMethod::DiscoverList
-        | LocalMethod::HostsPairCpace
-        | LocalMethod::PolicyValidate
-        | LocalMethod::PolicyPut
-        | LocalMethod::PolicyDelete
-        | LocalMethod::ClipboardPull
-        | LocalMethod::TrustPairOpen
-        | LocalMethod::TrustPairClose
-        | LocalMethod::TrustAddClient => Err(wire_err(
-            ErrorCode::NotSupported,
-            "method is not supported by ws-agent in this milestone",
-        )),
+        // daemon 专属信任管理与未知方法；R6 agent 方法已在上方接线。
+        LocalMethod::TrustPairOpen | LocalMethod::TrustPairClose | LocalMethod::TrustAddClient => {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "method is only supported by the daemon local IPC",
+            ))
+        }
         LocalMethod::StateSubscribe => Err(wire_err(
             ErrorCode::Internal,
             "state.subscribe must be handled by connection loop",
@@ -1505,14 +1613,10 @@ mod tests {
         };
         assert!(resp.outcome.is_ok());
 
-        // 2. R5 / R6 与 daemon 专属方法一律返回 NotSupported。
-        for (idx, method) in [
-            LocalMethod::ClipboardPull,
-            LocalMethod::TrustPairOpen,
-            LocalMethod::TrustAddClient,
-        ]
-        .into_iter()
-        .enumerate()
+        // 2. daemon 专属方法在 agent 侧返回 NotSupported。
+        for (idx, method) in [LocalMethod::TrustPairOpen, LocalMethod::TrustAddClient]
+            .into_iter()
+            .enumerate()
         {
             send_msg(
                 &mut client,
@@ -1530,11 +1634,12 @@ mod tests {
             assert_eq!(resp.outcome.unwrap_err().code, ErrorCode::NotSupported);
         }
 
-        // 2b. R4 stream.* 方法缺参返回 InvalidParams。
+        // 2b. R4 / R6 方法缺参返回 InvalidParams。
         for (idx, method) in [
             LocalMethod::StreamPair,
             LocalMethod::StreamStart,
             LocalMethod::StreamStop,
+            LocalMethod::ClipboardPull,
         ]
         .into_iter()
         .enumerate()

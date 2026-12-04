@@ -140,6 +140,75 @@ fn clipboard_interlaced_png_explicitly_rejected() {
 }
 
 #[test]
+fn hdrop_parser_accepts_only_complete_bounded_lists() {
+    fn wide_hdrop(paths: &[&str]) -> Vec<u8> {
+        let mut out = vec![0u8; 20];
+        out[..4].copy_from_slice(&20u32.to_le_bytes());
+        out[16..20].copy_from_slice(&1u32.to_le_bytes());
+        for path in paths {
+            for unit in path.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out.extend_from_slice(&0u16.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+    let bytes = wide_hdrop(&["C:\\tmp\\a.txt", "D:\\tmp\\b.txt"]);
+    assert_eq!(
+        imp::parse_hdrop_paths(&bytes).unwrap(),
+        vec![
+            PathBuf::from("C:\\tmp\\a.txt"),
+            PathBuf::from("D:\\tmp\\b.txt")
+        ]
+    );
+    let mut truncated = bytes.clone();
+    truncated.pop();
+    truncated.pop();
+    assert!(imp::parse_hdrop_paths(&truncated).is_none());
+    let mut bad_offset = bytes.clone();
+    bad_offset[..4].copy_from_slice(&4u32.to_le_bytes());
+    assert!(imp::parse_hdrop_paths(&bad_offset).is_none());
+}
+
+#[test]
+fn file_capture_rejects_directories_hardlinks_and_unsafe_names() {
+    let root = std::env::temp_dir().join(format!(
+        "wsh-hdrop-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    assert!(ws_core::clipboard_files::validate_regular_file(&root).is_err());
+    let file = root.join("ok.txt");
+    std::fs::write(&file, b"ok").unwrap();
+    assert!(ws_core::clipboard_files::validate_regular_file(&file).is_ok());
+    let hard = root.join("hard.txt");
+    std::fs::hard_link(&file, &hard).unwrap();
+    assert!(ws_core::clipboard_files::validate_regular_file(&hard).is_err());
+    assert!(ws_core::clipboard_files::sanitize_file_name("bad:name.txt").is_err());
+    assert!(ws_core::clipboard_files::sanitize_file_name("CON.txt").is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn file_capture_rejects_symlinks_when_available() {
+    let root = std::env::temp_dir().join(format!(
+        "wsh-hdrop-link-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("ok.txt");
+    let link = root.join("link.txt");
+    std::fs::write(&file, b"ok").unwrap();
+    if std::os::windows::fs::symlink_file(&file, &link).is_ok() {
+        assert!(ws_core::clipboard_files::validate_regular_file(&link).is_err());
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn clipboard_encoded_representation_recopy_is_suppressed() {
     // 与 capture 同一调用缝：is_recent 助手 + 状态内 RecentWrites。
     let port = test_port();

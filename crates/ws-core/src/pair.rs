@@ -213,8 +213,26 @@ async fn connect_pair(
     Ok((conn, server, endpoint))
 }
 
+/// 客户端配对成功结果；完整服务端 SPKI 只来自已认证 TLS 握手。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairClientOutcome {
+    /// 配对完成帧。
+    pub finish: PairFinish,
+    /// 已认证服务端完整 SPKI SHA-256。
+    pub server_spki: HostId,
+}
+
 /// 运行客户端 CPace 配对；仅在验证 `server_mac` 后返回。
 pub async fn run_pair_client(opts: PairClientOptions) -> Result<PairFinish, PairError> {
+    run_pair_client_authenticated(opts)
+        .await
+        .map(|outcome| outcome.finish)
+}
+
+/// 运行客户端 CPace 配对并返回已认证的完整服务端 SPKI，供调用方原子写入信任锚点。
+pub async fn run_pair_client_authenticated(
+    opts: PairClientOptions,
+) -> Result<PairClientOutcome, PairError> {
     if opts.client_label.is_empty()
         || opts.client_label.len() > 128
         || opts.client_label.chars().any(char::is_control)
@@ -282,7 +300,10 @@ pub async fn run_pair_client(opts: PairClientOptions) -> Result<PairFinish, Pair
                     return Err(PairError::ConfirmationFailed);
                 }
                 conn.close(0u32.into(), b"pair complete");
-                Ok(finish)
+                Ok(PairClientOutcome {
+                    finish,
+                    server_spki,
+                })
             }
             PairMessage::Reject(reject) => Err(reject_error(reject)),
             _ => Err(PairError::Protocol("expected pair_finish".into())),

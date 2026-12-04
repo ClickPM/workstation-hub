@@ -144,6 +144,36 @@ fn reject_hard_link(_metadata: &std::fs::Metadata) -> Result<(), ClipboardFileEr
     Ok(())
 }
 
+/// 返回普通文件的稳定身份与修改时间，用于发送前逐片复核。
+pub fn regular_file_identity(
+    path: &Path,
+) -> Result<([u64; 2], u64, std::time::SystemTime), ClipboardFileError> {
+    let metadata = validate_regular_file(path)?;
+    let modified = metadata.modified().map_err(io_error)?;
+    #[cfg(windows)]
+    {
+        let file = File::open(path).map_err(io_error)?;
+        let information = winapi_util::file::information(&file).map_err(io_error)?;
+        Ok((
+            [information.volume_serial_number(), information.file_index()],
+            metadata.len(),
+            modified,
+        ))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(([metadata.dev(), metadata.ino()], metadata.len(), modified))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        let _ = metadata;
+        let _ = modified;
+        Err(ClipboardFileError::UnsafePath)
+    }
+}
+
 /// 校验已有路径为普通、非符号链接、非硬链接、非重解析点文件。
 pub fn validate_regular_file(path: &Path) -> Result<std::fs::Metadata, ClipboardFileError> {
     let metadata = std::fs::symlink_metadata(path).map_err(io_error)?;
@@ -564,12 +594,23 @@ pub async fn send_file_stream(
     sources: &[&dyn FileByteSource],
     offset: u64,
 ) -> Result<(), ClipboardFileError> {
+    send_file_stream_validated(send, sources, offset, || Ok(())).await
+}
+
+/// 文件流发送缝：每片读取前调用 `validate`，来源元数据变化时立即中止。
+pub async fn send_file_stream_validated(
+    send: &mut quinn::SendStream,
+    sources: &[&dyn FileByteSource],
+    offset: u64,
+    mut validate: impl FnMut() -> Result<(), ClipboardFileError>,
+) -> Result<(), ClipboardFileError> {
     let total = source_total(sources)?;
     if offset > total {
         return Err(ClipboardFileError::InvalidOffset);
     }
     let mut global = offset;
     while global < total {
+        validate()?;
         let len = (total - global).min(MAX_CHUNK_BYTES as u64) as usize;
         let raw = fill_chunk(sources, global, len)?;
         let mut head = [0u8; 36];
@@ -594,6 +635,17 @@ pub async fn receive_file_stream(
     entries: &[ClipEntry],
     offer_dir: &Path,
     offset: u64,
+) -> Result<u64, ClipboardFileError> {
+    receive_file_stream_with_progress(recv, entries, offer_dir, offset, |_| {}).await
+}
+
+/// 带已校验前缀进度回调的接收流；回调在每片成功落盘后调用。
+pub async fn receive_file_stream_with_progress(
+    recv: &mut quinn::RecvStream,
+    entries: &[ClipEntry],
+    offer_dir: &Path,
+    offset: u64,
+    mut progress: impl FnMut(u64),
 ) -> Result<u64, ClipboardFileError> {
     validate_file_batch(entries, offer_dir, platform_max_path())?;
     validate_directory_path(offer_dir)?;
@@ -626,6 +678,7 @@ pub async fn receive_file_stream(
         }
         commit_raw_chunk(entries, offer_dir, global, &raw)?;
         global += raw.len() as u64;
+        progress(global);
     }
     let mut extra = [0u8; 1];
     if recv
@@ -648,12 +701,46 @@ pub async fn receive_file_stream(
     Ok(total)
 }
 
-/// 所有 `.part` 完整后原子 rename 到最终文件名；不覆盖已有最终文件。
+/// Windows MOTW 来源标记；通过 NTFS ADS 写入，不修改文件正文。
+#[cfg(windows)]
+fn write_zone_identifier(path: &Path) -> Result<(), ClipboardFileError> {
+    use std::io::Write;
+    let mut ads = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path.with_file_name(format!(
+            "{}:Zone.Identifier",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )))
+        .map_err(io_error)?;
+    ads.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n")
+        .and_then(|_| ads.flush())
+        .map_err(io_error)
+}
+
+/// 所有 `.part` 完整后写入来源标记并原子 rename 到最终文件名；不覆盖已有最终文件。
 pub fn finalize_files(entries: &[ClipEntry], offer_dir: &Path) -> Result<(), ClipboardFileError> {
     validate_file_batch(entries, offer_dir, platform_max_path())?;
+    validate_directory_path(offer_dir)?;
+    for entry in entries {
+        let target = offer_dir.join(&entry.name);
+        if target.exists() || std::fs::symlink_metadata(&target).is_ok() {
+            return Err(ClipboardFileError::UnsafePath);
+        }
+        let source = part_path(offer_dir, &entry.name);
+        if (entry.size != 0 || source.exists())
+            && validate_regular_file(&source)?.len() != entry.size
+        {
+            return Err(ClipboardFileError::Integrity);
+        }
+    }
     for entry in entries {
         let source = part_path(offer_dir, &entry.name);
         let target = offer_dir.join(&entry.name);
+        if target.exists() || std::fs::symlink_metadata(&target).is_ok() {
+            return Err(ClipboardFileError::UnsafePath);
+        }
         if entry.size == 0 && !source.exists() {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -662,16 +749,18 @@ pub fn finalize_files(entries: &[ClipEntry], offer_dir: &Path) -> Result<(), Cli
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            options.open(&target).map_err(io_error)?;
+            options.open(&source).map_err(io_error)?;
+            #[cfg(windows)]
+            write_zone_identifier(&source)?;
+            std::fs::rename(&source, &target).map_err(io_error)?;
             continue;
         }
         let metadata = validate_regular_file(&source)?;
         if metadata.len() != entry.size {
             return Err(ClipboardFileError::Integrity);
         }
-        if target.exists() || std::fs::symlink_metadata(&target).is_ok() {
-            return Err(ClipboardFileError::UnsafePath);
-        }
+        #[cfg(windows)]
+        write_zone_identifier(&source)?;
         std::fs::rename(&source, &target).map_err(io_error)?;
     }
     Ok(())
@@ -833,6 +922,18 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(dir2).unwrap();
         std::fs::remove_dir_all(dir3).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn finalized_files_receive_zone_identifier_marker() {
+        let dir = temp_dir("zone");
+        let entries = [entry("marked.txt", 2)];
+        std::fs::write(part_path(&dir, "marked.txt"), b"ok").unwrap();
+        finalize_files(&entries, &dir).unwrap();
+        let marker = std::fs::read_to_string(dir.join("marked.txt:Zone.Identifier")).unwrap();
+        assert_eq!(marker, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

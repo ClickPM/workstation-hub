@@ -540,6 +540,16 @@ impl HostRegistry {
         })
     }
 
+    /// 返回本机 Ed25519 身份副本；私钥仅用于内存中的已认证连接。
+    pub fn identity(&self) -> Identity {
+        self.cfg.identity.clone()
+    }
+
+    /// 返回隔离路径集合，供缓存与诊断使用。
+    pub fn paths(&self) -> &AgentPaths {
+        &self.cfg.paths
+    }
+
     /// 写入或更新已通过信任引导的主机完整条目（供 Batch 3B `bootstrap.rs` 与集成测试调用）。
     pub async fn upsert_trusted_host(
         &self,
@@ -575,6 +585,92 @@ impl HostRegistry {
             self.cfg.env.as_ref(),
         );
         Ok(summary)
+    }
+
+    /// CPace 配对成功后的单写者原子提交。
+    ///
+    /// 完整 SPKI 是唯一身份键；同 SPKI 幂等合并展示名与端点，不接受改名换身份。
+    pub async fn upsert_paired_host(
+        &self,
+        requested_host_id: Option<String>,
+        candidate: HostConfig,
+    ) -> Result<(LocalHostSummary, bool), RegistryError> {
+        let mut st = self.state.lock().await;
+        let mut next = st.file.clone();
+        let matching: Vec<usize> = next
+            .hosts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, host)| {
+                (host.pinned_spki_sha256 == candidate.pinned_spki_sha256).then_some(index)
+            })
+            .collect();
+        if matching.len() > 1 {
+            return Err(RegistryError::InvalidParams(
+                "multiple hosts are bound to the same SPKI".into(),
+            ));
+        }
+        let existing_index = matching.first().copied();
+        let added = existing_index.is_none();
+        let host_id = if let Some(index) = existing_index {
+            let existing_id = next.hosts[index].id.clone();
+            if requested_host_id
+                .as_deref()
+                .is_some_and(|requested| requested != existing_id)
+            {
+                return Err(RegistryError::InvalidParams(
+                    "host_id does not match the already bound SPKI".into(),
+                ));
+            }
+            existing_id
+        } else {
+            let id = requested_host_id.unwrap_or(candidate.id.clone());
+            validate_paired_host_id(&id)?;
+            if next.hosts.iter().any(|host| host.id == id) {
+                return Err(RegistryError::InvalidParams(format!(
+                    "host_id '{id}' is already bound to a different SPKI"
+                )));
+            }
+            id
+        };
+
+        if let Some(index) = existing_index {
+            let existing = &mut next.hosts[index];
+            if existing.os != candidate.os {
+                return Err(RegistryError::InvalidParams(
+                    "paired OS conflicts with the existing host".into(),
+                ));
+            }
+            if !candidate.label.is_empty() {
+                existing.label = candidate.label;
+            }
+            existing.endpoints = merge_paired_endpoints(
+                std::mem::take(&mut existing.endpoints),
+                candidate.endpoints,
+            );
+            existing.id = host_id.clone();
+        } else {
+            let mut host = candidate;
+            host.id = host_id.clone();
+            host.enabled = true;
+            host.ssh_bootstrap_target.clear();
+            host.endpoints = merge_paired_endpoints(Vec::new(), host.endpoints);
+            next.hosts.push(host);
+        }
+        let serialized = validate_and_serialize(&next)?;
+        self.write_hosts_toml(&serialized).await?;
+        st.last_good_toml = serialized;
+        self.reconcile_locked(&mut st, next).await;
+        let summary = build_host_summary(
+            st.file
+                .hosts
+                .iter()
+                .find(|host| host.id == host_id)
+                .ok_or_else(|| RegistryError::HostNotFound(host_id.clone()))?,
+            st.actors.get(&host_id),
+            self.cfg.env.as_ref(),
+        );
+        Ok((summary, added))
     }
 
     /// 剪贴板行发布的代际守卫：在 registry 状态锁内比对当前 actor 租约与观察租约
@@ -1216,7 +1312,11 @@ impl HostRegistry {
         &self,
         params: LocalClipboardSettingsParams,
     ) -> Result<HostConfig, RegistryError> {
-        if params.enabled.is_none() && params.text.is_none() && params.image.is_none() {
+        if params.enabled.is_none()
+            && params.text.is_none()
+            && params.image.is_none()
+            && params.auto_fetch_files.is_none()
+        {
             return Err(RegistryError::InvalidParams(
                 "at least one clipboard setting is required".into(),
             ));
@@ -1239,6 +1339,9 @@ impl HostRegistry {
         }
         if let Some(v) = params.image {
             target.clipboard.image = v;
+        }
+        if let Some(v) = params.auto_fetch_files {
+            target.clipboard.auto_fetch_files = v;
         }
         let updated = target.clone();
         let serialized = validate_and_serialize(&candidate)?;
@@ -1633,6 +1736,61 @@ impl HostRegistry {
             clipboard_lease: ClipboardLease::new(),
         }
     }
+}
+
+fn validate_paired_host_id(id: &str) -> Result<(), RegistryError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+    {
+        return Err(RegistryError::InvalidParams(
+            "host_id must be 1..=64 safe ASCII characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn link_rank(kind: LinkKind) -> u8 {
+    match kind {
+        LinkKind::Usb4Tb => 0,
+        LinkKind::Wired => 1,
+        LinkKind::Wifi => 2,
+        LinkKind::Other => 3,
+    }
+}
+
+fn merge_paired_endpoints(
+    existing: Vec<EndpointConfig>,
+    incoming: Vec<EndpointConfig>,
+) -> Vec<EndpointConfig> {
+    let mut merged = existing;
+    let mut used_ids: HashSet<String> = merged.iter().map(|endpoint| endpoint.id.clone()).collect();
+    let mut used_addrs: HashSet<SocketAddr> = merged.iter().map(|endpoint| endpoint.addr).collect();
+    for mut endpoint in incoming {
+        if !used_addrs.insert(endpoint.addr) {
+            continue;
+        }
+        if used_ids.contains(&endpoint.id) {
+            let base = endpoint.id.clone();
+            let mut suffix = 1u32;
+            loop {
+                endpoint.id = format!("{base}-{suffix}");
+                suffix = suffix.saturating_add(1);
+                if !used_ids.contains(&endpoint.id) {
+                    break;
+                }
+            }
+        }
+        used_ids.insert(endpoint.id.clone());
+        merged.push(endpoint);
+    }
+    merged.sort_by_key(|endpoint| (link_rank(endpoint.kind_hint), endpoint.addr.to_string()));
+    for (index, endpoint) in merged.iter_mut().enumerate() {
+        endpoint.priority = index as u32 + 1;
+    }
+    merged
 }
 
 fn same_host_structure(left: &HostConfig, right: &HostConfig) -> bool {
@@ -3138,6 +3296,114 @@ mod tests {
         .await
         .unwrap();
         (root, paths, reg)
+    }
+
+    #[tokio::test]
+    async fn cpace_pair_upsert_persists_merges_and_rejects_identity_conflicts() {
+        let (root, paths) = temp_paths("cpace-pair");
+        std::fs::write(
+            paths.hosts_toml(),
+            HostsFile { hosts: Vec::new() }.to_toml_string().unwrap(),
+        )
+        .unwrap();
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths: paths.clone(),
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+        let spki = SpkiSha256::from_bytes([0x11u8; 32]);
+        let candidate = HostConfig {
+            id: "host-1111111111111111".into(),
+            label: "Mac mini".into(),
+            os: Os::Macos,
+            enabled: true,
+            pinned_spki_sha256: spki,
+            ssh_bootstrap_target: String::new(),
+            endpoints: vec![EndpointConfig {
+                id: "lan".into(),
+                priority: 1,
+                addr: "192.168.1.2:7443".parse().unwrap(),
+                kind_hint: LinkKind::Wired,
+                via_host: None,
+                bind_local_ip: None,
+            }],
+            clipboard: Default::default(),
+        };
+        let (host, added) = reg
+            .upsert_paired_host(Some("mac-mini".into()), candidate.clone())
+            .await
+            .unwrap();
+        assert!(added);
+        assert_eq!(host.id, "mac-mini");
+        let disk = HostsFile::from_toml_str(&std::fs::read_to_string(paths.hosts_toml()).unwrap())
+            .unwrap();
+        assert_eq!(disk.hosts.len(), 1);
+        assert_eq!(disk.hosts[0].pinned_spki_sha256, spki);
+
+        let mut merge = candidate;
+        merge.id = "host-1111111111111111".into();
+        merge.label = "Mac mini M4".into();
+        merge.endpoints.push(EndpointConfig {
+            id: "tb".into(),
+            priority: 2,
+            addr: "10.0.0.2:7443".parse().unwrap(),
+            kind_hint: LinkKind::Usb4Tb,
+            via_host: None,
+            bind_local_ip: None,
+        });
+        let (host, added) = reg.upsert_paired_host(None, merge).await.unwrap();
+        assert!(!added);
+        assert_eq!(host.id, "mac-mini");
+        assert_eq!(host.label, "Mac mini M4");
+        assert_eq!(host.endpoints.len(), 2);
+        assert_eq!(host.endpoints[0].kind_hint, LocalLinkKind::Usb4Tb);
+        assert_eq!(host.endpoints[1].kind_hint, LocalLinkKind::Wired);
+
+        let mut conflict = reg.get_host_config("mac-mini").await.unwrap();
+        conflict.label = "wrong id".into();
+        assert!(matches!(
+            reg.upsert_paired_host(Some("other".into()), conflict.clone())
+                .await,
+            Err(RegistryError::InvalidParams(_))
+        ));
+        conflict.id = "mac-mini".into();
+        conflict.pinned_spki_sha256 = SpkiSha256::from_bytes([0x22u8; 32]);
+        assert!(matches!(
+            reg.upsert_paired_host(None, conflict).await,
+            Err(RegistryError::InvalidParams(_))
+        ));
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn clipboard_auto_fetch_files_rejects_linux_without_writing() {
+        let (root, paths, reg) = clipboard_test_registry("linux-auto-fetch").await;
+        let mut host = reg.get_host_config("mac").await.unwrap();
+        host.os = Os::Linux;
+        host.clipboard = Default::default();
+        reg.upsert_trusted_host(host).await.unwrap();
+        let before = std::fs::read(paths.hosts_toml()).unwrap();
+        let result = reg
+            .set_clipboard(LocalClipboardSettingsParams {
+                host_id: "mac".into(),
+                enabled: None,
+                text: None,
+                image: None,
+                auto_fetch_files: Some(true),
+            })
+            .await;
+        assert!(matches!(result, Err(RegistryError::InvalidParams(_))));
+        assert_eq!(std::fs::read(paths.hosts_toml()).unwrap(), before);
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

@@ -1,13 +1,36 @@
 //! Windows 运行时出口网卡分类与 `ws_core::channel::NetEnvironment` 实现（02 § 2.1）。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::watch;
 use ws_core::channel::{Egress, NetEnvironment};
 use ws_proto::config::hosts::LinkKind;
 use ws_proto::local::LocalOutlets;
+
+/// 发现可用的本机 IPv4 出口接口。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalIpv4Interface {
+    /// 接口 IPv4 地址。
+    pub ip: Ipv4Addr,
+    /// 接口展示名。
+    pub name: String,
+    /// 运行时链路类型。
+    pub kind: LinkKind,
+}
+
+/// 枚举允许用于发现的 USB4/Thunderbolt 与有线 IPv4 接口。
+#[cfg(windows)]
+pub fn allowed_discovery_interfaces() -> Vec<LocalIpv4Interface> {
+    imp::allowed_discovery_interfaces()
+}
+
+/// 非 Windows 平台没有 Win32 出口分类器。
+#[cfg(not(windows))]
+pub fn allowed_discovery_interfaces() -> Vec<LocalIpv4Interface> {
+    Vec::new()
+}
 
 /// 根据接口描述、别名与 NDIS 介质类型分类链路类型（`usb4_tb` 优先于 `wired`）。
 pub fn classify_link_kind(
@@ -280,6 +303,48 @@ mod imp {
             }
         }
         outlets
+    }
+
+    pub fn allowed_discovery_interfaces() -> Vec<LocalIpv4Interface> {
+        let mut out = Vec::new();
+        let mut table_ptr: *mut MIB_UNICASTIPADDRESS_TABLE = ptr::null_mut();
+        // SAFETY: `table_ptr` 由 `GetUnicastIpAddressTable` 写入并交由 `MibTableGuard` 释放。
+        if unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table_ptr) } != NO_ERROR
+            || table_ptr.is_null()
+        {
+            return out;
+        }
+        let _guard = MibTableGuard(table_ptr);
+        // SAFETY: `table_ptr` 非空且由 Windows 填充了 `NumEntries` 条连续 `MIB_UNICASTIPADDRESS_ROW`。
+        let rows = unsafe {
+            let count = (*table_ptr).NumEntries as usize;
+            std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count)
+        };
+        for entry in rows {
+            let Some(IpAddr::V4(ip)) = sockaddr_inet_to_ip(&entry.Address) else {
+                continue;
+            };
+            if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
+                continue;
+            }
+            let Some(row) = fetch_if_row_by_luid(entry.InterfaceLuid) else {
+                continue;
+            };
+            if row.OperStatus != IfOperStatusUp {
+                continue;
+            }
+            let alias = utf16_z_to_string(&row.Alias);
+            let desc = utf16_z_to_string(&row.Description);
+            let kind = classify_link_kind(&desc, &alias, row.Type, row.PhysicalMediumType.0);
+            if !matches!(kind, LinkKind::Usb4Tb | LinkKind::Wired) {
+                continue;
+            }
+            let name = if alias.is_empty() { desc } else { alias };
+            out.push(LocalIpv4Interface { ip, name, kind });
+        }
+        out.sort_by_key(|item| (item.kind != LinkKind::Usb4Tb, item.ip));
+        out.dedup_by(|a, b| a.ip == b.ip && a.kind == b.kind);
+        out
     }
 
     pub fn local_os_version() -> String {

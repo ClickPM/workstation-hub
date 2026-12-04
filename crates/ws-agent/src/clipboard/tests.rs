@@ -93,6 +93,194 @@ fn clipboard_recent_ring_newest_first_bounded_no_bodies() {
     }
 }
 
+#[test]
+fn file_auto_fetch_requires_each_file_and_total_within_host_limit() {
+    use ws_proto::config::hosts::{HostClipboardConfig, HostConfig, Os};
+    use ws_proto::wire::ids::OfferId;
+    let mut host = HostConfig {
+        id: "mac".into(),
+        label: "Mac".into(),
+        os: Os::Macos,
+        enabled: true,
+        pinned_spki_sha256: [1u8; 32].into(),
+        ssh_bootstrap_target: "mac".into(),
+        endpoints: Vec::new(),
+        clipboard: HostClipboardConfig {
+            enabled: true,
+            auto_fetch_files: true,
+            auto_fetch_max_bytes: 8_388_608,
+            ..Default::default()
+        },
+    };
+    let mut offer = ClipOffer {
+        offer_id: OfferId::from([7u8; 16]),
+        origin: ClipboardOrigin::Macos,
+        seq: 1,
+        kind: ClipboardKind::File,
+        mimes: vec![FILES_MIME.into()],
+        total_bytes: 8_388_608,
+        entries: vec![ws_proto::wire::rpc::ClipEntry {
+            name: "boundary.bin".into(),
+            size: 8_388_608,
+            mtime: 0,
+        }],
+        image: None,
+    };
+    assert!(should_auto_fetch(&host, &offer));
+    offer.total_bytes += 1;
+    offer.entries[0].size += 1;
+    assert!(!should_auto_fetch(&host, &offer));
+    host.clipboard.auto_fetch_files = false;
+    assert!(!should_auto_fetch(&host, &offer));
+}
+
+async fn setup_file_test_coord(
+    tag: &str,
+) -> (
+    std::path::PathBuf,
+    Arc<HostRegistry>,
+    Arc<ClipboardCoordinator>,
+    HostId,
+    SessionId,
+    InstanceId,
+) {
+    use crate::check::CheckOptions;
+    use crate::paths::AgentPaths;
+    use crate::registry::RegistryConfig;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use ws_core::channel::{ChannelParams, ManualEnvironment};
+    use ws_core::identity::Identity;
+    use ws_proto::config::hosts::{
+        EndpointConfig, HostClipboardConfig, HostConfig, HostsFile, LinkKind, Os, SpkiSha256,
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "wsh-clip-file-{tag}-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let paths = AgentPaths::from_root(&root);
+    paths.ensure_dirs().unwrap();
+    let peer = HostId::from_bytes([1u8; 32]);
+    let host = HostConfig {
+        id: "mac".into(),
+        label: "Mac".into(),
+        os: Os::Macos,
+        enabled: true,
+        pinned_spki_sha256: SpkiSha256::from_bytes(*peer.as_bytes()),
+        ssh_bootstrap_target: "mac".into(),
+        endpoints: vec![EndpointConfig {
+            id: "lan".into(),
+            priority: 1,
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 19999)),
+            kind_hint: LinkKind::Wired,
+            via_host: None,
+            bind_local_ip: None,
+        }],
+        clipboard: HostClipboardConfig {
+            enabled: true,
+            auto_fetch_files: false,
+            auto_fetch_max_bytes: 8_388_608,
+            ..Default::default()
+        },
+    };
+    std::fs::write(
+        paths.hosts_toml(),
+        HostsFile { hosts: vec![host] }.to_toml_string().unwrap(),
+    )
+    .unwrap();
+    let reg = Arc::new(
+        HostRegistry::load_and_start(RegistryConfig {
+            paths,
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap(),
+    );
+    let seq = Arc::new(std::sync::atomic::AtomicU32::new(100));
+    let port = crate::win32::clipboard::ClipboardPort::new_mock(seq);
+    let coord = ClipboardCoordinator::new(reg.clone(), Some(port));
+    (
+        root,
+        reg,
+        coord,
+        peer,
+        SessionId::from([2u8; 16]),
+        InstanceId::from([3u8; 16]),
+    )
+}
+
+#[tokio::test]
+async fn file_pending_snapshot_and_session_lock_clear_cache() {
+    let (root, reg, coord, peer, session, instance) =
+        setup_file_test_coord("file-pending-lock").await;
+    let offer = ClipOffer {
+        offer_id: ws_proto::wire::ids::OfferId::from([9u8; 16]),
+        origin: ClipboardOrigin::Macos,
+        seq: 1,
+        kind: ClipboardKind::File,
+        mimes: vec![FILES_MIME.into()],
+        total_bytes: 3,
+        entries: vec![ws_proto::wire::rpc::ClipEntry {
+            name: "safe.txt".into(),
+            size: 3,
+            mtime: 0,
+        }],
+        image: None,
+    };
+    coord.offer("mac".into(), peer, session, instance, offer);
+    let (row, _) = coord.snapshot_row("mac").await;
+    let pending = row.unwrap().pending_files.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].display_name, "safe.txt");
+    assert!(
+        !pending[0]
+            .display_name
+            .contains(root.to_string_lossy().as_ref())
+    );
+
+    let cache = reg.paths().clipboard_cache_dir();
+    let dir = clipboard_cache::offer_dir(&cache, ws_proto::wire::ids::OfferId::from([9u8; 16]));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("safe.txt.part"), b"abc").unwrap();
+    coord.on_session_locked();
+    assert!(std::fs::read_dir(&cache).unwrap().next().is_none());
+    assert!(
+        coord
+            .snapshot_row("mac")
+            .await
+            .0
+            .unwrap()
+            .pending_files
+            .unwrap()
+            .is_empty()
+    );
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn clipboard_pull_rejects_linux_hosts_as_not_supported() {
+    let (root, reg, coord, _peer, _session, _instance) = setup_file_test_coord("linux-pull").await;
+    let mut host = reg.get_host_config("mac").await.unwrap();
+    host.os = ws_proto::config::hosts::Os::Linux;
+    host.clipboard = Default::default();
+    reg.upsert_trusted_host(host).await.unwrap();
+    let error = coord
+        .pull_file("mac", ws_proto::wire::ids::OfferId::from([1u8; 16]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ws_proto::error_code::ErrorCode::NotSupported);
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[tokio::test]
 async fn clipboard_peer_tagged_recent_hidden_on_spki_change() {
     use crate::check::CheckOptions;
@@ -371,7 +559,9 @@ mod coord_dispatch_tests {
             text_offer(1),
         );
         let mut rx = coord.jobs_rx.lock().expect("jobs rx").take().unwrap();
-        let Job::Inbound(queued) = rx.try_recv().expect("offer must be queued");
+        let Job::Inbound(queued) = rx.try_recv().expect("offer must be queued") else {
+            panic!("expected inbound clipboard job");
+        };
         assert_eq!(queued.expected_os_seq, 100);
 
         // 2. 本机序号推进到 101 后把同一 queued Job 交给 process_inbound：

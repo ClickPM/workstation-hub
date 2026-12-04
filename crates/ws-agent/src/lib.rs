@@ -11,9 +11,15 @@ pub mod check;
 #[cfg(all(windows, feature = "agent"))]
 pub mod clipboard;
 #[cfg(feature = "agent")]
+pub mod clipboard_cache;
+#[cfg(feature = "agent")]
+pub mod discover;
+#[cfg(feature = "agent")]
 pub mod display;
 #[cfg(feature = "agent")]
 pub mod local_ipc;
+#[cfg(feature = "agent")]
+pub mod pair;
 #[cfg(feature = "agent")]
 pub mod paths;
 #[cfg(feature = "agent")]
