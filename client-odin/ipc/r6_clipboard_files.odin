@@ -250,6 +250,10 @@ clipboard_pending_file_for_host :: proc(row: ^Clipboard_Host_State) -> ^Clipboar
 	return nil
 }
 
+clipboard_file_state_terminal :: proc(state: Clipboard_File_State) -> bool {
+	return state == .Completed || state == .Failed || state == .Expired
+}
+
 clipboard_host_online :: proc(c: ^Live_Client, host_id: string) -> bool {
 	if channel := find_channel_for_host(c, host_id); channel != nil do return channel.state == .Active
 	if host := find_host_summary(c, host_id); host != nil do return host.state == .Active
@@ -352,16 +356,20 @@ live_handle_r6_clipboard_response :: proc(c: ^Live_Client, resp: Response_Envelo
 	if resp.method != "clipboard.pull" || !c.clipboard_pull.active || resp.request_id != c.clipboard_pull.request do return false
 	host_id := c.clipboard_pull.host_id
 	offer_id := c.clipboard_pull.offer_id
-	delete(c.clipboard_pull.host_id)
-	c.clipboard_pull = {}
 	if resp.ok {
 		result, ok := decode_clipboard_pull_result(resp.result_raw)
 		if ok && result.offer_id == offer_id {
 			if row := find_clipboard_row(c, host_id); row != nil {
-				if offer := clipboard_find_offer(row, offer_id); offer != nil do offer.state = result.status
+				if offer := clipboard_find_offer(row, offer_id); offer != nil {
+					if result.status != .Pulling || !clipboard_file_state_terminal(offer.state) {
+						offer.state = result.status
+					}
+				}
 			}
 		}
 	}
+	delete(c.clipboard_pull.host_id)
+	c.clipboard_pull = {}
 	c.dirty = true
 	return true
 }

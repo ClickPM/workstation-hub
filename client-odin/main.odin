@@ -85,12 +85,6 @@ sync_discover_timer :: proc() {
 
 draw_board :: proc() {
     old_page := app.overlay.page
-    if !app.use_mock && old_page != .Discover && app.overlay.page == .Discover {
-        ipc.live_discover_open(&app.live)
-    }
-    if !app.use_mock && old_page != .Policies && app.overlay.page == .Policies {
-        ipc.live_policy_editor_open(&app.live)
-    }
     if !app.use_mock && ipc.live_take_discover_pair_completed(&app.live) {
         ui.discover_close_pair(&app.overlay)
     }
@@ -115,10 +109,16 @@ draw_board :: proc() {
     }
     ui.draw(state, view, handle_ui_intent)
     sync_discover_timer()
+    if !app.use_mock && ui.overlay_page_entered(old_page, app.overlay.page, .Discover) {
+        ipc.live_discover_open(&app.live)
+    }
+    if !app.use_mock && ui.overlay_page_entered(old_page, app.overlay.page, .Policies) {
+        ipc.live_policy_editor_open(&app.live)
+    }
     if !app.use_mock {
         ipc.live_update_policy_preflight(&app.live, state.nav == .Overview && state.has_policies && app.overlay.page == .None)
     }
-    if !app.use_mock && old_page != .Settings && app.overlay.page == .Settings {
+    if !app.use_mock && ui.overlay_page_entered(old_page, app.overlay.page, .Settings) {
         ipc.live_request_clipboard_privacy(&app.live)
         mark_dirty()
     }

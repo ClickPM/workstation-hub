@@ -498,6 +498,7 @@ live_discover_pair_cpace :: proc(c: ^Live_Client, intent: ui.Intent) {
 	if c.discover_pair.remaining <= 0 do c.discover_pair.remaining = 3
 	if intent.discover_index < 0 || intent.discover_index >= len(c.discover.result.items) do return
 	device := &c.discover.result.items[intent.discover_index]
+	if intent.discover_spki_prefix == nil || string(intent.discover_spki_prefix) != device.spki_prefix do return
 	if len(device.bound_host_id) > 0 || len(device.addrs) == 0 || intent.text == nil do return
 	code, ok := normalize_pair_code(string(intent.text))
 	if !ok do return
@@ -646,6 +647,7 @@ live_project_discover :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 		}
 		devices[i] = ui.Discover_Device_View{
 			spki = temp_cstr(fmt.tprintf("%s…", device.spki_prefix)),
+			spki_prefix = temp_cstr(device.spki_prefix),
 			name = name,
 			bound = len(device.bound_host_id) > 0,
 			addresses = addresses,

@@ -44,6 +44,7 @@ Policy_Editor_State :: struct {
 	has_remote_sleep_allowed: bool,
 	saving: bool,
 	deleting: bool,
+	deleted_id: string,
 	reloading: bool,
 	request: [16]u8,
 	sync_requested: bool,
@@ -79,6 +80,7 @@ live_clear_r6_policies :: proc(c: ^Live_Client) {
 	delete(c.policy_editor.vid_text)
 	delete(c.policy_editor.pid_text)
 	delete(c.policy_editor.message)
+	delete(c.policy_editor.deleted_id)
 	c.policy_editor = {}
 }
 
@@ -369,7 +371,13 @@ policy_remote_host_at :: proc(c: ^Live_Client, index: int) -> string {
 }
 
 policy_display_at :: proc(c: ^Live_Client, index: int) -> string {
-	if index >= 0 && index < len(c.displays) do return c.displays[index].monitor_id
+	if index < 0 do return ""
+	remaining := index
+	for display in c.displays {
+		if len(display.monitor_id) == 0 do continue
+		if remaining == 0 do return display.monitor_id
+		remaining -= 1
+	}
 	return ""
 }
 
@@ -389,8 +397,11 @@ policy_remote_host_index :: proc(c: ^Live_Client, id: string) -> int {
 }
 
 policy_display_index :: proc(c: ^Live_Client, id: string) -> int {
-	for display, i in c.displays {
-		if display.monitor_id == id do return i
+	index := 0
+	for display in c.displays {
+		if len(display.monitor_id) == 0 do continue
+		if display.monitor_id == id do return index
+		index += 1
 	}
 	return 0
 }
@@ -416,7 +427,6 @@ policy_editor_load_state :: proc(c: ^Live_Client, p: ^Policy_State) {
 	e := &c.policy_editor
 	policy_rule_spec_destroy(&e.draft)
 	delete(e.original_id)
-	delete(e.message)
 	e.draft = policy_rule_from_state(p)
 	delete(e.selected_id)
 	e.selected_id = clone_str(p.id)
@@ -432,7 +442,12 @@ policy_editor_load_state :: proc(c: ^Live_Client, p: ^Policy_State) {
 	e.validate_again = false
 	e.validate_request = {}
 	e.validation = .Unknown
-	delete(e.message); e.message = clone_str("当前 Agent 未提供完整规则，无法编辑") if !p.has_action_specs else ""
+	if !p.has_action_specs {
+		policy_editor_set_message(e, "当前 Agent 未提供完整规则，无法编辑")
+	} else {
+		delete(e.message)
+		e.message = ""
+	}
 	e.requires_remote_sleep_auth = false
 	e.remote_sleep_allowed = false
 	e.has_remote_sleep_allowed = false
@@ -732,6 +747,8 @@ live_policy_editor_delete :: proc(c: ^Live_Client, index: int) {
 	req := gen_request_id()
 	frame, ok := encode_policy_delete_frame(req, c.policies[index].id, context.temp_allocator)
 	if !ok do return
+	delete(e.deleted_id)
+	e.deleted_id = clone_str(c.policies[index].id)
 	e.deleting = true
 	e.request = req
 	c.dirty = true
@@ -861,20 +878,27 @@ live_handle_r6_policy_response :: proc(c: ^Live_Client, resp: Response_Envelope)
 		return true
 	}
 	if resp.method == "policy.delete" && e.deleting && resp.request_id == e.request {
+		deleted_id := e.deleted_id
 		e.deleting = false
 		e.request = {}
 		if resp.ok {
 			deleted, ok := decode_policy_delete_result(resp.result_raw)
 			if ok && deleted {
 				for i in 0..<len(c.policies) {
-					if c.policies[i].id == e.selected_id {
+					if c.policies[i].id == deleted_id {
 						policy_state_destroy(&c.policies[i])
 						ordered_remove(&c.policies, i)
 						break
 					}
 				}
+				if e.selected_id == deleted_id {
+					delete(e.selected_id)
+					e.selected_id = ""
+				}
 			}
 		}
+		delete(e.deleted_id)
+		e.deleted_id = ""
 		live_policy_editor_open(c)
 		c.dirty = true
 		return true

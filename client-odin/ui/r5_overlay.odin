@@ -15,9 +15,7 @@ open_overlay :: proc(o: ^Overlay_View, page: Overlay_Page) {
         o.policy_synced = false
         o.policy_combo_open = false
     }
-    if page == .Discover {
-        discover_select_pair_device(o,o.discover_selected)
-    } else if old_page == .Discover {
+    if page != .Discover && old_page == .Discover {
         discover_close_pair(o)
     }
     if page == .Ssh && old_page != .Ssh {
@@ -31,6 +29,10 @@ open_overlay :: proc(o: ^Overlay_View, page: Overlay_Page) {
     }
     o.page = page
     o.open_requested = old_page == .None
+}
+
+overlay_page_entered :: proc(old_page, page, target: Overlay_Page) -> bool {
+    return old_page != target && page == target
 }
 
 ascii_lower :: proc(c: u8) -> u8 { return c + 32 if c >= 'A' && c <= 'Z' else c }

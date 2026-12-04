@@ -64,6 +64,108 @@ r6_policy_action_specs_lid_and_snapshot_candidates :: proc(t: ^testing.T) {
 }
 
 @(test)
+r6_policy_editor_reload_clears_previous_message_without_double_free :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	first_raw := r6_policy_summary_fixture("first-rule", "master_usb_arrived", true)
+	first_reader := cbor_reader_init(first_raw)
+	first, first_ok := decode_policy_state(&first_reader)
+	second_raw := r6_policy_summary_fixture("second-rule", "master_lid_closed", true)
+	second_reader := cbor_reader_init(second_raw)
+	second, second_ok := decode_policy_state(&second_reader)
+	testing.expect(t, first_ok && second_ok, "policy fixtures decode")
+	append(&c.policies, first)
+	append(&c.policies, second)
+	policy_editor_load_state(&c, &c.policies[0])
+	policy_editor_set_message(&c.policy_editor, "校验失败：测试错误")
+	testing.expect(t, len(c.policy_editor.message) > 0, "failure message is cloned")
+	policy_editor_load_state(&c, &c.policies[1])
+	testing.expect_value(t, c.policy_editor.selected_id, "second-rule")
+	testing.expect_value(t, c.policy_editor.message, "")
+}
+
+@(test)
+r6_policy_delete_uses_request_target_when_subscription_removed_it_first :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	first_raw := r6_policy_summary_fixture("selected-rule", "master_usb_arrived", true)
+	first_reader := cbor_reader_init(first_raw)
+	first, first_ok := decode_policy_state(&first_reader)
+	second_raw := r6_policy_summary_fixture("other-rule", "master_lid_closed", true)
+	second_reader := cbor_reader_init(second_raw)
+	second, second_ok := decode_policy_state(&second_reader)
+	testing.expect(t, first_ok && second_ok, "policy fixtures decode")
+	append(&c.policies, first)
+	append(&c.policies, second)
+	policy_editor_load_state(&c, &c.policies[0])
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+
+	live_policy_editor_delete(&c, 1)
+	testing.expect_value(t, c.policy_editor.deleted_id, "other-rule")
+	policy_state_destroy(&c.policies[1])
+	ordered_remove(&c.policies, 1)
+	deleted := cbor_writer_init(context.temp_allocator)
+	cbor_write_map(&deleted, 1)
+	cbor_write_text(&deleted, "deleted"); cbor_write_bool(&deleted, true)
+	live_handle_response(&c, Response_Envelope{request_id = c.policy_editor.request, method = "policy.delete", ok = true, result_raw = deleted.buf[:]})
+
+	testing.expect_value(t, len(c.policies), 1)
+	testing.expect_value(t, c.policies[0].id, "selected-rule")
+	testing.expect_value(t, c.policy_editor.selected_id, "selected-rule")
+	testing.expect_value(t, c.policy_editor.draft.id, "selected-rule")
+	testing.expect_value(t, c.policy_editor.deleted_id, "")
+}
+
+@(test)
+r6_policy_delete_nonselected_removes_only_request_target :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	first_raw := r6_policy_summary_fixture("selected-rule", "master_usb_arrived", true)
+	first_reader := cbor_reader_init(first_raw)
+	first, first_ok := decode_policy_state(&first_reader)
+	second_raw := r6_policy_summary_fixture("other-rule", "master_lid_closed", true)
+	second_reader := cbor_reader_init(second_raw)
+	second, second_ok := decode_policy_state(&second_reader)
+	testing.expect(t, first_ok && second_ok, "policy fixtures decode")
+	append(&c.policies, first)
+	append(&c.policies, second)
+	policy_editor_load_state(&c, &c.policies[0])
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+
+	live_policy_editor_delete(&c, 1)
+	deleted := cbor_writer_init(context.temp_allocator)
+	cbor_write_map(&deleted, 1)
+	cbor_write_text(&deleted, "deleted"); cbor_write_bool(&deleted, true)
+	live_handle_response(&c, Response_Envelope{request_id = c.policy_editor.request, method = "policy.delete", ok = true, result_raw = deleted.buf[:]})
+	testing.expect_value(t, len(c.policies), 1)
+	testing.expect_value(t, c.policies[0].id, "selected-rule")
+	testing.expect_value(t, c.policy_editor.selected_id, "selected-rule")
+}
+
+@(test)
+r6_policy_display_choices_use_filtered_order :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	delete(c.displays[0].monitor_id)
+	c.displays[0].monitor_id = ""
+	delete(c.displays[1].monitor_id)
+	c.displays[1].monitor_id = clone_str("main-4k")
+	policy_editor_new(&c)
+	live_policy_editor_set_display(&c, 0, 0)
+	testing.expect_value(t, c.policy_editor.draft.actions[0].monitor_id, "main-4k")
+	s := live_client_snapshot(&c)
+	testing.expect_value(t, len(s.policy_editor.display_choices), 1)
+	testing.expect_value(t, s.policy_editor.display_choices[0].id, "main-4k")
+	testing.expect_value(t, s.policy_editor.actions[0].display_index, 0)
+}
+
+@(test)
 r6_policy_validate_codec_auth_hint_and_save_failure_preserves_draft :: proc(t: ^testing.T) {
 	c := r6_policy_test_client()
 	defer r5_test_cleanup(&c)

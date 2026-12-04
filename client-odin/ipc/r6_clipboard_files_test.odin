@@ -175,6 +175,39 @@ r6_clipboard_pull_request_is_byte_string_and_deduplicated :: proc(t: ^testing.T)
 	testing.expect_value(t, c.clipboard[0].pending_files[0].state, Clipboard_File_State.Pulling)
 }
 
+r6_clipboard_late_pulling_preserves_terminal :: proc(t: ^testing.T, terminal: Clipboard_File_State) {
+	c := r6_clipboard_test_client()
+	defer r5_test_cleanup(&c)
+	r := cbor_reader_init(r6_clipboard_host_fixture())
+	row, ok := decode_clipboard_host(&r)
+	testing.expect(t, ok, "clipboard fixture")
+	row.pending_files[0].state = .Pending
+	row.pending_files[0].has_bytes_done = false
+	append(&c.clipboard, row)
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+	live_client_handle_intent(&c, ui.Intent{kind = .Clipboard_Pull_File, host_index = 1, file_id = "000102030405060708090a0b0c0d0e0f"})
+	testing.expect(t, c.clipboard_pull.active, "pull is in flight")
+	c.clipboard[0].pending_files[0].state = terminal
+	result := cbor_writer_init(context.temp_allocator)
+	cbor_write_map(&result, 2)
+	cbor_write_text(&result, "offer_id"); id := r6_test_offer_id; cbor_write_bytes(&result, id[:])
+	cbor_write_text(&result, "status"); cbor_write_text(&result, "pulling")
+	live_handle_response(&c, Response_Envelope{request_id = c.clipboard_pull.request, method = "clipboard.pull", ok = true, result_raw = result.buf[:]})
+	testing.expect(t, !c.clipboard_pull.active, "late response clears in-flight state")
+	testing.expect_value(t, c.clipboard_pull.host_id, "")
+	testing.expect_value(t, c.clipboard[0].pending_files[0].state, terminal)
+}
+
+@(test)
+r6_clipboard_late_pulling_never_overwrites_terminal_states :: proc(t: ^testing.T) {
+	r6_clipboard_late_pulling_preserves_terminal(t, .Completed)
+	r6_clipboard_late_pulling_preserves_terminal(t, .Failed)
+	r6_clipboard_late_pulling_preserves_terminal(t, .Expired)
+}
+
 @(test)
 r6_clipboard_auto_fetch_is_mac_only_and_offline_can_only_disable :: proc(t: ^testing.T) {
 	c := r6_clipboard_test_client()

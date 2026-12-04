@@ -91,9 +91,9 @@ r6_pair_cpace_reject_attempts_and_secret_clear :: proc(t: ^testing.T) {
 	overlay: ui.Overlay_View
 	code := "K7M9-Q4P2"
 	for i in 0..<len(code) do overlay.discover_pair_code[i] = code[i]
-	ui.discover_select_pair_device(&overlay, 0)
+	ui.discover_select_pair_device(&overlay, 0, "0123456789abcdef")
 	testing.expect(t, overlay.discover_pair_open, "pair card opened")
-	ui.discover_select_pair_device(&overlay, 1)
+	ui.discover_select_pair_device(&overlay, 1, "fedcba9876543210")
 	testing.expect_value(t, overlay.discover_pair_code[0], u8(0))
 	ui.discover_close_pair(&overlay)
 	testing.expect(t, !overlay.discover_pair_open, "pair card closed")
@@ -109,7 +109,9 @@ r6_pair_cpace_reject_attempts_and_secret_clear :: proc(t: ^testing.T) {
 	c.test_send_fn = capture_test_send
 	c.test_send_ctx = &cap
 
-	live_discover_pair_cpace(&c, ui.Intent{kind = .Discover_Pair_Cpace, discover_index = 0, text = "K7M9-Q4P2", discover_alias = "工作站-2"})
+	live_discover_pair_cpace(&c, ui.Intent{kind = .Discover_Pair_Cpace, discover_index = 0, discover_spki_prefix = "fedcba9876543210", text = "K7M9-Q4P2"})
+	testing.expect_value(t, len(cap.frames), 0)
+	live_discover_pair_cpace(&c, ui.Intent{kind = .Discover_Pair_Cpace, discover_index = 0, discover_spki_prefix = "0123456789abcdef", text = "K7M9-Q4P2", discover_alias = "工作站-2"})
 	testing.expect_value(t, len(cap.frames), 1)
 	method, _, params, decoded := decode_request_envelope(cap.frames[0])
 	testing.expect(t, decoded && method == "hosts.pair_cpace", "pair request method")
@@ -131,7 +133,7 @@ r6_pair_cpace_reject_attempts_and_secret_clear :: proc(t: ^testing.T) {
 	testing.expect(t, !c.discover_pair.active && c.discover_pair.message_error, "rejected state")
 	testing.expect(t, strings.index(c.discover_pair.message, "K7M9") < 0, "safe rejection message excludes code")
 
-	live_discover_pair_cpace(&c, ui.Intent{kind = .Discover_Pair_Cpace, discover_index = 0, text = "K7M9-Q4P2"})
+	live_discover_pair_cpace(&c, ui.Intent{kind = .Discover_Pair_Cpace, discover_index = 0, discover_spki_prefix = "0123456789abcdef", text = "K7M9-Q4P2"})
 	locked := cbor_writer_init(context.temp_allocator)
 	cbor_write_map(&locked, 3)
 	cbor_write_text(&locked, "status"); cbor_write_text(&locked, "rejected")

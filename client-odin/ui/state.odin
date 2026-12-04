@@ -125,6 +125,7 @@ Overlay_View :: struct {
     open_requested, focus_switch, focus_target, focus_endpoint: bool,
     discover_pair_open: bool,
     discover_selected: int,
+    discover_pair_spki_prefix: [17]u8,
     discover_countdown_started_ms: i64,
     discover_pair_code: [10]u8,
     discover_pair_alias: [64]u8,
@@ -166,7 +167,7 @@ Discover_Address_View :: struct {
     is_new: bool,
 }
 Discover_Device_View :: struct {
-    spki, name: cstring,
+    spki, spki_prefix, name: cstring,
     bound: bool,
     addresses: []Discover_Address_View,
 }
@@ -311,6 +312,7 @@ Intent :: struct {
     install_daemon, pair_sunshine: bool,
     clipboard_settings: bool,
     discover_index, file_index, policy_index, action_index: int,
+    discover_spki_prefix: cstring,
     file_id: cstring,
     discover_alias: cstring,
     policy_field: Policy_Draft_Field,

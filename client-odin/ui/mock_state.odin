@@ -133,8 +133,8 @@ mock_discover_bound_addresses := [?]Discover_Address_View{
     {address = "192.168.100.171:7443", link = .Ethernet, is_new = true},
 }
 mock_discover_devices := [?]Discover_Device_View{
-    {spki = "7b4e2c91…", name = nil, bound = false, addresses = mock_discover_unbound_addresses[:]},
-    {spki = "3f1c9a08…", name = "Mac mini M4", bound = true, addresses = mock_discover_bound_addresses[:]},
+    {spki = "7b4e2c91…", spki_prefix = "7b4e2c91a1b2c3d4", name = nil, bound = false, addresses = mock_discover_unbound_addresses[:]},
+    {spki = "3f1c9a08…", spki_prefix = "3f1c9a08e5f6a7b8", name = "Mac mini M4", bound = true, addresses = mock_discover_bound_addresses[:]},
 }
 
 copy_buffer :: proc(dst: []u8, src: string) {

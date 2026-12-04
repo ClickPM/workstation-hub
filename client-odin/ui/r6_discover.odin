@@ -30,21 +30,61 @@ discover_clear_pair_code :: proc(o: ^Overlay_View) {
 discover_close_pair :: proc(o: ^Overlay_View) {
     if o == nil do return
     o.discover_pair_open = false
+    o.discover_pair_spki_prefix = {}
     o.discover_pair_code = {}
     o.discover_pair_alias = {}
     o.discover_countdown_started_ms = 0
 }
 
-discover_select_pair_device :: proc(o: ^Overlay_View, index: int) {
-    if o == nil do return
+discover_select_pair_device :: proc(o: ^Overlay_View, index: int, spki_prefix: string) {
+    if o == nil || len(spki_prefix) != 16 do return
     selected := max(index,0)
-    if o.discover_selected != selected || !o.discover_pair_open {
+    changed := o.discover_selected != selected || !o.discover_pair_open || string(cstring(&o.discover_pair_spki_prefix[0])) != spki_prefix
+    if changed {
         o.discover_pair_code = {}
         o.discover_pair_alias = {}
         discover_start_countdown(o)
     }
+    copy_buffer(o.discover_pair_spki_prefix[:], spki_prefix)
     o.discover_selected = selected
     o.discover_pair_open = true
+}
+
+discover_refresh_pair_target :: proc(o: ^Overlay_View, devices: []Discover_Device_View) -> int {
+    if o == nil || !o.discover_pair_open do return -1
+    target := string(cstring(&o.discover_pair_spki_prefix[0]))
+    if len(target) != 16 {
+        discover_close_pair(o)
+        return -1
+    }
+    selected := -1
+    for device, i in devices {
+        if string(device.spki_prefix) != target do continue
+        if selected >= 0 || device.bound {
+            discover_close_pair(o)
+            return -1
+        }
+        selected = i
+    }
+    if selected < 0 {
+        discover_close_pair(o)
+        return -1
+    }
+    o.discover_selected = selected
+    return selected
+}
+
+discover_pair_intent :: proc(o: ^Overlay_View, devices: []Discover_Device_View, text, alias: cstring) -> (Intent, bool) {
+    if o == nil do return {}, false
+    selected := discover_refresh_pair_target(o, devices)
+    if selected < 0 do return {}, false
+    return Intent{
+        kind = .Discover_Pair_Cpace,
+        discover_index = selected,
+        discover_spki_prefix = cstring(&o.discover_pair_spki_prefix[0]),
+        text = text,
+        discover_alias = alias,
+    }, true
 }
 
 valid_pair_code :: proc(code: string) -> bool {
@@ -208,7 +248,7 @@ discover_device_row :: proc(l: Board_Layout, o: ^Overlay_View, d: ^im.DrawList, 
         if o.discover_pair_open && o.discover_selected == index {
             discover_close_pair(o)
         } else {
-            discover_select_pair_device(o,index)
+            discover_select_pair_device(o,index,string(device.spki_prefix))
         }
     }
     im.PopID()
@@ -313,8 +353,10 @@ discover_pair_card :: proc(l: Board_Layout, o: ^Overlay_View, d: ^im.DrawList, x
     confirm_r := rect(confirm_x,confirm_y,sc(l,R6_Confirm_W),sc(l,R6_Field_H_Large))
     can_confirm := code_valid && l.state.discover.pair_attempts_remaining > 0 && !l.state.discover.pairing
     if onboard_button(l,"##pair-confirm",confirm_r,"确认配对",.Shield,true,can_confirm,"请输入有效的 8 位 base32 配对码") {
-        l.emit({kind=.Discover_Pair_Cpace,discover_index=o.discover_selected,text=cstring(&o.discover_pair_code[0]),discover_alias=cstring(&o.discover_pair_alias[0])})
-        o.discover_pair_code = {}
+        if intent, ok := discover_pair_intent(o,l.state.discover.devices,cstring(&o.discover_pair_code[0]),cstring(&o.discover_pair_alias[0])); ok {
+            l.emit(intent)
+            o.discover_pair_code = {}
+        }
     }
     cancel_x := confirm_r.max.x+sc(l,R6_Small_Gap) if !narrow else confirm_r.max.x+sc(l,R6_Small_Gap)
     cancel_y := confirm_r.min.y
@@ -368,6 +410,7 @@ draw_discover :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
         y := origin.y+sc(l,Onboard_Top)
         w := content.max.x-content.min.x-sc(l,Onboard_Right_Pad*2)
         narrow := w < sc(l,R6_Narrow_Threshold)
+        _ = discover_refresh_pair_target(o,l.state.discover.devices)
         text_at(l,{x,y},l.colors.text,"局域网发现",Title_Font_Size,l.view.strong_font)
         scan_r := rect(x+w-sc(l,R6_Icon_Button_Size),y-sc(l,R6_Tiny_Gap),sc(l,R6_Icon_Button_Size),sc(l,R6_Icon_Button_Size))
         if icon_button(l,"##discover-scan",scan_r,.Sync,"重新扫描",!l.state.discover.scanning,false) do l.emit({kind=.Discover_Scan})
@@ -382,9 +425,8 @@ draw_discover :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
         for device,index in l.state.discover.devices {
             y += discover_device_row(l,o,cd,x,y,w,device,index)+sc(l,R6_Small_Gap)
         }
-        if o.discover_pair_open && len(l.state.discover.devices) > 0 {
-            selected := clamp(o.discover_selected,0,len(l.state.discover.devices)-1)
-            if !l.state.discover.devices[selected].bound {
+        if o.discover_pair_open {
+            if selected := discover_refresh_pair_target(o,l.state.discover.devices); selected >= 0 {
                 y += discover_pair_card(l,o,cd,x,y,w,l.state.discover.devices[selected])+sc(l,R6_Card_Gap)
             }
         }
