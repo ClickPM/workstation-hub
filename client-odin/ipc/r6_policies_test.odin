@@ -477,6 +477,38 @@ r6_policy_failed_put_after_resync_reconciles_deleted_target :: proc(t: ^testing.
 }
 
 @(test)
+r6_policy_clean_put_failure_preserves_message_online :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	c.connected = true
+	c.policy_page_open = true
+	initial_raw := r6_policy_summary_fixture("selected-rule", "master_usb_arrived", true)
+	testing.expect(t, live_client_handle_frame(&c, r6_policy_snapshot_fixture(1, [][]u8{initial_raw})), "initial online snapshot applies")
+	testing.expect_value(t, c.seq, u64(1))
+	testing.expect(t, !c.policy_editor.dirty && !c.policy_editor.is_new, "online editor starts with a clean existing rule")
+	testing.expect_value(t, c.policy_editor.selected_id, "selected-rule")
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+
+	live_policy_editor_put(&c)
+	testing.expect(t, c.policy_editor.saving, "clean existing rule can be saved")
+	request := c.policy_editor.request
+	live_handle_response(&c, Response_Envelope{request_id = request, method = "policy.put", ok = false, err_code = "conflict"})
+
+	testing.expect_value(t, c.policy_editor.message, "保存失败，草稿已保留")
+	testing.expect_value(t, c.policy_editor.validation, Policy_Validation_State.Invalid)
+	testing.expect(t, !c.policy_editor.saving && c.policy_editor.request == [16]u8{}, "failed put settles the request")
+	testing.expect(t, !c.policy_editor.dirty && !c.policy_editor.is_new, "failed put keeps the clean existing editor")
+	testing.expect_value(t, c.policy_editor.selected_id, "selected-rule")
+	testing.expect_value(t, c.policy_editor.original_id, "selected-rule")
+	testing.expect_value(t, c.policy_editor.draft.id, "selected-rule")
+	testing.expect_value(t, len(c.policies), 1)
+	testing.expect_value(t, c.policies[0].id, "selected-rule")
+}
+
+@(test)
 r6_policy_disconnect_clears_in_flight_save :: proc(t: ^testing.T) {
 	c := r6_policy_test_client()
 	defer r5_test_cleanup(&c)

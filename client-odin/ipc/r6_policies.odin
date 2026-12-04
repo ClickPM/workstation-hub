@@ -943,10 +943,12 @@ live_handle_r6_policy_response :: proc(c: ^Live_Client, resp: Response_Envelope)
 			} else {
 				policy_editor_set_message(e, "保存失败，草稿已保留")
 			}
-			// The snapshot that followed resync may already have removed the old
-			// target. Reconcile only now that the save request has settled and a
-			// post-resync snapshot is available.
-			if c.seq != 0 do live_policy_editor_reconcile_snapshot(c)
+			// A post-resync snapshot can confirm that the edited rule was
+			// deleted remotely. Only downgrade that dirty existing draft;
+			// ordinary save failures must keep their message and clean baseline.
+			if e.dirty && !e.is_new && c.seq != 0 && find_policy(c, e.original_id) == nil {
+				live_policy_editor_reconcile_snapshot(c)
+			}
 		}
 		c.dirty = true
 		return true
