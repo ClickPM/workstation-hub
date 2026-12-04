@@ -1,6 +1,6 @@
 # Round 06 — M3：mDNS 发现与 CPace 配对、Win ↔ Mac 文件剪贴板、环境策略编辑器与完整画板收尾
 
-> 状态：进行中　里程碑：M3　分支：`round-06`　基线：`main` = `8bb63298bdf93bc577ac0fe86a0b24c35478277e`　工作树：`C:\Users\Click\.t3\worktrees\workstation-hub\round-06-494010fa4fd1fee0`
+> 状态：已完成开发、跨平台无人验证与 14 轮独立只读审查收口（末轮 `findings: 0`，2026-12-05，待所有者裁定合并 `main` 与完成待现场验收）　里程碑：M3　分支：`round-06`　基线：`main` = `8bb63298bdf93bc577ac0fe86a0b24c35478277e`　工作树：`C:\Users\Click\.t3\worktrees\workstation-hub\round-06-494010fa4fd1fee0`
 
 ## 角色（所有者 2026-12-04 指定）
 
@@ -303,6 +303,11 @@
 - **执行器与只读核验**：`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`），任务书 `.review/runs/20261205-013410-750-review.prompt.md`；审查前后核验 `HEAD = 1d8117412a656cddf9673f7c965da1779c666b8d`、`git status --porcelain` 均为空。
 - **结论**：`findings: 1（high 1 / P2 0 / P3 0）` — 采纳整改（提交 `aba180b`，仅 `+58/-4`）：
   1. `[high]` `offer()` 锁外采样 OS 序号后、获取 `Inner` 前若完成「锁屏 + 解锁」仍会写入旧元数据 → **采纳** → 新增无锁 `lock_state: AtomicU64`（bit 0 = 锁屏，高 63 位 = `lock_epoch`），在 `offer()` 入口无锁读取 `entry_lock`/`entry_epoch` 并保留锁外采样 OS 序号，拿到 `Inner` 后校验 `session_locked || lock_epoch != entry_epoch` 拒绝跨锁屏窗口的旧 offer，补 `offer_before_inner_hook` 回归测试。
+
+### 第 14 轮（整改 diff `1d81174..HEAD`，基线 `f54c635`，2026-12-05，收口）
+
+- **执行器与只读核验**：`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`），任务书 `.review/runs/20261205-014100-531-review.prompt.md`；审查前后核验 `HEAD = f54c635e00f113e5010441c507931ed6843a43fe`、`git status --porcelain` 均为空。
+- **结论**：**`findings: 0`（0 high / 0 P2 / 0 P3）** — 第 13 轮唯一 high 已完全闭合，未发现引入回归，达到 R6 审查收口标准。
 
 ## 失败处理
 
