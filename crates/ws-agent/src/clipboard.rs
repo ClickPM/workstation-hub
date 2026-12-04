@@ -338,6 +338,9 @@ type CompletionNotifyHook = Arc<dyn Fn(&str) + Send + Sync>;
 type SnapshotHostHook = Arc<dyn Fn(usize) + Send + Sync>;
 
 #[cfg(test)]
+type OfferBeforeInnerHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
 struct FileConfirmGate {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -429,6 +432,8 @@ pub struct ClipboardCoordinator {
     cache_maintenance_gate: StdMutex<Option<Arc<CacheMaintenanceGate>>>,
     #[cfg(test)]
     snapshot_host_hook: StdMutex<Option<SnapshotHostHook>>,
+    #[cfg(test)]
+    offer_before_inner_hook: StdMutex<Option<OfferBeforeInnerHook>>,
 }
 
 impl ClipboardCoordinator {
@@ -484,6 +489,8 @@ impl ClipboardCoordinator {
             cache_maintenance_gate: StdMutex::new(None),
             #[cfg(test)]
             snapshot_host_hook: StdMutex::new(None),
+            #[cfg(test)]
+            offer_before_inner_hook: StdMutex::new(None),
         })
     }
 
@@ -561,9 +568,6 @@ impl ClipboardCoordinator {
         instance: InstanceId,
         offer: ClipOffer,
     ) {
-        if self.inner.lock().expect("clipboard inner").session_locked {
-            return;
-        }
         if validate_offer(&offer, ClipboardOrigin::Macos, MAX_IMAGE_PIXELS).is_err()
             || exceeds_local_dib_budget(&offer)
         {
@@ -579,9 +583,25 @@ impl ClipboardCoordinator {
         if expected_os_seq == 0 {
             return;
         }
-        // 所有 offer 先通过认证源 `(peer, instance, seq)` 严格单调防重放，再暴露元数据。
+        #[cfg(test)]
+        {
+            let hook = self
+                .offer_before_inner_hook
+                .lock()
+                .expect("clipboard offer before inner hook")
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // 锁屏检查、高水位更新与文件记录插入必须在同一 Inner 临界区内原子排序，
+        // 否则锁屏清空后，锁屏前完成的 offer 仍可能把元数据写回来。
         {
             let mut inner = self.inner.lock().expect("clipboard inner");
+            if inner.session_locked {
+                return;
+            }
+            // 所有 offer 先通过认证源 `(peer, instance, seq)` 严格单调防重放，再暴露元数据。
             let stale = match inner.high_water.get(&host_id) {
                 Some((known_peer, known_instance, high)) => {
                     *known_peer == peer && *known_instance == instance && offer.seq <= *high
@@ -594,34 +614,33 @@ impl ClipboardCoordinator {
             inner
                 .high_water
                 .insert(host_id.clone(), (peer, instance, offer.seq));
-        }
-        if offer.kind == ClipboardKind::File {
-            let mut inner = self.inner.lock().expect("clipboard inner");
-            let records = inner.files.entry(host_id.clone()).or_default();
-            if records
-                .iter()
-                .any(|record| record.offer.offer_id == offer.offer_id)
-            {
-                return;
-            }
-            records.push_front(FileRecord {
-                offer: offer.clone(),
-                peer,
-                session,
-                instance,
-                timestamp_ms: now_ms(),
-                expires: Instant::now() + Duration::from_secs(u64::from(TICKET_TTL_S)),
-                state: LocalClipboardFileState::Pending,
-                bytes_done: 0,
-            });
-            while records.len() > MAX_PENDING_FILES
-                || records
+            if offer.kind == ClipboardKind::File {
+                let records = inner.files.entry(host_id.clone()).or_default();
+                if records
                     .iter()
-                    .map(|record| pending_file_metadata_bytes(&record.offer))
-                    .sum::<usize>()
-                    > MAX_PENDING_FILE_METADATA_BYTES
-            {
-                records.pop_back();
+                    .any(|record| record.offer.offer_id == offer.offer_id)
+                {
+                    return;
+                }
+                records.push_front(FileRecord {
+                    offer: offer.clone(),
+                    peer,
+                    session,
+                    instance,
+                    timestamp_ms: now_ms(),
+                    expires: Instant::now() + Duration::from_secs(u64::from(TICKET_TTL_S)),
+                    state: LocalClipboardFileState::Pending,
+                    bytes_done: 0,
+                });
+                while records.len() > MAX_PENDING_FILES
+                    || records
+                        .iter()
+                        .map(|record| pending_file_metadata_bytes(&record.offer))
+                        .sum::<usize>()
+                        > MAX_PENDING_FILE_METADATA_BYTES
+                {
+                    records.pop_back();
+                }
             }
         }
         let job = Job::Inbound(Box::new(OfferJob {
@@ -790,6 +809,14 @@ impl ClipboardCoordinator {
         if inner.session_locked {
             return (Vec::new(), Vec::new());
         }
+        Self::recent_and_pending_file_offers_locked(&inner, host_id, peer)
+    }
+
+    fn recent_and_pending_file_offers_locked(
+        inner: &Inner,
+        host_id: &str,
+        peer: HostId,
+    ) -> (Vec<LocalClipboardEntry>, Vec<LocalClipboardFileOffer>) {
         let recent = inner
             .recent
             .get(host_id)
@@ -849,8 +876,8 @@ impl ClipboardCoordinator {
     /// `supported` 为 false。
     pub async fn snapshot(&self, host_id: Option<&str>) -> SnapshotClipboard {
         let hosts = self.registry.clipboard_hosts().await;
-        let mut items = Vec::new();
-        for (host, handle, _lease) in hosts {
+        let mut routed_hosts = Vec::new();
+        for (host, handle, lease) in hosts {
             if let Some(filter) = host_id
                 && host.id != filter
             {
@@ -862,20 +889,8 @@ impl ClipboardCoordinator {
                 None => false,
             };
             let supported = self.port.is_some() && is_mac && host.enabled && routed;
-            // 近项与文件状态从同一 Inner 快照读取，只在租约 live 且 peer 匹配时暴露。
             let pinned = HostId::from_bytes(*host.pinned_spki_sha256.as_bytes());
-            let (recent, pending_files) =
-                self.recent_and_pending_file_offers(&host.id, pinned, &_lease);
-            items.push(LocalClipboardState {
-                host_id: host.id.clone(),
-                enabled: host.clipboard.enabled,
-                text: host.clipboard.text,
-                image: host.clipboard.image,
-                supported,
-                recent,
-                auto_fetch_files: Some(host.clipboard.auto_fetch_files),
-                pending_files: Some(pending_files),
-            });
+            routed_hosts.push((host, supported, pinned, lease));
             #[cfg(test)]
             {
                 let hook = self
@@ -884,14 +899,38 @@ impl ClipboardCoordinator {
                     .expect("clipboard snapshot host hook")
                     .clone();
                 if let Some(hook) = hook {
-                    hook(items.len());
+                    hook(routed_hosts.len());
                 }
             }
         }
-        // 路由遍历可能跨越锁屏：已收集的主机行也必须清除锁屏前元数据，
-        // 但保留主机身份与用户设置，供 UI 继续渲染。
-        if self.inner.lock().expect("clipboard inner").session_locked {
-            for item in &mut items {
+
+        // 所有跨主机路由查询完成后，全部 recent / pending_files 只在同一 Inner 原子时刻读取。
+        // 路由遍历期间的锁屏 + 解锁因此不会让锁屏前元数据混入最终快照。
+        let mut items = Vec::with_capacity(routed_hosts.len());
+        {
+            let inner = self.inner.lock().expect("clipboard inner");
+            let session_locked = inner.session_locked;
+            for (host, supported, pinned, _) in &routed_hosts {
+                let (recent, pending_files) = if session_locked {
+                    (Vec::new(), Vec::new())
+                } else {
+                    Self::recent_and_pending_file_offers_locked(&inner, &host.id, *pinned)
+                };
+                items.push(LocalClipboardState {
+                    host_id: host.id.clone(),
+                    enabled: host.clipboard.enabled,
+                    text: host.clipboard.text,
+                    image: host.clipboard.image,
+                    supported: *supported,
+                    recent,
+                    auto_fetch_files: Some(host.clipboard.auto_fetch_files),
+                    pending_files: Some(pending_files),
+                });
+            }
+        }
+        // 租约检查放在 Inner 锁外，保持 registry lease -> Inner 的固定锁序。
+        for (item, (_, _, _, lease)) in items.iter_mut().zip(&routed_hosts) {
+            if !lease.live() {
                 item.recent.clear();
                 item.pending_files = Some(Vec::new());
             }

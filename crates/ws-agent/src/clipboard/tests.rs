@@ -439,6 +439,50 @@ async fn lock_waits_for_cache_writer_and_rejects_new_offers_until_unlock() {
 }
 
 #[tokio::test]
+async fn offer_locked_before_inner_write_never_repopulates_metadata() {
+    let (root, reg, coord, peer, session, instance) =
+        setup_file_test_coord("offer-lock-before-inner").await;
+    let weak = Arc::downgrade(&coord);
+    *coord.offer_before_inner_hook.lock().unwrap() = Some(Arc::new(move || {
+        weak.upgrade().expect("coordinator").on_session_locked();
+    }));
+
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(91, 1, "locked-offer.txt", 1),
+    );
+    *coord.offer_before_inner_hook.lock().unwrap() = None;
+
+    {
+        let inner = coord.inner.lock().unwrap();
+        assert!(inner.session_locked);
+        assert!(!inner.high_water.contains_key("mac"));
+        assert!(!inner.files.contains_key("mac"));
+    }
+    let mut rx = coord.jobs_rx.lock().unwrap().take().unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "locked offer must not enqueue a job"
+    );
+
+    coord.on_session_unlocked();
+    let snapshot = coord.snapshot(Some("mac")).await;
+    assert!(snapshot.items[0].recent.is_empty());
+    assert_eq!(snapshot.items[0].pending_files, Some(Vec::new()));
+    {
+        let inner = coord.inner.lock().unwrap();
+        assert!(!inner.high_water.contains_key("mac"));
+        assert!(!inner.files.contains_key("mac"));
+    }
+
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn locked_snapshot_is_empty_while_cache_cleanup_waits_for_maintenance() {
     let (root, reg, coord, peer, session, instance) =
         setup_file_test_coord("locked-snapshot-maintenance").await;
@@ -518,7 +562,7 @@ async fn locked_snapshot_is_empty_while_cache_cleanup_waits_for_maintenance() {
 }
 
 #[tokio::test]
-async fn full_snapshot_clears_metadata_when_lock_crosses_host_routes() {
+async fn full_snapshot_clears_metadata_when_lock_and_unlock_cross_host_routes() {
     let (root, reg, coord, peer, session, instance) =
         setup_file_test_coord("snapshot-cross-host-lock").await;
     let mut host_b = reg.get_host_config("mac").await.unwrap();
@@ -563,11 +607,14 @@ async fn full_snapshot_clears_metadata_when_lock_crosses_host_routes() {
         1
     );
 
-    // 主机按配置顺序遍历；读完 A 后、读取 B 前触发锁屏，复现跨路由快照竞态。
+    // 主机按配置顺序遍历；读完 A 的路由查询后、读取 B 前完成锁屏 + 解锁，
+    // 最终快照仍必须全部来自锁屏后的空 Inner 状态。
     let weak = Arc::downgrade(&coord);
     *coord.snapshot_host_hook.lock().unwrap() = Some(Arc::new(move |hosts_read| {
         if hosts_read == 1 {
-            weak.upgrade().expect("coordinator").on_session_locked();
+            let coord = weak.upgrade().expect("coordinator");
+            coord.on_session_locked();
+            coord.on_session_unlocked();
         }
     }));
     let snapshot = coord.snapshot(None).await;
