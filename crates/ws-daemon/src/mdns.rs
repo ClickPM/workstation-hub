@@ -1,14 +1,25 @@
 //! `daemon.toml` mDNS 白名单到 `ws-core` 应答器绑定的安全映射。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use ws_core::mdns::{MdnsInterfaceBinding, MdnsResponder, spawn_mdns_responder};
 use ws_proto::config::daemon::NetworkConfig;
 
 use crate::net::RawInterface;
 
-/// 按端口分组；每个绑定只通告该接口上确实存在于 `network.listen` 的 IPv4 地址。
+fn ipv4_netmask(prefix: u8) -> Option<Ipv4Addr> {
+    if prefix > 32 {
+        return None;
+    }
+    Some(if prefix == 0 {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::from(u32::MAX << (32 - u32::from(prefix)))
+    })
+}
+
+/// 按端口分组；同一接口的多个 IPv4 合并为一个绑定，只通告 `network.listen` 的交集。
 pub fn build_interface_bindings(
     network: &NetworkConfig,
     raw: &[RawInterface],
@@ -26,13 +37,18 @@ pub fn build_interface_bindings(
             return Err(format!("mDNS interface '{name}' must not be loopback"));
         }
         let mut addresses = BTreeSet::new();
+        let mut allowed_subnets = BTreeSet::new();
         for iface in matches {
-            for (ip, _) in &iface.addrs {
+            for (ip, prefix) in &iface.addrs {
                 if let IpAddr::V4(ip) = ip
                     && !ip.is_unspecified()
                     && !ip.is_multicast()
                 {
                     addresses.insert(*ip);
+                    let netmask = ipv4_netmask(*prefix).ok_or_else(|| {
+                        format!("mDNS interface '{name}' has invalid IPv4 prefix /{prefix}")
+                    })?;
+                    allowed_subnets.insert((*ip, netmask));
                 }
             }
         }
@@ -41,32 +57,28 @@ pub fn build_interface_bindings(
                 "mDNS interface '{name}' has no usable IPv4 address"
             ));
         }
-        let mut published_any = false;
-        for local_ip in addresses {
-            let mut ports = network
-                .listen
-                .iter()
-                .filter_map(|addr| match addr.ip() {
-                    IpAddr::V4(ip) if ip == local_ip => Some(addr.port()),
-                    _ => None,
-                })
-                .collect::<BTreeSet<_>>();
-            if ports.is_empty() {
-                continue;
-            }
-            published_any = true;
-            while let Some(port) = ports.pop_first() {
-                grouped.entry(port).or_default().push(MdnsInterfaceBinding {
-                    name: name.clone(),
-                    local_ip,
-                    advertised_addrs: vec![local_ip],
-                });
+        let mut ports: BTreeMap<u16, BTreeSet<Ipv4Addr>> = BTreeMap::new();
+        for addr in &network.listen {
+            if let IpAddr::V4(ip) = addr.ip()
+                && addresses.contains(&ip)
+            {
+                ports.entry(addr.port()).or_default().insert(ip);
             }
         }
-        if !published_any {
+        if ports.is_empty() {
             return Err(format!(
                 "mDNS interface '{name}' has no address present in network.listen"
             ));
+        }
+        for (port, addrs) in ports {
+            let advertised_addrs = addrs.into_iter().collect::<Vec<_>>();
+            let local_ip = advertised_addrs[0];
+            grouped.entry(port).or_default().push(MdnsInterfaceBinding {
+                name: name.clone(),
+                local_ip,
+                advertised_addrs,
+                allowed_subnets: allowed_subnets.iter().copied().collect(),
+            });
         }
     }
     Ok(grouped)
@@ -146,11 +158,24 @@ mod tests {
         ];
         let grouped = build_interface_bindings(&network, &raw).unwrap();
         let bindings = &grouped[&7443];
-        assert_eq!(bindings.len(), 2);
-        assert!(bindings.iter().all(|binding| binding.name == "bridge0"));
-        let advertised = bindings
+        assert_eq!(bindings.len(), 1, "one socket per physical interface");
+        assert_eq!(bindings[0].name, "bridge0");
+        assert_eq!(bindings[0].local_ip, Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(
+            bindings[0].allowed_subnets,
+            vec![
+                (Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(255, 255, 255, 0),),
+                (Ipv4Addr::new(10, 0, 0, 99), Ipv4Addr::new(255, 255, 255, 0),),
+                (
+                    Ipv4Addr::new(192, 168, 100, 169),
+                    Ipv4Addr::new(255, 255, 255, 0),
+                ),
+            ]
+        );
+        let advertised = bindings[0]
+            .advertised_addrs
             .iter()
-            .flat_map(|binding| binding.advertised_addrs.iter().copied())
+            .copied()
             .collect::<BTreeSet<_>>();
         assert_eq!(
             advertised,
@@ -161,6 +186,14 @@ mod tests {
         );
         assert!(!advertised.contains(&Ipv4Addr::new(192, 168, 1, 5)));
         assert!(!advertised.contains(&Ipv4Addr::new(10, 0, 0, 99)));
+    }
+
+    #[test]
+    fn ipv4_netmask_handles_prefix_limits() {
+        assert_eq!(ipv4_netmask(0), Some(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(ipv4_netmask(24), Some(Ipv4Addr::new(255, 255, 255, 0)));
+        assert_eq!(ipv4_netmask(32), Some(Ipv4Addr::BROADCAST));
+        assert_eq!(ipv4_netmask(33), None);
     }
 
     #[test]

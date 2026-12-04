@@ -444,6 +444,38 @@ mod tests {
     }
 
     #[test]
+    fn aggregation_keeps_usb4_but_filters_same_host_on_wifi() {
+        let mut addrs = BTreeSet::new();
+        addrs.insert("10.0.0.2:17447".parse().unwrap());
+        addrs.insert("192.168.100.169:17447".parse().unwrap());
+        let mut raw = BTreeMap::new();
+        raw.insert("0123456789abcdef".to_owned(), addrs);
+        let items = aggregate_discoveries(raw, |addr| {
+            if addr.ip() == Ipv4Addr::new(10, 0, 0, 2) {
+                crate::win32::egress::EgressProbe {
+                    egress: Egress::Interface {
+                        name: "以太网 4".into(),
+                        kind: LinkKind::Usb4Tb,
+                    },
+                    luid: None,
+                }
+            } else {
+                crate::win32::egress::EgressProbe {
+                    egress: Egress::Interface {
+                        name: "WLAN".into(),
+                        kind: LinkKind::Wifi,
+                    },
+                    luid: None,
+                }
+            }
+        });
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].addrs.len(), 1);
+        assert_eq!(items[0].addrs[0].addr, "10.0.0.2:17447");
+        assert_eq!(items[0].addrs[0].runtime_kind, LocalLinkKind::Usb4Tb);
+    }
+
+    #[test]
     fn timeout_bounds_are_enforced() {
         assert!(
             DiscoveryService::timeout_ms(&LocalDiscoverScanParams {

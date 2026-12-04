@@ -21,18 +21,22 @@ pub struct UnixIfaddr {
     pub loopback: bool,
 }
 
-fn netmask_prefix_len(bytes: &[u8]) -> u8 {
+fn netmask_prefix_len(bytes: &[u8]) -> Option<u8> {
     let mut prefix = 0u8;
-    'outer: for byte in bytes {
+    let mut seen_zero = false;
+    for byte in bytes {
         for bit in (0..8).rev() {
             if byte & (1 << bit) != 0 {
+                if seen_zero {
+                    return None;
+                }
                 prefix += 1;
             } else {
-                break 'outer;
+                seen_zero = true;
             }
         }
     }
-    prefix
+    Some(prefix)
 }
 
 /// 共享 unix getifaddrs 枚举；包含 AF_LINK/AF_PACKET 等无 IP 的条目（只提供名字与 flags）。
@@ -71,11 +75,13 @@ pub fn unix_ifaddrs() -> Result<Vec<UnixIfaddr>, String> {
                     sin.sin_addr.s_addr,
                 )));
                 let prefix = if ifa.ifa_netmask.is_null() {
-                    0
+                    32
                 } else {
                     // SAFETY: family 为 AF_INET，netmask 实际是 sockaddr_in。
                     let mask = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
+                    // 缺失或非连续掩码按 /32 处理，避免错误扩大应答白名单。
                     netmask_prefix_len(&u32::from_be(mask.sin_addr.s_addr).to_be_bytes())
+                        .unwrap_or(32)
                 };
                 addr = Some((ip, prefix));
             } else if family == libc::AF_INET6 as libc::sa_family_t {
@@ -83,11 +89,11 @@ pub fn unix_ifaddrs() -> Result<Vec<UnixIfaddr>, String> {
                 let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
                 let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr));
                 let prefix = if ifa.ifa_netmask.is_null() {
-                    0
+                    128
                 } else {
                     // SAFETY: family 为 AF_INET6，netmask 实际是 sockaddr_in6。
                     let mask = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in6) };
-                    netmask_prefix_len(&mask.sin6_addr.s6_addr)
+                    netmask_prefix_len(&mask.sin6_addr.s6_addr).unwrap_or(128)
                 };
                 addr = Some((ip, prefix));
             }
@@ -188,6 +194,14 @@ pub fn sunshine_host() -> impl SunshineHost {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn netmask_prefix_len_rejects_non_contiguous_masks() {
+        assert_eq!(netmask_prefix_len(&[0, 0, 0, 0]), Some(0));
+        assert_eq!(netmask_prefix_len(&[255, 255, 255, 0]), Some(24));
+        assert_eq!(netmask_prefix_len(&[255, 255, 255, 255]), Some(32));
+        assert_eq!(netmask_prefix_len(&[255, 0, 255, 0]), None);
+    }
 
     // (review-3 #7) 探针子进程超时必须被终止并回收，在期限内返回 TimedOut。
     #[test]

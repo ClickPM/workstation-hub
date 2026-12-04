@@ -34,6 +34,9 @@ pub const TYPE_SRV: u16 = 33;
 /// ANY 查询。
 pub const TYPE_ANY: u16 = 255;
 
+/// legacy 查询首次发送失败后的重试间隔。
+const QUERY_RETRY_DELAY: Duration = Duration::from_millis(350);
+
 /// mDNS 错误。
 #[derive(Debug, Error)]
 pub enum MdnsError {
@@ -505,29 +508,59 @@ async fn query_to(
     socket
         .bind(&SocketAddr::new(bind.into(), 0).into())
         .map_err(|err| MdnsError::Io(err.to_string()))?;
+    if bind_ip.is_some_and(|ip| !ip.is_unspecified()) {
+        // Windows 默认路由可能是 Wi-Fi；显式 IP_MULTICAST_IF 才能从 USB4/有线接口发出。
+        socket
+            .set_multicast_if_v4(&bind)
+            .map_err(|err| MdnsError::Io(err.to_string()))?;
+    }
     let std: StdUdpSocket = socket.into();
     let socket = UdpSocket::from_std(std).map_err(|err| MdnsError::Io(err.to_string()))?;
+    let query = encode_service_query();
     socket
-        .send_to(&encode_service_query(), destination)
+        .send_to(&query, destination)
         .await
         .map_err(|err| MdnsError::Io(err.to_string()))?;
     let mut found: BTreeMap<String, BTreeSet<SocketAddr>> = BTreeMap::new();
-    let deadline = tokio::time::Instant::now() + timeout;
+    let started = tokio::time::Instant::now();
+    let deadline = started + timeout;
+    let mut retried = false;
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             break;
         }
-        let mut buf = vec![0u8; 9021];
-        let received = tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await;
-        let (len, _source) = match received {
-            Ok(Ok(value)) => value,
-            Ok(Err(err)) => return Err(MdnsError::Io(err.to_string())),
-            Err(_) => break,
+        let wait = if retried {
+            remaining
+        } else {
+            remaining.min(QUERY_RETRY_DELAY.saturating_sub(started.elapsed()))
         };
-        if let Ok(message) = parse_dns_message(&buf[..len]) {
-            for (prefix, addrs) in discovered_addresses(&message) {
-                found.entry(prefix).or_default().extend(addrs);
+        let mut buf = vec![0u8; 9021];
+        let received = tokio::time::timeout(wait, socket.recv_from(&mut buf)).await;
+        match received {
+            Ok(Ok((len, _source))) => {
+                if let Ok(message) = parse_dns_message(&buf[..len]) {
+                    for (prefix, addrs) in discovered_addresses(&message) {
+                        found.entry(prefix).or_default().extend(addrs);
+                    }
+                }
+            }
+            Ok(Err(err)) => return Err(MdnsError::Io(err.to_string())),
+            Err(_) => {
+                if retried {
+                    break;
+                }
+                retried = true;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                // 单次 UDP 丢包时补发一次；仍使用同一个临时端口与允许出口。
+                socket
+                    .send_to(&query, destination)
+                    .await
+                    .map_err(|err| MdnsError::Io(err.to_string()))?;
             }
         }
     }
@@ -559,6 +592,68 @@ pub struct MdnsInterfaceBinding {
     pub local_ip: Ipv4Addr,
     /// 该接口上实际监听的 IPv4 地址。
     pub advertised_addrs: Vec<Ipv4Addr>,
+    /// 允许应答的 IPv4 子网（接口地址 + 子网掩码）；为空时仅允许本机地址。
+    pub allowed_subnets: Vec<(Ipv4Addr, Ipv4Addr)>,
+}
+
+#[derive(Clone, Debug)]
+struct InterfacePlan {
+    name: String,
+    local_ip: Ipv4Addr,
+    advertised_addrs: Vec<Ipv4Addr>,
+    allowed_subnets: BTreeSet<(Ipv4Addr, Ipv4Addr)>,
+}
+
+fn is_contiguous_ipv4_mask(mask: Ipv4Addr) -> bool {
+    let host_bits = !u32::from(mask);
+    host_bits & host_bits.wrapping_add(1) == 0
+}
+
+/// 同一物理接口的多个 IPv4 合并为一个 socket，避免重复应答与 `SO_REUSEPORT` 分流。
+fn prepare_interfaces(
+    interfaces: &[MdnsInterfaceBinding],
+) -> Result<Vec<InterfacePlan>, MdnsError> {
+    let mut plans: BTreeMap<String, InterfacePlan> = BTreeMap::new();
+    for interface in interfaces {
+        if interface.name.is_empty()
+            || interface.local_ip.is_unspecified()
+            || interface.local_ip.is_multicast()
+            || interface.advertised_addrs.is_empty()
+            || interface.advertised_addrs.len() > 32
+            || interface
+                .advertised_addrs
+                .iter()
+                .any(|ip| ip.is_unspecified() || ip.is_multicast())
+            || interface.allowed_subnets.len() > 64
+            || interface.allowed_subnets.iter().any(|(ip, mask)| {
+                ip.is_unspecified() || ip.is_multicast() || !is_contiguous_ipv4_mask(*mask)
+            })
+        {
+            return Err(MdnsError::Config("invalid interface binding".into()));
+        }
+        let plan = plans.entry(interface.name.clone()).or_insert_with(|| {
+            let mut advertised_addrs = BTreeSet::new();
+            advertised_addrs.extend(interface.advertised_addrs.iter().copied());
+            InterfacePlan {
+                name: interface.name.clone(),
+                local_ip: interface.local_ip,
+                advertised_addrs: advertised_addrs.into_iter().collect(),
+                allowed_subnets: interface.allowed_subnets.iter().copied().collect(),
+            }
+        });
+        for ip in &interface.advertised_addrs {
+            if let Err(index) = plan.advertised_addrs.binary_search(ip) {
+                plan.advertised_addrs.insert(index, *ip);
+            }
+        }
+        plan.allowed_subnets
+            .extend(interface.allowed_subnets.iter().copied());
+        if plan.advertised_addrs.len() > 32 || plan.allowed_subnets.len() > 64 {
+            return Err(MdnsError::Config("too many interface addresses".into()));
+        }
+        plan.local_ip = plan.advertised_addrs[0];
+    }
+    Ok(plans.into_values().collect())
 }
 
 /// mDNS 应答器句柄。
@@ -593,8 +688,26 @@ impl Drop for MdnsResponder {
     }
 }
 
+fn source_is_allowed(
+    source: SocketAddr,
+    local_ip: Ipv4Addr,
+    allowed_subnets: &[(Ipv4Addr, Ipv4Addr)],
+) -> bool {
+    let SocketAddr::V4(v4) = source else {
+        return false;
+    };
+    if allowed_subnets.is_empty() {
+        return v4.ip() == &local_ip || v4.ip().is_loopback();
+    }
+    allowed_subnets.iter().any(|(ip, mask)| {
+        (u32::from(*v4.ip()) & u32::from(*mask)) == (u32::from(*ip) & u32::from(*mask))
+    })
+}
+
 async fn serve_interface(
     socket: UdpSocket,
+    local_ip: Ipv4Addr,
+    allowed_subnets: Vec<(Ipv4Addr, Ipv4Addr)>,
     port: u16,
     advertised_addrs: Vec<Ipv4Addr>,
     spki_prefix: [u8; 8],
@@ -605,6 +718,9 @@ async fn serve_interface(
             Ok(value) => value,
             Err(_) => return,
         };
+        if !source_is_allowed(source, local_ip, &allowed_subnets) {
+            continue;
+        }
         let Ok(query) = parse_dns_message(&buf[..len]) else {
             continue;
         };
@@ -615,13 +731,8 @@ async fn serve_interface(
         else {
             continue;
         };
-        // legacy 查询源端口不是 5353：必须单播回源；5353 查询按需组播回复。
-        let destination = if source.port() == MDNS_PORT {
-            SocketAddr::new(MDNS_GROUP.into(), MDNS_PORT)
-        } else {
-            source
-        };
-        let _ = socket.send_to(&response, destination).await;
+        // 始终从绑定 5353 的 socket 单播回源，匹配 Windows Public 防火墙的 UDP 回包表。
+        let _ = socket.send_to(&response, source).await;
     }
 }
 
@@ -634,36 +745,67 @@ pub fn spawn_mdns_responder(
     if port == 0 || interfaces.is_empty() {
         return Err(MdnsError::Config("port and interfaces are required".into()));
     }
+    let plans = prepare_interfaces(interfaces)?;
     let mut sockets = Vec::new();
-    for interface in interfaces {
-        if interface.local_ip.is_unspecified()
-            || interface.local_ip.is_multicast()
-            || interface.advertised_addrs.is_empty()
-            || interface.advertised_addrs.len() > 32
-        {
-            return Err(MdnsError::Config("invalid interface binding".into()));
-        }
+    for interface in &plans {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
             .map_err(|err| MdnsError::Io(err.to_string()))?;
         socket
             .set_reuse_address(true)
             .map_err(|err| MdnsError::Io(err.to_string()))?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        socket
+            .set_reuse_port(true)
+            .map_err(|err| MdnsError::Io(err.to_string()))?;
         socket
             .set_nonblocking(true)
             .map_err(|err| MdnsError::Io(err.to_string()))?;
+        // 必须绑定通配地址，内核才会把 224.0.0.251 组播包投递给本 socket。
         socket
-            .bind(&SocketAddr::new(interface.local_ip.into(), MDNS_PORT).into())
+            .bind(&SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), MDNS_PORT).into())
             .map_err(|err| MdnsError::Io(err.to_string()))?;
+        // macOS 上 IP_BOUND_IF 会吞掉入站组播；入口隔离改由源地址子网白名单完成。
         socket
-            .join_multicast_v4(&MDNS_GROUP, &interface.local_ip)
+            .set_multicast_if_v4(&interface.local_ip)
             .map_err(|err| MdnsError::Io(err.to_string()))?;
+        let join_addrs = if interface.allowed_subnets.is_empty() {
+            BTreeSet::from([interface.local_ip])
+        } else {
+            interface
+                .allowed_subnets
+                .iter()
+                .map(|(ip, _)| *ip)
+                .collect()
+        };
+        for ip in join_addrs {
+            socket
+                .join_multicast_v4(&MDNS_GROUP, &ip)
+                .map_err(|err| MdnsError::Io(err.to_string()))?;
+        }
         let std: StdUdpSocket = socket.into();
         let socket = UdpSocket::from_std(std).map_err(|err| MdnsError::Io(err.to_string()))?;
-        sockets.push((socket, interface.advertised_addrs.clone()));
+        sockets.push((
+            socket,
+            interface.local_ip,
+            interface.allowed_subnets.iter().copied().collect(),
+            interface.advertised_addrs.clone(),
+        ));
+    }
+    for interface in &plans {
+        tracing::info!(interface = %interface.name, bound = true, "mDNS responder bound");
     }
     let tasks = sockets
         .into_iter()
-        .map(|(socket, addrs)| tokio::spawn(serve_interface(socket, port, addrs, spki_prefix)))
+        .map(|(socket, local_ip, allowed_subnets, addrs)| {
+            tokio::spawn(serve_interface(
+                socket,
+                local_ip,
+                allowed_subnets,
+                port,
+                addrs,
+                spki_prefix,
+            ))
+        })
         .collect();
     Ok(MdnsResponder { tasks })
 }
@@ -762,6 +904,161 @@ mod tests {
             found["aaaaaaaaaaaaaaaa"],
             BTreeSet::from(["127.0.0.1:7443".parse().unwrap()])
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_query_retries_once_after_initial_packet_loss() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 9021];
+            let (len, first_peer) = server.recv_from(&mut buf).await.unwrap();
+            assert_ne!(first_peer.port(), MDNS_PORT);
+            assert!(parse_dns_message(&buf[..len]).unwrap().is_service_query());
+
+            // 丢弃首个查询，只应答 350ms 后的重试。
+            let (len, second_peer) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(second_peer, first_peer);
+            let query = parse_dns_message(&buf[..len]).unwrap();
+            let response =
+                encode_advertisement(&query, 7443, &[Ipv4Addr::LOCALHOST], [0xbb; 8]).unwrap();
+            server.send_to(&response, second_peer).await.unwrap();
+        });
+        let found = timeout(
+            Duration::from_secs(2),
+            query_to(Some(Ipv4Addr::LOCALHOST), addr, Duration::from_millis(800)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            found["bbbbbbbbbbbbbbbb"],
+            BTreeSet::from(["127.0.0.1:7443".parse().unwrap()])
+        );
+    }
+
+    #[test]
+    fn same_interface_addresses_share_one_plan() {
+        let bindings = [
+            MdnsInterfaceBinding {
+                name: "bridge0".into(),
+                local_ip: Ipv4Addr::new(10, 0, 0, 2),
+                advertised_addrs: vec![Ipv4Addr::new(10, 0, 0, 2)],
+                allowed_subnets: vec![(
+                    Ipv4Addr::new(10, 0, 0, 2),
+                    Ipv4Addr::new(255, 255, 255, 0),
+                )],
+            },
+            MdnsInterfaceBinding {
+                name: "bridge0".into(),
+                local_ip: Ipv4Addr::new(192, 168, 100, 169),
+                advertised_addrs: vec![Ipv4Addr::new(192, 168, 100, 169)],
+                allowed_subnets: vec![(
+                    Ipv4Addr::new(192, 168, 100, 169),
+                    Ipv4Addr::new(255, 255, 255, 0),
+                )],
+            },
+        ];
+        let plans = prepare_interfaces(&bindings).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].local_ip, Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(
+            plans[0].advertised_addrs,
+            vec![
+                Ipv4Addr::new(10, 0, 0, 2),
+                Ipv4Addr::new(192, 168, 100, 169)
+            ]
+        );
+        assert_eq!(plans[0].allowed_subnets.len(), 2);
+    }
+
+    #[test]
+    fn source_whitelist_allows_same_subnet_and_rejects_other_subnet() {
+        let local_ip = Ipv4Addr::new(10, 0, 0, 2);
+        let allowed = [(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(255, 255, 255, 0))];
+        assert!(source_is_allowed(
+            "10.0.0.1:5353".parse().unwrap(),
+            local_ip,
+            &allowed,
+        ));
+        assert!(!source_is_allowed(
+            "10.10.1.5:5353".parse().unwrap(),
+            local_ip,
+            &allowed,
+        ));
+        assert!(!source_is_allowed(
+            "[fd00::1]:5353".parse().unwrap(),
+            local_ip,
+            &allowed,
+        ));
+        assert!(source_is_allowed(
+            "127.0.0.1:5353".parse().unwrap(),
+            local_ip,
+            &[],
+        ));
+        assert!(!source_is_allowed(
+            "10.0.0.1:5353".parse().unwrap(),
+            local_ip,
+            &[],
+        ));
+    }
+
+    #[tokio::test]
+    async fn responder_replies_to_allowed_source_and_drops_cross_subnet() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let task = tokio::spawn(serve_interface(
+            server,
+            Ipv4Addr::LOCALHOST,
+            vec![(Ipv4Addr::LOCALHOST, Ipv4Addr::new(255, 255, 255, 254))],
+            7443,
+            vec![Ipv4Addr::LOCALHOST],
+            [0xcc; 8],
+        ));
+
+        let allowed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        allowed
+            .send_to(&encode_service_query(), server_addr)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 9021];
+        let (len, source) = timeout(Duration::from_secs(1), allowed.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(source, server_addr);
+        assert!(parse_dns_message(&buf[..len]).unwrap().is_response());
+
+        task.abort();
+        let _ = task.await;
+
+        let denied_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let denied_server_addr = denied_server.local_addr().unwrap();
+        let denied_task = tokio::spawn(serve_interface(
+            denied_server,
+            Ipv4Addr::LOCALHOST,
+            vec![(Ipv4Addr::new(10, 10, 0, 2), Ipv4Addr::new(255, 255, 255, 0))],
+            7443,
+            vec![Ipv4Addr::LOCALHOST],
+            [0xcc; 8],
+        ));
+        let denied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        denied
+            .send_to(&encode_service_query(), denied_server_addr)
+            .await
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(250), denied.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+
+        denied_task.abort();
+        let _ = denied_task.await;
     }
 
     #[test]

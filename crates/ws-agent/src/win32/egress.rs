@@ -616,12 +616,25 @@ mod tests {
         // 3) 10.0.0.2:7443 (bind 10.0.0.1)：雷电在线时为 Usb4Tb，否则为 NotReachableFromHere。
         let tb_probe = env.probe(tb_remote);
         println!("ROG egress 10.0.0.2:7443 (bind 10.0.0.1) => {tb_probe:?}");
-        if let Egress::Interface { kind, .. } = &tb_probe.egress {
-            assert_eq!(
-                *kind,
-                LinkKind::Usb4Tb,
-                "10.0.0.1 active adapter must classify as Usb4Tb: {tb_probe:?}"
-            );
+        match &tb_probe.egress {
+            Egress::Interface {
+                kind: LinkKind::Usb4Tb,
+                ..
+            } => {
+                let interfaces = allowed_discovery_interfaces();
+                println!("ROG discovery interfaces => {interfaces:?}");
+                assert!(
+                    interfaces.iter().any(|interface| {
+                        interface.ip == Ipv4Addr::new(10, 0, 0, 1)
+                            && interface.kind == LinkKind::Usb4Tb
+                    }),
+                    "active USB4 adapter must be returned to discovery: {interfaces:?}"
+                );
+            }
+            Egress::Interface { .. } => {
+                panic!("10.0.0.1 active adapter must classify as Usb4Tb: {tb_probe:?}")
+            }
+            Egress::NotReachableFromHere => {}
         }
 
         // 4) host_up 与 changes 通知正常工作。
