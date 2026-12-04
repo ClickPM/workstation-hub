@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Mutex;
@@ -28,6 +29,9 @@ pub const MAX_DISCOVERED_ADDRS: usize = 32;
 
 /// 发现查询的聚合结果。
 pub type DiscoveryQueryResult = BTreeMap<String, BTreeSet<std::net::SocketAddr>>;
+
+type DiscoveryQuery<'a> =
+    Pin<Box<dyn Future<Output = Result<DiscoveryQueryResult, MdnsError>> + Send + 'a>>;
 
 /// 发现平台后端；测试可注入纯内存实现。
 pub trait DiscoveryBackend: Send + Sync {
@@ -116,6 +120,7 @@ impl DiscoveryService {
         let deadline = Instant::now() + timeout;
         let interfaces = self.backend.interfaces();
         let mut found: BTreeMap<String, BTreeSet<std::net::SocketAddr>> = BTreeMap::new();
+        let mut queries: Vec<(DiscoveryQuery<'_>, bool)> = Vec::new();
         for interface in interfaces {
             if !matches!(interface.kind, LinkKind::Usb4Tb | LinkKind::Wired) {
                 continue;
@@ -124,24 +129,41 @@ impl DiscoveryService {
             if remaining.is_zero() {
                 break;
             }
-            match self.backend.query(interface.ip, remaining).await {
-                Ok(result) => {
-                    for (prefix, addrs) in result {
-                        if valid_spki_prefix(&prefix) {
-                            let entry = found.entry(prefix).or_default();
-                            for addr in addrs {
-                                if entry.len() < MAX_DISCOVERED_ADDRS * 4 {
-                                    entry.insert(addr);
+            queries.push((Box::pin(self.backend.query(interface.ip, remaining)), true));
+        }
+        // 同一个全局 deadline 内并发轮询所有允许接口；慢接口不能饿死后续接口。
+        let collect = std::future::poll_fn(|cx| {
+            let mut all_done = true;
+            for (query, active) in &mut queries {
+                if !*active {
+                    continue;
+                }
+                match query.as_mut().poll(cx) {
+                    Poll::Ready(result) => {
+                        *active = false;
+                        if let Ok(result) = result {
+                            for (prefix, addrs) in result.into_iter() {
+                                if valid_spki_prefix(&prefix) {
+                                    let entry = found.entry(prefix).or_default();
+                                    for addr in addrs {
+                                        if entry.len() < MAX_DISCOVERED_ADDRS * 4 {
+                                            entry.insert(addr);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                Err(_) => {
-                    // 单个接口失败不影响其他允许接口；无接口时返回空缓存。
+                    Poll::Pending => all_done = false,
                 }
             }
-        }
+            if all_done {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        let _ = tokio::time::timeout(timeout, collect).await;
         let mut items = aggregate_discoveries(found, |addr| self.backend.classify(addr));
         let hosts = self.registry.list_hosts().await.hosts;
         bind_to_hosts(&mut items, &hosts);
@@ -347,6 +369,107 @@ mod tests {
             sunshine: None,
             stream: None,
         }
+    }
+
+    struct SlowSecondInterfaceBackend {
+        calls: Arc<std::sync::Mutex<Vec<Ipv4Addr>>>,
+    }
+
+    impl DiscoveryBackend for SlowSecondInterfaceBackend {
+        fn interfaces(&self) -> Vec<crate::win32::egress::LocalIpv4Interface> {
+            vec![
+                crate::win32::egress::LocalIpv4Interface {
+                    ip: Ipv4Addr::new(10, 0, 0, 1),
+                    name: "USB4".into(),
+                    kind: LinkKind::Usb4Tb,
+                },
+                crate::win32::egress::LocalIpv4Interface {
+                    ip: Ipv4Addr::new(192, 168, 2, 2),
+                    name: "Ethernet".into(),
+                    kind: LinkKind::Wired,
+                },
+            ]
+        }
+
+        fn classify(&self, _addr: SocketAddr) -> crate::win32::egress::EgressProbe {
+            crate::win32::egress::EgressProbe {
+                egress: Egress::Interface {
+                    name: "Ethernet".into(),
+                    kind: LinkKind::Wired,
+                },
+                luid: None,
+            }
+        }
+
+        fn query(
+            &self,
+            bind_ip: Ipv4Addr,
+            timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<DiscoveryQueryResult, MdnsError>> + Send + '_>>
+        {
+            self.calls.lock().unwrap().push(bind_ip);
+            Box::pin(async move {
+                if bind_ip == Ipv4Addr::new(10, 0, 0, 1) {
+                    tokio::time::sleep(timeout).await;
+                    return Ok(BTreeMap::new());
+                }
+                Ok(BTreeMap::from([(
+                    "0123456789abcdef".to_owned(),
+                    BTreeSet::from(["192.168.2.9:7443".parse::<SocketAddr>().unwrap()]),
+                )]))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_queries_all_interfaces_concurrently_under_one_global_timeout() {
+        use crate::check::CheckOptions;
+        use crate::paths::AgentPaths;
+        use crate::registry::RegistryConfig;
+        use ws_core::channel::{ChannelParams, ManualEnvironment};
+        use ws_core::identity::Identity;
+
+        let root = std::env::temp_dir().join(format!(
+            "wsh-discover-concurrent-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let registry = Arc::new(
+            HostRegistry::load_and_start(RegistryConfig {
+                paths,
+                identity: Identity::generate().unwrap(),
+                env: Arc::new(ManualEnvironment::new()),
+                channel_params: ChannelParams::default(),
+                capabilities: vec![],
+                check_options: CheckOptions::default(),
+                self_write_suppressor: None,
+                notifications: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = DiscoveryService::with_backend(
+            registry.clone(),
+            Arc::new(SlowSecondInterfaceBackend {
+                calls: calls.clone(),
+            }),
+        );
+        let started = Instant::now();
+        let result = service
+            .scan(&LocalDiscoverScanParams {
+                timeout_ms: Some(250),
+            })
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].addrs[0].addr, "192.168.2.9:7443");
+        registry.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

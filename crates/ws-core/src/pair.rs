@@ -338,16 +338,68 @@ async fn send_reject(
 ///
 /// 仅当 `client_mac` 验证通过、调用方持久化回调成功且窗口停止接受新连接后，
 /// 才发送 `pair_finish`。`server_spki` 必须来自服务端本机身份，不得取自帧内字段。
+/// 成功取得提交权时关闭同窗口其它配对连接；参数为单调递增 window_id。
+pub type PairCommitHook = Arc<dyn Fn(u64) + Send + Sync>;
+
+struct ExtraStreamMonitor {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ExtraStreamMonitor {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// 服务端处理一条已完成 mTLS 的配对连接，并施加独立硬截止时间。
 pub async fn handle_pair_connection<P: PairTrustPersistence>(
     conn: Connection,
     manager: Arc<PairWindowManager>,
     persistence: Arc<P>,
     finish_info: PairFinishInfo,
     server_spki: HostId,
+    on_commit: Option<PairCommitHook>,
+) -> Result<(), PairError> {
+    let timeout = match manager.remaining_duration() {
+        Some(remaining) => remaining.min(crate::cpace::PAIR_CONNECTION_TIMEOUT),
+        None => crate::cpace::PAIR_CLOSED_STREAM_TIMEOUT,
+    };
+    let result = tokio::time::timeout(
+        timeout,
+        handle_pair_connection_inner(
+            conn.clone(),
+            manager,
+            persistence,
+            finish_info,
+            server_spki,
+            on_commit,
+        ),
+    )
+    .await;
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            conn.close(0u32.into(), b"pair rejected");
+            Err(error)
+        }
+        Err(_) => {
+            conn.close(0u32.into(), b"pair timeout");
+            Err(PairError::Timeout)
+        }
+    }
+}
+
+async fn handle_pair_connection_inner<P: PairTrustPersistence>(
+    conn: Connection,
+    manager: Arc<PairWindowManager>,
+    persistence: Arc<P>,
+    finish_info: PairFinishInfo,
+    server_spki: HostId,
+    on_commit: Option<PairCommitHook>,
 ) -> Result<(), PairError> {
     ensure_pair_alpn(&conn)?;
     let client_spki = peer_host_id(&conn)?;
-    let attempt = match manager.begin_attempt(std::time::Instant::now()) {
+    let (attempt, _pair_slot) = match manager.try_begin_attempt(std::time::Instant::now()) {
         Ok(attempt) => attempt,
         Err(PairWindowError::Closed) => {
             if let Ok((mut send, _recv)) = conn.accept_bi().await {
@@ -368,16 +420,19 @@ pub async fn handle_pair_connection<P: PairTrustPersistence>(
         }
     };
     conn.set_max_concurrent_uni_streams(0u32.into());
-    let monitor = conn.clone();
-    tokio::spawn(async move {
-        while monitor.accept_bi().await.is_ok() {
-            monitor.close(0u32.into(), b"unexpected extra pair stream");
-        }
-    });
     let (mut send, mut recv) = conn
         .accept_bi()
         .await
         .map_err(|_| PairError::Protocol("pair stream not opened".into()))?;
+    // 主处理器独占取得首条合法流之后，才监视额外流；guard 覆盖全部早退路径。
+    let monitor_conn = conn.clone();
+    let _monitor = ExtraStreamMonitor {
+        task: tokio::spawn(async move {
+            while monitor_conn.accept_bi().await.is_ok() {
+                monitor_conn.close(0u32.into(), b"unexpected extra pair stream");
+            }
+        }),
+    };
     let start = match read_pair(&mut recv).await? {
         PairMessage::Start(start) => start,
         _ => return Err(PairError::Protocol("expected pair_start".into())),
@@ -465,6 +520,9 @@ pub async fn handle_pair_connection<P: PairTrustPersistence>(
             std::time::Instant::now(),
         )
         .map_err(|_| PairError::WindowClosed)?;
+    if let Some(on_commit) = on_commit {
+        on_commit(attempt.window_id);
+    }
     persistence
         .persist(client_spki, &response.client_label)
         .await
@@ -563,6 +621,7 @@ mod tests {
                     listen_addrs: vec![addr.to_string()],
                 },
                 server_identity.host_id(),
+                None,
             )
             .await
         });
@@ -655,6 +714,88 @@ mod tests {
         // 新窗口生成新配对码并重置次数。
         let reopened = manager.open(10, Instant::now()).unwrap();
         assert_ne!(reopened.code, opened.code);
+    }
+
+    #[tokio::test]
+    async fn extra_pair_stream_is_rejected_after_first_stream_is_claimed() {
+        let server_identity = Identity::generate().unwrap();
+        let client_identity = Identity::generate().unwrap();
+        let manager = Arc::new(PairWindowManager::default());
+        let opened = manager.open(10, Instant::now()).unwrap();
+        let persistence = Arc::new(MemoryPersistence::default());
+        let (addr, server) = server_once(server_identity.clone(), manager, persistence).await;
+        let mut opts = options(addr, &client_identity, &opened.code);
+        opts.spki_prefix = server_identity.host_id().as_bytes()[..8]
+            .try_into()
+            .unwrap();
+        let (conn, _server, _endpoint) = connect_pair(&opts).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_pair(
+            &mut send,
+            &PairMessage::Start(PairStart {
+                client_nonce: [7; 16],
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_pair(&mut recv).await.unwrap(),
+            PairMessage::Challenge(_)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), conn.open_bi())
+                .await
+                .is_err()
+        );
+        conn.close(0u32.into(), b"test extra stream rejected");
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn closed_window_stalled_pair_connection_is_bounded_and_closed() {
+        let server_identity = Identity::generate().unwrap();
+        let client_identity = Identity::generate().unwrap();
+        let manager = Arc::new(PairWindowManager::default());
+        let persistence = Arc::new(MemoryPersistence::default());
+        let verifier = Arc::new(PairClientCertVerifier::new(ring_provider()));
+        let config = pair_quic_server_config(&server_identity, verifier).unwrap();
+        let endpoint = Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let server_host = server_identity.host_id();
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            handle_pair_connection(
+                conn,
+                manager,
+                persistence,
+                PairFinishInfo {
+                    os: PairOs::Macos,
+                    hostname: "test-mac".into(),
+                    listen_addrs: vec![addr.to_string()],
+                },
+                server_host,
+                None,
+            )
+            .await
+        });
+        let mut opts = options(
+            addr,
+            &client_identity,
+            &PairCode::normalize("ABCDEFGH").unwrap(),
+        );
+        opts.spki_prefix = server_identity.host_id().as_bytes()[..8]
+            .try_into()
+            .unwrap();
+        let (_conn, _server, _endpoint) = connect_pair(&opts).await.unwrap();
+        let started = Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(4), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error, PairError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[tokio::test]

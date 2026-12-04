@@ -37,9 +37,12 @@ fn io_error(error: io::Error) -> ClipboardFileError {
     ClipboardFileError::Io(error.to_string())
 }
 
+/// 单个文件名的 UTF-8 字节上限（与常见文件系统组件上限一致，避免畸形元数据占用内存）。
+pub const MAX_FILE_NAME_BYTES: usize = 255;
+
 /// 净化单个文件名；不静默重命名，NFC 仅用于同批冲突检测。
 pub fn sanitize_file_name(name: &str) -> Result<(), ClipboardFileError> {
-    if name.is_empty() || name == "." || name == ".." {
+    if name.is_empty() || name.len() > MAX_FILE_NAME_BYTES || name == "." || name == ".." {
         return Err(ClipboardFileError::InvalidName);
     }
     if name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
@@ -72,13 +75,21 @@ fn conflict_key(name: &str) -> String {
 }
 
 /// 校验同批名称冲突；大小写或 NFC/NFD 变体整批拒绝。
+/// 最终名与另一文件的 `.part` 暂存名共用同一键空间，避免 `report` 与
+/// `report.part` 在批量接收 / finalize 时互相覆盖。
 pub fn validate_batch_names<'a>(
     names: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), ClipboardFileError> {
+    let names = names.into_iter().collect::<Vec<_>>();
     let mut seen = std::collections::HashSet::new();
-    for name in names {
+    for name in &names {
         sanitize_file_name(name)?;
         if !seen.insert(conflict_key(name)) {
+            return Err(ClipboardFileError::InvalidBatch);
+        }
+    }
+    for name in names {
+        if !seen.insert(conflict_key(&format!("{name}.part"))) {
             return Err(ClipboardFileError::InvalidBatch);
         }
     }
@@ -832,6 +843,29 @@ mod tests {
     }
 
     #[test]
+    fn rejects_oversized_names_and_final_part_collisions() {
+        assert!(sanitize_file_name(&"x".repeat(MAX_FILE_NAME_BYTES)).is_ok());
+        assert_eq!(
+            sanitize_file_name(&"x".repeat(MAX_FILE_NAME_BYTES + 1)),
+            Err(ClipboardFileError::InvalidName)
+        );
+        assert_eq!(
+            validate_batch_names(["report", "report.part"]),
+            Err(ClipboardFileError::InvalidBatch)
+        );
+        assert_eq!(
+            validate_batch_names(["Report", "report.PART"]),
+            Err(ClipboardFileError::InvalidBatch)
+        );
+        let composed = "caf\u{e9}";
+        let decomposed = "cafe\u{301}";
+        assert_eq!(
+            validate_batch_names([composed, &format!("{decomposed}.part")]),
+            Err(ClipboardFileError::InvalidBatch)
+        );
+    }
+
+    #[test]
     fn rejects_case_and_nfc_nfd_batch_conflicts() {
         assert!(validate_batch_names(["Report.txt", "other.txt"]).is_ok());
         assert!(validate_batch_names(["Report.txt", "report.txt"]).is_err());
@@ -843,7 +877,7 @@ mod tests {
     #[test]
     fn validates_part_path_max_path() {
         let dir = temp_dir("max-path");
-        let long = format!("{}.txt", "x".repeat(300));
+        let long = format!("{}.txt", "x".repeat(250));
         assert_eq!(
             validate_file_batch(&[entry(&long, 1)], &dir, 260),
             Err(ClipboardFileError::PathTooLong)

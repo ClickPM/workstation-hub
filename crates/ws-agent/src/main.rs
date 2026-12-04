@@ -1352,6 +1352,7 @@ mod daemon {
                         .host_active
                         .insert(host_id.clone(), active);
                     if !active {
+                        self.clipboard.on_control_disconnected(&host_id);
                         let mut meta_guard = self.host_meta.lock().expect("host_meta");
                         if let Some(entry) = meta_guard.get_mut(&host_id)
                             && let Some(ref mut ss) = entry.sunshine
@@ -1405,6 +1406,7 @@ mod daemon {
                     // 信道状态翻转影响 negotiated clipboard 路由与 supported。
                     self.emit_clipboard_upsert(&host_id).await;
                     if active {
+                        self.clipboard.retry_outbound_files_for(&host_id).await;
                         self.refresh_host_metadata(&host_id).await;
                     }
                 }
@@ -2644,6 +2646,12 @@ mod daemon {
                         }
                         sensor_policy
                             .on_sensor_event(SensorEvent::SessionLocked)
+                            .await;
+                    }
+                    SensorEvent::SessionUnlocked => {
+                        sensor_service.clipboard.on_session_unlocked();
+                        sensor_policy
+                            .on_sensor_event(SensorEvent::SessionUnlocked)
                             .await;
                     }
                     other => {

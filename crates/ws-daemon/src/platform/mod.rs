@@ -4,6 +4,8 @@
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod mdns;
 
 use crate::sunshine::SunshineHost;
 

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
-use ws_core::server::serve;
+use ws_core::server::serve_with_pair_windows;
 use ws_proto::wire::Capability;
 
 use crate::rpc::display::DisplayService;
@@ -267,13 +267,16 @@ async fn run_inner() -> i32 {
         session: Default::default(),
         limits: Default::default(),
     };
-    let server = match serve(server_cfg, service.clone()).await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("ws-daemon: serve failed: {e}");
-            return 1;
-        }
-    };
+    let server =
+        match serve_with_pair_windows(server_cfg, service.clone(), trust_manager.pair_windows())
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ws-daemon: serve failed: {e}");
+                return 1;
+            }
+        };
     let server = Arc::new(server);
     handle_slot.set(server.clone());
     info!(listen = ?server.local_addrs(), "listening");

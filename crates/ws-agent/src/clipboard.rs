@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as TokioMutex, mpsc};
 use ws_core::HostId;
 use ws_core::channel::{ChannelHandle, ClipboardRoute};
 use ws_core::client::connect_data;
@@ -43,6 +43,7 @@ const JOB_QUEUE_LEN: usize = 16;
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RECENT: usize = 8;
 const MAX_PENDING_FILES: usize = 64;
+const MAX_PENDING_FILE_METADATA_BYTES: usize = 64 * 1024;
 const FILE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const FILE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -124,6 +125,15 @@ fn local_file_offer(record: &FileRecord) -> LocalClipboardFileOffer {
     }
 }
 
+fn pending_file_metadata_bytes(offer: &ClipOffer) -> usize {
+    offer
+        .entries
+        .iter()
+        .map(|entry| entry.name.len() + 64)
+        .sum::<usize>()
+        .saturating_add(128)
+}
+
 fn validate_captured_files_with_identities(
     captured: &CapturedFiles,
     identities: &[[u64; 2]],
@@ -180,6 +190,10 @@ struct Inner {
     outbound_seq: u64,
     /// 每主机新到旧文件 offer；completed 保留用于幂等，总量最多 64。
     files: HashMap<String, VecDeque<FileRecord>>,
+    /// 失败后待重试的 Windows 出站文件；来源 / 会话未变时复用原 offer_id。
+    outbound_files: HashMap<String, OutboundFileRecord>,
+    /// 锁屏期间拒绝所有新缓存写入与拉取。
+    session_locked: bool,
 }
 
 #[derive(Clone)]
@@ -188,7 +202,6 @@ struct FileRecord {
     peer: HostId,
     session: SessionId,
     instance: InstanceId,
-    expected_os_seq: u32,
     timestamp_ms: u64,
     state: LocalClipboardFileState,
     bytes_done: u64,
@@ -204,12 +217,24 @@ struct OfferJob {
     expected_os_seq: u32,
 }
 
+#[derive(Clone)]
+struct OutboundFileRecord {
+    captured: CapturedFiles,
+    logical_seq: u64,
+    offer_id: OfferId,
+    session: SessionId,
+    instance: InstanceId,
+}
+
 enum Job {
     Inbound(Box<OfferJob>),
     PullFile {
         host_id: String,
         offer_id: OfferId,
         expected_os_seq: u32,
+    },
+    RetryOutbound {
+        host_id: String,
     },
 }
 
@@ -249,12 +274,16 @@ impl Drop for ActiveGuard<'_> {
 pub struct ClipboardCoordinator {
     registry: Arc<HostRegistry>,
     port: Option<ClipboardPort>,
-    inner: StdMutex<Inner>,
+    inner: Arc<StdMutex<Inner>>,
     /// 当前在途任务 `(host_id, job lease)`；与 registry 租约相互独立。
     active: StdMutex<Option<(String, ClipboardLease)>>,
+    /// 文件缓存操作门禁；锁屏清理等待在途写入退出后再执行。
+    cache_lock: Arc<TokioMutex<()>>,
     jobs_tx: mpsc::Sender<Job>,
     jobs_rx: StdMutex<Option<mpsc::Receiver<Job>>>,
     on_transfer: Option<TransferObserver>,
+    /// worker 启动后填入，用于把文件终态主动推给 UI。
+    state_notify: StdMutex<Option<mpsc::Sender<String>>>,
 }
 
 impl ClipboardCoordinator {
@@ -281,16 +310,20 @@ impl ClipboardCoordinator {
         Arc::new(Self {
             registry,
             port,
-            inner: StdMutex::new(Inner {
+            inner: Arc::new(StdMutex::new(Inner {
                 recent: HashMap::new(),
                 high_water: HashMap::new(),
                 outbound_seq: 0,
                 files: HashMap::new(),
-            }),
+                outbound_files: HashMap::new(),
+                session_locked: false,
+            })),
             active: StdMutex::new(None),
+            cache_lock: Arc::new(TokioMutex::new(())),
             jobs_tx,
             jobs_rx: StdMutex::new(Some(jobs_rx)),
             on_transfer: observer,
+            state_notify: StdMutex::new(None),
         })
     }
 
@@ -301,6 +334,7 @@ impl ClipboardCoordinator {
         inner.high_water.remove(host_id);
         inner.recent.remove(host_id);
         inner.files.remove(host_id);
+        inner.outbound_files.remove(host_id);
     }
 
     /// `clipboard.cancel`：仅当存在匹配主机的**当前在途**任务且仍 live 时取消它；
@@ -316,17 +350,40 @@ impl ClipboardCoordinator {
         }
     }
 
-    /// Windows 锁屏：立即失效全部在途传输并清空整个文件缓存。
+    /// Windows 锁屏：立即拒绝新任务并失效在途任务；缓存清空等待写入门禁释放。
     pub fn on_session_locked(&self) {
         self.shutdown();
+        {
+            let mut inner = self.inner.lock().expect("clipboard inner");
+            inner.session_locked = true;
+        }
         let root = self.registry.paths().clipboard_cache_dir();
-        if let Err(error) = clipboard_cache::clear(&root) {
+        if let Ok(_guard) = self.cache_lock.try_lock() {
+            Self::clear_locked_cache(&root, &self.inner);
+        } else {
+            let cache_lock = self.cache_lock.clone();
+            let inner = self.inner.clone();
+            tokio::spawn(async move {
+                let _guard = cache_lock.lock().await;
+                Self::clear_locked_cache(&root, &inner);
+            });
+        }
+    }
+
+    fn clear_locked_cache(root: &std::path::Path, inner: &StdMutex<Inner>) {
+        if let Err(error) = clipboard_cache::clear(root) {
             tracing::warn!(%error, "failed to clear clipboard cache on session lock");
         }
-        let mut inner = self.inner.lock().expect("clipboard inner");
+        let mut inner = inner.lock().expect("clipboard inner");
         inner.files.clear();
         inner.recent.clear();
         inner.high_water.clear();
+        inner.outbound_files.clear();
+    }
+
+    /// Windows 解锁：恢复自动拉取与手动拉取；缓存仍保持锁屏时的空状态。
+    pub fn on_session_unlocked(&self) {
+        self.inner.lock().expect("clipboard inner").session_locked = false;
     }
 
     /// 进程关停：失效当前任务租约（registry 租约由 `HostRegistry::shutdown` 失效）。
@@ -345,6 +402,9 @@ impl ClipboardCoordinator {
         instance: InstanceId,
         offer: ClipOffer,
     ) {
+        if self.inner.lock().expect("clipboard inner").session_locked {
+            return;
+        }
         if validate_offer(&offer, ClipboardOrigin::Macos, MAX_IMAGE_PIXELS).is_err()
             || exceeds_local_dib_budget(&offer)
         {
@@ -360,6 +420,22 @@ impl ClipboardCoordinator {
         if expected_os_seq == 0 {
             return;
         }
+        // 所有 offer 先通过认证源 `(peer, instance, seq)` 严格单调防重放，再暴露元数据。
+        {
+            let mut inner = self.inner.lock().expect("clipboard inner");
+            let stale = match inner.high_water.get(&host_id) {
+                Some((known_peer, known_instance, high)) => {
+                    *known_peer == peer && *known_instance == instance && offer.seq <= *high
+                }
+                None => false,
+            };
+            if stale {
+                return;
+            }
+            inner
+                .high_water
+                .insert(host_id.clone(), (peer, instance, offer.seq));
+        }
         if offer.kind == ClipboardKind::File {
             let mut inner = self.inner.lock().expect("clipboard inner");
             let records = inner.files.entry(host_id.clone()).or_default();
@@ -374,12 +450,17 @@ impl ClipboardCoordinator {
                 peer,
                 session,
                 instance,
-                expected_os_seq,
                 timestamp_ms: now_ms(),
                 state: LocalClipboardFileState::Pending,
                 bytes_done: 0,
             });
-            while records.len() > MAX_PENDING_FILES {
+            while records.len() > MAX_PENDING_FILES
+                || records
+                    .iter()
+                    .map(|record| pending_file_metadata_bytes(&record.offer))
+                    .sum::<usize>()
+                    > MAX_PENDING_FILE_METADATA_BYTES
+            {
                 records.pop_back();
             }
         }
@@ -423,6 +504,7 @@ impl ClipboardCoordinator {
         if route.session_id != session || route.instance_id != instance {
             return false;
         }
+        self.maintain_cache().await;
         self.offer(host_id, peer, session, instance, offer);
         true
     }
@@ -433,8 +515,15 @@ impl ClipboardCoordinator {
         host_id: &str,
         offer_id: OfferId,
     ) -> Result<LocalClipboardPullResult, ClipboardPullError> {
+        if self.inner.lock().expect("clipboard inner").session_locked {
+            return Err(ClipboardPullError {
+                code: ws_proto::error_code::ErrorCode::NotSupported,
+                message: "session is locked",
+            });
+        }
+        self.maintain_cache().await;
         let hosts = self.registry.clipboard_hosts().await;
-        let Some((host, _, lease)) = hosts.into_iter().find(|(host, _, _)| host.id == host_id)
+        let Some((host, handle, lease)) = hosts.into_iter().find(|(host, _, _)| host.id == host_id)
         else {
             return Err(ClipboardPullError {
                 code: ws_proto::error_code::ErrorCode::InvalidParams,
@@ -453,11 +542,15 @@ impl ClipboardCoordinator {
                 message: "clipboard sync is disabled for this host",
             });
         }
-        let (state, _) = {
-            let inner = self.inner.lock().expect("clipboard inner");
-            let Some(record) = inner.files.get(host_id).and_then(|records| {
+        let route = match &handle {
+            Some(handle) => handle.clipboard_route().await,
+            None => None,
+        };
+        let (state, expired) = {
+            let mut inner = self.inner.lock().expect("clipboard inner");
+            let Some(record) = inner.files.get_mut(host_id).and_then(|records| {
                 records
-                    .iter()
+                    .iter_mut()
                     .find(|record| record.offer.offer_id == offer_id)
             }) else {
                 return Err(ClipboardPullError {
@@ -465,14 +558,23 @@ impl ClipboardCoordinator {
                     message: "file offer is missing or expired",
                 });
             };
-            if HostId::from_bytes(*host.pinned_spki_sha256.as_bytes()) != record.peer {
-                return Err(ClipboardPullError {
-                    code: ws_proto::error_code::ErrorCode::TicketExpired,
-                    message: "file offer is missing or expired",
-                });
+            let peer = HostId::from_bytes(*host.pinned_spki_sha256.as_bytes());
+            let route_matches = route.as_ref().is_some_and(|route| {
+                route.session_id == record.session && route.instance_id == record.instance
+            });
+            let expired = record.peer != peer || !route_matches;
+            if expired {
+                record.state = LocalClipboardFileState::Expired;
             }
-            (record.state, record.expected_os_seq)
+            (record.state, expired)
         };
+        if expired {
+            self.notify_state(host_id);
+            return Err(ClipboardPullError {
+                code: ws_proto::error_code::ErrorCode::TicketExpired,
+                message: "file offer session is no longer current",
+            });
+        }
         if state == LocalClipboardFileState::Completed {
             return Ok(LocalClipboardPullResult {
                 offer_id,
@@ -680,9 +782,13 @@ impl ClipboardCoordinator {
     /// 唯一 worker：串行处理出站捕获与入站兑换；`notify_tx` 为仅含 host_id 的
     /// 有界非丢失元数据通道（规则 12：订阅侧 broadcaster 负责 resync）。
     pub async fn run(self: Arc<Self>, notify_tx: mpsc::Sender<String>) {
+        *self.state_notify.lock().expect("state notify") = Some(notify_tx.clone());
         let Some(mut rx) = self.jobs_rx.lock().expect("jobs rx").take() else {
             return;
         };
+        let mut cleanup_tick = tokio::time::interval(Duration::from_secs(15 * 60));
+        cleanup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.maintain_cache().await;
         let mut changes = self.port.as_ref().map(|p| p.changes());
         let mut last_captured = None;
         loop {
@@ -706,17 +812,39 @@ impl ClipboardCoordinator {
                             last_captured = Some(effective_seq);
                         }
                     }
+                    _ = cleanup_tick.tick() => self.maintain_cache().await,
                 }
             } else {
-                let Some(job) = rx.recv().await else {
-                    return;
-                };
-                self.process_job(job, &notify_tx).await;
+                tokio::select! {
+                    job = rx.recv() => {
+                        let Some(job) = job else { return };
+                        self.process_job(job, &notify_tx).await;
+                    }
+                    _ = cleanup_tick.tick() => self.maintain_cache().await,
+                }
             }
         }
     }
 
+    async fn maintain_cache(&self) {
+        let root = self.registry.paths().clipboard_cache_dir();
+        let active = self.active_file_ids();
+        let _ = tokio::task::spawn_blocking(move || {
+            clipboard_cache::cleanup(&root, &active, std::time::SystemTime::now())
+        })
+        .await;
+    }
+
+    fn notify_state(&self, host_id: &str) {
+        if let Some(tx) = self.state_notify.lock().expect("state notify").as_ref() {
+            let _ = tx.try_send(host_id.to_owned());
+        }
+    }
+
     async fn process_job(&self, job: Job, notify: &mpsc::Sender<String>) {
+        if self.inner.lock().expect("clipboard inner").session_locked {
+            return;
+        }
         match job {
             Job::Inbound(offer_job) => self.process_inbound(*offer_job, notify).await,
             Job::PullFile {
@@ -726,6 +854,9 @@ impl ClipboardCoordinator {
             } => {
                 self.process_file_pull(&host_id, offer_id, expected_os_seq, notify)
                     .await
+            }
+            Job::RetryOutbound { host_id } => {
+                self.process_outbound_file_retry(&host_id, notify).await;
             }
         }
     }
@@ -773,31 +904,32 @@ impl ClipboardCoordinator {
         }
         let Some(handle) = handle else { return };
         let Some(route) = handle.clipboard_route().await else {
+            if job.offer.kind == ClipboardKind::File {
+                self.set_file_state(
+                    &job.host_id,
+                    job.offer.offer_id,
+                    LocalClipboardFileState::Expired,
+                    0,
+                );
+                let _ = notify.send(job.host_id.clone()).await;
+            }
             return;
         };
         // 路由证明必须先匹配事件 relay 捕获的会话 / 实例；actor 替换后旧 offer fail closed。
         // 高水位变更不得先于路由证明。
         if route.session_id != job.session || route.instance_id != job.instance {
+            if job.offer.kind == ClipboardKind::File {
+                self.set_file_state(
+                    &job.host_id,
+                    job.offer.offer_id,
+                    LocalClipboardFileState::Expired,
+                    0,
+                );
+                let _ = notify.send(job.host_id.clone()).await;
+            }
             return;
         }
-        // 高水位：每台主机仅记当前 instance 的最高序号；instance 变更即重新开始，
-        // 身份替换 / 主机移除由 purge_host 清理。
-        {
-            let mut inner = self.inner.lock().expect("clipboard inner");
-            let stale = match inner.high_water.get(&job.host_id) {
-                // 同一 peer+instance 且序号不高于水位：重复 / 乱序 offer，拒绝。
-                Some((peer, inst, high)) => {
-                    *peer == job.peer && *inst == job.instance && job.offer.seq <= *high
-                }
-                None => false,
-            };
-            if stale {
-                return;
-            }
-            inner
-                .high_water
-                .insert(job.host_id.clone(), (job.peer, job.instance, job.offer.seq));
-        }
+        // 高水位已在 offer 入队前原子检查；这里只处理已认证元数据。
         if job.offer.kind == ClipboardKind::File {
             self.process_file_offer(job, &host, &handle, &route, &registry_lease, notify)
                 .await;
@@ -908,6 +1040,8 @@ impl ClipboardCoordinator {
         }
         let Some(handle) = handle else { return };
         let Some(route) = handle.clipboard_route().await else {
+            self.expire_host_files(host_id);
+            let _ = notify.send(host_id.to_owned()).await;
             return;
         };
         let Some(record) = self.file_record(host_id, offer_id) else {
@@ -917,7 +1051,17 @@ impl ClipboardCoordinator {
         if record.peer != peer
             || record.session != route.session_id
             || record.instance != route.instance_id
-            || record.state == LocalClipboardFileState::Completed
+        {
+            self.set_file_state(
+                host_id,
+                offer_id,
+                LocalClipboardFileState::Expired,
+                record.bytes_done,
+            );
+            let _ = notify.send(host_id.to_owned()).await;
+            return;
+        }
+        if record.state == LocalClipboardFileState::Completed
             || record.state == LocalClipboardFileState::Pulling
         {
             return;
@@ -957,6 +1101,31 @@ impl ClipboardCoordinator {
                     .find(|record| record.offer.offer_id == offer_id)
                     .cloned()
             })
+    }
+
+    /// 控制连接断开 / 会话更替：立即把未完成文件 offer 置为终态并推送 UI。
+    pub fn on_control_disconnected(&self, host_id: &str) {
+        self.expire_host_files(host_id);
+        self.notify_state(host_id);
+    }
+
+    fn expire_host_files(&self, host_id: &str) {
+        if let Some(records) = self
+            .inner
+            .lock()
+            .expect("clipboard inner")
+            .files
+            .get_mut(host_id)
+        {
+            for record in records {
+                if matches!(
+                    record.state,
+                    LocalClipboardFileState::Pending | LocalClipboardFileState::Pulling
+                ) {
+                    record.state = LocalClipboardFileState::Expired;
+                }
+            }
+        }
     }
 
     fn set_file_state(
@@ -1008,6 +1177,13 @@ impl ClipboardCoordinator {
         expected_seq: u32,
         notify: &mpsc::Sender<String>,
     ) -> bool {
+        if self.inner.lock().expect("clipboard inner").session_locked {
+            return false;
+        }
+        let _cache_guard = self.cache_lock.lock().await;
+        if self.inner.lock().expect("clipboard inner").session_locked {
+            return false;
+        }
         let Some(port) = self.port.clone() else {
             return false;
         };
@@ -1198,6 +1374,7 @@ impl ClipboardCoordinator {
                 clipboard_files::validated_resume_offset(&record.offer.entries, &dir).unwrap_or(0),
             );
             let _ = notify.send(host_id.to_owned()).await;
+            self.maintain_cache().await;
         }
         completed
     }
@@ -1333,6 +1510,9 @@ impl ClipboardCoordinator {
     }
 
     async fn process_outbound(&self, os_seq: u32, notify: &mpsc::Sender<String>) -> Option<u32> {
+        if self.inner.lock().expect("clipboard inner").session_locked {
+            return None;
+        }
         let port = self.port.clone()?;
         // 先判定操作态：无合格主机 / 无 live 路由 / 租约失效时绝不读取内容。
         let hosts = self.registry.clipboard_hosts().await;
@@ -1499,6 +1679,68 @@ impl ClipboardCoordinator {
         }
     }
 
+    /// 信道恢复 / 重连时把未完成出站文件重试排队；仍由唯一 worker 串行执行。
+    pub async fn retry_outbound_files_for(&self, host_id: &str) {
+        let _ = self.jobs_tx.try_send(Job::RetryOutbound {
+            host_id: host_id.to_owned(),
+        });
+    }
+
+    async fn process_outbound_file_retry(&self, host_id: &str, notify: &mpsc::Sender<String>) {
+        let Some(port) = self.port.clone() else {
+            return;
+        };
+        let Some((pending, route, registry_lease)) = (async {
+            let hosts = self.registry.clipboard_hosts().await;
+            let (host, handle, lease) =
+                hosts.into_iter().find(|(host, _, _)| host.id == host_id)?;
+            if !host.enabled || !host.clipboard.enabled || !lease.live() {
+                return None;
+            }
+            let handle = handle?;
+            let route = handle.clipboard_route().await?;
+            let pending = self
+                .inner
+                .lock()
+                .expect("clipboard inner")
+                .outbound_files
+                .get(host_id)
+                .cloned()?;
+            Some((pending, route, lease))
+        })
+        .await
+        else {
+            return;
+        };
+        if pending.session != route.session_id
+            || pending.instance != route.instance_id
+            || port.sequence() != pending.captured.sequence
+        {
+            self.inner
+                .lock()
+                .expect("clipboard inner")
+                .outbound_files
+                .remove(host_id);
+            return;
+        }
+        let Some(handle) = self.registry.active_channel_handle(host_id).await else {
+            return;
+        };
+        let (job_lease, _active_guard) = self.begin_job(host_id);
+        let _ = self
+            .transfer_outbound_files(
+                host_id,
+                &handle,
+                &route,
+                &pending.captured,
+                pending.logical_seq,
+                &registry_lease,
+                &job_lease,
+                notify,
+            )
+            .await;
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn transfer_outbound_files(
         &self,
@@ -1528,7 +1770,31 @@ impl ClipboardCoordinator {
             if current.session_id != route_session || current.instance_id != route_instance {
                 return None;
             }
-            let offer_id = OfferId::from(rand::random::<[u8; 16]>());
+            let (offer_id, logical_seq) = {
+                let mut inner = self.inner.lock().expect("clipboard inner");
+                let reusable = inner.outbound_files.get(host_id).and_then(|pending| {
+                    (pending.session == route_session
+                        && pending.instance == route_instance
+                        && pending.captured.sequence == captured.sequence
+                        && pending.captured.total_bytes == captured.total_bytes
+                        && pending.captured.entries == captured.entries
+                        && pending.captured.identities == captured.identities)
+                        .then_some((pending.offer_id, pending.logical_seq))
+                });
+                let value =
+                    reusable.unwrap_or((OfferId::from(rand::random::<[u8; 16]>()), logical_seq));
+                inner.outbound_files.insert(
+                    host_id.to_owned(),
+                    OutboundFileRecord {
+                        captured: captured.clone(),
+                        logical_seq: value.1,
+                        offer_id: value.0,
+                        session: route_session,
+                        instance: route_instance,
+                    },
+                );
+                value
+            };
             let offer = ClipOffer {
                 offer_id,
                 origin: ClipboardOrigin::Windows,
@@ -1578,6 +1844,20 @@ impl ClipboardCoordinator {
             .await
             .ok()?;
             wait_applied(&mut recv).await.ok()?;
+            let remove_pending = self
+                .inner
+                .lock()
+                .expect("clipboard inner")
+                .outbound_files
+                .get(host_id)
+                .is_some_and(|pending| pending.offer_id == offer_id);
+            if remove_pending {
+                self.inner
+                    .lock()
+                    .expect("clipboard inner")
+                    .outbound_files
+                    .remove(host_id);
+            }
             let _ = notify.try_send(host_id.to_owned());
             Some(true)
         };

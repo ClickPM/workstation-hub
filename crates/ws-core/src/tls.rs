@@ -1,6 +1,7 @@
 //! TLS 1.3 与锚定 SPKI 校验器。
 
 use crate::HostId;
+use crate::cpace::PairWindowManager;
 use crate::identity::{Identity, host_id_from_cert};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls13_signature as crypto_verify_tls13};
@@ -355,11 +356,13 @@ impl ServerCertVerifier for PairServerCertVerifier {
 
 /// 配对 / 控制 / 数据连接共用的证书校验器。
 ///
-/// 它只验证证书有效期与 TLS 1.3 CertificateVerify 签名，不把“证书有效”
-/// 误当作“已信任”。控制与数据连接必须在读取任何应用流之前由服务端
-/// 对照实时 TrustStore 复核 SPKI；配对连接则继续走 CPace 确认。
+/// 常态（配对窗口关闭）必须在 TLS 1.3 握手阶段拒绝不在 TrustStore 中的证书。
+/// 仅本机 UDS 显式打开配对窗口的短时间内允许未信任证书完成握手；控制与
+/// 数据连接随后仍会在读取任何应用流前由服务端复核 TrustStore。
 pub struct AlpnClientCertVerifier {
     provider: Arc<CryptoProvider>,
+    trust: TrustStore,
+    pair_windows: Arc<PairWindowManager>,
 }
 
 impl fmt::Debug for AlpnClientCertVerifier {
@@ -371,8 +374,16 @@ impl fmt::Debug for AlpnClientCertVerifier {
 
 impl AlpnClientCertVerifier {
     /// 创建校验器。
-    pub fn new(provider: Arc<CryptoProvider>) -> Self {
-        Self { provider }
+    pub fn new(
+        provider: Arc<CryptoProvider>,
+        trust: TrustStore,
+        pair_windows: Arc<PairWindowManager>,
+    ) -> Self {
+        Self {
+            provider,
+            trust,
+            pair_windows,
+        }
     }
 }
 
@@ -395,7 +406,11 @@ impl ClientCertVerifier for AlpnClientCertVerifier {
         _intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        checked_host_id(end_entity, now)?;
+        let actual = checked_host_id(end_entity, now)?;
+        if !self.trust.contains(&actual) && !self.pair_windows.is_open() {
+            tracing::warn!(actual = %hex8(&actual), "client SPKI not in trust store");
+            return Err(mismatch_error(HostId::from_bytes([0; 32]), actual));
+        }
         Ok(ClientCertVerified::assertion())
     }
 
@@ -560,13 +575,23 @@ pub fn pair_server_tls_config(
 }
 
 #[doc(hidden)]
-pub fn server_tls_config(identity: &Identity, _trust: TrustStore) -> Result<ServerConfig, Error> {
-    // quinn 的单个 Endpoint 只能配置一个 ClientCertVerifier，且 rustls 的
-    // ClientCertVerifier 看不到协商后的 ALPN。因此这里只做所有 ALPN 共用的
-    // 证书真实性 / 有效期 / TLS 1.3 签名验证；wsh/1 与 wsh-data/1 的信任
-    // 判定由 server::handle_connection 在读取任何应用流之前按实时 TrustStore
-    // 立即执行。wsh-pair/1 则由 CPace 双向确认完成配对。
-    let verifier = Arc::new(AlpnClientCertVerifier::new(ring_provider()));
+pub fn server_tls_config(identity: &Identity, trust: TrustStore) -> Result<ServerConfig, Error> {
+    server_tls_config_with_pair_windows(identity, trust, Arc::new(PairWindowManager::default()))
+}
+
+#[doc(hidden)]
+pub fn server_tls_config_with_pair_windows(
+    identity: &Identity,
+    trust: TrustStore,
+    pair_windows: Arc<PairWindowManager>,
+) -> Result<ServerConfig, Error> {
+    // ClientCertVerifier 看不到协商后的 ALPN：窗口关闭时在这里完成信任门禁；
+    // 窗口打开时允许配对证书握手，但控制 / 数据连接会在 accept 后、任何流之前复核。
+    let verifier = Arc::new(AlpnClientCertVerifier::new(
+        ring_provider(),
+        trust,
+        pair_windows,
+    ));
     let mut cfg = ServerConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| Error::General(format!("TLS13 only: {err}")))?
@@ -583,7 +608,7 @@ pub fn server_tls_config(identity: &Identity, _trust: TrustStore) -> Result<Serv
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, Instant, SystemTime};
 
     fn now() -> UnixTime {
         UnixTime::since_unix_epoch(
@@ -594,9 +619,17 @@ mod tests {
     }
 
     #[test]
-    fn alpn_server_verifier_accepts_valid_untrusted_certificate_but_rejects_expiry() {
+    fn alpn_server_verifier_enforces_trust_unless_pair_window_open_and_rejects_expiry() {
         let identity = Identity::generate().unwrap();
-        let verifier = AlpnClientCertVerifier::new(ring_provider());
+        let pair_windows = Arc::new(PairWindowManager::default());
+        let verifier =
+            AlpnClientCertVerifier::new(ring_provider(), TrustStore::new([]), pair_windows.clone());
+        assert!(
+            verifier
+                .verify_client_cert(identity.certificate_der(), &[], now())
+                .is_err()
+        );
+        pair_windows.open(10, Instant::now()).unwrap();
         verifier
             .verify_client_cert(identity.certificate_der(), &[], now())
             .unwrap();

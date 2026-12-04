@@ -216,6 +216,23 @@ async fn setup_file_test_coord(
     )
 }
 
+fn file_offer(id: u8, seq: u64, name: &str, size: u64) -> ClipOffer {
+    ClipOffer {
+        offer_id: ws_proto::wire::ids::OfferId::from([id; 16]),
+        origin: ClipboardOrigin::Macos,
+        seq,
+        kind: ClipboardKind::File,
+        mimes: vec![FILES_MIME.into()],
+        total_bytes: size,
+        entries: vec![ws_proto::wire::rpc::ClipEntry {
+            name: name.into(),
+            size,
+            mtime: 0,
+        }],
+        image: None,
+    }
+}
+
 #[tokio::test]
 async fn file_pending_snapshot_and_session_lock_clear_cache() {
     let (root, reg, coord, peer, session, instance) =
@@ -260,6 +277,188 @@ async fn file_pending_snapshot_and_session_lock_clear_cache() {
             .pending_files
             .unwrap()
             .is_empty()
+    );
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn lock_waits_for_cache_writer_and_rejects_new_offers_until_unlock() {
+    let (root, reg, coord, peer, session, instance) = setup_file_test_coord("file-lock-gate").await;
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(1, 1, "a.txt", 1),
+    );
+    let cache = reg.paths().clipboard_cache_dir();
+    let dir = clipboard_cache::offer_dir(&cache, ws_proto::wire::ids::OfferId::from([1u8; 16]));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt.part"), b"a").unwrap();
+
+    let write_guard = coord.cache_lock.lock().await;
+    coord.on_session_locked();
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(2, 2, "b.txt", 1),
+    );
+    assert!(dir.exists(), "clear must wait for the active cache writer");
+    drop(write_guard);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while dir.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        coord
+            .snapshot_row("mac")
+            .await
+            .0
+            .unwrap()
+            .pending_files
+            .unwrap()
+            .is_empty()
+    );
+    coord.on_session_unlocked();
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(3, 1, "c.txt", 1),
+    );
+    assert_eq!(
+        coord
+            .snapshot_row("mac")
+            .await
+            .0
+            .unwrap()
+            .pending_files
+            .unwrap()
+            .len(),
+        1
+    );
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn pending_file_metadata_is_bounded_and_oversized_names_never_enqueue() {
+    let (root, reg, coord, peer, session, instance) = setup_file_test_coord("file-meta-cap").await;
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(1, 1, &"x".repeat(256), 1),
+    );
+    assert!(!coord.inner.lock().unwrap().files.contains_key("mac"));
+    let name = "n".repeat(240);
+    for index in 0..8u8 {
+        let entries = (0..64u8)
+            .map(|entry_index| ws_proto::wire::rpc::ClipEntry {
+                name: format!("{index}-{entry_index}-{name}"),
+                size: 1,
+                mtime: 0,
+            })
+            .collect::<Vec<_>>();
+        coord.offer(
+            "mac".into(),
+            peer,
+            session,
+            instance,
+            ClipOffer {
+                offer_id: ws_proto::wire::ids::OfferId::from([index + 2; 16]),
+                origin: ClipboardOrigin::Macos,
+                seq: u64::from(index) + 1,
+                kind: ClipboardKind::File,
+                mimes: vec![FILES_MIME.into()],
+                total_bytes: entries.len() as u64,
+                entries,
+                image: None,
+            },
+        );
+    }
+    {
+        let inner = coord.inner.lock().unwrap();
+        let records = inner.files.get("mac").unwrap();
+        assert!(records.len() <= 64);
+        assert!(
+            records
+                .iter()
+                .map(|record| pending_file_metadata_bytes(&record.offer))
+                .sum::<usize>()
+                <= MAX_PENDING_FILE_METADATA_BYTES
+        );
+    }
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn duplicate_and_out_of_order_file_offers_never_enter_pending_or_pull() {
+    let (root, reg, coord, peer, session, instance) = setup_file_test_coord("file-replay").await;
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(1, 2, "a.txt", 1),
+    );
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(2, 2, "b.txt", 1),
+    );
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(3, 1, "c.txt", 1),
+    );
+    assert_eq!(
+        coord.inner.lock().unwrap().files.get("mac").unwrap().len(),
+        1
+    );
+    for id in [2u8, 3u8] {
+        let error = coord
+            .pull_file("mac", ws_proto::wire::ids::OfferId::from([id; 16]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ws_proto::error_code::ErrorCode::TicketExpired);
+    }
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn pull_with_stale_session_expires_offer_and_returns_ticket_expired() {
+    let (root, reg, coord, peer, session, instance) =
+        setup_file_test_coord("file-stale-session").await;
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(1, 1, "a.txt", 1),
+    );
+    let error = coord
+        .pull_file("mac", ws_proto::wire::ids::OfferId::from([1u8; 16]))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ws_proto::error_code::ErrorCode::TicketExpired);
+    assert_eq!(
+        coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+        LocalClipboardFileState::Expired
     );
     reg.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
@@ -406,6 +605,7 @@ mod coord_dispatch_tests {
     struct PullCounterHandler {
         pulls: AtomicUsize,
         offers: AtomicUsize,
+        offer_ids: StdMutex<Vec<OfferId>>,
     }
 
     impl ServiceHandler for PullCounterHandler {
@@ -413,8 +613,9 @@ mod coord_dispatch_tests {
             if matches!(call, RpcCall::ClipboardPull(_)) {
                 self.pulls.fetch_add(1, Ordering::SeqCst);
             }
-            if matches!(call, RpcCall::ClipboardOffer(_)) {
+            if let RpcCall::ClipboardOffer(offer) = &call {
                 self.offers.fetch_add(1, Ordering::SeqCst);
+                self.offer_ids.lock().unwrap().push(offer.offer_id);
             }
             Err(WireError {
                 code: ErrorCode::NotSupported,
@@ -452,6 +653,7 @@ mod coord_dispatch_tests {
         let handler = Arc::new(PullCounterHandler {
             pulls: AtomicUsize::new(0),
             offers: AtomicUsize::new(0),
+            offer_ids: StdMutex::new(Vec::new()),
         });
         let srv = serve(
             ServerConfig {
@@ -678,6 +880,109 @@ mod coord_dispatch_tests {
         reg.shutdown().await;
         srv.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn outbound_file_retry_reuses_offer_id_until_source_sequence_changes() {
+        let (root, reg, coord, port, seq, _peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("out-file-retry").await;
+        let source = root.join("source.bin");
+        std::fs::write(&source, b"abcdef").unwrap();
+        let (identity, size, modified) = clipboard_files::regular_file_identity(&source).unwrap();
+        let mtime = modified.duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let captured = CapturedFiles {
+            paths: vec![source],
+            entries: vec![ws_proto::wire::rpc::ClipEntry {
+                name: "source.bin".into(),
+                size,
+                mtime,
+            }],
+            total_bytes: size,
+            identities: vec![identity],
+            sequence: 100,
+        };
+        let handle = reg.active_channel_handle("mac").await.unwrap();
+        let registry_lease = reg
+            .clipboard_hosts()
+            .await
+            .into_iter()
+            .find(|(host, _, _)| host.id == "mac")
+            .unwrap()
+            .2;
+        let (notify_tx, _notify_rx) = mpsc::channel(4);
+        for _ in 0..2 {
+            let job_lease = ClipboardLease::new();
+            assert!(
+                !coord
+                    .transfer_outbound_files(
+                        "mac",
+                        &handle,
+                        &route,
+                        &captured,
+                        1,
+                        &registry_lease,
+                        &job_lease,
+                        &notify_tx,
+                    )
+                    .await
+            );
+        }
+        let ids = handler.offer_ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], ids[1], "unchanged source must reuse offer_id");
+
+        seq.store(101, Ordering::Relaxed);
+        let mut changed = captured.clone();
+        changed.sequence = 101;
+        let job_lease = ClipboardLease::new();
+        let _ = coord
+            .transfer_outbound_files(
+                "mac",
+                &handle,
+                &route,
+                &changed,
+                2,
+                &registry_lease,
+                &job_lease,
+                &notify_tx,
+            )
+            .await;
+        let ids = handler.offer_ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 3);
+        assert_ne!(ids[2], ids[1], "changed source must use a fresh offer_id");
+        assert_eq!(port.sequence(), 101);
+
+        std::fs::write(root.join("source.bin"), b"abcdefgh").unwrap();
+        let (new_identity, new_size, new_modified) =
+            clipboard_files::regular_file_identity(&root.join("source.bin")).unwrap();
+        let mut metadata_changed = changed.clone();
+        metadata_changed.total_bytes = new_size;
+        metadata_changed.identities = vec![new_identity];
+        metadata_changed.entries[0].size = new_size;
+        metadata_changed.entries[0].mtime =
+            new_modified.duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let job_lease = ClipboardLease::new();
+        let _ = coord
+            .transfer_outbound_files(
+                "mac",
+                &handle,
+                &route,
+                &metadata_changed,
+                3,
+                &registry_lease,
+                &job_lease,
+                &notify_tx,
+            )
+            .await;
+        let ids = handler.offer_ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 4);
+        assert_ne!(
+            ids[3], ids[2],
+            "changed file metadata must use a fresh offer_id"
+        );
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

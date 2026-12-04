@@ -316,6 +316,11 @@ fn classify_handshake_error(
         (0x100..0x200).contains(&u64::from(code))
     }
     match err {
+        quinn::ConnectionError::ConnectionClosed(close)
+            if close.reason.as_ref() == b"pinned_key_mismatch" =>
+        {
+            ConnectError::PeerRejectedCertificate
+        }
         quinn::ConnectionError::TransportError(t) if crypto_alert(t.code) => {
             ConnectError::PeerRejectedCertificate
         }
@@ -891,6 +896,13 @@ pub async fn connect_quic(
         Ok(Err(e)) => return Err(classify_handshake_error(&e, &verifier)),
         Err(_) => return Err(ConnectError::Timeout),
     };
+    if matches!(
+        conn.close_reason(),
+        Some(quinn::ConnectionError::ConnectionClosed(close))
+            if close.reason.as_ref() == b"pinned_key_mismatch"
+    ) {
+        return Err(ConnectError::PeerRejectedCertificate);
+    }
     let peer = peer_id(&conn)?;
     Ok(QuicConnection {
         conn,

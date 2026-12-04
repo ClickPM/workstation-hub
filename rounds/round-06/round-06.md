@@ -37,8 +37,10 @@
 
 | Crate | 许可证 | 用途与理由 | 归属 Crate |
 |---|---|---|---|
-| `socket2` | `MIT OR Apache-2.0` | 已在 `Cargo.lock` 中；RFC 6762 § 6.7 legacy 单播 mDNS 查询与服务端按接口组播绑定 | `ws-core` |
+| `socket2` | `MIT OR Apache-2.0` | mDNS 服务端在 `ws-daemon` 平台层绑定 / 加入组播；核心客户端 legacy 查询使用 Tokio UDP | `ws-core` / `ws-daemon`（服务端仅 macOS / Linux） |
 | `curve25519-dalek` | `BSD-3-Clause` | RFC 9807 CPace-Ristretto255-SHA512 群运算与哈希到曲线，支持纯安全 API | `ws-core` |
+| `subtle` | `BSD-3-Clause` | CPace 确认 MAC 的常量时间比较，避免配对确认时序侧信道 | `ws-core` |
+| `zeroize` | `Apache-2.0 OR MIT` | CPace ISK、配对码与配对秘密在 drop 时内存清零 | `ws-core` |
 | `unicode-normalization` | `(MIT OR Apache-2.0) AND Unicode-3.0` | 文件剪贴板跨 NTFS/APFS 的 Unicode NFC/NFD 冲突检测与文件名净化 | `ws-core` |
 | `winapi-util` | `Unlicense OR MIT` | Windows 安全封装 `GetFileInformationByHandle`，在 `ws-core` 保持 `forbid(unsafe_code)` 的同时拒绝硬链接 | `ws-core`（仅 Windows） |
 

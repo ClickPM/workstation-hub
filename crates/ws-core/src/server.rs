@@ -734,12 +734,14 @@ async fn handle_connection<H: ServiceHandler>(
             return;
         };
         let conn_id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
+        if !shared.cfg.trust.contains(&host) {
+            conn.close(0u32.into(), b"pinned_key_mismatch");
+            return;
+        }
         {
             let mut pending = shared.pending_data.lock().expect("pending_data");
-            if pending.len() >= shared.cfg.limits.max_connections
-                || !shared.cfg.trust.contains(&host)
-            {
-                conn.close(0u32.into(), b"untrusted");
+            if pending.len() >= shared.cfg.limits.max_connections {
+                conn.close(0u32.into(), b"too many data connections");
                 return;
             }
             pending.insert(conn_id, (host, conn.clone()));
@@ -770,6 +772,14 @@ async fn handle_connection<H: ServiceHandler>(
     };
     // TLS 完成即登记：覆盖 Hello 到达前信任被撤销 / disconnect_peer 的窗口。
     let conn_id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
+    if !shared.cfg.trust.contains(&host) {
+        shared
+            .stats
+            .handshakes_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        conn.close(0u32.into(), b"pinned_key_mismatch");
+        return;
+    }
     shared
         .pending_hello
         .lock()
@@ -785,7 +795,7 @@ async fn handle_connection<H: ServiceHandler>(
             .stats
             .handshakes_rejected
             .fetch_add(1, Ordering::Relaxed);
-        conn.close(0u32.into(), b"untrusted");
+        conn.close(0u32.into(), b"pinned_key_mismatch");
         return;
     }
     let accepted = tokio::time::timeout(shared.cfg.session.hello_timeout, conn.accept_bi()).await;
@@ -864,7 +874,7 @@ async fn handle_connection<H: ServiceHandler>(
                 .stats
                 .handshakes_rejected
                 .fetch_add(1, Ordering::Relaxed);
-            conn.close(0u32.into(), b"untrusted");
+            conn.close(0u32.into(), b"pinned_key_mismatch");
             return;
         }
         let resume = hello.resume.clone();
@@ -1396,10 +1406,24 @@ async fn expire_sessions(shared: Arc<Shared>) {
     }
 }
 
-/// 启动服务端。
+/// 启动服务端；未显式提供配对窗口管理器时使用独立关闭窗口。
 pub async fn serve<H: ServiceHandler>(
     cfg: ServerConfig,
     handler: Arc<H>,
+) -> Result<ServerHandle, ServeError> {
+    serve_with_pair_windows(
+        cfg,
+        handler,
+        Arc::new(crate::cpace::PairWindowManager::default()),
+    )
+    .await
+}
+
+/// 启动服务端，并让 TLS 握手阶段的配对窗口门禁与本机 UDS 使用同一管理器。
+pub async fn serve_with_pair_windows<H: ServiceHandler>(
+    cfg: ServerConfig,
+    handler: Arc<H>,
+    pair_windows: Arc<crate::cpace::PairWindowManager>,
 ) -> Result<ServerHandle, ServeError> {
     if cfg.listen.is_empty() {
         return Err(ServeError::Config("listen must not be empty".into()));
@@ -1431,8 +1455,12 @@ pub async fn serve<H: ServiceHandler>(
             )));
         }
     }
-    let tls = crate::tls::server_tls_config(&cfg.identity, cfg.trust.clone())
-        .map_err(|e| ServeError::Tls(e.to_string()))?;
+    let tls = crate::tls::server_tls_config_with_pair_windows(
+        &cfg.identity,
+        cfg.trust.clone(),
+        pair_windows,
+    )
+    .map_err(|e| ServeError::Tls(e.to_string()))?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| ServeError::Tls(e.to_string()))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -1599,15 +1627,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn untrusted_control_and_data_are_rejected_before_any_stream_even_with_pair_window_open()
-    {
+    async fn untrusted_control_and_data_fail_handshake_when_closed_and_close_before_hello_when_pair_window_open()
+     {
         let server_id = crate::identity::Identity::generate().unwrap();
         let client_id = crate::identity::Identity::generate().unwrap();
         // 配对窗口打开只影响 wsh-pair/1，绝不能放宽控制 / 数据连接的信任判定。
         let pair_windows = Arc::new(crate::cpace::PairWindowManager::default());
         pair_windows.open(10, Instant::now()).unwrap();
         let handler = Arc::new(CountingHandler::default());
-        let server = serve(
+        let server = serve_with_pair_windows(
             ServerConfig {
                 listen: vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))],
                 identity: server_id.clone(),
@@ -1617,6 +1645,7 @@ mod tests {
                 limits: Default::default(),
             },
             handler.clone(),
+            pair_windows.clone(),
         )
         .await
         .unwrap();
@@ -1661,6 +1690,32 @@ mod tests {
         assert_eq!(handler.rpc_calls.load(Ordering::Relaxed), 0);
         assert_eq!(handler.data_connections.load(Ordering::Relaxed), 0);
         assert!(pair_windows.begin_attempt(Instant::now()).is_ok());
+        pair_windows.close();
+        for alpn in [crate::ALPN_CONTROL, crate::ALPN_DATA] {
+            let opts =
+                crate::client::ConnectOptions::new(addr, client_id.clone(), server_id.host_id());
+            match crate::client::connect_quic(&opts, alpn).await {
+                Err(error) => assert_eq!(
+                    error.code(),
+                    ws_proto::error_code::ErrorCode::PinnedKeyMismatch
+                ),
+                Ok(quic) => {
+                    let closed =
+                        tokio::time::timeout(Duration::from_secs(2), quic.connection().closed())
+                            .await
+                            .expect("closed-window untrusted connection must close immediately");
+                    assert!(
+                        matches!(
+                            closed,
+                            quinn::ConnectionError::ConnectionClosed(ref close)
+                                if (0x100..=0x1ff).contains(&u64::from(close.error_code))
+                                    && close.reason.windows(b"PinnedKeyMismatch".len()).any(|window| window == b"PinnedKeyMismatch")
+                        ),
+                        "untrusted {alpn:?} must be rejected by TLS certificate verification: {closed:?}"
+                    );
+                }
+            }
+        }
         server.shutdown().await;
     }
 

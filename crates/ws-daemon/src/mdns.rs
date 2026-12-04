@@ -3,21 +3,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
-use ws_core::mdns::{MdnsInterfaceBinding, MdnsResponder, spawn_mdns_responder};
 use ws_proto::config::daemon::NetworkConfig;
 
-use crate::net::RawInterface;
-
-fn ipv4_netmask(prefix: u8) -> Option<Ipv4Addr> {
-    if prefix > 32 {
-        return None;
-    }
-    Some(if prefix == 0 {
-        Ipv4Addr::UNSPECIFIED
-    } else {
-        Ipv4Addr::from(u32::MAX << (32 - u32::from(prefix)))
-    })
+/// 服务端允许接口与发布地址；接口索引由平台层按名称向内核查询。
+#[derive(Clone, Debug)]
+pub struct MdnsInterfaceBinding {
+    pub name: String,
+    pub local_ip: Ipv4Addr,
+    pub advertised_addrs: Vec<Ipv4Addr>,
 }
+
+use crate::net::RawInterface;
 
 /// 按端口分组；同一接口的多个 IPv4 合并为一个绑定，只通告 `network.listen` 的交集。
 pub fn build_interface_bindings(
@@ -37,18 +33,18 @@ pub fn build_interface_bindings(
             return Err(format!("mDNS interface '{name}' must not be loopback"));
         }
         let mut addresses = BTreeSet::new();
-        let mut allowed_subnets = BTreeSet::new();
         for iface in matches {
             for (ip, prefix) in &iface.addrs {
                 if let IpAddr::V4(ip) = ip
                     && !ip.is_unspecified()
                     && !ip.is_multicast()
                 {
+                    if *prefix > 32 {
+                        return Err(format!(
+                            "mDNS interface '{name}' has invalid IPv4 prefix /{prefix}"
+                        ));
+                    }
                     addresses.insert(*ip);
-                    let netmask = ipv4_netmask(*prefix).ok_or_else(|| {
-                        format!("mDNS interface '{name}' has invalid IPv4 prefix /{prefix}")
-                    })?;
-                    allowed_subnets.insert((*ip, netmask));
                 }
             }
         }
@@ -77,7 +73,6 @@ pub fn build_interface_bindings(
                 name: name.clone(),
                 local_ip,
                 advertised_addrs,
-                allowed_subnets: allowed_subnets.iter().copied().collect(),
             });
         }
     }
@@ -101,7 +96,7 @@ pub fn validate_network(network: &NetworkConfig) -> Result<(), String> {
 pub fn start_responders(
     network: &NetworkConfig,
     spki_prefix: [u8; 8],
-) -> Result<Vec<MdnsResponder>, String> {
+) -> Result<Vec<crate::platform::mdns::Responder>, String> {
     if network.mdns_interfaces.is_empty() {
         return Ok(Vec::new());
     }
@@ -113,7 +108,7 @@ pub fn start_responders(
     let grouped = build_interface_bindings(network, &raw)?;
     let mut responders = Vec::new();
     for (port, interfaces) in grouped {
-        match spawn_mdns_responder(&interfaces, port, spki_prefix) {
+        match crate::platform::mdns::spawn_responder(&interfaces, port, spki_prefix) {
             Ok(responder) => responders.push(responder),
             Err(error) => {
                 drop(responders);
@@ -162,14 +157,10 @@ mod tests {
         assert_eq!(bindings[0].name, "bridge0");
         assert_eq!(bindings[0].local_ip, Ipv4Addr::new(10, 0, 0, 2));
         assert_eq!(
-            bindings[0].allowed_subnets,
+            bindings[0].advertised_addrs,
             vec![
-                (Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(255, 255, 255, 0),),
-                (Ipv4Addr::new(10, 0, 0, 99), Ipv4Addr::new(255, 255, 255, 0),),
-                (
-                    Ipv4Addr::new(192, 168, 100, 169),
-                    Ipv4Addr::new(255, 255, 255, 0),
-                ),
+                Ipv4Addr::new(10, 0, 0, 2),
+                Ipv4Addr::new(192, 168, 100, 169)
             ]
         );
         let advertised = bindings[0]
@@ -186,14 +177,6 @@ mod tests {
         );
         assert!(!advertised.contains(&Ipv4Addr::new(192, 168, 1, 5)));
         assert!(!advertised.contains(&Ipv4Addr::new(10, 0, 0, 99)));
-    }
-
-    #[test]
-    fn ipv4_netmask_handles_prefix_limits() {
-        assert_eq!(ipv4_netmask(0), Some(Ipv4Addr::UNSPECIFIED));
-        assert_eq!(ipv4_netmask(24), Some(Ipv4Addr::new(255, 255, 255, 0)));
-        assert_eq!(ipv4_netmask(32), Some(Ipv4Addr::BROADCAST));
-        assert_eq!(ipv4_netmask(33), None);
     }
 
     #[test]

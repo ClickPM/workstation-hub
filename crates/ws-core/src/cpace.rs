@@ -9,7 +9,7 @@ use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;
 use sha2::{Digest, Sha512};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -32,6 +32,12 @@ pub const PAIR_WINDOW_MIN_TTL_S: u32 = 10;
 pub const PAIR_WINDOW_MAX_TTL_S: u32 = 300;
 /// 每个窗口最大失败次数。
 pub const PAIR_WINDOW_MAX_ATTEMPTS: u8 = 3;
+/// 每个窗口最多允许的在途配对连接数；与控制连接槽位完全独立。
+pub const PAIR_WINDOW_MAX_INFLIGHT: usize = 4;
+/// 配对连接硬截止上限（窗口 TTL 可能更长，但单次交互不得超过此时长）。
+pub const PAIR_CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
+/// 窗口关闭时等待首条配对流的短超时。
+pub const PAIR_CLOSED_STREAM_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 配对码或密码学输入错误。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -466,6 +472,25 @@ struct Window {
     code: PairCode,
     expires_at: Instant,
     remaining_attempts: u8,
+    inflight: usize,
+}
+
+/// 在途配对连接配额守卫；所有退出路径都会释放当前窗口的独立配额。
+pub struct PairSlot {
+    manager: Arc<PairWindowManager>,
+    window_id: u64,
+}
+
+impl Drop for PairSlot {
+    fn drop(&mut self) {
+        let mut state = self.manager.inner.lock().expect("pair window lock");
+        PairWindowManager::prune_expired(&mut state, Instant::now());
+        if let Some(window) = state.current.as_mut()
+            && window.id == self.window_id
+        {
+            window.inflight = window.inflight.saturating_sub(1);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -519,6 +544,7 @@ impl PairWindowManager {
             code: code.clone(),
             expires_at,
             remaining_attempts: PAIR_WINDOW_MAX_ATTEMPTS,
+            inflight: 0,
         });
         Ok(OpenedPairWindow {
             code,
@@ -548,6 +574,39 @@ impl PairWindowManager {
             remaining_attempts,
             expires_at,
         })
+    }
+
+    /// 开始一次尝试并取得独立在途配额；窗口关闭 / 过期 / 配额耗尽时返回相应错误。
+    pub fn try_begin_attempt(
+        self: &Arc<Self>,
+        now: Instant,
+    ) -> Result<(PairAttempt, PairSlot), PairWindowError> {
+        let mut state = self.inner.lock().expect("pair window lock");
+        Self::prune_expired(&mut state, now);
+        let window_id = {
+            let window = state.current.as_mut().ok_or(PairWindowError::Closed)?;
+            if window.inflight >= PAIR_WINDOW_MAX_INFLIGHT {
+                return Err(PairWindowError::Busy);
+            }
+            window.inflight += 1;
+            window.id
+        };
+        state.next_attempt_id = state.next_attempt_id.wrapping_add(1);
+        let window = state.current.as_ref().expect("window checked above");
+        let attempt = PairAttempt {
+            window_id,
+            attempt_id: state.next_attempt_id,
+            code: window.code.clone(),
+            remaining_attempts: window.remaining_attempts,
+            expires_at: window.expires_at,
+        };
+        Ok((
+            attempt,
+            PairSlot {
+                manager: self.clone(),
+                window_id,
+            },
+        ))
     }
 
     /// 校验某次尝试仍属于当前未关闭窗口；用于持久化前拒绝旧窗口 / 已成功窗口的迟到尝试。
@@ -597,10 +656,35 @@ impl PairWindowManager {
         Ok(())
     }
 
+    /// 当前未过期窗口的单调 id；无窗口返回 None。
+    pub fn current_window_id(&self) -> Option<u64> {
+        let mut state = self.inner.lock().expect("pair window lock");
+        Self::prune_expired(&mut state, Instant::now());
+        state.current.as_ref().map(|window| window.id)
+    }
+
+    /// 当前是否存在未过期且未关闭的配对窗口。
+    pub fn is_open(&self) -> bool {
+        let mut state = self.inner.lock().expect("pair window lock");
+        Self::prune_expired(&mut state, Instant::now());
+        state.current.is_some()
+    }
+
     /// 手动关闭窗口；无窗口时返回 false。
     pub fn close(&self) -> bool {
         let mut state = self.inner.lock().expect("pair window lock");
         state.current.take().is_some()
+    }
+
+    /// 返回窗口剩余时长；无窗口时返回 None。
+    pub fn remaining_duration(&self) -> Option<Duration> {
+        let mut state = self.inner.lock().expect("pair window lock");
+        let now = Instant::now();
+        Self::prune_expired(&mut state, now);
+        state
+            .current
+            .as_ref()
+            .map(|window| window.expires_at.saturating_duration_since(now))
     }
 
     /// 返回窗口剩余整秒，向上取整。
@@ -809,6 +893,23 @@ mod tests {
             manager.begin_attempt(now),
             Err(PairWindowError::Closed)
         ));
+    }
+
+    #[test]
+    fn pair_inflight_quota_is_independent_bounded_and_released_on_drop() {
+        let manager = Arc::new(PairWindowManager::default());
+        let now = Instant::now();
+        manager.open(10, now).unwrap();
+        let mut slots = Vec::new();
+        for _ in 0..PAIR_WINDOW_MAX_INFLIGHT {
+            slots.push(manager.try_begin_attempt(now).unwrap().1);
+        }
+        assert!(matches!(
+            manager.try_begin_attempt(now),
+            Err(PairWindowError::Busy)
+        ));
+        slots.pop();
+        assert!(manager.try_begin_attempt(now).is_ok());
     }
 
     #[test]

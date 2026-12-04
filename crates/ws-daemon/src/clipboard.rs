@@ -50,11 +50,13 @@ struct PendingTicket {
     file_dir: Option<PathBuf>,
 }
 
+#[derive(Clone)]
 enum LatestContent {
     Body(Arc<ClipPayload>),
     Files(Arc<FileClip>),
 }
 
+#[derive(Clone)]
 struct Latest {
     offer: ClipOffer,
     content: LatestContent,
@@ -238,6 +240,7 @@ impl ClipboardService {
         peer: &PeerInfo,
         offer: ClipOffer,
     ) -> Result<ClipboardOfferResult, WireError> {
+        self.maintain_cache().await;
         if !peer.clipboard_capable || !self.authorized(&peer.host_id, peer.session_id) {
             return Err(unsupported());
         }
@@ -407,6 +410,7 @@ impl ClipboardService {
         peer: &PeerInfo,
         params: ClipboardPullParams,
     ) -> Result<ClipboardPullResult, WireError> {
+        self.maintain_cache().await;
         if !peer.clipboard_capable || !self.authorized(&peer.host_id, peer.session_id) {
             return Err(unsupported());
         }
@@ -490,6 +494,11 @@ impl ClipboardService {
             });
             if valid {
                 let pending = state.outgoing.take()?;
+                if pending.offer.kind == ClipboardKind::File {
+                    // 文件 offer 的首票仍一次性兑换，但源 offer 保留到成功确认、
+                    // changeCount 变化、过期或撤销，以便同一 offer_id 断点续传。
+                    return Some(Claimed::Outgoing(pending, state.latest.clone()?));
+                }
                 let latest = state.latest.take()?;
                 return Some(Claimed::Outgoing(pending, latest));
             }
@@ -634,7 +643,16 @@ impl ClipboardService {
         send_file_stream(send, &sources, pending.offset)
             .await
             .map_err(|_| ())?;
-        wait_applied(recv).await.map_err(|_| ())
+        wait_applied(recv).await.map_err(|_| ())?;
+        let mut state = self.state.lock().expect("clipboard state poisoned");
+        if state
+            .latest
+            .as_ref()
+            .is_some_and(|latest| latest.offer.offer_id == pending.offer.offer_id)
+        {
+            state.latest = None;
+        }
+        Ok(())
     }
 
     async fn serve_data_inner(
@@ -745,7 +763,10 @@ impl ClipboardService {
         .await;
         match result {
             Ok(Ok(())) => Ok(()),
-            _ => Err(()),
+            _ => {
+                self.maintain_cache().await;
+                Err(())
+            }
         }
     }
 
@@ -794,9 +815,14 @@ impl ClipboardService {
 
     pub(crate) async fn poll(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut previous = None;
+        let mut last_cache_cleanup = Instant::now();
         loop {
             if *stop.borrow() {
                 return;
+            }
+            if last_cache_cleanup.elapsed() >= Duration::from_secs(15 * 60) {
+                self.maintain_cache().await;
+                last_cache_cleanup = Instant::now();
             }
             if !self.peer_online() {
                 previous = None;
@@ -1087,6 +1113,107 @@ mod tests {
             // 同会话 replay 相同 seq 必须按 stale 拒绝。
             assert!(1u64 <= state.received_seq.get(&session).copied().unwrap_or(0));
         }
+    }
+
+    #[tokio::test]
+    async fn file_offer_survives_first_ticket_claim_and_issues_resume_ticket() {
+        let server_id = ws_core::identity::Identity::generate().unwrap();
+        let client_id = ws_core::identity::Identity::generate().unwrap();
+        let trust = ws_core::tls::TrustStore::new([client_id.host_id()]);
+        let server = ws_core::server::serve(
+            ws_core::server::ServerConfig {
+                listen: vec![std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    0,
+                ))],
+                identity: server_id.clone(),
+                trust: trust.clone(),
+                capabilities: vec![],
+                session: Default::default(),
+                limits: Default::default(),
+            },
+            Arc::new(DummyHandler),
+        )
+        .await
+        .unwrap();
+        let server = Arc::new(server);
+        let slot = HandleSlot::new();
+        slot.set(server.clone());
+        let cfg = ws_proto::config::daemon::ClipboardConfig {
+            enabled: true,
+            peer_spki_sha256: Some(client_id.host_id()),
+            ..Default::default()
+        };
+        let service = ClipboardService::new(&cfg, trust, slot).unwrap();
+        let mut opts = ws_core::client::ConnectOptions::new(
+            server.local_addrs()[0],
+            client_id.clone(),
+            server_id.host_id(),
+        );
+        opts.capabilities = vec![ws_proto::wire::Capability::Clipboard];
+        let conn = ws_core::client::connect_control(opts).await.unwrap();
+        let peer = PeerInfo {
+            host_id: client_id.host_id(),
+            remote_addr: conn.remote_addr(),
+            session_id: conn.server_hello().session_id,
+            connection_id: 1,
+            clipboard_capable: true,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("resume.bin");
+        std::fs::write(&source, b"abcdef").unwrap();
+        let files = Arc::new(FileClip::from_paths(vec![source]).unwrap());
+        let offer = files.offer(1);
+        service.state.lock().unwrap().latest = Some(Latest {
+            offer: offer.clone(),
+            content: LatestContent::Files(files),
+            os_seq: 0,
+            expires: Instant::now() + Duration::from_secs(60),
+        });
+
+        let first = PendingTicket {
+            token: ClipboardTicket::from_bytes([1; 32]),
+            session: peer.session_id,
+            offer: offer.clone(),
+            expires: Instant::now() + Duration::from_secs(60),
+            expected_seq: 0,
+            generation: 0,
+            offset: 0,
+            file_dir: None,
+        };
+        service.state.lock().unwrap().outgoing = Some(first);
+        assert!(matches!(
+            service.claim(
+                peer.host_id,
+                offer.offer_id,
+                &ClipboardTicket::from_bytes([1; 32])
+            ),
+            Some(Claimed::Outgoing(_, _))
+        ));
+        assert!(service.state.lock().unwrap().latest.is_some());
+
+        let resumed = PendingTicket {
+            token: ClipboardTicket::from_bytes([2; 32]),
+            session: peer.session_id,
+            offer: offer.clone(),
+            expires: Instant::now() + Duration::from_secs(60),
+            expected_seq: 0,
+            generation: 0,
+            offset: 2,
+            file_dir: None,
+        };
+        service.state.lock().unwrap().outgoing = Some(resumed);
+        assert!(matches!(
+            service.claim(
+                peer.host_id,
+                offer.offer_id,
+                &ClipboardTicket::from_bytes([2; 32])
+            ),
+            Some(Claimed::Outgoing(pending, _)) if pending.offset == 2
+        ));
+        assert!(service.state.lock().unwrap().latest.is_some());
+        conn.close();
+        server.shutdown().await;
     }
 
     #[tokio::test]

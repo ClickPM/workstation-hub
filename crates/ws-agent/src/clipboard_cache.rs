@@ -43,24 +43,30 @@ struct CacheEntry {
     active: bool,
 }
 
-fn directory_bytes(path: &Path) -> Option<u64> {
+fn directory_metrics(path: &Path) -> Option<(u64, SystemTime)> {
     let mut total = 0u64;
+    let mut modified = UNIX_EPOCH;
     for entry in std::fs::read_dir(path).ok()? {
         let entry = entry.ok()?;
         let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
         if metadata.file_type().is_symlink() {
             return None;
         }
+        if let Ok(value) = metadata.modified() {
+            modified = modified.max(value);
+        }
         if metadata.is_dir() {
             if validate_directory_path(&entry.path()).is_err() {
                 return None;
             }
-            total = total.checked_add(directory_bytes(&entry.path())?)?;
+            let (bytes, child_modified) = directory_metrics(&entry.path())?;
+            total = total.checked_add(bytes)?;
+            modified = modified.max(child_modified);
         } else if metadata.is_file() {
             total = total.checked_add(metadata.len())?;
         }
     }
-    Some(total)
+    Some((total, modified))
 }
 
 /// 按 LRU 清理超 2 GiB 或超过 6 小时的目录；活跃 offer 目录永不被动淘汰。
@@ -95,10 +101,9 @@ fn cleanup_with_limits(
         };
         let id = OfferId::from(parse_offer_name(name).unwrap_or([0u8; 16]));
         let active = active.contains(&id);
-        let Some(bytes) = directory_bytes(&path) else {
+        let Some((bytes, modified)) = directory_metrics(&path) else {
             continue;
         };
-        let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
         entries.push(CacheEntry {
             path,
             bytes,
@@ -203,6 +208,36 @@ mod tests {
         .unwrap();
         assert!(!old_dir.exists());
         assert!(active_dir.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cleanup_removes_six_hour_old_parts_but_keeps_active_and_fresh_parts() {
+        let root = root("age-cleanup");
+        let stale = offer_dir(&root, OfferId::from([4u8; 16]));
+        let fresh = offer_dir(&root, OfferId::from([5u8; 16]));
+        let active = offer_dir(&root, OfferId::from([6u8; 16]));
+        for dir in [&stale, &fresh, &active] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("file.part"), b"partial").unwrap();
+        }
+        let old = SystemTime::now() - MAX_CACHE_AGE - Duration::from_secs(1);
+        let times = std::fs::FileTimes::new().set_modified(old);
+        std::fs::File::options()
+            .write(true)
+            .open(stale.join("file.part"))
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+        cleanup(
+            &root,
+            &HashSet::from([OfferId::from([6u8; 16])]),
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(active.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 

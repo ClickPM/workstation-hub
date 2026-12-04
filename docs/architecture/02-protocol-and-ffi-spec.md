@@ -32,7 +32,8 @@
 1. TLS 1.3 双向认证，证书使用 Ed25519 自签。
 2. **对端身份 = `SHA-256(对端证书 SPKI)`，只从握手中已认证的证书推导**：
    - 客户端比对 `hosts.toml` 中的 `pinned_spki_sha256`；
-   - 服务端比对自己的信任库。
+   - 服务端在 TLS 1.3 握手阶段比对自己的信任库。**配对窗口关闭时，未锚定证书必须在握手阶段直接失败**；仅当本机 UDS `trust.pair_open` 显式打开短窗口时，才允许未信任的自签证书完成握手，且仍必须验证证书有效期与 `verify_tls13_signature`。
+   - 窗口打开期间完成的 `wsh/1` / `wsh-data/1` 连接，在 `accept` 取得 ALPN 后、读取任何流或执行 Hello 前必须再次实时比对 TrustStore；未锚定立即以 `pinned_key_mismatch` 关闭。`wsh-pair/1` 则继续由 CPace 双向确认。
    - 不一致时立即断开，并上报 `pinned_key_mismatch`。
 3. 握手完成后交换 `Hello`：
    - **`ClientHello`**：`api_revision`、`api_min_revision`、`capabilities`、`resume: { session_id, last_event_seq }?`。续接既有会话（`resume`）时，`ClientHello.capabilities` 中是否声明 `clipboard` 必须与该会话建立时一致；若发生翻转，服务端主动关闭该连接。
@@ -59,6 +60,7 @@
 - **双向确认**：确认用 transcript 精确定义为 `b"wsh-pair-transcript-v1" || context || server_msg || client_msg || u32be(client_label_len) || client_label`。`client_mac = BLAKE3-keyed(ISK, b"wsh-pair-client-confirm" || transcript)`，`server_mac = BLAKE3-keyed(ISK, b"wsh-pair-server-confirm" || transcript)`，输出均为 32 字节；校验必须常量时间。`client_label` 取 agent 本机主机名（净化后），不可用时使用 `Windows`。客户端须先验证 `server_mac`，再把完整 `server_spki_sha256` 锚定进 `hosts.toml`。
 - **失败与窗口状态机**：服务端校验 `client_mac` 失败时失败计数 +1；剩余 2 / 1 次时返回 `pair_reject { code: "pin_rejected", remaining_attempts: 2\|1, message }`，窗口在 TTL 内保持打开，客户端可用新连接重试；第 3 次失败立即关闭窗口与全部在途配对连接，并返回 `pair_reject { code: "pair_locked", remaining_attempts: 0, message }`。成功或 TTL 到期同样自动关闭窗口；已关闭窗口上的新尝试返回 `pair_window_closed`。`pair_locked` 只锁当前窗口，新的本机 `trust.pair_open` 会生成新配对码并将计数重置为 3。同一时间至多一个窗口，已有窗口时 `trust.pair_open` 返回 `pair_busy`。成功时先停止接受新配对连接、原子写入 `trust.toml`，再允许当前已认证连接发送 `pair_finish`，最后关闭该连接。
 - **本地边界**：配对窗口只能由服务端本机 UDS 的 `trust.pair_open` 打开，远端 QUIC 一律拒绝；`trust.pair_close` 可提前关闭。`pair_finish` 的 `os` / `hostname` / `listen_addrs` 是只读、非认证的展示与初始配置参考；最终身份、能力与端点仍以常规 `wsh/1` 控制连接为准。
+- **资源与窗口隔离**：配对连接使用独立于已信任控制连接槽位的至多 4 条在途配额。窗口关闭时最多等首条流 2 秒以发送 `pair_window_closed` 后关闭；窗口打开时整次交互截止时间为 `min(window_remaining_ttl, 15s)`。每个窗口分配单调递增 `window_id`；成功提交只关闭同 `window_id` 的其它连接，绝不关闭正在发送 `pair_finish` 的已验证连接，旧连接退出也不得影响新窗口。
 
 ### 1.3 RPC 与事件目录
 

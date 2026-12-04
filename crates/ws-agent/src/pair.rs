@@ -185,7 +185,6 @@ pub async fn pair_cpace(
                 .into(),
         });
     }
-    let mut last_reject = None;
     for (addr, _kind) in classified.clone() {
         let result = run_pair_client_authenticated(PairClientOptions {
             addr,
@@ -210,7 +209,7 @@ pub async fn pair_cpace(
                     });
             }
             Err(error @ PairError::Rejected { .. }) => {
-                last_reject = Some(rejected_result(error).expect("rejected result"));
+                return Ok(rejected_result(error).expect("rejected result"));
             }
             Err(PairError::PinnedKeyMismatch) => {
                 return Err(WireError {
@@ -220,9 +219,6 @@ pub async fn pair_cpace(
             }
             Err(_) => {}
         }
-    }
-    if let Some(result) = last_reject {
-        return Ok(result);
     }
     Err(WireError {
         code: ErrorCode::Timeout,
@@ -315,13 +311,13 @@ where
 {
     let validated = validate_params(&params)?;
     let identity = registry.identity();
-    let mut classified = Vec::new();
-    for addr in validated.addrs.clone() {
-        if let Some((kind, _)) = classify_addr(addr) {
-            classified.push((addr, kind));
-        }
-    }
-    let mut last_reject = None;
+    // 测试缝直接使用候选地址，不依赖真实 Windows 出口探测。
+    let classified: Vec<(SocketAddr, LinkKind)> = validated
+        .addrs
+        .iter()
+        .copied()
+        .map(|addr| (addr, LinkKind::Wired))
+        .collect();
     for (addr, _kind) in classified.clone() {
         match runner(PairClientOptions {
             addr,
@@ -345,7 +341,7 @@ where
                 });
             }
             Err(error @ PairError::Rejected { .. }) => {
-                last_reject = Some(rejected_result(error).expect("rejected result"));
+                return Ok(rejected_result(error).expect("rejected result"));
             }
             Err(PairError::PinnedKeyMismatch) => {
                 return Err(WireError {
@@ -355,9 +351,6 @@ where
             }
             Err(_) => {}
         }
-    }
-    if let Some(result) = last_reject {
-        return Ok(result);
     }
     Err(WireError {
         code: ErrorCode::Timeout,
@@ -404,6 +397,64 @@ mod tests {
         bad = params();
         bad.host_id = Some("-bad".into());
         assert!(validate_params(&bad).is_err());
+    }
+
+    #[tokio::test]
+    async fn structured_rejection_stops_before_replaying_code_to_other_addresses() {
+        use crate::check::CheckOptions;
+        use crate::paths::AgentPaths;
+        use crate::registry::RegistryConfig;
+        use std::sync::Mutex as StdMutex;
+        use ws_core::channel::{ChannelParams, ManualEnvironment};
+        use ws_core::identity::Identity;
+
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pair-reject-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let registry = Arc::new(
+            HostRegistry::load_and_start(RegistryConfig {
+                paths,
+                identity: Identity::generate().unwrap(),
+                env: Arc::new(ManualEnvironment::new()),
+                channel_params: ChannelParams::default(),
+                capabilities: vec![],
+                check_options: CheckOptions::default(),
+                self_write_suppressor: None,
+                notifications: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let mut params = params();
+        params.addrs = vec![
+            "192.168.1.2:7443".into(),
+            "192.168.1.3:7443".into(),
+            "192.168.1.4:7443".into(),
+        ];
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let runner_calls = calls.clone();
+        let result = pair_cpace_with_runner(registry.clone(), params, move |opts| {
+            runner_calls.lock().unwrap().push(opts.addr);
+            async move {
+                Err(PairError::Rejected {
+                    code: ErrorCode::PinRejected,
+                    message: "pair code rejected".into(),
+                    remaining_attempts: Some(2),
+                })
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(result.status, LocalPairCpaceStatus::Rejected);
+        assert_eq!(result.remaining_attempts, Some(2));
+        assert_eq!(result.code, Some(ErrorCode::PinRejected));
+        registry.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

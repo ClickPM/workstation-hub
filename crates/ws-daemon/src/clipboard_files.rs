@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ws_core::clipboard_files::{
-    ClipboardFileError, FileByteSource, ensure_cache_directory, finalize_files, sanitize_file_name,
+    ClipboardFileError, FileByteSource, ensure_cache_directory, sanitize_file_name,
     validate_batch_names, validate_directory_path, validate_file_batch, validate_regular_file,
     validated_resume_offset,
 };
@@ -255,28 +255,74 @@ impl FileCache {
         validated_resume_offset(&offer.entries, &dir)
     }
 
-    /// 全部 `.part` 完整后原子 rename、剥离权限位并打 quarantine 来源标记。
+    /// 全部 `.part` 完成后再逐个设置权限与 quarantine；全部标记成功后才原子 rename。
     pub fn finalize_offer(
         &self,
         offer_id: OfferId,
         offer: &ClipOffer,
     ) -> Result<Vec<PathBuf>, ClipboardFileError> {
+        self.finalize_offer_with_marker(offer_id, offer, |path| {
+            crate::platform::macos::clipboard::quarantine_file(path)
+                .map_err(|_| ClipboardFileError::Io("quarantine marker failed".into()))
+        })
+    }
+
+    fn finalize_offer_with_marker(
+        &self,
+        offer_id: OfferId,
+        offer: &ClipOffer,
+        marker: impl Fn(&Path) -> Result<(), ClipboardFileError>,
+    ) -> Result<Vec<PathBuf>, ClipboardFileError> {
         let dir = self.offer_dir(offer_id);
         validate_directory_path(&dir)?;
-        finalize_files(&offer.entries, &dir)?;
-        let mut paths = Vec::with_capacity(offer.entries.len());
+        validate_file_batch(
+            &offer.entries,
+            &dir,
+            ws_core::clipboard_files::platform_max_path(),
+        )?;
         for entry in &offer.entries {
-            let path = dir.join(&entry.name);
-            validate_regular_file(&path)?;
+            let target = dir.join(&entry.name);
+            if target.exists() || fs::symlink_metadata(&target).is_ok() {
+                return Err(ClipboardFileError::UnsafePath);
+            }
+            let source = dir.join(format!("{}.part", entry.name));
+            if entry.size == 0 && !source.exists() {
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                options
+                    .open(&source)
+                    .map_err(|error| ClipboardFileError::Io(error.to_string()))?;
+            }
+            if (entry.size != 0 || source.exists())
+                && validate_regular_file(&source)?.len() != entry.size
+            {
+                return Err(ClipboardFileError::Integrity);
+            }
+        }
+        // 第一阶段只标记 `.part`；任一失败都不会产生最终文件名。
+        for entry in &offer.entries {
+            let source = dir.join(format!("{}.part", entry.name));
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                fs::set_permissions(&source, fs::Permissions::from_mode(0o600))
                     .map_err(|error| ClipboardFileError::Io(error.to_string()))?;
             }
-            crate::platform::macos::clipboard::quarantine_file(&path)
-                .map_err(|_| ClipboardFileError::Io("quarantine marker failed".into()))?;
-            paths.push(path);
+            marker(&source)?;
+        }
+        // 第二阶段仅执行原子 rename，不再做可能失败的平台标记。
+        let mut paths = Vec::with_capacity(offer.entries.len());
+        for entry in &offer.entries {
+            let source = dir.join(format!("{}.part", entry.name));
+            let target = dir.join(&entry.name);
+            fs::rename(&source, &target)
+                .map_err(|error| ClipboardFileError::Io(error.to_string()))?;
+            paths.push(target);
         }
         Ok(paths)
     }
@@ -410,6 +456,68 @@ mod tests {
         assert_eq!(cache.resume_offset(offer.offer_id, &offer).unwrap(), 6);
         fs::remove_file(dir.join("a.bin.part")).unwrap();
         assert!(cache.resume_offset(offer.offer_id, &offer).is_err());
+    }
+
+    #[test]
+    fn finalize_marks_parts_before_rename_and_failure_leaves_no_final_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(
+            std::fs::canonicalize(temp.path())
+                .unwrap()
+                .join("clip-cache"),
+        );
+        let offer = ClipOffer {
+            offer_id: OfferId::from([9; 16]),
+            origin: ClipboardOrigin::Windows,
+            seq: 1,
+            kind: ClipboardKind::File,
+            mimes: vec![FILES_MIME.to_owned()],
+            total_bytes: 4,
+            entries: vec![entry("a.bin", 2), entry("b.bin", 2)],
+            image: None,
+        };
+        let dir = cache.prepare_offer(offer.offer_id).unwrap();
+        fs::write(dir.join("a.bin.part"), b"aa").unwrap();
+        fs::write(dir.join("b.bin.part"), b"bb").unwrap();
+        cache
+            .finalize_offer_with_marker(offer.offer_id, &offer, |path| {
+                assert!(path.exists());
+                assert!(!dir.join("a.bin").exists());
+                assert!(!dir.join("b.bin").exists());
+                crate::platform::macos::clipboard::quarantine_file(path).unwrap();
+                let output = std::process::Command::new("xattr")
+                    .args(["-p", "com.apple.quarantine"])
+                    .arg(path)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                assert!(String::from_utf8_lossy(&output.stdout).contains("Workstation Hub"));
+                Ok(())
+            })
+            .unwrap();
+        assert!(dir.join("a.bin").exists());
+        assert!(dir.join("b.bin").exists());
+
+        let failed = ClipOffer {
+            offer_id: OfferId::from([10; 16]),
+            ..offer.clone()
+        };
+        let dir = cache.prepare_offer(failed.offer_id).unwrap();
+        fs::write(dir.join("a.bin.part"), b"aa").unwrap();
+        fs::write(dir.join("b.bin.part"), b"bb").unwrap();
+        assert!(
+            cache
+                .finalize_offer_with_marker(failed.offer_id, &failed, |path| {
+                    if path.file_name().is_some_and(|name| name == "b.bin.part") {
+                        Err(ClipboardFileError::Io("injected marker failure".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_err()
+        );
+        assert!(!dir.join("a.bin").exists());
+        assert!(!dir.join("b.bin").exists());
     }
 
     #[test]

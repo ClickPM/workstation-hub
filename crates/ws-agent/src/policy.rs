@@ -246,7 +246,7 @@ struct PolicyState {
     next_rule_generation: u64,
     unverified_sleep_rules: HashSet<String>,
     last_triggered_at: HashMap<String, String>,
-    pending_display_off: HashMap<String, (u64, tokio::task::AbortHandle)>,
+    pending_display_off: HashMap<String, (u64, Trigger, tokio::task::AbortHandle)>,
     next_pending_token: u64,
     last_master_state: Option<MasterState>,
     last_display_state: Option<u32>,
@@ -366,7 +366,7 @@ impl PolicyEngine {
 
         let current_ids: HashSet<String> = new_file.rules.iter().map(|r| r.id.clone()).collect();
         let mut st = self.state.lock().await;
-        for (_, (_, h)) in st.pending_display_off.drain() {
+        for (_, (_, _, h)) in st.pending_display_off.drain() {
             h.abort();
         }
         st.last_triggered_at
@@ -436,9 +436,15 @@ impl PolicyEngine {
         }
         let mut after = before.clone();
         if let Some(original_id) = params.original_id.as_deref() {
-            after.rules.retain(|existing| existing.id != original_id);
+            let index = after
+                .rules
+                .iter()
+                .position(|existing| existing.id == original_id)
+                .expect("original rule existence checked above");
+            after.rules[index] = rule.clone();
+        } else {
+            after.rules.push(rule.clone());
         }
-        after.rules.push(rule.clone());
         let paths = self.paths.clone();
         let after_for_write = after.clone();
         let before_for_write = before.clone();
@@ -466,7 +472,7 @@ impl PolicyEngine {
             .chain(params.original_id)
             .collect::<HashSet<_>>()
         {
-            if let Some((_, handle)) = st.pending_display_off.remove(&id) {
+            if let Some((_, _, handle)) = st.pending_display_off.remove(&id) {
                 handle.abort();
             }
         }
@@ -517,7 +523,7 @@ impl PolicyEngine {
         .await
         .map_err(|error| PolicyError::Io(format!("policies.toml write join error: {error}")))??;
         let mut st = self.state.lock().await;
-        if let Some((_, handle)) = st.pending_display_off.remove(&params.id) {
+        if let Some((_, _, handle)) = st.pending_display_off.remove(&params.id) {
             handle.abort();
         }
         update_rule_generations(&mut st, &before, &after);
@@ -623,7 +629,7 @@ impl PolicyEngine {
         .map_err(|e| PolicyError::Io(format!("policies.toml write join error: {e}")))??;
 
         let mut st = self.state.lock().await;
-        if let Some((_, handle)) = st.pending_display_off.remove(id) {
+        if let Some((_, _, handle)) = st.pending_display_off.remove(id) {
             handle.abort();
         }
         update_rule_generations(&mut st, &before_for_check, &after);
@@ -656,23 +662,30 @@ impl PolicyEngine {
             _ => {}
         }
 
-        // 亮屏/解锁必须先取消待执行熄屏任务，再进入可能缓慢的远端状态上报。
-        let cancel_pending_display_off = matches!(
-            &event,
+        // 亮屏/解锁只取消熄屏防抖；开盖只取消合盖防抖，二者互不误取消。
+        let cancel_trigger = match &event {
             SensorEvent::DisplayState {
                 state: 1 | 2,
                 initial: false,
-            } | SensorEvent::SessionUnlocked
-                | SensorEvent::LidState {
-                    open: true,
-                    initial: false,
-                }
-        );
-        if cancel_pending_display_off {
-            let mut st = self.state.lock().await;
-            for (_, (_, handle)) in st.pending_display_off.drain() {
-                handle.abort();
             }
+            | SensorEvent::SessionUnlocked => Some(Trigger::MasterDisplayOff),
+            SensorEvent::LidState {
+                open: true,
+                initial: false,
+            } => Some(Trigger::MasterLidClosed),
+            _ => None,
+        };
+        if let Some(trigger) = cancel_trigger {
+            let mut st = self.state.lock().await;
+            st.pending_display_off
+                .retain(|_, (_, pending_trigger, handle)| {
+                    if *pending_trigger == trigger {
+                        handle.abort();
+                        false
+                    } else {
+                        true
+                    }
+                });
         }
 
         // 2. 推导并上报主控端电源状态（`policy.report_master_state`）。
@@ -878,7 +891,7 @@ impl PolicyEngine {
     /// 优雅停止全部尚未触发的防抖定时器。
     pub async fn shutdown(&self) {
         let mut st = self.state.lock().await;
-        for (_, (_, h)) in st.pending_display_off.drain() {
+        for (_, (_, _, h)) in st.pending_display_off.drain() {
             h.abort();
         }
     }
@@ -926,9 +939,9 @@ impl PolicyEngine {
             task.abort();
             return;
         }
-        if let Some((_, prev)) = st
+        if let Some((_, _, prev)) = st
             .pending_display_off
-            .insert(rule_id, (token, task.abort_handle()))
+            .insert(rule_id, (token, rule.trigger, task.abort_handle()))
         {
             prev.abort();
         }
@@ -966,7 +979,7 @@ async fn prepare_rule_execution(
             || pending_token.is_some_and(|token| {
                 st.pending_display_off
                     .get(&rule.id)
-                    .map(|(current, _)| *current)
+                    .map(|(current, _, _)| *current)
                     != Some(token)
             })
         {
@@ -977,7 +990,7 @@ async fn prepare_rule_execution(
                 && st
                     .pending_display_off
                     .get(&rule.id)
-                    .is_some_and(|(current, _)| *current == token)
+                    .is_some_and(|(current, _, _)| *current == token)
             {
                 st.pending_display_off.remove(&rule.id);
             }
@@ -993,7 +1006,7 @@ async fn prepare_rule_execution(
             if st
                 .pending_display_off
                 .get(&rule.id)
-                .is_some_and(|(current, _)| *current == token)
+                .is_some_and(|(current, _, _)| *current == token)
             {
                 st.pending_display_off.remove(&rule.id);
             }
@@ -1007,14 +1020,14 @@ async fn prepare_rule_execution(
     let token_matches = pending_token.is_none_or(|token| {
         st.pending_display_off
             .get(&rule.id)
-            .is_some_and(|(current, _)| *current == token)
+            .is_some_and(|(current, _, _)| *current == token)
     });
     if !current || !token_matches {
         if pending_token.is_some()
             && st
                 .pending_display_off
                 .get(&rule.id)
-                .is_some_and(|(current, _)| Some(*current) == pending_token)
+                .is_some_and(|(current, _, _)| Some(*current) == pending_token)
         {
             st.pending_display_off.remove(&rule.id);
         }
@@ -1024,7 +1037,7 @@ async fn prepare_rule_execution(
         && st
             .pending_display_off
             .get(&rule.id)
-            .is_some_and(|(current, _)| *current == token)
+            .is_some_and(|(current, _, _)| *current == token)
     {
         st.pending_display_off.remove(&rule.id);
     }
@@ -1238,6 +1251,10 @@ fn validate_rule_spec(
     known_monitors: &[(String, Vec<String>)],
 ) -> (LocalPolicyValidateResult, Option<Rule>) {
     let spec = &params.rule;
+    let match_vid_pid = spec
+        .match_vid_pid
+        .as_deref()
+        .map(|value| value.trim().to_ascii_uppercase());
     let mut errors = Vec::new();
     if !valid_rule_id(&spec.id) {
         errors.push("id must be 1..=64 safe ASCII characters".into());
@@ -1266,11 +1283,11 @@ fn validate_rule_spec(
         }
     };
     if trigger == Trigger::MasterUsbArrived {
-        match spec.match_vid_pid.as_deref() {
+        match match_vid_pid.as_deref() {
             Some(value) if valid_vid_pid(value) => {}
             _ => errors.push("master_usb_arrived requires VID_XXXX&PID_XXXX".into()),
         }
-    } else if spec.match_vid_pid.is_some() {
+    } else if match_vid_pid.is_some() {
         errors.push("match_vid_pid is only valid for master_usb_arrived".into());
     }
     if spec.coalesce_ms.is_some_and(|value| value > 3_600_000) {
@@ -1388,7 +1405,7 @@ fn validate_rule_spec(
         id: spec.id.clone(),
         trigger,
         enabled: spec.enabled,
-        match_vid_pid: spec.match_vid_pid.clone(),
+        match_vid_pid,
         coalesce_ms: spec.coalesce_ms,
         actions,
     });
@@ -3105,6 +3122,199 @@ hpd_on_switch_away = "kept"
                 .iter()
                 .any(|error| error.contains("target input"))
         );
+    }
+
+    #[test]
+    fn policy_vid_pid_is_trimmed_and_uppercased_before_validation_and_storage() {
+        let current = PoliciesFile { rules: vec![] };
+        let mut spec = editor_spec(
+            "usb-rule",
+            LocalPolicyTrigger::MasterUsbArrived,
+            vec![LocalPolicyActionSpec {
+                r#type: LocalPolicyActionKind::DisplayWake,
+                monitor_id: None,
+                target_host: None,
+                host: Some("mac-mini-m4".into()),
+                name: None,
+                delivery: None,
+            }],
+        );
+        spec.match_vid_pid = Some(" vid_1a86&pid_8091 ".into());
+        let (result, rule) = validate_rule_spec(
+            &LocalPolicyValidateParams {
+                rule: spec,
+                original_id: None,
+            },
+            &current,
+            &["mac-mini-m4".to_owned()],
+            &[],
+        );
+        assert!(result.valid, "{:?}", result.errors);
+        assert_eq!(
+            rule.unwrap().match_vid_pid.as_deref(),
+            Some("VID_1A86&PID_8091")
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_put_replaces_renamed_rule_in_place_without_reordering() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-order-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let initial = PoliciesFile {
+            rules: vec![
+                Rule {
+                    id: "first".into(),
+                    trigger: Trigger::MasterSessionUnlocked,
+                    enabled: None,
+                    match_vid_pid: None,
+                    coalesce_ms: None,
+                    actions: vec![Action::DisplayWake {
+                        host: "mac-mini-m4".into(),
+                    }],
+                },
+                Rule {
+                    id: "second".into(),
+                    trigger: Trigger::MasterSessionUnlocked,
+                    enabled: None,
+                    match_vid_pid: None,
+                    coalesce_ms: None,
+                    actions: vec![Action::DisplayWake {
+                        host: "mac-mini-m4".into(),
+                    }],
+                },
+            ],
+        };
+        std::fs::write(paths.policies_toml(), initial.to_toml_string().unwrap()).unwrap();
+        let engine = PolicyEngine::load(
+            paths.clone(),
+            Arc::new(MockExecutor::new(vec!["mac-mini-m4".into()], false)),
+        )
+        .unwrap();
+        engine
+            .put_rule(LocalPolicyPutParams {
+                rule: wake_spec("renamed"),
+                original_id: Some("first".into()),
+            })
+            .await
+            .unwrap();
+        let disk =
+            PoliciesFile::from_toml_str(&std::fs::read_to_string(paths.policies_toml()).unwrap())
+                .unwrap();
+        assert_eq!(
+            disk.rules
+                .iter()
+                .map(|rule| rule.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["renamed", "second"]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn policy_debounce_cancellation_is_scoped_to_its_trigger() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-debounce-scope-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let mut display = wake_spec("display-debounce");
+        display.trigger = LocalPolicyTrigger::MasterDisplayOff;
+        display.coalesce_ms = Some(60_000);
+        let mut lid = wake_spec("lid-debounce");
+        lid.trigger = LocalPolicyTrigger::MasterLidClosed;
+        lid.coalesce_ms = Some(60_000);
+        let file = PoliciesFile {
+            rules: vec![
+                Rule {
+                    id: display.id.clone(),
+                    trigger: Trigger::MasterDisplayOff,
+                    enabled: None,
+                    match_vid_pid: None,
+                    coalesce_ms: display.coalesce_ms,
+                    actions: vec![Action::DisplayWake {
+                        host: "mac-mini-m4".into(),
+                    }],
+                },
+                Rule {
+                    id: lid.id.clone(),
+                    trigger: Trigger::MasterLidClosed,
+                    enabled: None,
+                    match_vid_pid: None,
+                    coalesce_ms: lid.coalesce_ms,
+                    actions: vec![Action::DisplayWake {
+                        host: "mac-mini-m4".into(),
+                    }],
+                },
+            ],
+        };
+        let engine = PolicyEngine::from_file(
+            paths,
+            file,
+            Arc::new(MockExecutor::new(vec!["mac-mini-m4".into()], false)),
+        );
+        engine
+            .on_sensor_event(SensorEvent::DisplayState {
+                state: 0,
+                initial: false,
+            })
+            .await;
+        engine
+            .on_sensor_event(SensorEvent::LidState {
+                open: false,
+                initial: false,
+            })
+            .await;
+        assert_eq!(engine.state.lock().await.pending_display_off.len(), 2);
+        engine
+            .on_sensor_event(SensorEvent::DisplayState {
+                state: 1,
+                initial: false,
+            })
+            .await;
+        {
+            let state = engine.state.lock().await;
+            assert_eq!(state.pending_display_off.len(), 1);
+            assert!(state.pending_display_off.contains_key("lid-debounce"));
+        }
+        engine
+            .on_sensor_event(SensorEvent::LidState {
+                open: false,
+                initial: false,
+            })
+            .await;
+        engine
+            .on_sensor_event(SensorEvent::LidState {
+                open: true,
+                initial: false,
+            })
+            .await;
+        assert!(engine.state.lock().await.pending_display_off.is_empty());
+        engine
+            .on_sensor_event(SensorEvent::DisplayState {
+                state: 0,
+                initial: false,
+            })
+            .await;
+        engine
+            .on_sensor_event(SensorEvent::LidState {
+                open: true,
+                initial: false,
+            })
+            .await;
+        {
+            let state = engine.state.lock().await;
+            assert_eq!(state.pending_display_off.len(), 1);
+            assert!(state.pending_display_off.contains_key("display-debounce"));
+        }
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
