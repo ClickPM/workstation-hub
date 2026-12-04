@@ -340,10 +340,16 @@ type CompletionNotifyHook = Arc<dyn Fn(&str) + Send + Sync>;
 type SnapshotHostHook = Arc<dyn Fn(usize) + Send + Sync>;
 
 #[cfg(test)]
+type OfferBeforeInnerHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
 type OfferAfterInnerHook = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
 type SnapshotLeaseHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+type SnapshotAfterTrimHook = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
 struct FileConfirmGate {
@@ -440,6 +446,10 @@ pub struct ClipboardCoordinator {
     #[cfg(test)]
     snapshot_lease_hook: StdMutex<Option<SnapshotLeaseHook>>,
     #[cfg(test)]
+    snapshot_after_trim_hook: StdMutex<Option<SnapshotAfterTrimHook>>,
+    #[cfg(test)]
+    offer_before_inner_hook: StdMutex<Option<OfferBeforeInnerHook>>,
+    #[cfg(test)]
     offer_after_inner_hook: StdMutex<Option<OfferAfterInnerHook>>,
 }
 
@@ -499,6 +509,10 @@ impl ClipboardCoordinator {
             snapshot_host_hook: StdMutex::new(None),
             #[cfg(test)]
             snapshot_lease_hook: StdMutex::new(None),
+            #[cfg(test)]
+            snapshot_after_trim_hook: StdMutex::new(None),
+            #[cfg(test)]
+            offer_before_inner_hook: StdMutex::new(None),
             #[cfg(test)]
             offer_after_inner_hook: StdMutex::new(None),
         })
@@ -579,8 +593,26 @@ impl ClipboardCoordinator {
         instance: InstanceId,
         offer: ClipOffer,
     ) {
-        // 锁屏检查、校验、序号采样与元数据写入共享同一 Inner 临界区；否则锁屏可能在
-        // 检查后、加锁前发生，让锁屏前进入的 offer 在解锁前被接纳。
+        // OS 序号必须在等待 Inner 之前采样：等待期间用户的新复制会使序号推进，
+        // 后续应用据此放弃旧任务，绝不能把旧 offer 覆盖到新复制之上。
+        // `ClipboardPort::sequence()` 只读取 Win32 sequence / mock atomic，不接触 Inner 或 lease。
+        let Some(port) = &self.port else { return };
+        let expected_os_seq = port.sequence();
+        if expected_os_seq == 0 {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let hook = self
+                .offer_before_inner_hook
+                .lock()
+                .expect("clipboard offer before inner hook")
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // 锁屏检查、元数据校验与写入仍共享同一 Inner 临界区，保持锁屏排序原子性。
         let mut inner = self.inner.lock().expect("clipboard inner");
         if inner.session_locked {
             return;
@@ -602,14 +634,6 @@ impl ClipboardCoordinator {
             return;
         }
         if offer.kind == ClipboardKind::File && validate_file_offer_metadata(&offer).is_err() {
-            return;
-        }
-        // 仅元数据入队；序号基线在入队时刻捕获，出队后不得重新采样：
-        // 用户在 offer 排队期间重新复制时，本任务整体失效而不是应用到新内容之上。
-        // `ClipboardPort::sequence()` 只读取 Win32 sequence / mock atomic，不接触 Inner 或 lease。
-        let Some(port) = &self.port else { return };
-        let expected_os_seq = port.sequence();
-        if expected_os_seq == 0 {
             return;
         }
         // 所有 offer 先通过认证源 `(peer, instance, seq)` 严格单调防重放，再暴露元数据。
@@ -959,8 +983,20 @@ impl ClipboardCoordinator {
                 item.pending_files = Some(Vec::new());
             }
         }
-        // 元数据采样与租约核验之间可能发生锁屏，甚至锁屏后立即解锁；epoch 让后者
-        // 也能作废整批已采样元数据，同时保留主机与设置字段。
+        trim_snapshot_file_budget(&mut items);
+        #[cfg(test)]
+        {
+            let hook = self
+                .snapshot_after_trim_hook
+                .lock()
+                .expect("clipboard snapshot after trim hook")
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // 元数据采样后，租约核验或文件预算裁剪期间都可能发生锁屏，甚至锁屏后立即解锁；
+        // epoch 让后者也能作废整批已采样元数据，同时保留主机与设置字段。
         {
             let inner = self.inner.lock().expect("clipboard inner");
             if inner.session_locked || inner.lock_epoch != captured_epoch {
@@ -970,7 +1006,6 @@ impl ClipboardCoordinator {
                 }
             }
         }
-        trim_snapshot_file_budget(&mut items);
         SnapshotClipboard { items }
     }
 

@@ -228,6 +228,22 @@ async fn setup_file_test_coord(
     SessionId,
     InstanceId,
 ) {
+    let (root, reg, coord, peer, session, instance, _seq) =
+        setup_file_test_coord_with_seq(tag).await;
+    (root, reg, coord, peer, session, instance)
+}
+
+async fn setup_file_test_coord_with_seq(
+    tag: &str,
+) -> (
+    std::path::PathBuf,
+    Arc<HostRegistry>,
+    Arc<ClipboardCoordinator>,
+    HostId,
+    SessionId,
+    InstanceId,
+    Arc<std::sync::atomic::AtomicU32>,
+) {
     use crate::check::CheckOptions;
     use crate::paths::AgentPaths;
     use crate::registry::RegistryConfig;
@@ -288,7 +304,7 @@ async fn setup_file_test_coord(
         .unwrap(),
     );
     let seq = Arc::new(std::sync::atomic::AtomicU32::new(100));
-    let port = crate::win32::clipboard::ClipboardPort::new_mock(seq);
+    let port = crate::win32::clipboard::ClipboardPort::new_mock(seq.clone());
     let coord = ClipboardCoordinator::new(reg.clone(), Some(port));
     (
         root,
@@ -297,6 +313,7 @@ async fn setup_file_test_coord(
         peer,
         SessionId::from([2u8; 16]),
         InstanceId::from([3u8; 16]),
+        seq,
     )
 }
 
@@ -439,6 +456,94 @@ async fn lock_waits_for_cache_writer_and_rejects_new_offers_until_unlock() {
 }
 
 #[tokio::test]
+async fn offer_captures_os_sequence_before_waiting_for_inner() {
+    let (root, reg, coord, peer, session, instance, seq) =
+        setup_file_test_coord_with_seq("offer-entry-sequence").await;
+    let (captured_tx, captured_rx) = std::sync::mpsc::channel();
+    let (release_offer_tx, release_offer_rx) = std::sync::mpsc::channel();
+    let release_offer_rx = StdMutex::new(release_offer_rx);
+    *coord.offer_before_inner_hook.lock().unwrap() = Some(Arc::new(move || {
+        captured_tx.send(()).unwrap();
+        release_offer_rx.lock().unwrap().recv().unwrap();
+    }));
+
+    let (inner_held_tx, inner_held_rx) = std::sync::mpsc::channel();
+    let (release_inner_tx, release_inner_rx) = std::sync::mpsc::channel();
+    let release_inner_rx = StdMutex::new(release_inner_rx);
+    let blocker_coord = coord.clone();
+    let inner_blocker = tokio::task::spawn_blocking(move || {
+        let _inner = blocker_coord.inner.lock().unwrap();
+        inner_held_tx.send(()).unwrap();
+        release_inner_rx.lock().unwrap().recv().unwrap();
+    });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || inner_held_rx.recv()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+
+    let offer_coord = coord.clone();
+    let offer_task = tokio::task::spawn_blocking(move || {
+        offer_coord.offer(
+            "mac".into(),
+            peer,
+            session,
+            instance,
+            file_offer(93, 1, "entry-sequence.txt", 1),
+        );
+    });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || captured_rx.recv()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(
+            coord.inner.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ),
+        "Inner must remain occupied while offer waits to acquire it"
+    );
+
+    // offer 已在到达时刻采样 100；等待期间用户的新复制推进到 101。
+    seq.store(101, std::sync::atomic::Ordering::Relaxed);
+    release_offer_tx.send(()).unwrap();
+    assert!(
+        matches!(
+            coord.inner.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ),
+        "offer must still wait for the occupied Inner lock"
+    );
+    release_inner_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), offer_task)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), inner_blocker)
+        .await
+        .unwrap()
+        .unwrap();
+    *coord.offer_before_inner_hook.lock().unwrap() = None;
+
+    let mut rx = coord.jobs_rx.lock().unwrap().take().unwrap();
+    let Job::Inbound(queued) = rx.try_recv().expect("offer must be queued") else {
+        panic!("expected inbound clipboard job");
+    };
+    assert_eq!(queued.expected_os_seq, 100);
+    assert_eq!(coord.port.as_ref().unwrap().sequence(), 101);
+
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn offer_and_session_lock_are_strictly_ordered_and_locked_entry_is_rejected() {
     let (root, reg, coord, peer, session, instance) =
         setup_file_test_coord("offer-lock-ordering").await;
@@ -468,29 +573,17 @@ async fn offer_and_session_lock_are_strictly_ordered_and_locked_entry_is_rejecte
     .unwrap()
     .unwrap()
     .unwrap();
-
-    let (lock_started_tx, lock_started_rx) = std::sync::mpsc::channel();
-    let lock_coord = coord.clone();
-    let mut lock_task = tokio::task::spawn_blocking(move || {
-        lock_started_tx.send(()).unwrap();
-        lock_coord.on_session_locked();
-    });
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::task::spawn_blocking(move || lock_started_rx.recv()),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    let lock_waited = tokio::time::timeout(Duration::from_millis(25), &mut lock_task)
-        .await
-        .is_err();
-    release_tx.send(()).unwrap();
     assert!(
-        lock_waited,
-        "session lock must wait for the offer Inner critical section"
+        matches!(
+            coord.inner.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ),
+        "offer must hold Inner while paused inside its critical section"
     );
+
+    let lock_coord = coord.clone();
+    let lock_task = tokio::task::spawn_blocking(move || lock_coord.on_session_locked());
+    release_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), offer_task)
         .await
         .unwrap()
@@ -703,100 +796,108 @@ async fn full_snapshot_clears_metadata_when_lock_and_unlock_cross_host_routes() 
 }
 
 #[tokio::test]
-async fn snapshot_clears_all_metadata_when_lock_crosses_lease_checks() {
-    for unlock in [false, true] {
-        let tag = if unlock {
-            "snapshot-lease-lock-unlock"
-        } else {
-            "snapshot-lease-lock"
-        };
-        let (root, reg, coord, peer, session, instance) = setup_file_test_coord(tag).await;
-        let peer_b = HostId::from_bytes([2u8; 32]);
-        let mut host_b = reg.get_host_config("mac").await.unwrap();
-        host_b.id = "mac-b".into();
-        host_b.label = "Mac B".into();
-        host_b.pinned_spki_sha256 = [2u8; 32].into();
-        host_b.ssh_bootstrap_target = "mac-b".into();
-        host_b.clipboard.text = false;
-        host_b.clipboard.image = true;
-        host_b.clipboard.auto_fetch_files = true;
-        reg.upsert_trusted_host(host_b).await.unwrap();
+async fn snapshot_clears_all_metadata_when_lock_crosses_post_sample_stages() {
+    for stage in ["lease", "after-trim"] {
+        for unlock in [false, true] {
+            let tag = format!(
+                "snapshot-{stage}-lock-{}",
+                if unlock { "unlock" } else { "locked" }
+            );
+            let (root, reg, coord, peer, session, instance) = setup_file_test_coord(&tag).await;
+            let peer_b = HostId::from_bytes([2u8; 32]);
+            let mut host_b = reg.get_host_config("mac").await.unwrap();
+            host_b.id = "mac-b".into();
+            host_b.label = "Mac B".into();
+            host_b.pinned_spki_sha256 = [2u8; 32].into();
+            host_b.ssh_bootstrap_target = "mac-b".into();
+            host_b.clipboard.text = false;
+            host_b.clipboard.image = true;
+            host_b.clipboard.auto_fetch_files = true;
+            reg.upsert_trusted_host(host_b).await.unwrap();
 
-        let hosts = reg.clipboard_hosts().await;
-        let lease_a = hosts
-            .iter()
-            .find(|(host, _, _)| host.id == "mac")
-            .unwrap()
-            .2
-            .clone();
-        let lease_b = hosts
-            .iter()
-            .find(|(host, _, _)| host.id == "mac-b")
-            .unwrap()
-            .2
-            .clone();
-        coord.record_entry("mac", &peer, &lease_a, test_entry(1));
-        coord.record_entry("mac-b", &peer_b, &lease_b, test_entry(2));
-        coord.offer(
-            "mac".into(),
-            peer,
-            session,
-            instance,
-            file_offer(83, 1, "lease-lock-a.txt", 1),
-        );
-        coord.offer(
-            "mac-b".into(),
-            peer_b,
-            session,
-            instance,
-            file_offer(84, 1, "lease-lock-b.txt", 1),
-        );
-        assert_eq!(coord.inner.lock().unwrap().recent.len(), 2);
-        assert_eq!(coord.inner.lock().unwrap().files.len(), 2);
+            let hosts = reg.clipboard_hosts().await;
+            let lease_a = hosts
+                .iter()
+                .find(|(host, _, _)| host.id == "mac")
+                .unwrap()
+                .2
+                .clone();
+            let lease_b = hosts
+                .iter()
+                .find(|(host, _, _)| host.id == "mac-b")
+                .unwrap()
+                .2
+                .clone();
+            coord.record_entry("mac", &peer, &lease_a, test_entry(1));
+            coord.record_entry("mac-b", &peer_b, &lease_b, test_entry(2));
+            coord.offer(
+                "mac".into(),
+                peer,
+                session,
+                instance,
+                file_offer(83, 1, "lease-lock-a.txt", 1),
+            );
+            coord.offer(
+                "mac-b".into(),
+                peer_b,
+                session,
+                instance,
+                file_offer(84, 1, "lease-lock-b.txt", 1),
+            );
+            assert_eq!(coord.inner.lock().unwrap().recent.len(), 2);
+            assert_eq!(coord.inner.lock().unwrap().files.len(), 2);
 
-        // 所有主机元数据已在 Inner 中统一采样；在第一台主机的租约核验阶段锁屏，
-        // 并可选立即解锁，最终复核必须作废整批已采样元数据。
-        let weak = Arc::downgrade(&coord);
-        let lease_checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hook_lease_checks = lease_checks.clone();
-        *coord.snapshot_lease_hook.lock().unwrap() = Some(Arc::new(move || {
-            let item_index = hook_lease_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if item_index == 0 {
-                let coord = weak.upgrade().expect("coordinator");
-                coord.on_session_locked();
-                if unlock {
-                    coord.on_session_unlocked();
+            // 所有主机元数据已在 Inner 中统一采样；在租约核验或文件预算裁剪后锁屏，
+            // 并可选立即解锁，最终复核必须作废整批已采样元数据。
+            let weak = Arc::downgrade(&coord);
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_fired = fired.clone();
+            let hook = Arc::new(move || {
+                if !hook_fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let coord = weak.upgrade().expect("coordinator");
+                    coord.on_session_locked();
+                    if unlock {
+                        coord.on_session_unlocked();
+                    }
                 }
+            });
+            match stage {
+                "lease" => *coord.snapshot_lease_hook.lock().unwrap() = Some(hook),
+                "after-trim" => *coord.snapshot_after_trim_hook.lock().unwrap() = Some(hook),
+                _ => unreachable!(),
             }
-        }));
-        let snapshot = coord.snapshot(None).await;
-        *coord.snapshot_lease_hook.lock().unwrap() = None;
+            let snapshot = coord.snapshot(None).await;
+            *coord.snapshot_lease_hook.lock().unwrap() = None;
+            *coord.snapshot_after_trim_hook.lock().unwrap() = None;
 
-        assert_eq!(snapshot.items.len(), 2);
-        let a = &snapshot.items[0];
-        assert_eq!(a.host_id, "mac");
-        assert!(a.enabled);
-        assert!(a.text);
-        assert!(a.image);
-        assert_eq!(a.auto_fetch_files, Some(false));
-        let b = &snapshot.items[1];
-        assert_eq!(b.host_id, "mac-b");
-        assert!(b.enabled);
-        assert!(!b.text);
-        assert!(b.image);
-        assert_eq!(b.auto_fetch_files, Some(true));
-        for item in &snapshot.items {
-            assert!(item.recent.is_empty());
-            assert_eq!(item.pending_files, Some(Vec::new()));
-        }
-        {
-            let inner = coord.inner.lock().unwrap();
-            assert_eq!(inner.lock_epoch, 1);
-            assert_eq!(inner.session_locked, !unlock);
-        }
+            assert_eq!(snapshot.items.len(), 2);
+            let a = &snapshot.items[0];
+            assert_eq!(a.host_id, "mac");
+            assert!(a.enabled);
+            assert!(a.text);
+            assert!(a.image);
+            assert!(!a.supported);
+            assert_eq!(a.auto_fetch_files, Some(false));
+            let b = &snapshot.items[1];
+            assert_eq!(b.host_id, "mac-b");
+            assert!(b.enabled);
+            assert!(!b.text);
+            assert!(b.image);
+            assert!(!b.supported);
+            assert_eq!(b.auto_fetch_files, Some(true));
+            for item in &snapshot.items {
+                assert!(item.recent.is_empty());
+                assert_eq!(item.pending_files, Some(Vec::new()));
+            }
+            {
+                let inner = coord.inner.lock().unwrap();
+                assert_eq!(inner.lock_epoch, 1);
+                assert_eq!(inner.session_locked, !unlock);
+            }
 
-        reg.shutdown().await;
-        let _ = std::fs::remove_dir_all(root);
+            reg.shutdown().await;
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 }
 
