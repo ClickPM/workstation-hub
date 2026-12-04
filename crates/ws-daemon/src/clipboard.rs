@@ -3,17 +3,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use ws_core::HostId;
 use ws_core::clipboard::{
     ClipPayload, DataConnection, confirm_sent, read_header, receive_payload, send_applied,
     send_payload, wait_applied,
 };
 use ws_core::clipboard_files::{
-    ClipboardFileError, FileByteSource, receive_file_stream, send_file_stream, validate_batch_names,
+    ClipboardFileError, FileByteSource, receive_file_stream_with_progress_controlled,
+    send_file_stream, validate_batch_names,
 };
 use ws_core::server::PeerInfo;
 use ws_proto::clipboard::{ClipboardTicket, TICKET_TTL_S, validate_offer};
@@ -24,7 +26,9 @@ use ws_proto::wire::rpc::{
     ClipboardPullParams, ClipboardPullResult, WireError,
 };
 
-use crate::clipboard_files::{FileCache, FileClip, files_metadata_fingerprint};
+use crate::clipboard_files::{
+    FileCache, FileClip, files_dir, files_metadata_fingerprint_from_paths,
+};
 use crate::service::HandleSlot;
 
 pub(crate) struct ClipboardService {
@@ -36,7 +40,8 @@ pub(crate) struct ClipboardService {
     trust: ws_core::tls::TrustStore,
     handle: Arc<HandleSlot>,
     state: Mutex<State>,
-    transfer: Semaphore,
+    transfer: Arc<Semaphore>,
+    published_offers: Arc<Mutex<HashSet<OfferId>>>,
 }
 
 struct PendingTicket {
@@ -170,7 +175,8 @@ impl ClipboardService {
             trust,
             handle,
             state: Mutex::new(State::default()),
-            transfer: Semaphore::new(1),
+            transfer: Arc::new(Semaphore::new(1)),
+            published_offers: Arc::new(Mutex::new(HashSet::new())),
         }))
     }
 
@@ -199,13 +205,19 @@ impl ClipboardService {
     fn file_cache(&self) -> Result<FileCache, WireError> {
         self.cache_root
             .clone()
-            .map(FileCache::new)
+            .map(|root| {
+                FileCache::new_with_published(root, self.peer, self.published_offers.clone())
+            })
             .ok_or_else(|| wire_err(ErrorCode::Internal, "clipboard cache path unavailable"))
     }
 
     /// 启动时执行缓存 LRU；失败只告警，不影响其它 daemon 能力。
     pub(crate) async fn maintain_cache(&self) {
         let Ok(cache) = self.file_cache() else {
+            return;
+        };
+        // 与文件接收 / 发布共用 owned 传输守卫，避免清理与阻塞写或 OS 发布并发。
+        let Ok(_permit) = self.transfer.clone().acquire_owned().await else {
             return;
         };
         let active = self
@@ -268,7 +280,10 @@ impl ClipboardService {
         offer: &ClipOffer,
     ) -> Result<(), WireError> {
         let high = state.received_seq.get(&session).copied().unwrap_or(0);
-        if offer.seq < high || (offer.seq == high && high != 0) {
+        if offer.seq < high {
+            return Err(expired());
+        }
+        if offer.seq == high && high != 0 {
             let identity = FileOfferIdentity::of(offer);
             if state.file_offers.get(&session) != Some(&identity) {
                 return Err(expired());
@@ -380,6 +395,14 @@ impl ClipboardService {
             });
         }
         let cache = self.file_cache()?;
+        // 与入向 publish/finalize 共用同一个 owned 传输守卫：重试清理必须等
+        // OS 发布与内存已发布状态记录完成后才能进行。
+        let _transfer_guard = self
+            .transfer
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| wire_err(ErrorCode::Internal, "clipboard transfer guard closed"))?;
         if cache
             .is_complete(offer.offer_id, &offer)
             .map_err(file_error)?
@@ -569,6 +592,10 @@ impl ClipboardService {
         let mut state = self.state.lock().expect("clipboard state poisoned");
         state.revocation_epoch = state.revocation_epoch.wrapping_add(1);
         Self::clear_transfer_state_locked(&mut state);
+        self.published_offers
+            .lock()
+            .expect("published clipboard offers")
+            .clear();
         state.received_seq.clear();
         state.file_offers.clear();
         f()
@@ -621,72 +648,117 @@ impl ClipboardService {
         conn: &DataConnection,
         send: &mut quinn::SendStream,
         recv: &mut quinn::RecvStream,
+        transfer_guard: OwnedSemaphorePermit,
     ) -> Result<(), ()> {
-        let dir = pending.file_dir.clone().ok_or(())?;
+        let offer_dir = pending.file_dir.clone().ok_or(())?;
+        let dir = files_dir(&offer_dir);
         let active = ActiveFileGuard {
             service: self.clone(),
-            dir: dir.clone(),
+            dir: offer_dir,
         };
         if !self.authorized(&host, pending.session) {
             return Err(());
         }
         let cache = self.file_cache().map_err(|_| ())?;
-        receive_file_stream(recv, &pending.offer.entries, &dir, pending.offset)
-            .await
-            .map_err(|_| ())?;
+        let receive_deadline = Instant::now() + Duration::from_secs(30);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_, transfer_guard) = receive_file_stream_with_progress_controlled(
+            recv,
+            &pending.offer.entries,
+            &dir,
+            pending.offset,
+            |_| {},
+            transfer_guard,
+            cancel,
+            Some(receive_deadline),
+        )
+        .await
+        .map_err(|_| ())?;
         if !self.authorized(&host, pending.session) {
             return Err(());
         }
         let cache_for_finalize = cache.clone();
         let offer_for_finalize = pending.offer.clone();
-        let paths = tokio::task::spawn_blocking(move || {
-            cache_for_finalize.finalize_offer(offer_for_finalize.offer_id, &offer_for_finalize)
+        let (paths, transfer_guard) = tokio::task::spawn_blocking(move || {
+            let result = if Instant::now() >= receive_deadline {
+                Err(())
+            } else {
+                cache_for_finalize
+                    .finalize_offer(offer_for_finalize.offer_id, &offer_for_finalize)
+                    .map_err(|_| ())
+            };
+            let result = if Instant::now() >= receive_deadline {
+                Err(())
+            } else {
+                result
+            };
+            (result, transfer_guard)
         })
         .await
-        .map_err(|_| ())?
         .map_err(|_| ())?;
+        let paths = paths?;
         let deadline = Instant::now() + Duration::from_secs(30);
-        let service = self.clone();
+        let fingerprint = files_metadata_fingerprint_from_paths(&pending.offer.entries, &paths)
+            .map_err(|_| ())?;
+        let publish_service = self.clone();
+        let commit_service = publish_service.clone();
+        let publish_cache = cache.clone();
+        let offer_id = pending.offer.offer_id;
+        let expected_seq = pending.expected_seq;
         let session = pending.session;
         let seq = pending.offer.seq;
         let generation = pending.generation;
         let apply_conn = conn.clone();
-        let fingerprint = files_metadata_fingerprint(&pending.offer.entries);
-        let applied = crate::platform::macos::clipboard::publish_files(
-            pending.expected_seq,
-            paths,
-            fingerprint,
-            move |write| {
-                let Some(_guard) =
-                    service.apply_guard(session, seq, generation, deadline, &apply_conn)
-                else {
-                    return false;
-                };
-                write()
-            },
-        )
-        .await;
-        if !applied {
-            let cache_for_cleanup = cache.clone();
-            let offer_id = pending.offer.offer_id;
-            let _ = tokio::task::spawn_blocking(move || {
-                cache_for_cleanup.discard_unpublished(offer_id)
-            })
+        // 发布与内存状态记录放在独立任务中并持有 owned 传输守卫；外层超时 / 取消
+        // 只能停止等待，不能提前释放守卫让重试清理与仍在进行的 OS 发布并发。
+        let publish_task = tokio::spawn(async move {
+            let _transfer_guard = transfer_guard;
+            let applied = crate::platform::macos::clipboard::publish_files(
+                expected_seq,
+                paths,
+                fingerprint,
+                move |write| {
+                    let Some(_guard) =
+                        commit_service.apply_guard(session, seq, generation, deadline, &apply_conn)
+                    else {
+                        return false;
+                    };
+                    write()
+                },
+            )
             .await;
-            let mut state = self.state.lock().expect("clipboard state poisoned");
-            if state.published_offer == Some(offer_id) {
-                state.published_offer = None;
+            if applied {
+                // OS 发布成功事实先于磁盘标记；磁盘失败不得撤销内存已发布状态。
+                publish_cache.mark_published_in_memory(offer_id);
+                publish_service
+                    .state
+                    .lock()
+                    .expect("clipboard state poisoned")
+                    .published_offer = Some(offer_id);
+                if let Err(error) = publish_cache.mark_published(offer_id) {
+                    tracing::warn!(%error, "failed to persist clipboard published marker");
+                }
+            } else {
+                let cleanup_cache = publish_cache.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    cleanup_cache.discard_unpublished(offer_id)
+                })
+                .await;
+                let mut state = publish_service
+                    .state
+                    .lock()
+                    .expect("clipboard state poisoned");
+                if state.published_offer == Some(offer_id) {
+                    state.published_offer = None;
+                }
             }
+            applied
+        });
+        let applied = publish_task.await.map_err(|_| ())?;
+        drop(active);
+        if !applied {
             return Err(());
         }
-        cache
-            .mark_published(pending.offer.offer_id)
-            .map_err(|_| ())?;
-        self.state
-            .lock()
-            .expect("clipboard state poisoned")
-            .published_offer = Some(pending.offer.offer_id);
-        drop(active);
         self.maintain_cache().await;
         send_applied(send).await.map_err(|_| ())?;
         confirm_sent(send).await.map_err(|_| ())
@@ -748,8 +820,11 @@ impl ClipboardService {
                 .map_err(|_| ())?
                 .map_err(|_| ())?;
         // 先拿传输许可再兑换票据：poll 持有许可时不得烧掉合法票据。
-        let Ok(Ok(_permit)) =
-            tokio::time::timeout(Duration::from_millis(300), self.transfer.acquire()).await
+        let Ok(Ok(_permit)) = tokio::time::timeout(
+            Duration::from_millis(300),
+            self.transfer.clone().acquire_owned(),
+        )
+        .await
         else {
             return Err(());
         };
@@ -773,7 +848,9 @@ impl ClipboardService {
                     }
                     if pending.offer.kind == ClipboardKind::File {
                         return self
-                            .receive_file_transfer(host, pending, &conn, &mut send, &mut recv)
+                            .receive_file_transfer(
+                                host, pending, &conn, &mut send, &mut recv, _permit,
+                            )
                             .await;
                     }
                     let payload = receive_payload(&mut recv, &pending.offer, self.max_pixels)
@@ -914,7 +991,7 @@ impl ClipboardService {
                 }
                 continue;
             }
-            let Ok(permit) = self.transfer.try_acquire() else {
+            let Ok(permit) = self.transfer.clone().try_acquire_owned() else {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(200)) => {},
                     changed = stop.changed() => if changed.is_err() { return; },
@@ -1028,6 +1105,38 @@ mod tests {
             size,
             mtime: 0,
         }
+    }
+
+    #[test]
+    fn stale_file_sequence_is_rejected_before_cache_access() {
+        let session = SessionId::from([0x41; 16]);
+        let current = file_offer(5, 7, vec![file_entry("a.bin", 4)], 4);
+        let mut state = State::default();
+        state.received_seq.insert(session, 5);
+        state
+            .file_offers
+            .insert(session, FileOfferIdentity::of(&current));
+        let stale = file_offer(4, 7, vec![file_entry("a.bin", 4)], 4);
+        let temp = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(temp.path().join("clip-cache"), host(1));
+        assert!(!cache.offer_dir(stale.offer_id).exists());
+        assert_eq!(
+            ClipboardService::validate_file_retry_locked(&state, session, &stale)
+                .unwrap_err()
+                .code,
+            ErrorCode::TicketExpired
+        );
+        assert!(!cache.offer_dir(stale.offer_id).exists());
+
+        let mut changed = current.clone();
+        changed.entries[0].mtime = 99;
+        assert_eq!(
+            ClipboardService::validate_file_retry_locked(&state, session, &changed)
+                .unwrap_err()
+                .code,
+            ErrorCode::TicketExpired
+        );
+        assert!(!cache.offer_dir(changed.offer_id).exists());
     }
 
     fn pending(seq: u64, token: u8, session: SessionId) -> PendingTicket {

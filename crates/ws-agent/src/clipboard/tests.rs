@@ -327,8 +327,12 @@ async fn file_pending_snapshot_and_session_lock_clear_cache() {
     let cache = reg.paths().clipboard_cache_dir();
     let dir =
         clipboard_cache::offer_dir(&cache, &peer, ws_proto::wire::ids::OfferId::from([9u8; 16]));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("safe.txt.part"), b"abc").unwrap();
+    std::fs::create_dir_all(clipboard_cache::files_dir(&dir)).unwrap();
+    std::fs::write(
+        clipboard_cache::files_dir(&dir).join("safe.txt.part"),
+        b"abc",
+    )
+    .unwrap();
     coord.on_session_locked();
     assert!(std::fs::read_dir(&cache).unwrap().next().is_none());
     assert!(
@@ -358,8 +362,8 @@ async fn lock_waits_for_cache_writer_and_rejects_new_offers_until_unlock() {
     let cache = reg.paths().clipboard_cache_dir();
     let dir =
         clipboard_cache::offer_dir(&cache, &peer, ws_proto::wire::ids::OfferId::from([1u8; 16]));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("a.txt.part"), b"a").unwrap();
+    std::fs::create_dir_all(clipboard_cache::files_dir(&dir)).unwrap();
+    std::fs::write(clipboard_cache::files_dir(&dir).join("a.txt.part"), b"a").unwrap();
 
     let write_guard = coord.cache_lock.lock().await;
     coord.on_session_locked();
@@ -574,21 +578,87 @@ async fn remote_ticket_expired_is_terminal_and_early_failure_still_pushes_delta(
         code: ws_proto::error_code::ErrorCode::TicketExpired,
         message: "expired".into(),
     });
-    assert!(coord.expire_from_pull_error("mac", offer_id, 0, &error, &tx));
+    assert!(
+        coord
+            .expire_from_pull_error("mac", offer_id, 0, &error, &tx)
+            .await
+    );
     assert_eq!(rx.recv().await.as_deref(), Some("mac"));
-    coord.ensure_file_failure("mac", offer_id, &tx);
+    coord.ensure_file_failure("mac", offer_id, &tx).await;
     assert_eq!(
         coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
         LocalClipboardFileState::Expired
     );
 
     coord.set_file_state("mac", offer_id, LocalClipboardFileState::Pulling, 0);
-    coord.ensure_file_failure("mac", offer_id, &tx);
+    coord.ensure_file_failure("mac", offer_id, &tx).await;
     assert_eq!(rx.recv().await.as_deref(), Some("mac"));
     assert_eq!(
         coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
         LocalClipboardFileState::Failed
     );
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn queued_file_pull_cannot_revive_expired_or_terminal_offer() {
+    let (root, reg, coord, peer, session, instance) =
+        setup_file_test_coord("file-queued-expiry").await;
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(1, 1, "a.txt", 1),
+    );
+    let offer_id = ws_proto::wire::ids::OfferId::from([1u8; 16]);
+    coord.inner.lock().unwrap().files.get_mut("mac").unwrap()[0].expires =
+        Instant::now() - Duration::from_millis(1);
+    assert!(!coord.try_set_file_pull_state("mac", offer_id, true, 0));
+    assert_eq!(
+        coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+        LocalClipboardFileState::Expired
+    );
+    assert!(!coord.try_set_file_pull_state("mac", offer_id, true, 0));
+    assert_eq!(
+        coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+        LocalClipboardFileState::Expired
+    );
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn terminal_failure_notification_waits_for_channel_capacity() {
+    let (root, reg, coord, peer, session, instance) =
+        setup_file_test_coord("file-terminal-notify").await;
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(1, 1, "a.txt", 1),
+    );
+    let offer_id = ws_proto::wire::ids::OfferId::from([1u8; 16]);
+    coord.set_file_state("mac", offer_id, LocalClipboardFileState::Pulling, 0);
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send("occupied".into()).unwrap();
+    let task_coord = coord.clone();
+    let task_tx = tx.clone();
+    let task = tokio::spawn(async move {
+        task_coord
+            .ensure_file_failure("mac", offer_id, &task_tx)
+            .await;
+    });
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+    assert_eq!(rx.recv().await.as_deref(), Some("occupied"));
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx.recv().await.as_deref(), Some("mac"));
     reg.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }

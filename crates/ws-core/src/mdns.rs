@@ -481,20 +481,29 @@ pub fn discovered_addresses(message: &DnsMessage) -> BTreeMap<String, BTreeSet<S
         {
             continue;
         }
-        let entry = out.entry(prefix.clone()).or_default();
+        let mut addrs = BTreeSet::new();
         for record in message
             .answers
             .iter()
             .chain(message.additional.iter())
             .filter(|record| record.rrtype == TYPE_A && record.name.eq_ignore_ascii_case(&target))
         {
-            if entry.len() >= MAX_MDNS_ADDRS_PER_PREFIX {
+            if addrs.len() >= MAX_MDNS_ADDRS_PER_PREFIX {
                 break;
             }
             if record.rdata.len() == 4 {
                 let octets: [u8; 4] = record.rdata[..4].try_into().unwrap();
                 let ip = Ipv4Addr::from(octets);
-                entry.insert(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+                addrs.insert(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+            }
+        }
+        // 只有至少一个有效 A 记录才占用发现前缀名额；PTR/SRV/TXT 本身不是可连接结果。
+        if !addrs.is_empty() {
+            let entry = out.entry(prefix.clone()).or_default();
+            for addr in addrs {
+                if entry.len() < MAX_MDNS_ADDRS_PER_PREFIX {
+                    entry.insert(addr);
+                }
             }
         }
     }
@@ -560,6 +569,9 @@ async fn query_to_before(
             Ok(Ok((len, _source))) => {
                 if let Ok(message) = parse_dns_message(&buf[..len]) {
                     for (prefix, addrs) in discovered_addresses(&message) {
+                        if addrs.is_empty() {
+                            continue;
+                        }
                         if found.len() >= MAX_MDNS_DISCOVERED_PREFIXES
                             && !found.contains_key(&prefix)
                         {
@@ -761,6 +773,98 @@ mod tests {
             found
                 .values()
                 .all(|addrs| addrs.len() == MAX_MDNS_ADDRS_PER_PREFIX)
+        );
+    }
+
+    #[test]
+    fn prefixes_without_a_records_do_not_consume_discovery_budget() {
+        let mut message = DnsMessage {
+            id: 2,
+            flags: 0x8400,
+            questions: Vec::new(),
+            answers: Vec::new(),
+            authority: Vec::new(),
+            additional: Vec::new(),
+        };
+        for index in 0..(MAX_MDNS_DISCOVERED_PREFIXES + 6) {
+            let instance = format!("wsh-empty-{index:03}.{SRV_TARGET}");
+            let target = format!("host-empty-{index:03}.{SRV_TARGET}");
+            let prefix = format!("{index:016x}");
+            message.answers.push(DnsRecord {
+                name: SERVICE_NAME.into(),
+                rrtype: TYPE_PTR,
+                class: CLASS_IN,
+                ttl: 120,
+                rdata: encode_name(&instance).unwrap(),
+            });
+            let mut srv_rdata = vec![0, 0, 0, 0];
+            srv_rdata.extend_from_slice(&7443u16.to_be_bytes());
+            srv_rdata.extend_from_slice(&encode_name(&target).unwrap());
+            message.answers.push(DnsRecord {
+                name: instance.clone(),
+                rrtype: TYPE_SRV,
+                class: CLASS_IN,
+                ttl: 120,
+                rdata: srv_rdata,
+            });
+            let mut txt = Vec::new();
+            for value in ["v=1".to_owned(), format!("spki={prefix}")] {
+                txt.push(value.len() as u8);
+                txt.extend_from_slice(value.as_bytes());
+            }
+            message.answers.push(DnsRecord {
+                name: instance,
+                rrtype: TYPE_TXT,
+                class: CLASS_IN,
+                ttl: 120,
+                rdata: txt,
+            });
+        }
+        assert!(discovered_addresses(&message).is_empty());
+
+        let instance = format!("wsh-valid.{SRV_TARGET}");
+        let target = format!("host-valid.{SRV_TARGET}");
+        message.answers.push(DnsRecord {
+            name: SERVICE_NAME.into(),
+            rrtype: TYPE_PTR,
+            class: CLASS_IN,
+            ttl: 120,
+            rdata: encode_name(&instance).unwrap(),
+        });
+        let mut srv_rdata = vec![0, 0, 0, 0];
+        srv_rdata.extend_from_slice(&7443u16.to_be_bytes());
+        srv_rdata.extend_from_slice(&encode_name(&target).unwrap());
+        message.answers.push(DnsRecord {
+            name: instance.clone(),
+            rrtype: TYPE_SRV,
+            class: CLASS_IN,
+            ttl: 120,
+            rdata: srv_rdata,
+        });
+        let mut txt = Vec::new();
+        for value in ["v=1".to_owned(), "spki=ffffffffffffffff".to_owned()] {
+            txt.push(value.len() as u8);
+            txt.extend_from_slice(value.as_bytes());
+        }
+        message.answers.push(DnsRecord {
+            name: instance,
+            rrtype: TYPE_TXT,
+            class: CLASS_IN,
+            ttl: 120,
+            rdata: txt,
+        });
+        message.additional.push(DnsRecord {
+            name: target,
+            rrtype: TYPE_A,
+            class: CLASS_IN,
+            ttl: 120,
+            rdata: Ipv4Addr::new(192, 168, 2, 9).octets().to_vec(),
+        });
+        let found = discovered_addresses(&message);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found["ffffffffffffffff"],
+            BTreeSet::from(["192.168.2.9:7443".parse().unwrap()])
         );
     }
 

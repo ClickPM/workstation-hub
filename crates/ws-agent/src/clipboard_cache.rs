@@ -20,6 +20,11 @@ const OFFER_META: &str = ".offer-meta";
 /// 元数据临时文件名。
 const OFFER_META_TMP: &str = ".offer-meta.tmp";
 
+/// 用户文件与 `.part` 暂存文件所在的 offer 子目录；内部标记留在 offer 根目录。
+pub fn files_dir(offer_dir: &Path) -> PathBuf {
+    offer_dir.join("files")
+}
+
 /// 创建并加固缓存根目录。
 pub fn ensure_root(root: &Path) -> Result<(), String> {
     ensure_cache_directory(root).map_err(|error| error.to_string())?;
@@ -79,6 +84,31 @@ pub fn entries_hash(entries: &[ClipEntry]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+fn metadata_text(host_spki: &HostId, offer: &ClipOffer) -> String {
+    let mut text = String::new();
+    text.push_str(&host_spki_hex(host_spki));
+    text.push('\n');
+    text.push_str(&offer_id_hex(offer.offer_id));
+    text.push('\n');
+    text.push_str(&offer.seq.to_string());
+    text.push('\n');
+    text.push_str(&offer.total_bytes.to_string());
+    text.push('\n');
+    text.push_str(&offer.entries.len().to_string());
+    text.push('\n');
+    for entry in &offer.entries {
+        text.push_str(&entry.name.len().to_string());
+        text.push('\n');
+        text.push_str(&entry.name);
+        text.push('\n');
+        text.push_str(&entry.size.to_string());
+        text.push('\n');
+        text.push_str(&entry.mtime.to_string());
+        text.push('\n');
+    }
+    text
+}
+
 fn metadata_matches(path: &Path, host_spki: &HostId, offer: &ClipOffer) -> bool {
     if validate_regular_file(path).is_err() {
         return false;
@@ -86,24 +116,12 @@ fn metadata_matches(path: &Path, host_spki: &HostId, offer: &ClipOffer) -> bool 
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
-    let expected = format!(
-        "{}\n{}\n{}\n",
-        host_spki_hex(host_spki),
-        offer_id_hex(offer.offer_id),
-        hex(&entries_hash(&offer.entries)),
-    );
-    text == expected
+    text == metadata_text(host_spki, offer)
 }
 
 fn write_metadata(path: &Path, host_spki: &HostId, offer: &ClipOffer) -> Result<(), String> {
     let temp = path.with_file_name(OFFER_META_TMP);
-    let text = format!(
-        "{}\n{}\n{}\n",
-        host_spki_hex(host_spki),
-        offer_id_hex(offer.offer_id),
-        hex(&entries_hash(&offer.entries)),
-    );
-    std::fs::write(&temp, text).map_err(|error| error.to_string())?;
+    std::fs::write(&temp, metadata_text(host_spki, offer)).map_err(|error| error.to_string())?;
     std::fs::rename(&temp, path).map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -125,11 +143,14 @@ pub fn prepare_offer(
     }
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     validate_directory_path(&dir).map_err(|error| error.to_string())?;
+    let files = files_dir(&dir);
+    std::fs::create_dir_all(&files).map_err(|error| error.to_string())?;
+    validate_directory_path(&files).map_err(|error| error.to_string())?;
     if !matches {
         write_metadata(&marker, host_spki, offer)?;
     }
     let offset =
-        validated_resume_offset(&offer.entries, &dir).map_err(|error| error.to_string())?;
+        validated_resume_offset(&offer.entries, &files).map_err(|error| error.to_string())?;
     Ok((dir, offset))
 }
 
@@ -153,14 +174,12 @@ struct CacheEntry {
 fn directory_metrics(path: &Path) -> Option<(u64, SystemTime)> {
     let mut total = 0u64;
     let mut modified = UNIX_EPOCH;
+    let mut saw_file = false;
     for entry in std::fs::read_dir(path).ok()? {
         let entry = entry.ok()?;
         let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
         if metadata.file_type().is_symlink() {
             return None;
-        }
-        if let Ok(value) = metadata.modified() {
-            modified = modified.max(value);
         }
         if metadata.is_dir() {
             if validate_directory_path(&entry.path()).is_err() {
@@ -170,8 +189,18 @@ fn directory_metrics(path: &Path) -> Option<(u64, SystemTime)> {
             total = total.checked_add(bytes)?;
             modified = modified.max(child_modified);
         } else if metadata.is_file() {
+            saw_file = true;
             total = total.checked_add(metadata.len())?;
+            if let Ok(value) = metadata.modified() {
+                modified = modified.max(value);
+            }
         }
+    }
+    if !saw_file && modified == UNIX_EPOCH {
+        modified = std::fs::symlink_metadata(path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .unwrap_or(UNIX_EPOCH);
     }
     Some((total, modified))
 }
@@ -351,8 +380,10 @@ mod tests {
         let active_dir = offer_dir(&root, &host, active);
         std::fs::create_dir_all(&old_dir).unwrap();
         std::fs::create_dir_all(&active_dir).unwrap();
-        std::fs::write(old_dir.join("a.part"), b"old").unwrap();
-        std::fs::write(active_dir.join("b.part"), b"active").unwrap();
+        std::fs::create_dir_all(files_dir(&old_dir)).unwrap();
+        std::fs::create_dir_all(files_dir(&active_dir)).unwrap();
+        std::fs::write(files_dir(&old_dir).join("a.part"), b"old").unwrap();
+        std::fs::write(files_dir(&active_dir).join("b.part"), b"active").unwrap();
         cleanup_with_limits(
             &root,
             &HashSet::from([(host, active)]),
@@ -374,14 +405,14 @@ mod tests {
         let fresh = offer_dir(&root, &host, OfferId::from([5u8; 16]));
         let active = offer_dir(&root, &host, OfferId::from([6u8; 16]));
         for dir in [&stale, &fresh, &active] {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join("file.part"), b"partial").unwrap();
+            std::fs::create_dir_all(files_dir(dir)).unwrap();
+            std::fs::write(files_dir(dir).join("file.part"), b"partial").unwrap();
         }
         let old = SystemTime::now() - MAX_CACHE_AGE - Duration::from_secs(1);
         let times = std::fs::FileTimes::new().set_modified(old);
         std::fs::File::options()
             .write(true)
-            .open(stale.join("file.part"))
+            .open(files_dir(&stale).join("file.part"))
             .unwrap()
             .set_times(times)
             .unwrap();
@@ -402,10 +433,28 @@ mod tests {
         let root = root("clear");
         let host = HostId::from_bytes([1; 32]);
         let dir = offer_dir(&root, &host, OfferId::from([3u8; 16]));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.part"), b"x").unwrap();
+        std::fs::create_dir_all(files_dir(&dir)).unwrap();
+        std::fs::write(files_dir(&dir).join("a.part"), b"x").unwrap();
         clear(&root).unwrap();
         assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn internal_marker_names_are_isolated_from_received_file_names() {
+        let root = root("marker-name-collision");
+        let host = HostId::from_bytes([0x5a; 32]);
+        for (index, name) in [".offer-meta", ".published"].into_iter().enumerate() {
+            let offer = offer(index as u8 + 20, name, 5);
+            let (dir, offset) = prepare_offer(&root, &host, &offer).unwrap();
+            assert_eq!(offset, 0);
+            assert!(dir.join(OFFER_META).is_file());
+            let files = files_dir(&dir);
+            std::fs::write(files.join(format!("{name}.part")), b"bytes").unwrap();
+            ws_core::clipboard_files::finalize_files(&offer.entries, &files).unwrap();
+            assert_eq!(std::fs::read(files.join(name)).unwrap(), b"bytes");
+            assert!(dir.join(OFFER_META).is_file());
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -420,8 +469,10 @@ mod tests {
         assert_ne!(dir_a, dir_b);
         assert_eq!(offset_a, 0);
         assert_eq!(offset_b, 0);
-        std::fs::write(dir_a.join("a.bin.part"), b"abcd").unwrap();
-        std::fs::write(dir_b.join("a.bin.part"), b"wxyz").unwrap();
+        std::fs::create_dir_all(files_dir(&dir_a)).unwrap();
+        std::fs::create_dir_all(files_dir(&dir_b)).unwrap();
+        std::fs::write(files_dir(&dir_a).join("a.bin.part"), b"abcd").unwrap();
+        std::fs::write(files_dir(&dir_b).join("a.bin.part"), b"wxyz").unwrap();
         assert_eq!(prepare_offer(&root, &host_a, &first).unwrap().1, 4);
         assert_eq!(prepare_offer(&root, &host_b, &first).unwrap().1, 4);
 
@@ -431,7 +482,7 @@ mod tests {
         let (changed_dir, changed_offset) = prepare_offer(&root, &host_a, &changed).unwrap();
         assert_eq!(changed_dir, dir_a);
         assert_eq!(changed_offset, 0);
-        assert!(!dir_a.join("a.bin.part").exists());
+        assert!(!files_dir(&dir_a).join("a.bin.part").exists());
         // 另一认证主机的同 offer_id 前缀不受影响。
         assert_eq!(prepare_offer(&root, &host_b, &first).unwrap().1, 4);
         let _ = std::fs::remove_dir_all(root);

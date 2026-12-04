@@ -718,12 +718,19 @@ mod tests {
             size,
             mtime: 0,
         };
-        let first =
-            files_metadata_fingerprint(&[entry("recent-a.bin", 10), entry("recent-b.bin", 20)]);
-        let same =
-            files_metadata_fingerprint(&[entry("recent-a.bin", 10), entry("recent-b.bin", 20)]);
-        let different =
-            files_metadata_fingerprint(&[entry("recent-a.bin", 11), entry("recent-b.bin", 20)]);
+        let identities = [[1u64, 2u64], [3u64, 4u64]];
+        let first = files_metadata_fingerprint(
+            &[entry("recent-a.bin", 10), entry("recent-b.bin", 20)],
+            &identities,
+        );
+        let same = files_metadata_fingerprint(
+            &[entry("recent-a.bin", 10), entry("recent-b.bin", 20)],
+            &identities,
+        );
+        let different = files_metadata_fingerprint(
+            &[entry("recent-a.bin", 10), entry("recent-b.bin", 20)],
+            &[[9u64, 9u64], [3u64, 4u64]],
+        );
         let now = Instant::now();
         {
             let mut state = write_state().lock().unwrap();

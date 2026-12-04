@@ -913,6 +913,51 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_fixed_vector_matches_independent_transcript_formula() {
+        let client = HostId::from_bytes([0x11; 32]);
+        let server = HostId::from_bytes([0x22; 32]);
+        let client_nonce = [0x33; 16];
+        let server_nonce = [0x44; 16];
+        let server_msg = [0x55; 32];
+        let client_msg = [0x66; 32];
+        let client_label = b"Windows";
+        let isk = [0x77; 64];
+
+        // 独立按规范公式手拼，不调用 pair_context / confirmation_transcript。
+        let mut transcript = Vec::new();
+        transcript.extend_from_slice(b"wsh-pair-transcript-v1");
+        transcript.extend_from_slice(b"wsh-pair-context-v1");
+        transcript.extend_from_slice(client.as_bytes());
+        transcript.extend_from_slice(server.as_bytes());
+        transcript.extend_from_slice(&client_nonce);
+        transcript.extend_from_slice(&server_nonce);
+        transcript.extend_from_slice(&server_msg);
+        transcript.extend_from_slice(&client_msg);
+        transcript.extend_from_slice(&(client_label.len() as u32).to_be_bytes());
+        transcript.extend_from_slice(client_label);
+
+        let key = blake3::derive_key("wsh-pair-confirm-key-v1", &isk);
+        let mut client_hasher = blake3::Hasher::new_keyed(&key);
+        client_hasher.update(b"wsh-pair-client-confirm");
+        client_hasher.update(&transcript);
+        let expected_client = *client_hasher.finalize().as_bytes();
+        let mut server_hasher = blake3::Hasher::new_keyed(&key);
+        server_hasher.update(b"wsh-pair-server-confirm");
+        server_hasher.update(&transcript);
+        let expected_server = *server_hasher.finalize().as_bytes();
+
+        let context = pair_context(&client, &server, client_nonce, server_nonce);
+        assert_eq!(
+            client_mac(&isk, &context, &server_msg, &client_msg, client_label,),
+            expected_client
+        );
+        assert_eq!(
+            server_mac(&isk, &context, &server_msg, &client_msg, client_label,),
+            expected_server
+        );
+    }
+
+    #[test]
     fn cpace_wrong_code_or_tampered_spki_does_not_match() {
         let good = PairCode::normalize("ABCDEFGH").unwrap();
         let bad = PairCode::normalize("22222222").unwrap();

@@ -2,11 +2,14 @@
 //!
 //! 本模块只处理净化后的展示名与元数据；绝对路径只存在于进程内，绝不上线或记录日志。
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ws_core::HostId;
 use ws_core::clipboard::ClipFingerprint;
 use ws_core::clipboard_files::{
     ClipboardFileError, FileByteSource, ensure_cache_directory, sanitize_file_name,
@@ -23,6 +26,10 @@ pub const MAX_CACHE_BYTES: u64 = MAX_FILE_TOTAL_BYTES;
 pub const MAX_CACHE_AGE: Duration = Duration::from_secs(6 * 60 * 60);
 /// 只有实际发布到 OS 剪贴板后才写入的完成标记。
 const PUBLISHED_MARKER: &str = ".published";
+/// offer 完整元数据标记文件名。
+const OFFER_META: &str = ".offer-meta";
+/// offer 元数据临时文件名。
+const OFFER_META_TMP: &str = ".offer-meta.tmp";
 
 /// 采样得到的单个普通文件；路径只用于本机读取。
 #[derive(Clone)]
@@ -30,7 +37,7 @@ pub struct LocalFile {
     path: PathBuf,
     entry: ClipEntry,
     #[cfg(unix)]
-    identity: (u64, u64),
+    identity: [u64; 2],
 }
 
 impl LocalFile {
@@ -51,7 +58,7 @@ impl LocalFile {
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
-            (metadata.dev(), metadata.ino())
+            [metadata.dev(), metadata.ino()]
         };
         Ok(Self {
             path,
@@ -69,7 +76,7 @@ impl LocalFile {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if (metadata.dev(), metadata.ino()) != self.identity {
+            if [metadata.dev(), metadata.ino()] != self.identity {
                 return Err(ClipboardFileError::UnsafePath);
             }
         }
@@ -158,14 +165,30 @@ impl FileClip {
         }
     }
 
-    /// 仅由净化后的 `(name, size)` 元数据生成防回环指纹，绝不读取正文。
+    /// 仅由净化名、大小与稳定本地文件身份（dev/ino/mtime）生成防回环指纹，绝不读取正文。
     pub fn metadata_fingerprint(&self) -> ClipFingerprint {
+        let identities = self
+            .files
+            .iter()
+            .map(|file| {
+                #[cfg(unix)]
+                {
+                    file.identity
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = file;
+                    [0u64; 2]
+                }
+            })
+            .collect::<Vec<_>>();
         files_metadata_fingerprint(
             &self
                 .files
                 .iter()
                 .map(|file| file.entry.clone())
                 .collect::<Vec<_>>(),
+            &identities,
         )
     }
 
@@ -183,27 +206,98 @@ impl FileClip {
     }
 }
 
-/// 文件元数据防回环指纹：按顺序绑定净化名与大小，不读取文件内容。
-pub fn files_metadata_fingerprint(entries: &[ClipEntry]) -> ClipFingerprint {
+/// 文件元数据防回环指纹：按顺序绑定净化名、大小与稳定本地文件身份，不读取文件内容。
+pub fn files_metadata_fingerprint(
+    entries: &[ClipEntry],
+    identities: &[[u64; 2]],
+) -> ClipFingerprint {
     let mut metadata = Vec::new();
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         metadata.extend_from_slice(&(entry.name.len() as u64).to_le_bytes());
         metadata.extend_from_slice(entry.name.as_bytes());
         metadata.extend_from_slice(&entry.size.to_le_bytes());
+        metadata.extend_from_slice(&entry.mtime.to_le_bytes());
+        let identity = identities.get(index).copied().unwrap_or([0, 0]);
+        metadata.extend_from_slice(&identity[0].to_le_bytes());
+        metadata.extend_from_slice(&identity[1].to_le_bytes());
     }
     ClipFingerprint::of(ClipboardKind::File, &metadata)
+}
+
+/// 从实际本地最终文件重新采样指纹；只读元数据，不读正文。
+pub fn files_metadata_fingerprint_from_paths(
+    entries: &[ClipEntry],
+    paths: &[PathBuf],
+) -> Result<ClipFingerprint, ClipboardFileError> {
+    if entries.len() != paths.len() {
+        return Err(ClipboardFileError::InvalidBatch);
+    }
+    let mut actual = Vec::with_capacity(entries.len());
+    let mut identities = Vec::with_capacity(entries.len());
+    for (entry, path) in entries.iter().zip(paths) {
+        let metadata = validate_regular_file(path)?;
+        actual.push(ClipEntry {
+            name: entry.name.clone(),
+            size: metadata.len(),
+            mtime: unix_mtime_ms(&metadata),
+        });
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            identities.push([metadata.dev(), metadata.ino()]);
+        }
+        #[cfg(not(unix))]
+        {
+            identities.push([0, 0]);
+        }
+    }
+    Ok(files_metadata_fingerprint(&actual, &identities))
 }
 
 /// `clip-cache/` 安全目录与 LRU 维护。
 #[derive(Clone)]
 pub struct FileCache {
     root: PathBuf,
+    peer: HostId,
+    published: Arc<Mutex<HashSet<OfferId>>>,
+}
+
+fn host_hex(host: &HostId) -> String {
+    host.as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn offer_hex(offer_id: OfferId) -> String {
+    offer_id
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub fn files_dir(offer_dir: &Path) -> PathBuf {
+    offer_dir.join("files")
 }
 
 impl FileCache {
-    /// 创建缓存管理器。
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
+    /// 创建指定认证对端的缓存管理器。
+    pub fn new(root: PathBuf, peer: HostId) -> Self {
+        Self::new_with_published(root, peer, Arc::new(Mutex::new(HashSet::new())))
+    }
+
+    /// 共享调用方的内存已发布集合，确保磁盘标记写入失败后重试仍识别为已完成。
+    pub fn new_with_published(
+        root: PathBuf,
+        peer: HostId,
+        published: Arc<Mutex<HashSet<OfferId>>>,
+    ) -> Self {
+        Self {
+            root,
+            peer,
+            published,
+        }
     }
 
     /// 创建 `0700` 根目录、Spotlight 排除标记与 Time Machine 排除标记。
@@ -225,21 +319,78 @@ impl FileCache {
             .map_err(|_| ClipboardFileError::Io("cache backup exclusion failed".into()))
     }
 
-    /// 返回指定 offer 的私有目录。
+    /// 返回指定 offer 的私有目录：`clip-cache/<peer_spki>/<offer_id>/`。
     pub fn offer_dir(&self, offer_id: OfferId) -> PathBuf {
-        let mut name = String::with_capacity(32);
-        for byte in offer_id.as_bytes() {
-            use std::fmt::Write as _;
-            write!(&mut name, "{byte:02x}").expect("write hex to String");
-        }
-        self.root.join(name)
+        self.root
+            .join(host_hex(&self.peer))
+            .join(offer_hex(offer_id))
     }
 
-    /// 创建并校验 offer 目录。
+    /// 创建并校验 offer 目录与用户文件子目录。
     pub fn prepare_offer(&self, offer_id: OfferId) -> Result<PathBuf, ClipboardFileError> {
         self.prepare()?;
         let dir = self.offer_dir(offer_id);
         ensure_cache_directory(&dir)?;
+        ensure_cache_directory(&files_dir(&dir))?;
+        Ok(dir)
+    }
+
+    fn metadata_text(&self, offer: &ClipOffer) -> String {
+        let mut text = String::new();
+        text.push_str(&host_hex(&self.peer));
+        text.push('\n');
+        text.push_str(&offer_hex(offer.offer_id));
+        text.push('\n');
+        text.push_str(&offer.seq.to_string());
+        text.push('\n');
+        text.push_str(&offer.total_bytes.to_string());
+        text.push('\n');
+        text.push_str(&offer.entries.len().to_string());
+        text.push('\n');
+        for entry in &offer.entries {
+            text.push_str(&entry.name.len().to_string());
+            text.push('\n');
+            text.push_str(&entry.name);
+            text.push('\n');
+            text.push_str(&entry.size.to_string());
+            text.push('\n');
+            text.push_str(&entry.mtime.to_string());
+            text.push('\n');
+        }
+        text
+    }
+
+    fn metadata_matches(&self, dir: &Path, offer: &ClipOffer) -> bool {
+        let marker = dir.join(OFFER_META);
+        if validate_regular_file(&marker).is_err() {
+            return false;
+        }
+        fs::read_to_string(&marker).is_ok_and(|text| text == self.metadata_text(offer))
+    }
+
+    fn write_metadata(&self, dir: &Path, offer: &ClipOffer) -> Result<(), ClipboardFileError> {
+        let marker = dir.join(OFFER_META);
+        let temp = dir.join(OFFER_META_TMP);
+        fs::write(&temp, self.metadata_text(offer))
+            .map_err(|error| ClipboardFileError::Io(error.to_string()))?;
+        fs::rename(&temp, &marker).map_err(|error| ClipboardFileError::Io(error.to_string()))?;
+        Ok(())
+    }
+
+    /// 元数据完全一致才复用 `.part`；否则清空旧 offer 并从 offset 0 开始。
+    fn prepare_offer_metadata(&self, offer: &ClipOffer) -> Result<PathBuf, ClipboardFileError> {
+        self.prepare()?;
+        let dir = self.offer_dir(offer.offer_id);
+        validate_directory_path(&dir)?;
+        let matches = dir.is_dir() && self.metadata_matches(&dir, offer);
+        if dir.exists() && !matches {
+            fs::remove_dir_all(&dir).map_err(|error| ClipboardFileError::Io(error.to_string()))?;
+        }
+        ensure_cache_directory(&dir)?;
+        ensure_cache_directory(&files_dir(&dir))?;
+        if !matches {
+            self.write_metadata(&dir, offer)?;
+        }
         Ok(dir)
     }
 
@@ -251,11 +402,12 @@ impl FileCache {
     ) -> Result<bool, ClipboardFileError> {
         let dir = self.offer_dir(offer_id);
         validate_directory_path(&dir)?;
-        if !self.published_marker_matches(offer_id)? {
+        if !self.is_published(offer_id)? {
             return Ok(false);
         }
+        let files = files_dir(&dir);
         for entry in &offer.entries {
-            let path = dir.join(&entry.name);
+            let path = files.join(&entry.name);
             match fs::symlink_metadata(&path) {
                 Ok(_) => {
                     if validate_regular_file(&path)?.len() != entry.size {
@@ -269,8 +421,29 @@ impl FileCache {
         Ok(true)
     }
 
+    /// OS 发布成功后立即记录内存状态；磁盘标记随后尽力写入。
+    pub fn mark_published_in_memory(&self, offer_id: OfferId) {
+        self.published
+            .lock()
+            .expect("published clipboard offers")
+            .insert(offer_id);
+    }
+
+    fn is_published(&self, offer_id: OfferId) -> Result<bool, ClipboardFileError> {
+        if self
+            .published
+            .lock()
+            .expect("published clipboard offers")
+            .contains(&offer_id)
+        {
+            return Ok(true);
+        }
+        self.published_marker_matches(offer_id)
+    }
+
     /// 原子记录已实际发布到 OS 剪贴板的 offer。
     pub fn mark_published(&self, offer_id: OfferId) -> Result<(), ClipboardFileError> {
+        self.mark_published_in_memory(offer_id);
         let dir = self.offer_dir(offer_id);
         validate_directory_path(&dir)?;
         if self.published_marker_matches(offer_id)? {
@@ -329,11 +502,12 @@ impl FileCache {
     ) -> Result<(), ClipboardFileError> {
         let dir = self.offer_dir(offer_id);
         validate_directory_path(&dir)?;
-        if !dir.exists() {
+        if self.is_published(offer_id)? || !dir.exists() {
             return Ok(());
         }
+        let files = files_dir(&dir);
         for entry in &offer.entries {
-            let target = dir.join(&entry.name);
+            let target = files.join(&entry.name);
             match fs::symlink_metadata(&target) {
                 Ok(metadata) => {
                     validate_regular_file(&target)?;
@@ -354,6 +528,9 @@ impl FileCache {
     pub fn discard_unpublished(&self, offer_id: OfferId) -> Result<(), ClipboardFileError> {
         let dir = self.offer_dir(offer_id);
         validate_directory_path(&dir)?;
+        if self.is_published(offer_id)? {
+            return Ok(());
+        }
         match fs::symlink_metadata(&dir) {
             Ok(metadata) => {
                 if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -371,16 +548,17 @@ impl FileCache {
     /// 校验元数据并返回连续已校验 `.part` 前缀。
     pub fn resume_offset(
         &self,
-        offer_id: OfferId,
+        _offer_id: OfferId,
         offer: &ClipOffer,
     ) -> Result<u64, ClipboardFileError> {
-        let dir = self.prepare_offer(offer_id)?;
+        let dir = self.prepare_offer_metadata(offer)?;
+        let files = files_dir(&dir);
         validate_file_batch(
             &offer.entries,
-            &dir,
+            &files,
             ws_core::clipboard_files::platform_max_path(),
         )?;
-        validated_resume_offset(&offer.entries, &dir)
+        validated_resume_offset(&offer.entries, &files)
     }
 
     /// 全部 `.part` 完成后再逐个设置权限与 quarantine；全部标记成功后才原子 rename。
@@ -403,17 +581,18 @@ impl FileCache {
     ) -> Result<Vec<PathBuf>, ClipboardFileError> {
         let dir = self.offer_dir(offer_id);
         validate_directory_path(&dir)?;
+        let files = files_dir(&dir);
         validate_file_batch(
             &offer.entries,
-            &dir,
+            &files,
             ws_core::clipboard_files::platform_max_path(),
         )?;
         for entry in &offer.entries {
-            let target = dir.join(&entry.name);
+            let target = files.join(&entry.name);
             if target.exists() || fs::symlink_metadata(&target).is_ok() {
                 return Err(ClipboardFileError::UnsafePath);
             }
-            let source = dir.join(format!("{}.part", entry.name));
+            let source = files.join(format!("{}.part", entry.name));
             if entry.size == 0 && !source.exists() {
                 let mut options = OpenOptions::new();
                 options.write(true).create_new(true);
@@ -434,7 +613,7 @@ impl FileCache {
         }
         // 第一阶段只标记 `.part`；任一失败都不会产生最终文件名。
         for entry in &offer.entries {
-            let source = dir.join(format!("{}.part", entry.name));
+            let source = files.join(format!("{}.part", entry.name));
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -446,8 +625,8 @@ impl FileCache {
         // 第二阶段仅执行原子 rename，不再做可能失败的平台标记。
         let mut paths = Vec::with_capacity(offer.entries.len());
         for entry in &offer.entries {
-            let source = dir.join(format!("{}.part", entry.name));
-            let target = dir.join(&entry.name);
+            let source = files.join(format!("{}.part", entry.name));
+            let target = files.join(&entry.name);
             fs::rename(&source, &target)
                 .map_err(|error| ClipboardFileError::Io(error.to_string()))?;
             paths.push(target);
@@ -464,6 +643,7 @@ impl FileCache {
         validate_directory_path(&self.root)?;
         let now = SystemTime::now();
         let mut entries = Vec::new();
+        let mut candidates = Vec::new();
         let read =
             fs::read_dir(&self.root).map_err(|error| ClipboardFileError::Io(error.to_string()))?;
         for entry in read {
@@ -474,6 +654,36 @@ impl FileCache {
             if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
                 continue;
             }
+            let is_peer = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.len() == 64
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                });
+            if is_peer {
+                validate_directory_path(&path)?;
+                let offers = fs::read_dir(&path)
+                    .map_err(|error| ClipboardFileError::Io(error.to_string()))?;
+                for offer in offers {
+                    let offer = offer.map_err(|error| ClipboardFileError::Io(error.to_string()))?;
+                    let offer_path = offer.path();
+                    let offer_metadata = fs::symlink_metadata(&offer_path)
+                        .map_err(|error| ClipboardFileError::Io(error.to_string()))?;
+                    if offer_metadata.file_type().is_dir()
+                        && !offer_metadata.file_type().is_symlink()
+                    {
+                        candidates.push(offer_path);
+                    }
+                }
+            } else {
+                // 兼容旧布局中直接位于根目录的 offer 目录。
+                candidates.push(path);
+            }
+        }
+        for path in candidates {
             if active.iter().any(|active| active == &path) {
                 continue;
             }
@@ -512,14 +722,12 @@ fn dir_metrics(root: &Path) -> Result<(u64, SystemTime), ClipboardFileError> {
     let mut stack = vec![root.to_path_buf()];
     let mut total = 0u64;
     let mut modified = UNIX_EPOCH;
+    let mut saw_file = false;
     while let Some(path) = stack.pop() {
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| ClipboardFileError::Io(error.to_string()))?;
         if metadata.file_type().is_symlink() {
             continue;
-        }
-        if let Ok(value) = metadata.modified() {
-            modified = modified.max(value);
         }
         if metadata.is_dir() {
             let read =
@@ -532,10 +740,19 @@ fn dir_metrics(root: &Path) -> Result<(u64, SystemTime), ClipboardFileError> {
                 );
             }
         } else if metadata.is_file() {
+            saw_file = true;
             total = total
                 .checked_add(metadata.len())
                 .ok_or(ClipboardFileError::InvalidBatch)?;
+            if let Ok(value) = metadata.modified() {
+                modified = modified.max(value);
+            }
         }
+    }
+    if !saw_file && modified == UNIX_EPOCH {
+        modified = fs::symlink_metadata(root)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(UNIX_EPOCH);
     }
     Ok((total, modified))
 }
@@ -560,7 +777,7 @@ mod tests {
         let root = std::fs::canonicalize(temp.path())
             .unwrap()
             .join("clip-cache");
-        let cache = FileCache::new(root);
+        let cache = FileCache::new(root, HostId::from_bytes([0x33; 32]));
         cache.prepare().unwrap();
         assert_eq!(
             fs::metadata(&cache.root).unwrap().permissions().mode() & 0o777,
@@ -578,11 +795,13 @@ mod tests {
             entries: vec![entry("a.bin", 4), entry("b.bin", 3)],
             image: None,
         };
-        let dir = cache.prepare_offer(offer.offer_id).unwrap();
-        fs::write(dir.join("a.bin.part"), b"abcd").unwrap();
-        fs::write(dir.join("b.bin.part"), b"ef").unwrap();
+        assert_eq!(cache.resume_offset(offer.offer_id, &offer).unwrap(), 0);
+        let dir = cache.offer_dir(offer.offer_id);
+        let files = files_dir(&dir);
+        fs::write(files.join("a.bin.part"), b"abcd").unwrap();
+        fs::write(files.join("b.bin.part"), b"ef").unwrap();
         assert_eq!(cache.resume_offset(offer.offer_id, &offer).unwrap(), 6);
-        fs::remove_file(dir.join("a.bin.part")).unwrap();
+        fs::remove_file(files.join("a.bin.part")).unwrap();
         assert!(cache.resume_offset(offer.offer_id, &offer).is_err());
     }
 
@@ -593,6 +812,7 @@ mod tests {
             std::fs::canonicalize(temp.path())
                 .unwrap()
                 .join("clip-cache"),
+            HostId::from_bytes([0x44; 32]),
         );
         let offer = ClipOffer {
             offer_id: OfferId::from([11; 16]),
@@ -605,8 +825,9 @@ mod tests {
             image: None,
         };
         let dir = cache.prepare_offer(offer.offer_id).unwrap();
-        fs::write(dir.join("a.bin.part"), b"aa").unwrap();
-        fs::write(dir.join("b.bin.part"), b"bb").unwrap();
+        let files = files_dir(&dir);
+        fs::write(files.join("a.bin.part"), b"aa").unwrap();
+        fs::write(files.join("b.bin.part"), b"bb").unwrap();
         cache
             .finalize_offer_with_marker(offer.offer_id, &offer, |_| Ok(()))
             .unwrap();
@@ -616,8 +837,9 @@ mod tests {
         cache.discard_unpublished(offer.offer_id).unwrap();
         assert!(!cache.is_complete(offer.offer_id, &offer).unwrap());
         let dir = cache.prepare_offer(offer.offer_id).unwrap();
-        fs::write(dir.join("a.bin.part"), b"aa").unwrap();
-        fs::write(dir.join("b.bin.part"), b"bb").unwrap();
+        let files = files_dir(&dir);
+        fs::write(files.join("a.bin.part"), b"aa").unwrap();
+        fs::write(files.join("b.bin.part"), b"bb").unwrap();
         cache
             .finalize_offer_with_marker(offer.offer_id, &offer, |_| Ok(()))
             .unwrap();
@@ -632,6 +854,7 @@ mod tests {
             std::fs::canonicalize(temp.path())
                 .unwrap()
                 .join("clip-cache"),
+            HostId::from_bytes([0x55; 32]),
         );
         let offer = ClipOffer {
             offer_id: OfferId::from([9; 16]),
@@ -644,13 +867,14 @@ mod tests {
             image: None,
         };
         let dir = cache.prepare_offer(offer.offer_id).unwrap();
-        fs::write(dir.join("a.bin.part"), b"aa").unwrap();
-        fs::write(dir.join("b.bin.part"), b"bb").unwrap();
+        let files = files_dir(&dir);
+        fs::write(files.join("a.bin.part"), b"aa").unwrap();
+        fs::write(files.join("b.bin.part"), b"bb").unwrap();
         cache
             .finalize_offer_with_marker(offer.offer_id, &offer, |path| {
                 assert!(path.exists());
-                assert!(!dir.join("a.bin").exists());
-                assert!(!dir.join("b.bin").exists());
+                assert!(!files.join("a.bin").exists());
+                assert!(!files.join("b.bin").exists());
                 crate::platform::macos::clipboard::quarantine_file(path).unwrap();
                 let output = std::process::Command::new("xattr")
                     .args(["-p", "com.apple.quarantine"])
@@ -662,16 +886,17 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(dir.join("a.bin").exists());
-        assert!(dir.join("b.bin").exists());
+        assert!(files.join("a.bin").exists());
+        assert!(files.join("b.bin").exists());
 
         let failed = ClipOffer {
             offer_id: OfferId::from([10; 16]),
             ..offer.clone()
         };
         let dir = cache.prepare_offer(failed.offer_id).unwrap();
-        fs::write(dir.join("a.bin.part"), b"aa").unwrap();
-        fs::write(dir.join("b.bin.part"), b"bb").unwrap();
+        let files = files_dir(&dir);
+        fs::write(files.join("a.bin.part"), b"aa").unwrap();
+        fs::write(files.join("b.bin.part"), b"bb").unwrap();
         assert!(
             cache
                 .finalize_offer_with_marker(failed.offer_id, &failed, |path| {
@@ -683,8 +908,134 @@ mod tests {
                 })
                 .is_err()
         );
-        assert!(!dir.join("a.bin").exists());
-        assert!(!dir.join("b.bin").exists());
+        assert!(!files.join("a.bin").exists());
+        assert!(!files.join("b.bin").exists());
+    }
+
+    #[test]
+    fn internal_marker_names_are_isolated_from_received_file_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(
+            std::fs::canonicalize(temp.path())
+                .unwrap()
+                .join("clip-cache"),
+            HostId::from_bytes([0x77; 32]),
+        );
+        let offer = ClipOffer {
+            offer_id: OfferId::from([12; 16]),
+            origin: ClipboardOrigin::Windows,
+            seq: 1,
+            kind: ClipboardKind::File,
+            mimes: vec![FILES_MIME.to_owned()],
+            total_bytes: 11,
+            entries: vec![entry(".offer-meta", 5), entry(".published", 6)],
+            image: None,
+        };
+        assert_eq!(cache.resume_offset(offer.offer_id, &offer).unwrap(), 0);
+        let dir = cache.offer_dir(offer.offer_id);
+        let files = files_dir(&dir);
+        fs::write(files.join(".offer-meta.part"), b"bytes").unwrap();
+        fs::write(files.join(".published.part"), b"second").unwrap();
+        cache
+            .finalize_offer_with_marker(offer.offer_id, &offer, |_| Ok(()))
+            .unwrap();
+        assert_eq!(fs::read(files.join(".offer-meta")).unwrap(), b"bytes");
+        assert_eq!(fs::read(files.join(".published")).unwrap(), b"second");
+        assert!(dir.join(OFFER_META).is_file());
+        assert!(!dir.join(PUBLISHED_MARKER).exists());
+    }
+
+    #[test]
+    fn resume_metadata_includes_seq_total_and_entry_mtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(
+            std::fs::canonicalize(temp.path())
+                .unwrap()
+                .join("clip-cache"),
+            HostId::from_bytes([0x88; 32]),
+        );
+        let mut offer = ClipOffer {
+            offer_id: OfferId::from([13; 16]),
+            origin: ClipboardOrigin::Windows,
+            seq: 1,
+            kind: ClipboardKind::File,
+            mimes: vec![FILES_MIME.to_owned()],
+            total_bytes: 4,
+            entries: vec![ClipEntry {
+                name: "a.bin".into(),
+                size: 4,
+                mtime: 100,
+            }],
+            image: None,
+        };
+        assert_eq!(cache.resume_offset(offer.offer_id, &offer).unwrap(), 0);
+        let dir = cache.offer_dir(offer.offer_id);
+        let files = files_dir(&dir);
+        fs::write(files.join("a.bin.part"), b"abcd").unwrap();
+        assert_eq!(cache.resume_offset(offer.offer_id, &offer).unwrap(), 4);
+
+        offer.seq = 2;
+        offer.entries[0].mtime = 101;
+        assert_eq!(cache.resume_offset(offer.offer_id, &offer).unwrap(), 0);
+        assert!(!files.join("a.bin.part").exists());
+    }
+
+    #[test]
+    fn memory_publish_state_survives_disk_marker_failure_and_blocks_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(
+            std::fs::canonicalize(temp.path())
+                .unwrap()
+                .join("clip-cache"),
+            HostId::from_bytes([0x99; 32]),
+        );
+        let offer = ClipOffer {
+            offer_id: OfferId::from([14; 16]),
+            origin: ClipboardOrigin::Windows,
+            seq: 1,
+            kind: ClipboardKind::File,
+            mimes: vec![FILES_MIME.to_owned()],
+            total_bytes: 4,
+            entries: vec![entry("a.bin", 4)],
+            image: None,
+        };
+        let dir = cache.prepare_offer(offer.offer_id).unwrap();
+        let files = files_dir(&dir);
+        fs::write(files.join("a.bin.part"), b"abcd").unwrap();
+        cache
+            .finalize_offer_with_marker(offer.offer_id, &offer, |_| Ok(()))
+            .unwrap();
+        fs::create_dir(dir.join(PUBLISHED_MARKER)).unwrap();
+        cache.mark_published_in_memory(offer.offer_id);
+        assert!(cache.mark_published(offer.offer_id).is_err());
+        assert!(cache.is_complete(offer.offer_id, &offer).unwrap());
+        cache.discard_unpublished(offer.offer_id).unwrap();
+        cache
+            .remove_unpublished_finals(offer.offer_id, &offer)
+            .unwrap();
+        assert_eq!(fs::read(files.join("a.bin")).unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_same_name_and_size_by_local_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let first_dir = temp.path().join("first");
+        let second_dir = temp.path().join("second");
+        fs::create_dir(&first_dir).unwrap();
+        fs::create_dir(&second_dir).unwrap();
+        let first = first_dir.join("same.bin");
+        let second = second_dir.join("same.bin");
+        fs::write(&first, b"same").unwrap();
+        fs::write(&second, b"same").unwrap();
+        let entries = vec![entry("same.bin", 4)];
+        let first_fp =
+            files_metadata_fingerprint_from_paths(&entries, std::slice::from_ref(&first)).unwrap();
+        let first_again =
+            files_metadata_fingerprint_from_paths(&entries, std::slice::from_ref(&first)).unwrap();
+        let second_fp =
+            files_metadata_fingerprint_from_paths(&entries, std::slice::from_ref(&second)).unwrap();
+        assert_eq!(first_fp, first_again);
+        assert_ne!(first_fp, second_fp);
     }
 
     #[test]
@@ -693,7 +1044,7 @@ mod tests {
         let root = std::fs::canonicalize(temp.path())
             .unwrap()
             .join("clip-cache");
-        let cache = FileCache::new(root);
+        let cache = FileCache::new(root, HostId::from_bytes([0x66; 32]));
         cache.prepare().unwrap();
 
         let stale = cache.root.join("stale");

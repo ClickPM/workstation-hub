@@ -1570,7 +1570,7 @@ async fn serve_impl<H: ServiceHandler>(
                     let eps = registry.lock().expect("endpoints");
                     // 计数含正在关闭的监听器：其上的连接在排空前仍占上限。
                     let pair_headroom = if shared2.pair.is_some() {
-                        crate::cpace::PAIR_MAX_CONCURRENT_CONNS
+                        crate::cpace::PAIR_MAX_CONCURRENT_CONNS * 2
                     } else {
                         0
                     };
@@ -1675,6 +1675,56 @@ mod tests {
         }
     }
 
+    struct HoldPairHandler;
+
+    impl ServiceHandler for HoldPairHandler {
+        async fn handle(&self, _peer: &PeerInfo, _call: RpcCall) -> Result<RpcResult, WireError> {
+            Err(wire_error(ErrorCode::NotSupported, "not supported"))
+        }
+
+        async fn state_snapshot(&self, _peer: &PeerInfo) -> RawCbor {
+            RawCbor::from_bytes(vec![0xf6]).expect("null")
+        }
+
+        async fn on_pair_connection(&self, conn: quinn::Connection) {
+            let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                return;
+            };
+            let mut header = [0u8; 4];
+            if recv.read_exact(&mut header).await.is_err() {
+                return;
+            }
+            let Ok(len) = parse_frame_header(header, MAX_CONTROL_FRAME_LEN) else {
+                return;
+            };
+            let mut payload = vec![0u8; len];
+            if recv.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            if !matches!(
+                decode_payload::<ws_proto::wire::pair::PairMessage>(&payload),
+                Ok(ws_proto::wire::pair::PairMessage::Start(_))
+            ) {
+                return;
+            }
+            let challenge =
+                ws_proto::wire::pair::PairMessage::Challenge(ws_proto::wire::pair::PairChallenge {
+                    server_nonce: [7; 16],
+                    server_msg: [8; 32],
+                    remaining_attempts: 3,
+                    expires_in_s: 10,
+                });
+            if send
+                .write_all(&encode_frame(&challenge).expect("challenge frame"))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = conn.closed().await;
+        }
+    }
+
     async fn pair_connection(
         addr: SocketAddr,
         identity: &crate::identity::Identity,
@@ -1699,6 +1749,31 @@ mod tests {
         (conn, endpoint)
     }
 
+    async fn start_pair_connection(
+        addr: SocketAddr,
+        identity: &crate::identity::Identity,
+        server_id: &HostId,
+    ) -> (quinn::Connection, quinn::Endpoint) {
+        let (conn, endpoint) = pair_connection(addr, identity, server_id).await;
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let start = ws_proto::wire::pair::PairMessage::Start(ws_proto::wire::pair::PairStart {
+            client_nonce: [9; 16],
+        });
+        send.write_all(&encode_frame(&start).unwrap())
+            .await
+            .unwrap();
+        let mut header = [0u8; 4];
+        recv.read_exact(&mut header).await.unwrap();
+        let len = parse_frame_header(header, MAX_CONTROL_FRAME_LEN).unwrap();
+        let mut payload = vec![0u8; len];
+        recv.read_exact(&mut payload).await.unwrap();
+        assert!(matches!(
+            decode_payload::<ws_proto::wire::pair::PairMessage>(&payload).unwrap(),
+            ws_proto::wire::pair::PairMessage::Challenge(_)
+        ));
+        (conn, endpoint)
+    }
+
     #[tokio::test]
     async fn pair_connections_do_not_consume_trusted_slots() {
         let server_id = crate::identity::Identity::generate().unwrap();
@@ -1717,7 +1792,7 @@ mod tests {
                     ..Default::default()
                 },
             },
-            Arc::new(CountingHandler::default()),
+            Arc::new(HoldPairHandler),
             pair_windows,
         )
         .await
@@ -1725,7 +1800,7 @@ mod tests {
         let addr = server.local_addrs()[0];
         let mut pairs = Vec::new();
         for _ in 0..2 {
-            pairs.push(pair_connection(addr, &client_id, &server_id.host_id()).await);
+            pairs.push(start_pair_connection(addr, &client_id, &server_id.host_id()).await);
         }
         let mut opts = crate::client::ConnectOptions::new(addr, client_id, server_id.host_id());
         opts.capabilities = vec![];
@@ -1735,6 +1810,55 @@ mod tests {
                 .unwrap()
                 .unwrap();
         _trusted.close();
+        for (conn, _) in pairs {
+            conn.close(0u32.into(), b"test done");
+        }
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn draining_pair_connection_does_not_steal_last_trusted_slot() {
+        let server_id = crate::identity::Identity::generate().unwrap();
+        let client_id = crate::identity::Identity::generate().unwrap();
+        let pair_windows = Arc::new(crate::cpace::PairWindowManager::default());
+        pair_windows.open(10, Instant::now()).unwrap();
+        let server = serve_with_pair_windows(
+            ServerConfig {
+                listen: vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))],
+                identity: server_id.clone(),
+                trust: crate::tls::TrustStore::new([client_id.host_id()]),
+                capabilities: vec![],
+                session: Default::default(),
+                limits: ServerLimits {
+                    max_connections: 1,
+                    ..Default::default()
+                },
+            },
+            Arc::new(HoldPairHandler),
+            pair_windows,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addrs()[0];
+        let mut pairs = Vec::new();
+        for _ in 0..crate::cpace::PAIR_MAX_CONCURRENT_CONNS {
+            pairs.push(start_pair_connection(addr, &client_id, &server_id.host_id()).await);
+        }
+        // 第 5 条配对连接在应用层立即关闭，但 QUIC draining 仍短暂计入外层资源上限。
+        let (draining, _draining_endpoint) =
+            pair_connection(addr, &client_id, &server_id.host_id()).await;
+        tokio::time::timeout(Duration::from_secs(2), draining.closed())
+            .await
+            .unwrap();
+        let mut opts =
+            crate::client::ConnectOptions::new(addr, client_id.clone(), server_id.host_id());
+        opts.capabilities = vec![];
+        let trusted =
+            tokio::time::timeout(Duration::from_secs(2), crate::client::connect_control(opts))
+                .await
+                .expect("draining pair headroom must not block the last trusted slot")
+                .expect("trusted control connection");
+        trusted.close();
         for (conn, _) in pairs {
             conn.close(0u32.into(), b"test done");
         }
@@ -1759,7 +1883,7 @@ mod tests {
                     ..Default::default()
                 },
             },
-            Arc::new(CountingHandler::default()),
+            Arc::new(HoldPairHandler),
             pair_windows,
         )
         .await
@@ -1772,7 +1896,7 @@ mod tests {
         assert!(crate::client::connect_control(opts).await.is_err());
         let (pair, _endpoint) = tokio::time::timeout(
             Duration::from_secs(2),
-            pair_connection(addr, &client_id, &server_id.host_id()),
+            start_pair_connection(addr, &client_id, &server_id.host_id()),
         )
         .await
         .unwrap();

@@ -4,6 +4,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use unicode_normalization::UnicodeNormalization;
 use ws_proto::clipboard::{MAX_CHUNK_BYTES, MAX_FILE_ENTRIES, MAX_FILE_TOTAL_BYTES};
 use ws_proto::wire::rpc::ClipEntry;
@@ -606,59 +608,146 @@ pub async fn send_file_stream(
     sources: &[Arc<dyn FileByteSource>],
     offset: u64,
 ) -> Result<(), ClipboardFileError> {
-    send_file_stream_validated(send, sources, offset, || Ok(())).await
+    send_file_stream_validated_controlled(
+        send,
+        sources,
+        offset,
+        || Ok(()),
+        Arc::new(AtomicBool::new(false)),
+        None,
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn read_chunk_blocking(
     sources: &[Arc<dyn FileByteSource>],
     global: u64,
     len: usize,
 ) -> Result<Vec<u8>, ClipboardFileError> {
+    read_chunk_blocking_controlled(sources, global, len, Arc::new(AtomicBool::new(false)), None)
+        .await
+}
+
+async fn read_chunk_blocking_controlled(
+    sources: &[Arc<dyn FileByteSource>],
+    global: u64,
+    len: usize,
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, ClipboardFileError> {
+    check_file_control(&cancel, deadline)?;
     let sources = sources.to_vec();
     tokio::task::spawn_blocking(move || {
+        check_file_control(&cancel, deadline)?;
         let refs = sources
             .iter()
             .map(|source| source.as_ref())
             .collect::<Vec<_>>();
-        fill_chunk(&refs, global, len)
+        let result = fill_chunk(&refs, global, len)?;
+        check_file_control(&cancel, deadline)?;
+        Ok(result)
     })
     .await
     .map_err(|_| ClipboardFileError::Io("file read task failed".into()))?
 }
 
-/// 文件流发送缝：每片读取前调用 `validate`，来源元数据变化时立即中止。
+async fn validate_blocking<F>(
+    mut validate: F,
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+) -> Result<F, ClipboardFileError>
+where
+    F: FnMut() -> Result<(), ClipboardFileError> + Send + 'static,
+{
+    check_file_control(&cancel, deadline)?;
+    let task_cancel = cancel.clone();
+    let (result, validate) = tokio::task::spawn_blocking(move || {
+        let result = (|| {
+            check_file_control(&task_cancel, deadline)?;
+            let result = validate();
+            check_file_control(&task_cancel, deadline)?;
+            result
+        })();
+        (result, validate)
+    })
+    .await
+    .map_err(|_| ClipboardFileError::Io("file validation task failed".into()))?;
+    result?;
+    check_file_control(&cancel, deadline)?;
+    Ok(validate)
+}
+
+/// 文件流发送缝：每片读取前后调用 `validate`，全部同步元数据校验都在阻塞池执行。
 pub async fn send_file_stream_validated(
     send: &mut quinn::SendStream,
     sources: &[Arc<dyn FileByteSource>],
     offset: u64,
-    mut validate: impl FnMut() -> Result<(), ClipboardFileError>,
+    validate: impl FnMut() -> Result<(), ClipboardFileError> + Send + 'static,
 ) -> Result<(), ClipboardFileError> {
-    let refs = sources
-        .iter()
-        .map(|source| source.as_ref())
-        .collect::<Vec<_>>();
-    let total = source_total(&refs)?;
+    send_file_stream_validated_controlled(
+        send,
+        sources,
+        offset,
+        validate,
+        Arc::new(AtomicBool::new(false)),
+        None,
+    )
+    .await
+}
+
+/// 带取消与截止时间的发送形式；回到异步侧后再次复核，再向 QUIC 流写分片。
+pub async fn send_file_stream_validated_controlled<F>(
+    send: &mut quinn::SendStream,
+    sources: &[Arc<dyn FileByteSource>],
+    offset: u64,
+    mut validate: F,
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+) -> Result<(), ClipboardFileError>
+where
+    F: FnMut() -> Result<(), ClipboardFileError> + Send + 'static,
+{
+    check_file_control(&cancel, deadline)?;
+    let sources_for_total = sources.to_vec();
+    let total_cancel = cancel.clone();
+    let total = tokio::task::spawn_blocking(move || {
+        check_file_control(&total_cancel, deadline)?;
+        let refs = sources_for_total
+            .iter()
+            .map(|source| source.as_ref())
+            .collect::<Vec<_>>();
+        let total = source_total(&refs)?;
+        check_file_control(&total_cancel, deadline)?;
+        Ok(total)
+    })
+    .await
+    .map_err(|_| ClipboardFileError::Io("file length task failed".into()))??;
+    check_file_control(&cancel, deadline)?;
     if offset > total {
         return Err(ClipboardFileError::InvalidOffset);
     }
     let mut global = offset;
     while global < total {
-        validate()?;
+        validate = validate_blocking(validate, cancel.clone(), deadline).await?;
         let len = (total - global).min(MAX_CHUNK_BYTES as u64) as usize;
-        let sources_for_chunk = sources.to_vec();
-        let raw = read_chunk_blocking(&sources_for_chunk, global, len).await?;
-        validate()?;
+        let raw =
+            read_chunk_blocking_controlled(sources, global, len, cancel.clone(), deadline).await?;
+        validate = validate_blocking(validate, cancel.clone(), deadline).await?;
+        check_file_control(&cancel, deadline)?;
         let mut head = [0u8; 36];
         head[..4].copy_from_slice(&(raw.len() as u32).to_be_bytes());
         head[4..].copy_from_slice(blake3::hash(&raw).as_bytes());
         send.write_all(&head)
             .await
             .map_err(|_| ClipboardFileError::Io("stream write failed".into()))?;
+        check_file_control(&cancel, deadline)?;
         send.write_all(&raw)
             .await
             .map_err(|_| ClipboardFileError::Io("stream write failed".into()))?;
         global += raw.len() as u64;
     }
+    check_file_control(&cancel, deadline)?;
     send.finish()
         .map_err(|_| ClipboardFileError::Io("stream finish failed".into()))?;
     Ok(())
@@ -680,34 +769,104 @@ pub async fn receive_file_stream_with_progress(
     entries: &[ClipEntry],
     offer_dir: &Path,
     offset: u64,
-    mut progress: impl FnMut(u64),
+    progress: impl FnMut(u64),
 ) -> Result<u64, ClipboardFileError> {
-    let entries_owned = entries.to_vec();
-    let dir_owned = offer_dir.to_path_buf();
-    let (total, existing) = tokio::task::spawn_blocking(move || {
-        validate_file_batch(&entries_owned, &dir_owned, platform_max_path())?;
-        validate_directory_path(&dir_owned)?;
-        let total = entries_owned
-            .iter()
-            .try_fold(0u64, |sum, entry| sum.checked_add(entry.size))
-            .filter(|value| *value <= MAX_FILE_TOTAL_BYTES)
-            .ok_or(ClipboardFileError::InvalidBatch)?;
-        let existing = validated_resume_offset(&entries_owned, &dir_owned)?;
-        std::fs::create_dir_all(&dir_owned).map_err(io_error)?;
-        validate_directory_path(&dir_owned)?;
-        Ok::<_, ClipboardFileError>((total, existing))
+    receive_file_stream_with_progress_controlled(
+        recv,
+        entries,
+        offer_dir,
+        offset,
+        progress,
+        (),
+        Arc::new(AtomicBool::new(false)),
+        None,
+    )
+    .await
+    .map(|(total, ())| total)
+}
+
+fn check_file_control(
+    cancel: &AtomicBool,
+    deadline: Option<Instant>,
+) -> Result<(), ClipboardFileError> {
+    if cancel.load(Ordering::Acquire) || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        return Err(ClipboardFileError::Io("file transfer cancelled".into()));
+    }
+    Ok(())
+}
+
+async fn blocking_file_task<G, T>(
+    write_guard: G,
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+    task: impl FnOnce() -> Result<T, ClipboardFileError> + Send + 'static,
+) -> Result<(T, G), ClipboardFileError>
+where
+    G: Send + 'static,
+    T: Send + 'static,
+{
+    check_file_control(&cancel, deadline)?;
+    let (result, write_guard) = tokio::task::spawn_blocking(move || {
+        let result = (|| {
+            let value = task()?;
+            check_file_control(&cancel, deadline)?;
+            Ok(value)
+        })();
+        (result, write_guard)
     })
     .await
-    .map_err(|_| ClipboardFileError::Io("file receive setup task failed".into()))??;
+    .map_err(|_| ClipboardFileError::Io("blocking file task failed".into()))?;
+    let value = result?;
+    Ok((value, write_guard))
+}
+
+/// 接收流的高级形式：缓存写门禁与取消标记 / 截止时间一起移入每个阻塞任务，
+/// 外层取消时门禁不会提前释放，锁屏清理与下一次续传严格等待阻塞写真正退出。
+#[allow(clippy::too_many_arguments)]
+pub async fn receive_file_stream_with_progress_controlled<G>(
+    recv: &mut quinn::RecvStream,
+    entries: &[ClipEntry],
+    offer_dir: &Path,
+    offset: u64,
+    mut progress: impl FnMut(u64),
+    write_guard: G,
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
+) -> Result<(u64, G), ClipboardFileError>
+where
+    G: Send + 'static,
+{
+    check_file_control(&cancel, deadline)?;
+    let entries_owned = entries.to_vec();
+    let dir_owned = offer_dir.to_path_buf();
+    let (setup, mut write_guard) =
+        blocking_file_task(write_guard, cancel.clone(), deadline, move || {
+            validate_file_batch(&entries_owned, &dir_owned, platform_max_path())?;
+            validate_directory_path(&dir_owned)?;
+            let total = entries_owned
+                .iter()
+                .try_fold(0u64, |sum, entry| sum.checked_add(entry.size))
+                .filter(|value| *value <= MAX_FILE_TOTAL_BYTES)
+                .ok_or(ClipboardFileError::InvalidBatch)?;
+            let existing = validated_resume_offset(&entries_owned, &dir_owned)?;
+            std::fs::create_dir_all(&dir_owned).map_err(io_error)?;
+            validate_directory_path(&dir_owned)?;
+            Ok::<_, ClipboardFileError>((total, existing))
+        })
+        .await?;
+    let (total, existing) = setup;
     if offset != existing || offset > total {
         return Err(ClipboardFileError::InvalidOffset);
     }
     let mut global = offset;
     while global < total {
+        check_file_control(&cancel, deadline)?;
         let mut head = [0u8; 36];
         recv.read_exact(&mut head)
             .await
             .map_err(|_| ClipboardFileError::Io("stream read failed".into()))?;
+        check_file_control(&cancel, deadline)?;
         let len = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
         if len == 0 || len > MAX_CHUNK_BYTES || len as u64 > total - global {
             return Err(ClipboardFileError::Integrity);
@@ -716,20 +875,23 @@ pub async fn receive_file_stream_with_progress(
         recv.read_exact(&mut raw)
             .await
             .map_err(|_| ClipboardFileError::Io("stream read failed".into()))?;
+        check_file_control(&cancel, deadline)?;
         if blake3::hash(&raw).as_bytes() != &head[4..] {
             return Err(ClipboardFileError::Integrity);
         }
         let raw_len = raw.len() as u64;
         let entries_for_commit = entries.to_vec();
         let dir_for_commit = offer_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            commit_raw_chunk(&entries_for_commit, &dir_for_commit, global, &raw)
-        })
-        .await
-        .map_err(|_| ClipboardFileError::Io("file commit task failed".into()))??;
+        let (_committed, guard) =
+            blocking_file_task(write_guard, cancel.clone(), deadline, move || {
+                commit_raw_chunk(&entries_for_commit, &dir_for_commit, global, &raw)
+            })
+            .await?;
+        write_guard = guard;
         global += raw_len;
         progress(global);
     }
+    check_file_control(&cancel, deadline)?;
     let mut extra = [0u8; 1];
     if recv
         .read(&mut extra)
@@ -739,23 +901,25 @@ pub async fn receive_file_stream_with_progress(
     {
         return Err(ClipboardFileError::Integrity);
     }
+    check_file_control(&cancel, deadline)?;
     let entries_for_verify = entries.to_vec();
     let dir_for_verify = offer_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        for entry in &entries_for_verify {
-            let path = part_path(&dir_for_verify, &entry.name);
-            if entry.size == 0 && !path.exists() {
-                continue;
+    let (_verified, write_guard) =
+        blocking_file_task(write_guard, cancel.clone(), deadline, move || {
+            for entry in &entries_for_verify {
+                let path = part_path(&dir_for_verify, &entry.name);
+                if entry.size == 0 && !path.exists() {
+                    continue;
+                }
+                if validate_regular_file(&path)?.len() != entry.size {
+                    return Err(ClipboardFileError::Integrity);
+                }
             }
-            if validate_regular_file(&path)?.len() != entry.size {
-                return Err(ClipboardFileError::Integrity);
-            }
-        }
-        Ok::<_, ClipboardFileError>(())
-    })
-    .await
-    .map_err(|_| ClipboardFileError::Io("file verify task failed".into()))??;
-    Ok(total)
+            Ok::<_, ClipboardFileError>(())
+        })
+        .await?;
+    check_file_control(&cancel, deadline)?;
+    Ok((total, write_guard))
 }
 
 /// Windows MOTW 来源标记；通过 NTFS ADS 写入，不修改文件正文。
@@ -870,6 +1034,84 @@ mod tests {
             buf[..len].copy_from_slice(&self.data[start..start + len]);
             Ok(len)
         }
+    }
+
+    #[tokio::test]
+    async fn blocking_file_task_holds_owned_guard_until_cancelled_task_exits() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.clone().lock_owned().await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let task_started = started.clone();
+        let task = tokio::spawn(async move {
+            let _ = blocking_file_task(guard, Arc::new(AtomicBool::new(false)), None, move || {
+                task_started.notify_one();
+                std::thread::sleep(Duration::from_millis(150));
+                Ok(())
+            })
+            .await;
+        });
+        started.notified().await;
+        task.abort();
+        assert!(
+            lock.clone().try_lock_owned().is_err(),
+            "cancelled outer future must not release the guard while blocking work lives"
+        );
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(lock.clone().try_lock_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn blocking_file_task_cancel_prevents_disk_work() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.clone().lock_owned().await;
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task_ran = ran.clone();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let result = blocking_file_task(guard, cancel, None, move || {
+            task_ran.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(ran.load(Ordering::Relaxed), 0);
+        assert!(lock.clone().try_lock_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn validation_runs_off_tokio_worker_and_honors_cancel() {
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let validation_ran = ran.clone();
+        let validate = move || {
+            std::thread::sleep(Duration::from_millis(120));
+            validation_ran.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        };
+        let worker = tokio::spawn(async { 42u8 });
+        let _ = validate_blocking(validate, Arc::new(AtomicBool::new(false)), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), worker)
+                .await
+                .unwrap()
+                .unwrap(),
+            42
+        );
+        assert_eq!(ran.load(Ordering::Relaxed), 1);
+
+        let cancelled_ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancelled_task_ran = cancelled_ran.clone();
+        let result = validate_blocking(
+            move || {
+                cancelled_task_ran.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            Arc::new(AtomicBool::new(true)),
+            None,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(cancelled_ran.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

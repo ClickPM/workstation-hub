@@ -488,33 +488,48 @@ async fn handle_pair_connection_inner<P: PairTrustPersistence>(
         response.client_label.as_bytes(),
     );
     if !verify_mac(&response.client_mac, &expected) {
-        let remaining = manager
-            .fail_attempt(
-                attempt.window_id,
-                attempt.attempt_id,
-                std::time::Instant::now(),
-            )
-            .unwrap_or(0);
-        if remaining == 0 {
-            // 第 3 次失败只关闭同 window_id 的其它在途连接；当前连接仍用于发送终止帧。
-            if let Some(on_close) = on_commit {
-                on_close(attempt.window_id);
+        match manager.fail_attempt(
+            attempt.window_id,
+            attempt.attempt_id,
+            std::time::Instant::now(),
+        ) {
+            Ok(0) => {
+                // 只有真实第 3 次失败才关闭同 window_id 的其它在途连接；
+                // 当前连接仍用于发送终止帧。
+                if let Some(on_close) = on_commit {
+                    on_close(attempt.window_id);
+                }
+                send_reject(
+                    &mut send,
+                    ErrorCode::PairLocked,
+                    "pair window locked after three failures",
+                    Some(0),
+                )
+                .await;
             }
-            send_reject(
-                &mut send,
-                ErrorCode::PairLocked,
-                "pair window locked after three failures",
-                Some(0),
-            )
-            .await;
-        } else {
-            send_reject(
-                &mut send,
-                ErrorCode::PinRejected,
-                "pair code or confirmation rejected",
-                Some(remaining),
-            )
-            .await;
+            Ok(remaining) => {
+                send_reject(
+                    &mut send,
+                    ErrorCode::PinRejected,
+                    "pair code or confirmation rejected",
+                    Some(remaining),
+                )
+                .await;
+            }
+            Err(PairWindowError::Closed) => {
+                // 迟到的错误确认可能发生在另一连接已成功提交 / 窗口已关闭之后。
+                // 绝不能把 Closed 误当作第 3 次失败去关闭已赢得提交权的连接。
+                send_reject(
+                    &mut send,
+                    ErrorCode::PairWindowClosed,
+                    "pair window is already closed",
+                    None,
+                )
+                .await;
+            }
+            Err(PairWindowError::Busy | PairWindowError::InvalidTtl) => {
+                return Err(PairError::WindowClosed);
+            }
         }
         conn.close(0u32.into(), b"pair rejected");
         return Err(PairError::ConfirmationFailed);
@@ -788,6 +803,107 @@ mod tests {
             &[(client_identity.host_id(), "Windows".into())]
         );
         assert!(manager.begin_attempt(Instant::now()).is_err());
+    }
+
+    #[tokio::test]
+    async fn late_failed_confirmation_does_not_recommit_or_close_successful_peer() {
+        let server_identity = Identity::generate().unwrap();
+        let client_a = Identity::generate().unwrap();
+        let client_b = Identity::generate().unwrap();
+        let manager = Arc::new(PairWindowManager::default());
+        let opened = manager.open(10, Instant::now()).unwrap();
+        let persistence = Arc::new(MemoryPersistence::default());
+        let verifier = Arc::new(PairClientCertVerifier::new(ring_provider()));
+        let config = pair_quic_server_config(&server_identity, verifier).unwrap();
+        let endpoint = Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let server_host = server_identity.host_id();
+        let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_commits = commits.clone();
+        let server = tokio::spawn(async move {
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                let conn = endpoint.accept().await.unwrap().await.unwrap();
+                let manager = manager.clone();
+                let persistence = persistence.clone();
+                let commits = server_commits.clone();
+                tasks.push(tokio::spawn(async move {
+                    let on_commit: PairCommitHook = Arc::new(move |_| {
+                        commits.fetch_add(1, Ordering::Relaxed);
+                    });
+                    let _ = handle_pair_connection(
+                        conn,
+                        manager,
+                        persistence,
+                        PairFinishInfo {
+                            os: PairOs::Macos,
+                            hostname: "test-mac".into(),
+                            listen_addrs: vec![addr.to_string()],
+                        },
+                        server_host,
+                        Some(on_commit),
+                    )
+                    .await;
+                }));
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
+        });
+
+        let mut a_opts = options(addr, &client_a, &opened.code);
+        a_opts.spki_prefix = server_identity.host_id().as_bytes()[..8]
+            .try_into()
+            .unwrap();
+        let mut b_opts = options(addr, &client_b, &opened.code);
+        b_opts.spki_prefix = server_identity.host_id().as_bytes()[..8]
+            .try_into()
+            .unwrap();
+        let (b_conn, _b_endpoint, _b_identity) = connect_pair(&b_opts).await.unwrap();
+        let (mut b_send, mut b_recv) = b_conn.open_bi().await.unwrap();
+        write_pair(
+            &mut b_send,
+            &PairMessage::Start(PairStart {
+                client_nonce: [0x31; 16],
+            }),
+        )
+        .await
+        .unwrap();
+        let PairMessage::Challenge(challenge) = read_pair(&mut b_recv).await.unwrap() else {
+            panic!("expected pair_challenge");
+        };
+
+        let finish = run_pair_client(a_opts).await.unwrap();
+        assert_eq!(finish.os, PairOs::Macos);
+        assert_eq!(commits.load(Ordering::Relaxed), 1);
+
+        let initiator = CpaceAttempt::initiator(
+            &opened.code,
+            &client_b.host_id(),
+            &server_identity.host_id(),
+            [0x31; 16],
+            challenge.server_nonce,
+            challenge.server_msg,
+        )
+        .unwrap();
+        write_pair(
+            &mut b_send,
+            &PairMessage::Response(PairResponse {
+                client_msg: initiator.public_message(),
+                client_mac: [0xaa; 32],
+                client_label: "Windows".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        match read_pair(&mut b_recv).await.unwrap() {
+            PairMessage::Reject(reject) => {
+                assert_eq!(reject.code, ErrorCode::PairWindowClosed);
+            }
+            other => panic!("unexpected late response: {other:?}"),
+        }
+        assert_eq!(commits.load(Ordering::Relaxed), 1);
+        server.await.unwrap();
     }
 
     #[tokio::test]

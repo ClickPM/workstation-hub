@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -623,7 +624,7 @@ impl ClipboardCoordinator {
             (record.state, expired)
         };
         if expired {
-            self.notify_state(host_id);
+            self.notify_state_async(host_id).await;
             return Err(ClipboardPullError {
                 code: ws_proto::error_code::ErrorCode::TicketExpired,
                 message: "file offer session is no longer current",
@@ -890,9 +891,20 @@ impl ClipboardCoordinator {
         .await;
     }
 
+    async fn notify_state_async(&self, host_id: &str) {
+        let tx = self.state_notify.lock().expect("state notify").clone();
+        if let Some(tx) = tx {
+            let _ = tx.send(host_id.to_owned()).await;
+        }
+    }
+
     fn notify_state(&self, host_id: &str) {
-        if let Some(tx) = self.state_notify.lock().expect("state notify").as_ref() {
-            let _ = tx.try_send(host_id.to_owned());
+        let tx = self.state_notify.lock().expect("state notify").clone();
+        if let Some(tx) = tx {
+            let host_id = host_id.to_owned();
+            tokio::spawn(async move {
+                let _ = tx.send(host_id).await;
+            });
         }
     }
 
@@ -1026,19 +1038,9 @@ impl ClipboardCoordinator {
         notify: &mpsc::Sender<String>,
     ) {
         let auto = should_auto_fetch(host, &job.offer);
-        {
-            let mut inner = self.inner.lock().expect("clipboard inner");
-            if let Some(record) = inner.files.get_mut(&job.host_id).and_then(|records| {
-                records
-                    .iter_mut()
-                    .find(|record| record.offer.offer_id == job.offer.offer_id)
-            }) {
-                record.state = if auto {
-                    LocalClipboardFileState::Pulling
-                } else {
-                    LocalClipboardFileState::Pending
-                };
-            }
+        if !self.try_set_file_pull_state(&job.host_id, job.offer.offer_id, auto, 0) {
+            let _ = notify.send(job.host_id.clone()).await;
+            return;
         }
         let _ = notify.send(job.host_id.clone()).await;
         if !auto {
@@ -1121,12 +1123,10 @@ impl ClipboardCoordinator {
         {
             return;
         }
-        self.set_file_state(
-            host_id,
-            offer_id,
-            LocalClipboardFileState::Pulling,
-            record.bytes_done,
-        );
+        if !self.try_set_file_pull_state(host_id, offer_id, true, record.bytes_done) {
+            let _ = notify.send(host_id.to_owned()).await;
+            return;
+        }
         let _ = notify.send(host_id.to_owned()).await;
         let (job_lease, _active_guard) = self.begin_job(host_id);
         let _ = self
@@ -1183,6 +1183,44 @@ impl ClipboardCoordinator {
         }
     }
 
+    fn try_set_file_pull_state(
+        &self,
+        host_id: &str,
+        offer_id: OfferId,
+        pull: bool,
+        bytes_done: u64,
+    ) -> bool {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().expect("clipboard inner");
+        let Some(record) = inner.files.get_mut(host_id).and_then(|records| {
+            records
+                .iter_mut()
+                .find(|record| record.offer.offer_id == offer_id)
+        }) else {
+            return false;
+        };
+        if matches!(
+            record.state,
+            LocalClipboardFileState::Completed
+                | LocalClipboardFileState::Failed
+                | LocalClipboardFileState::Expired
+                | LocalClipboardFileState::Unknown
+        ) {
+            return false;
+        }
+        if record.expires <= now {
+            record.state = LocalClipboardFileState::Expired;
+            return false;
+        }
+        record.state = if pull {
+            LocalClipboardFileState::Pulling
+        } else {
+            LocalClipboardFileState::Pending
+        };
+        record.bytes_done = bytes_done;
+        true
+    }
+
     fn set_file_state(
         &self,
         host_id: &str,
@@ -1219,7 +1257,7 @@ impl ClipboardCoordinator {
             .collect()
     }
 
-    fn expire_from_pull_error(
+    async fn expire_from_pull_error(
         &self,
         host_id: &str,
         offer_id: OfferId,
@@ -1236,11 +1274,16 @@ impl ClipboardCoordinator {
             LocalClipboardFileState::Expired,
             bytes_done,
         );
-        let _ = notify.try_send(host_id.to_owned());
+        let _ = notify.send(host_id.to_owned()).await;
         true
     }
 
-    fn ensure_file_failure(&self, host_id: &str, offer_id: OfferId, notify: &mpsc::Sender<String>) {
+    async fn ensure_file_failure(
+        &self,
+        host_id: &str,
+        offer_id: OfferId,
+        notify: &mpsc::Sender<String>,
+    ) {
         let changed = {
             let mut inner = self.inner.lock().expect("clipboard inner");
             let Some(record) = inner.files.get_mut(host_id).and_then(|records| {
@@ -1261,7 +1304,7 @@ impl ClipboardCoordinator {
             }
         };
         if changed {
-            let _ = notify.try_send(host_id.to_owned());
+            let _ = notify.send(host_id.to_owned()).await;
         }
     }
 
@@ -1293,7 +1336,7 @@ impl ClipboardCoordinator {
             )
             .await;
         if !completed {
-            self.ensure_file_failure(host_id, offer_id, notify);
+            self.ensure_file_failure(host_id, offer_id, notify).await;
         }
         completed
     }
@@ -1314,7 +1357,7 @@ impl ClipboardCoordinator {
         if self.inner.lock().expect("clipboard inner").session_locked {
             return false;
         }
-        let _cache_guard = self.cache_lock.lock().await;
+        let cache_guard = self.cache_lock.clone().lock_owned().await;
         if self.inner.lock().expect("clipboard inner").session_locked {
             return false;
         }
@@ -1328,6 +1371,7 @@ impl ClipboardCoordinator {
         let Ok((dir, offset)) = clipboard_cache::prepare_offer(&root, peer, &record.offer) else {
             return false;
         };
+        let files = clipboard_cache::files_dir(&dir);
         if offset > record.offer.total_bytes {
             self.set_file_state(
                 host_id,
@@ -1337,16 +1381,16 @@ impl ClipboardCoordinator {
             );
             return false;
         }
-        self.set_file_state(
-            host_id,
-            record.offer.offer_id,
-            LocalClipboardFileState::Pulling,
-            offset,
-        );
+        if !self.try_set_file_pull_state(host_id, record.offer.offer_id, true, offset) {
+            let _ = notify.send(host_id.to_owned()).await;
+            return false;
+        }
         let _ = notify.send(host_id.to_owned()).await;
         let registry2 = registry_lease.clone();
         let job2 = job_lease.clone();
         let deadline = Instant::now() + FILE_TRANSFER_TIMEOUT;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let op_cancel = cancel.clone();
         let op = async {
             crash::suppress_memory_dumps_for_clipboard();
             if port.sequence() != expected_seq || !registry2.live() || !job2.live() {
@@ -1375,7 +1419,8 @@ impl ClipboardCoordinator {
                         offset,
                         &error,
                         notify,
-                    );
+                    )
+                    .await;
                     return None;
                 }
             };
@@ -1392,41 +1437,50 @@ impl ClipboardCoordinator {
                 .await
                 .ok()?;
             let mut last_progress = Instant::now() - FILE_PROGRESS_INTERVAL;
-            let received = clipboard_files::receive_file_stream_with_progress(
-                &mut recv,
-                &record.offer.entries,
-                &dir,
-                offset,
-                |bytes_done| {
-                    let now = Instant::now();
-                    if now.duration_since(last_progress) < FILE_PROGRESS_INTERVAL {
-                        return;
-                    }
-                    last_progress = now;
-                    self.set_file_state(
-                        host_id,
-                        record.offer.offer_id,
-                        LocalClipboardFileState::Pulling,
-                        bytes_done,
-                    );
-                    let _ = notify.try_send(host_id.to_owned());
-                },
-            )
-            .await;
-            let received = match received {
-                Ok(received) => received,
-                Err(_) => return None,
-            };
+            let (received, cache_guard) =
+                clipboard_files::receive_file_stream_with_progress_controlled(
+                    &mut recv,
+                    &record.offer.entries,
+                    &files,
+                    offset,
+                    |bytes_done| {
+                        let now = Instant::now();
+                        if now.duration_since(last_progress) < FILE_PROGRESS_INTERVAL {
+                            return;
+                        }
+                        last_progress = now;
+                        self.set_file_state(
+                            host_id,
+                            record.offer.offer_id,
+                            LocalClipboardFileState::Pulling,
+                            bytes_done,
+                        );
+                        let _ = notify.try_send(host_id.to_owned());
+                    },
+                    cache_guard,
+                    op_cancel.clone(),
+                    Some(deadline),
+                )
+                .await
+                .ok()?;
             if !registry2.live() || !job2.live() || conn.close_reason().is_some() {
                 return None;
             }
             let entries = record.offer.entries.clone();
-            let finalize_dir = dir.clone();
-            let finalized = tokio::task::spawn_blocking(move || {
-                clipboard_files::finalize_files(&entries, &finalize_dir).is_ok()
+            let finalize_dir = files.clone();
+            let finalize_cancel = op_cancel.clone();
+            let (finalized, cache_guard) = tokio::task::spawn_blocking(move || {
+                if finalize_cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return (false, cache_guard);
+                }
+                let finalized = clipboard_files::finalize_files(&entries, &finalize_dir).is_ok();
+                if finalize_cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return (false, cache_guard);
+                }
+                (finalized, cache_guard)
             })
             .await
-            .unwrap_or(false);
+            .ok()?;
             if !finalized {
                 return None;
             }
@@ -1434,7 +1488,7 @@ impl ClipboardCoordinator {
                 .offer
                 .entries
                 .iter()
-                .map(|entry| dir.join(&entry.name))
+                .map(|entry| files.join(&entry.name))
                 .collect();
             let write_route = handle.clipboard_route().await?;
             if write_route.session_id != record.session
@@ -1449,7 +1503,11 @@ impl ClipboardCoordinator {
             let apply_registry = registry2.clone();
             let apply_job = job2.clone();
             let apply_paths = paths.clone();
-            let applied = tokio::task::spawn_blocking(move || {
+            let apply_cancel = op_cancel.clone();
+            let (applied, cache_guard) = tokio::task::spawn_blocking(move || {
+                if apply_cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return (false, cache_guard);
+                }
                 let apply_check = || {
                     if Instant::now() >= deadline
                         || apply_conn.close_reason().is_some()
@@ -1462,10 +1520,12 @@ impl ClipboardCoordinator {
                     let job_guard = apply_job.lock_live()?;
                     Some((registry_guard, job_guard, write_route))
                 };
-                apply_port.apply_files(expected_seq, &apply_paths, apply_check)
+                let applied = apply_port.apply_files(expected_seq, &apply_paths, apply_check);
+                (applied, cache_guard)
             })
             .await
-            .unwrap_or(false);
+            .ok()?;
+            let _cache_guard = cache_guard;
             if !applied {
                 for path in paths {
                     let _ = std::fs::remove_file(path);
@@ -1501,7 +1561,9 @@ impl ClipboardCoordinator {
             result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), op) => result.unwrap_or(None).unwrap_or(false),
         };
         if !completed {
-            self.ensure_file_failure(host_id, record.offer.offer_id, notify);
+            cancel.store(true, Ordering::Release);
+            self.ensure_file_failure(host_id, record.offer.offer_id, notify)
+                .await;
             self.maintain_cache().await;
         }
         completed
@@ -1889,11 +1951,30 @@ impl ClipboardCoordinator {
         let route_session = route.session_id;
         let route_instance = route.instance_id;
         let deadline = Instant::now() + FILE_TRANSFER_TIMEOUT;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let op_cancel = cancel.clone();
         let op = async {
             if port.sequence() != captured.sequence || !registry2.live() || !job2.live() {
                 return None;
             }
-            validate_captured_files_with_identities(captured, &captured.identities).ok()?;
+            let captured_for_validate = captured.clone();
+            let validate_cancel = op_cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                if validate_cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return None;
+                }
+                validate_captured_files_with_identities(
+                    &captured_for_validate,
+                    &captured_for_validate.identities,
+                )
+                .ok()?;
+                if validate_cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return None;
+                }
+                Some(())
+            })
+            .await
+            .ok()??;
             let current = handle.clipboard_route().await?;
             if current.session_id != route_session || current.instance_id != route_instance {
                 return None;
@@ -1953,24 +2034,56 @@ impl ClipboardCoordinator {
             let conn = connect_data(refreshed.options.clone()).await.ok()?;
             let (mut send, mut recv) = conn.open_bi().await.ok()?;
             write_header(&mut send, offer_id, &ticket).await.ok()?;
-            validate_captured_files_with_identities(captured, &captured.identities).ok()?;
-            let files: Vec<std::fs::File> = captured
-                .paths
-                .iter()
-                .map(|path| std::fs::File::open(path).ok())
-                .collect::<Option<_>>()?;
+            let captured_for_open = captured.clone();
+            let open_cancel = op_cancel.clone();
+            let files: Vec<std::fs::File> = tokio::task::spawn_blocking(move || {
+                if open_cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return None;
+                }
+                validate_captured_files_with_identities(
+                    &captured_for_open,
+                    &captured_for_open.identities,
+                )
+                .ok()?;
+                let files = captured_for_open
+                    .paths
+                    .iter()
+                    .map(|path| std::fs::File::open(path).ok())
+                    .collect::<Option<Vec<_>>>()?;
+                if open_cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return None;
+                }
+                validate_captured_files_with_identities(
+                    &captured_for_open,
+                    &captured_for_open.identities,
+                )
+                .ok()?;
+                Some(files)
+            })
+            .await
+            .ok()??;
             let sources: Vec<std::sync::Arc<dyn FileByteSource>> = files
                 .into_iter()
                 .map(|file| std::sync::Arc::new(file) as std::sync::Arc<dyn FileByteSource>)
                 .collect();
-            let identities = captured.identities.clone();
-            let validate = || validate_captured_files_with_identities(captured, &identities);
-            validate().ok()?;
-            clipboard_files::send_file_stream_validated(
+            let captured_for_validate = captured.clone();
+            let validate_cancel = op_cancel.clone();
+            let validate = move || {
+                if validate_cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return Err(ClipboardFileError::Io("file transfer cancelled".into()));
+                }
+                validate_captured_files_with_identities(
+                    &captured_for_validate,
+                    &captured_for_validate.identities,
+                )
+            };
+            clipboard_files::send_file_stream_validated_controlled(
                 &mut send,
                 &sources,
                 result.offset.unwrap_or(0),
                 validate,
+                op_cancel.clone(),
+                Some(deadline),
             )
             .await
             .ok()?;
@@ -1992,12 +2105,16 @@ impl ClipboardCoordinator {
             let _ = notify.try_send(host_id.to_owned());
             Some(true)
         };
-        tokio::select! {
+        let completed = tokio::select! {
             biased;
             _ = registry_lease.invalidated() => false,
             _ = job_lease.invalidated() => false,
             result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), op) => result.unwrap_or(None).unwrap_or(false),
+        };
+        if !completed {
+            cancel.store(true, Ordering::Release);
         }
+        completed
     }
 
     #[allow(clippy::too_many_arguments)]

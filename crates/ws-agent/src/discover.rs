@@ -135,15 +135,17 @@ impl DiscoveryService {
             queries.push((Box::pin(self.backend.query(interface.ip, deadline)), true));
         }
         // 同一个全局 deadline 内并发轮询所有允许接口；慢接口不能饿死后续接口。
+        // deadline 当轮先收割所有已就绪结果；若内层恰在共同截止返回，给极短收尾窗口，
+        // 绝不因外层定时器先就绪而丢弃接口刚聚合出的响应。
         let deadline_timer = tokio::time::sleep_until(deadline);
-        tokio::pin!(deadline_timer);
+        let grace_timer = tokio::time::sleep_until(deadline + Duration::from_millis(100));
+        tokio::pin!(deadline_timer, grace_timer);
+        let mut deadline_passed = false;
         let collect = std::future::poll_fn(|cx| {
-            if deadline_timer.as_mut().poll(cx).is_ready() {
-                for (_, active) in &mut queries {
-                    *active = false;
-                }
-                return Poll::Ready(());
+            if !deadline_passed && deadline_timer.as_mut().poll(cx).is_ready() {
+                deadline_passed = true;
             }
+            let grace_elapsed = deadline_passed && grace_timer.as_mut().poll(cx).is_ready();
             let mut all_done = true;
             for (query, active) in &mut queries {
                 if !*active {
@@ -154,17 +156,18 @@ impl DiscoveryService {
                         *active = false;
                         if let Ok(result) = result {
                             for (prefix, addrs) in result.into_iter() {
-                                if valid_spki_prefix(&prefix) {
-                                    if found.len() >= MAX_MDNS_DISCOVERED_PREFIXES
-                                        && !found.contains_key(&prefix)
-                                    {
-                                        continue;
-                                    }
-                                    let entry = found.entry(prefix).or_default();
-                                    for addr in addrs {
-                                        if entry.len() < MAX_DISCOVERED_ADDRS {
-                                            entry.insert(addr);
-                                        }
+                                if !valid_spki_prefix(&prefix) || addrs.is_empty() {
+                                    continue;
+                                }
+                                if found.len() >= MAX_MDNS_DISCOVERED_PREFIXES
+                                    && !found.contains_key(&prefix)
+                                {
+                                    continue;
+                                }
+                                let entry = found.entry(prefix).or_default();
+                                for addr in addrs {
+                                    if entry.len() < MAX_DISCOVERED_ADDRS {
+                                        entry.insert(addr);
                                     }
                                 }
                             }
@@ -173,7 +176,12 @@ impl DiscoveryService {
                     Poll::Pending => all_done = false,
                 }
             }
-            if all_done {
+            if all_done || grace_elapsed {
+                if grace_elapsed {
+                    for (_, active) in &mut queries {
+                        *active = false;
+                    }
+                }
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -438,6 +446,87 @@ mod tests {
                 )]))
             })
         }
+    }
+
+    struct DeadlineResultBackend;
+
+    impl DiscoveryBackend for DeadlineResultBackend {
+        fn interfaces(&self) -> Vec<crate::win32::egress::LocalIpv4Interface> {
+            vec![crate::win32::egress::LocalIpv4Interface {
+                ip: Ipv4Addr::new(192, 168, 2, 2),
+                name: "Ethernet".into(),
+                kind: LinkKind::Wired,
+            }]
+        }
+
+        fn classify(&self, _addr: SocketAddr) -> crate::win32::egress::EgressProbe {
+            crate::win32::egress::EgressProbe {
+                egress: Egress::Interface {
+                    name: "Ethernet".into(),
+                    kind: LinkKind::Wired,
+                },
+                luid: None,
+            }
+        }
+
+        fn query(
+            &self,
+            _bind_ip: Ipv4Addr,
+            deadline: Instant,
+        ) -> Pin<Box<dyn Future<Output = Result<DiscoveryQueryResult, MdnsError>> + Send + '_>>
+        {
+            Box::pin(async move {
+                // 模拟内层在共同截止附近才交回已聚合结果。
+                tokio::time::sleep_until(deadline + Duration::from_millis(10)).await;
+                Ok(BTreeMap::from([(
+                    "0123456789abcdef".to_owned(),
+                    BTreeSet::from(["192.168.2.9:7443".parse::<SocketAddr>().unwrap()]),
+                )]))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_keeps_interface_result_returning_at_shared_deadline() {
+        use crate::check::CheckOptions;
+        use crate::paths::AgentPaths;
+        use crate::registry::RegistryConfig;
+        use ws_core::channel::{ChannelParams, ManualEnvironment};
+        use ws_core::identity::Identity;
+
+        let root = std::env::temp_dir().join(format!(
+            "wsh-discover-deadline-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let registry = Arc::new(
+            HostRegistry::load_and_start(RegistryConfig {
+                paths,
+                identity: Identity::generate().unwrap(),
+                env: Arc::new(ManualEnvironment::new()),
+                channel_params: ChannelParams::default(),
+                capabilities: vec![],
+                check_options: CheckOptions::default(),
+                self_write_suppressor: None,
+                notifications: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let service =
+            DiscoveryService::with_backend(registry.clone(), Arc::new(DeadlineResultBackend));
+        let result = service
+            .scan(&LocalDiscoverScanParams {
+                timeout_ms: Some(250),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].addrs[0].addr, "192.168.2.9:7443");
+        registry.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
