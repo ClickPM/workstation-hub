@@ -14,13 +14,14 @@ Clipboard_Entry_State :: struct {
 
 Clipboard_Host_State :: struct {
 	host_id: string,
-	enabled, text, image, supported: bool,
+	enabled, text, image, supported, auto_fetch_files: bool,
 	recent: [8]Clipboard_Entry_State,
 	recent_len: int,
+	pending_files: [dynamic]Clipboard_File_Offer_State,
 }
 
-Policy_Trigger :: enum { Unknown, Usb_Arrived, Display_Off, Session_Unlocked, Session_Locked }
-Policy_Action :: enum { Ddc, Sleep, Wake, Hook }
+Policy_Trigger :: enum { Unknown, Usb_Arrived, Display_Off, Session_Unlocked, Session_Locked, Lid_Closed }
+Policy_Action :: enum { Ddc, Sleep, Wake, Hook, Unknown }
 Policy_Actions :: distinct bit_set[Policy_Action]
 Policy_Enable_Preflight :: enum { Unknown, Pending, Denied, Allowed }
 
@@ -31,6 +32,12 @@ Policy_State :: struct {
 	trigger: Policy_Trigger,
 	actions: Policy_Actions,
 	known_actions, has_enabled, enabled: bool,
+	match_vid_pid: string,
+	coalesce_ms: u64,
+	has_coalesce_ms: bool,
+	last_triggered_at: string,
+	has_action_specs: bool,
+	action_specs: [dynamic]Policy_Action_Spec,
 }
 
 R5_Event_Kind :: enum {
@@ -54,15 +61,21 @@ R5_Event :: struct {
 	total_bytes: u64,
 }
 
-Clipboard_Setting :: enum { Master, Text, Image }
+Clipboard_Setting :: enum { Master, Text, Image, Auto_Fetch }
 
 clipboard_host_state_destroy :: proc(h: ^Clipboard_Host_State) {
 	delete(h.host_id)
+	for &offer in h.pending_files do clipboard_file_offer_destroy(&offer)
+	delete(h.pending_files)
 	h^ = {}
 }
 
 policy_state_destroy :: proc(p: ^Policy_State) {
 	delete(p.id)
+	delete(p.match_vid_pid)
+	delete(p.last_triggered_at)
+	for &action in p.action_specs do policy_action_spec_destroy(&action)
+	delete(p.action_specs)
 	p^ = {}
 }
 
@@ -91,6 +104,7 @@ parse_clipboard_kind_wire :: proc(s: string) -> (ui.Clipboard_Kind, bool) {
 	switch s {
 	case "text": return .Text, true
 	case "image": return .Image, true
+	case "file": return .File, true
 	}
 	return .Text, false
 }
@@ -136,42 +150,55 @@ decode_clipboard_entry :: proc(r: ^Cbor_Reader) -> (out: Clipboard_Entry_State, 
 }
 
 decode_clipboard_host :: proc(r: ^Cbor_Reader) -> (out: Clipboard_Host_State, ok: bool) {
+	defer if !ok do clipboard_host_state_destroy(&out)
 	n,map_ok := cbor_read_map_len(r)
-	if !map_ok do return {}, false
+	if !map_ok do return
 	id: string
-	have_id, have_enabled, have_text, have_image, have_supported, have_recent: bool
+	have_id, have_enabled, have_text, have_image, have_supported, have_recent, have_pending: bool
 	for _ in 0..<n {
 		key,kok := cbor_read_text(r)
-		if !kok do return {}, false
+		if !kok do return
 		switch key {
 		case "host_id":
-			v,vok := cbor_read_text(r); if !vok || len(v) == 0 do return {}, false
+			v,vok := cbor_read_text(r); if !vok || len(v) == 0 do return
 			id = v; have_id = true
 		case "enabled":
-			v,vok := cbor_read_bool(r); if !vok do return {}, false
+			v,vok := cbor_read_bool(r); if !vok do return
 			out.enabled = v; have_enabled = true
 		case "text":
-			v,vok := cbor_read_bool(r); if !vok do return {}, false
+			v,vok := cbor_read_bool(r); if !vok do return
 			out.text = v; have_text = true
 		case "image":
-			v,vok := cbor_read_bool(r); if !vok do return {}, false
+			v,vok := cbor_read_bool(r); if !vok do return
 			out.image = v; have_image = true
 		case "supported":
-			v,vok := cbor_read_bool(r); if !vok do return {}, false
+			v,vok := cbor_read_bool(r); if !vok do return
 			out.supported = v; have_supported = true
 		case "recent":
-			alen,aok := cbor_read_array_len(r); if !aok do return {}, false
+			alen,aok := cbor_read_array_len(r); if !aok do return
 			have_recent = true
 			for _ in 0..<alen {
 				entry,keep,eok := decode_clipboard_entry(r)
-				if !eok do return {}, false
+				if !eok do return
 				if keep && out.recent_len < len(out.recent) {
 					out.recent[out.recent_len] = entry
 					out.recent_len += 1
 				}
 			}
+		case "auto_fetch_files":
+			v,vok := cbor_read_bool(r); if !vok do return
+			out.auto_fetch_files = v
+		case "pending_files":
+			if have_pending do return
+			alen,aok := cbor_read_array_len(r); if !aok || alen < 0 || alen > 64 || len(out.pending_files)+alen > 64 do return
+			have_pending = true
+			for _ in 0..<alen {
+				offer,offer_ok := decode_clipboard_file_offer(r)
+				if !offer_ok do return
+				append(&out.pending_files,offer)
+			}
 		case:
-			if !cbor_skip_item(r) do return {}, false
+			if !cbor_skip_item(r) do return
 		}
 	}
 	ok = have_id && have_enabled && have_text && have_image && have_supported && have_recent
@@ -185,39 +212,69 @@ parse_policy_trigger :: proc(s: string) -> Policy_Trigger {
 	case "master_display_off": return .Display_Off
 	case "master_session_unlocked": return .Session_Unlocked
 	case "master_session_locked": return .Session_Locked
+	case "master_lid_closed": return .Lid_Closed
 	}
 	return .Unknown
 }
 
 decode_policy_state :: proc(r: ^Cbor_Reader) -> (out: Policy_State, ok: bool) {
+	defer if !ok do policy_state_destroy(&out)
 	n,map_ok := cbor_read_map_len(r)
-	if !map_ok do return {}, false
+	if !map_ok do return
 	id: string
 	have_id, have_trigger, have_count: bool
 	declared_actions: u64
 	seen_actions := -1
+	seen_action_specs := -1
+	action_specs_invalid := false
 	for _ in 0..<n {
 		key,kok := cbor_read_text(r)
-		if !kok do return {}, false
+		if !kok do return
 		switch key {
 		case "id":
-			v,vok := cbor_read_text(r); if !vok || len(v) == 0 do return {}, false
+			v,vok := cbor_read_text(r); if !vok || len(v) == 0 do return
 			id = v; have_id = true
 		case "trigger":
-			v,vok := cbor_read_text(r); if !vok do return {}, false
+			v,vok := cbor_read_text(r); if !vok do return
 			out.trigger = parse_policy_trigger(v); have_trigger = true
 		case "actions_count":
-			v,vok := cbor_read_uint(r); if !vok do return {}, false
+			v,vok := cbor_read_uint(r); if !vok do return
 			declared_actions = v; have_count = true
 		case "enabled":
-			v,vok := cbor_read_bool(r); if !vok do return {}, false
+			v,vok := cbor_read_bool(r); if !vok do return
 			out.enabled = v; out.has_enabled = true
+		case "match_vid_pid":
+			v,vok := cbor_read_text(r); if !vok || !valid_bounded_text(v,64) do return
+			delete(out.match_vid_pid); out.match_vid_pid = clone_str(v)
+		case "coalesce_ms":
+			v,vok := cbor_read_uint(r); if !vok do return
+			out.coalesce_ms = v; out.has_coalesce_ms = true
+		case "last_triggered_at":
+			v,vok := cbor_read_text(r); if !vok || !valid_bounded_text(v,64) do return
+			delete(out.last_triggered_at); out.last_triggered_at = clone_str(v)
+		case "action_specs":
+			if seen_action_specs >= 0 do return
+			alen,aok := cbor_read_array_len(r); if !aok || alen < 0 || alen > 32 do return
+			seen_action_specs = alen
+			out.has_action_specs = alen > 0
+			for _ in 0..<alen {
+				action,aok := decode_policy_action_spec(r)
+				if !aok do return
+				if action.kind == .Unknown {
+					out.has_action_specs = false
+					out.known_actions = false
+					action_specs_invalid = true
+					policy_action_spec_destroy(&action)
+				} else {
+					append(&out.action_specs,action)
+				}
+			}
 		case "actions":
-			alen,aok := cbor_read_array_len(r); if !aok do return {}, false
+			alen,aok := cbor_read_array_len(r); if !aok do return
 			out.known_actions = true
 			seen_actions = alen
 			for _ in 0..<alen {
-				v,vok := cbor_read_text(r); if !vok do return {}, false
+				v,vok := cbor_read_text(r); if !vok do return
 				switch v {
 				case "ddc_switch": out.actions |= Policy_Actions{.Ddc}
 				case "display_sleep": out.actions |= Policy_Actions{.Sleep}
@@ -227,12 +284,40 @@ decode_policy_state :: proc(r: ^Cbor_Reader) -> (out: Policy_State, ok: bool) {
 				}
 			}
 		case:
-			if !cbor_skip_item(r) do return {}, false
+			if !cbor_skip_item(r) do return
 		}
 	}
 	if seen_actions >= 0 && (seen_actions == 0 || u64(seen_actions) != declared_actions) {
 		out.known_actions = false
 		out.actions = {}
+	}
+	if seen_action_specs >= 0 && (seen_action_specs == 0 || u64(seen_action_specs) != declared_actions) {
+		action_specs_invalid = true
+		out.has_action_specs = false
+		out.known_actions = false
+		out.actions = {}
+		for &action in out.action_specs do policy_action_spec_destroy(&action)
+		clear(&out.action_specs)
+	}
+	if action_specs_invalid {
+		out.has_action_specs = false
+		out.known_actions = false
+		out.actions = {}
+		for &action in out.action_specs do policy_action_spec_destroy(&action)
+		clear(&out.action_specs)
+	}
+	if out.has_action_specs {
+		out.actions = {}
+		out.known_actions = true
+		for action in out.action_specs {
+			switch action.kind {
+			case .Ddc: out.actions |= Policy_Actions{.Ddc}
+			case .Sleep: out.actions |= Policy_Actions{.Sleep}
+			case .Wake: out.actions |= Policy_Actions{.Wake}
+			case .Hook: out.actions |= Policy_Actions{.Hook}
+			case .Unknown:
+			}
+		}
 	}
 	ok = have_id && have_trigger && have_count
 	if ok do out.id = clone_str(id)
@@ -256,33 +341,33 @@ parse_r5_event_kind :: proc(s: string) -> R5_Event_Kind {
 
 decode_r5_event :: proc(r: ^Cbor_Reader) -> (out: R5_Event, ok: bool) {
 	n,map_ok := cbor_read_map_len(r)
-	if !map_ok do return {}, false
+	if !map_ok do return
 	have_id, have_ts, have_kind: bool
 	for _ in 0..<n {
 		key,kok := cbor_read_text(r)
-		if !kok do return {}, false
+		if !kok do return
 		switch key {
 		case "id":
-			v,vok := cbor_read_uint(r); if !vok do return {}, false
+			v,vok := cbor_read_uint(r); if !vok do return
 			out.id = v; have_id = true
 		case "timestamp_ms":
-			v,vok := cbor_read_uint(r); if !vok do return {}, false
+			v,vok := cbor_read_uint(r); if !vok do return
 			out.timestamp_ms = v; have_ts = true
 		case "kind":
-			v,vok := cbor_read_text(r); if !vok do return {}, false
+			v,vok := cbor_read_text(r); if !vok do return
 			out.kind = parse_r5_event_kind(v); have_kind = true
 		case "clipboard_kind":
-			v,vok := cbor_read_text(r); if !vok do return {}, false
+			v,vok := cbor_read_text(r); if !vok do return
 			kind,kok2 := parse_clipboard_kind_wire(v)
 			if kok2 {
 				out.clipboard_kind = kind
 				out.has_clipboard_kind = true
 			}
 		case "total_bytes":
-			v,vok := cbor_read_uint(r); if !vok do return {}, false
+			v,vok := cbor_read_uint(r); if !vok do return
 			out.total_bytes = v; out.has_total_bytes = true
 		case:
-			if !cbor_skip_item(r) do return {}, false
+			if !cbor_skip_item(r) do return
 		}
 	}
 	ok = have_id && have_ts && have_kind && out.id != 0
@@ -363,6 +448,7 @@ remove_r5_row :: proc(c: ^Live_Client, topic: Topic, op_key: string) {
 			if c.policies[i].id == op_key {
 				policy_state_destroy(&c.policies[i])
 				ordered_remove(&c.policies,i)
+				if c.policy_editor.selected_id == op_key && !c.policy_editor.dirty do live_policy_editor_open(c)
 				return
 			}
 		}
@@ -439,6 +525,9 @@ live_apply_r5_op :: proc(c: ^Live_Client, topic: Topic, op: Delta_Op_Kind, op_ke
 			policy_state_destroy(&row)
 			return false
 		}
+			if !c.policy_editor.is_new && c.policy_editor.selected_id == op_key && !c.policy_editor.dirty {
+				if p := find_policy(c,op_key); p != nil do policy_editor_load_state(c,p)
+			}
 	case .Events:
 		row,ok := decode_r5_event(&r)
 		if !ok do return false
@@ -460,6 +549,7 @@ encode_clipboard_settings_frame :: proc(req_id: [16]u8, host_id: string, key: Cl
 	case .Master: cbor_write_text(&p,"enabled")
 	case .Text: cbor_write_text(&p,"text")
 	case .Image: cbor_write_text(&p,"image")
+	case .Auto_Fetch: cbor_write_text(&p,"auto_fetch_files")
 	}
 	cbor_write_bool(&p,value)
 	return encode_local_request_frame(req_id,"at_least_once","clipboard.settings",p.buf[:],allocator)
@@ -551,6 +641,7 @@ policy_trigger_text :: proc(trigger: Policy_Trigger) -> cstring {
 	case .Display_Off: return "本机熄屏"
 	case .Session_Unlocked: return "本机解锁"
 	case .Session_Locked: return "本机锁屏"
+	case .Lid_Closed: return "本机合盖"
 	case .Unknown: return "未知触发器"
 	}
 	return "未知触发器"
@@ -561,6 +652,7 @@ policy_trigger_icon :: proc(trigger: Policy_Trigger) -> ui.Icon {
 	case .Usb_Arrived: return .Usb
 	case .Display_Off: return .Moon
 	case .Session_Unlocked, .Session_Locked: return .Lock
+	case .Lid_Closed: return .Laptop
 	case .Unknown: return .Warning
 	}
 	return .Warning
@@ -582,6 +674,7 @@ policy_action_projection :: proc(actions: Policy_Actions, known: bool) -> (cstri
 		case .Sleep: return "远端熄屏", .Moon
 		case .Wake: return "唤醒远端", .Sun
 		case .Hook: return "自定义动作", .Adjustments
+		case .Unknown: return "未知动作", .Warning
 		}
 	}
 	if count > 1 do return "多项动作", .Sliders
@@ -598,23 +691,35 @@ project_clipboard :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 		s.clipboard_master = row.enabled
 		s.clipboard_text = row.text
 		s.clipboard_image = row.image
+		s.clipboard_auto_fetch = row.auto_fetch_files
 		s.clipboard_editable = editable
 		s.clipboard_text_editable = configured && row.enabled && (row.supported || row.text)
 		s.clipboard_image_editable = configured && row.enabled && (row.supported || row.image)
-		entries := make([]ui.Clipboard_Entry_View,row.recent_len,context.temp_allocator)
+		s.clipboard_file_editable = clipboard_file_editable(c,row)
+		entries := make([]ui.Clipboard_Entry_View,row.recent_len+len(row.pending_files),context.temp_allocator)
+		written := 0
+		for offer in row.pending_files {
+			entries[written] = clipboard_file_offer_view(offer)
+			written += 1
+		}
 		for i in 0..<row.recent_len {
 			entry := row.recent[i]
 			hash: cstring
 			if entry.hash_prefix[0] != 0 do hash = temp_cstr(string(entry.hash_prefix[:8]))
-			entries[i] = {
+			entries[written] = {
 				kind = entry.kind,
 				direction = entry.direction,
 				size = temp_cstr(format_bytes(entry.total_bytes)),
 				age = temp_cstr(format_clipboard_age(entry.timestamp_ms)),
 				hash_prefix = hash,
 			}
+			if entry.kind == .File {
+				entries[written].name = "文件"
+				entries[written].file_state = .Completed
+			}
+			written += 1
 		}
-		s.clipboard_entries = entries
+		s.clipboard_entries = entries[:written]
 	}
 
 	chosen := settings_clipboard_host(c)
@@ -623,6 +728,8 @@ project_clipboard :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 	s.clipboard_settings_master = chosen.enabled if chosen != nil else false
 	s.clipboard_settings_text = chosen.text if chosen != nil else false
 	s.clipboard_settings_image = chosen.image if chosen != nil else false
+	s.clipboard_settings_auto_fetch = chosen.auto_fetch_files if chosen != nil else false
+	s.clipboard_settings_file_editable = clipboard_file_editable(c,chosen)
 	if chosen != nil {
 		s.clipboard_settings_text_editable = s.clipboard_settings_editable && chosen.enabled && (chosen.supported || chosen.text)
 		s.clipboard_settings_image_editable = s.clipboard_settings_editable && chosen.enabled && (chosen.supported || chosen.image)
@@ -654,14 +761,14 @@ project_clipboard :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 			label := chosen.host_id
 			if host != nil && len(host.label) > 0 do label = host.label
 			permission := c.clipboard_privacy if c.clipboard_privacy_host == chosen.host_id else ui.Clipboard_Permission_View.Unknown
-			views[idx] = {name=temp_cstr(label),supported=chosen.supported,text=chosen.enabled && chosen.text,image=chosen.enabled && chosen.image,permission=permission}
+			views[idx] = {name=temp_cstr(label),supported=chosen.supported,text=chosen.enabled && chosen.text,image=chosen.enabled && chosen.image,file=chosen.enabled && chosen.auto_fetch_files,permission=permission}
 			idx += 1
 		}
 		if first_unsupported != nil {
 			host := find_host_summary(c,first_unsupported.host_id)
 			label := first_unsupported.host_id
 			if host != nil && len(host.label) > 0 do label = host.label
-			views[idx] = {name=temp_cstr(label),supported=false,text=false,image=false,permission=.Unknown}
+			views[idx] = {name=temp_cstr(label),supported=false,text=false,image=false,file=false,permission=.Unknown}
 		}
 		s.clipboard_hosts = views
 	}
@@ -682,6 +789,8 @@ project_policies :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 			enabled = p.has_enabled && p.enabled,
 			can_enable = p.has_enabled && p.known_actions && (!sleep || p.enable_preflight == .Allowed),
 			display_sleep = sleep,
+			custom_hook = .Hook in p.actions,
+			last_triggered = temp_cstr(p.last_triggered_at),
 		}
 	}
 	s.has_policies = true
@@ -727,12 +836,12 @@ project_events :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 		summary := string(event_base_text(e.kind))
 		if e.kind == .Clipboard_Received || e.kind == .Clipboard_Sent {
 			if e.has_clipboard_kind && e.has_total_bytes {
-				kind_text := "文本" if e.clipboard_kind == .Text else "图片"
+				kind_text := "文本" if e.clipboard_kind == .Text else ("图片" if e.clipboard_kind == .Image else "文件")
 				summary = fmt.tprintf("%s · %s · %s",summary,kind_text,format_bytes(e.total_bytes))
 			} else if e.has_total_bytes {
 				summary = fmt.tprintf("%s · %s",summary,format_bytes(e.total_bytes))
 			} else if e.has_clipboard_kind {
-				kind_text := "文本" if e.clipboard_kind == .Text else "图片"
+				kind_text := "文本" if e.clipboard_kind == .Text else ("图片" if e.clipboard_kind == .Image else "文件")
 				summary = fmt.tprintf("%s · %s",summary,kind_text)
 			}
 		}
@@ -752,6 +861,7 @@ project_events :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 live_project_r5 :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 	project_clipboard(c,s)
 	project_policies(c,s)
+	live_project_r6_policies(c,s)
 	project_events(c,s)
 }
 
@@ -840,7 +950,7 @@ clipboard_write_host :: proc(c: ^Live_Client, settings_source, enabled: bool) ->
 live_handle_r5_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 	if !c.connected do return
 	#partial switch intent.kind {
-	case .Clipboard_Master, .Clipboard_Text, .Clipboard_Image:
+	case .Clipboard_Master, .Clipboard_Text, .Clipboard_Image, .Clipboard_Toggle_Auto_Fetch:
 		row := clipboard_write_host(c,intent.clipboard_settings,intent.enabled)
 		if row == nil do return
 		setting: Clipboard_Setting
@@ -852,9 +962,14 @@ live_handle_r5_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 		case .Clipboard_Image:
 			if !row.enabled do return
 			setting = .Image
+		case .Clipboard_Toggle_Auto_Fetch:
+			if intent.enabled && !clipboard_host_online(c,row.host_id) do return
+			setting = .Auto_Fetch
 		}
 		frame,ok := encode_clipboard_settings_frame(gen_request_id(),row.host_id,setting,intent.enabled,context.temp_allocator)
 		live_send_frame(c,frame,ok)
+	case .Clipboard_Pull_File:
+		live_clipboard_pull(c,intent)
 	case .Set_Policy:
 		if intent.rule_id == nil do return
 		id := string(intent.rule_id)

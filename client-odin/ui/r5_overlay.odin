@@ -16,8 +16,9 @@ open_overlay :: proc(o: ^Overlay_View, page: Overlay_Page) {
         o.policy_combo_open = false
     }
     if page == .Discover {
-        o.discover_pair_open = true
-        o.discover_pair_code = {}
+        discover_select_pair_device(o,o.discover_selected)
+    } else if old_page == .Discover {
+        discover_close_pair(o)
     }
     if page == .Ssh && old_page != .Ssh {
         o.ssh_target = {}
@@ -223,7 +224,7 @@ draw_switcher :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
             open_overlay(o, .Endpoints)
             l.emit({kind=.Quick_Action, quick_action=a})
         } else if a.kind == .Pull_File {
-            l.emit({kind=.Clipboard_Pull_File,file_id=a.file_id,file_index=2})
+            l.emit({kind=.Clipboard_Pull_File,file_id=a.file_id,file_index=2,host_index=a.host_index})
             o.page = .None
             im.CloseCurrentPopup()
         } else {
@@ -289,6 +290,7 @@ draw_overlay :: proc(l: Board_Layout, screen: Rect) {
         case:
         }
     } else if o.page != .None {
+        if o.page == .Discover do discover_close_pair(o)
         o.page = .None
     }
     im.PopStyleVar(2)

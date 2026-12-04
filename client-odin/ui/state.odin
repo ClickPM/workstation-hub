@@ -62,7 +62,7 @@ Display_Input_View :: struct {
 
 Clipboard_Kind :: enum { Text, Image, File }
 Clipboard_Direction :: enum { Received, Sent }
-Clipboard_File_State :: enum { Pending, Pulling, Completed, Failed }
+Clipboard_File_State :: enum { Pending, Pulling, Completed, Failed, Expired }
 Clipboard_Entry_View :: struct {
     kind: Clipboard_Kind,
     direction: Clipboard_Direction,
@@ -83,7 +83,8 @@ Policy_Action_Kind :: enum {
     Display_Sleep,
     Custom_Hook,
 }
-Policy_Validation :: enum { Valid, Invalid }
+Policy_Validation :: enum { Unknown, Valid, Invalid }
+Policy_Choice_View :: struct { id, label: cstring }
 Policy_Action_View :: struct {
     kind: Policy_Action_Kind,
     host, display, hook_name: cstring,
@@ -92,10 +93,12 @@ Policy_Action_View :: struct {
 Policy_Editor_View :: struct {
     id, condition, validation_message, debounce_ms, vid, pid: cstring,
     trigger: Policy_Trigger,
-    enabled, is_new: bool,
+    enabled, is_new, editable, busy: bool,
     selected_index: int,
     validation: Policy_Validation,
+    requires_remote_sleep_auth, remote_sleep_allowed: bool,
     actions: []Policy_Action_View,
+    display_choices, ddc_host_choices, remote_host_choices: []Policy_Choice_View,
 }
 Policy_Row_View :: struct {
     id, trigger, action, last_triggered: cstring,
@@ -121,6 +124,8 @@ Overlay_View :: struct {
     install_daemon, pair_sunshine: bool,
     open_requested, focus_switch, focus_target, focus_endpoint: bool,
     discover_pair_open: bool,
+    discover_selected: int,
+    discover_countdown_started_ms: i64,
     discover_pair_code: [10]u8,
     discover_pair_alias: [64]u8,
     settings_file_combo_open: bool,
@@ -143,7 +148,7 @@ Quick_Action_View :: struct {
 Clipboard_Permission_View :: enum { Unknown, Granted, Denied }
 Clipboard_Host_View :: struct {
     name: cstring,
-    supported, text, image: bool,
+    supported, text, image, file: bool,
     permission: Clipboard_Permission_View,
 }
 Ssh_Phase :: enum { Idle, Needs_Confirmation, Running, Cancelled, Failed, Complete }
@@ -166,8 +171,8 @@ Discover_Device_View :: struct {
     addresses: []Discover_Address_View,
 }
 Discover_View :: struct {
-    service, unbound_label, pair_message: cstring,
-    scanning, pair_open, pair_message_error: bool,
+    service, unbound_label, pair_message, merge_message: cstring,
+    scanning, pairing, merge_in_flight, pair_open, pair_message_error, merge_message_error: bool,
     pair_attempts_remaining, pair_seconds_remaining: int,
     thunderbolt, ethernet, wifi: bool,
     devices: []Discover_Device_View,
@@ -229,8 +234,8 @@ Ui_State :: struct {
     quick_actions: []Quick_Action_View,
     clipboard_hosts: []Clipboard_Host_View,
     clipboard_peer: cstring,
-    clipboard_settings_master, clipboard_settings_text, clipboard_settings_image, clipboard_settings_editable: bool,
-    clipboard_settings_text_editable, clipboard_settings_image_editable: bool,
+    clipboard_settings_master, clipboard_settings_text, clipboard_settings_image, clipboard_settings_auto_fetch, clipboard_settings_editable: bool,
+    clipboard_settings_text_editable, clipboard_settings_image_editable, clipboard_settings_file_editable: bool,
     onboarding_available: bool,
     onboarding: Onboarding_View,
     discover: Discover_View,

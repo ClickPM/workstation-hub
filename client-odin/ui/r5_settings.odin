@@ -95,7 +95,7 @@ draw_settings_close :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
 }
 
 draw_file_transfer_choice :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
-    label := cstring("按需拉取") if !l.state.clipboard_auto_fetch else "≤ 8 MB 自动落盘"
+    label := cstring("按需拉取") if !l.state.clipboard_settings_auto_fetch else "≤ 8 MB 自动落盘"
     im.SetCursorScreenPos(r.min)
     im.SetNextItemWidth(r.max.x-r.min.x)
     im.PushStyleColor(.FrameBg,l.colors.card)
@@ -107,10 +107,10 @@ draw_file_transfer_choice :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
     im.PushStyleVar(.FrameBorderSize,sc(l,Overlay_Input_Stroke))
     if im.BeginCombo("##file-transfer",label,{}) {
         o.settings_file_combo_open = true
-        if im.Selectable("按需拉取",!l.state.clipboard_auto_fetch) {
+        if im.Selectable("按需拉取",!l.state.clipboard_settings_auto_fetch) {
             l.emit({kind=.Clipboard_Toggle_Auto_Fetch,enabled=false,clipboard_settings=true})
         }
-        if im.Selectable("≤ 8 MB 自动落盘",l.state.clipboard_auto_fetch) {
+        if im.Selectable("≤ 8 MB 自动落盘",l.state.clipboard_settings_auto_fetch) {
             l.emit({kind=.Clipboard_Toggle_Auto_Fetch,enabled=true,clipboard_settings=true})
         }
         im.EndCombo()
@@ -179,7 +179,13 @@ draw_clipboard_settings :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
                 im.PopID()
             } else if i == 2 {
                 fr := rect(rr.max.x-sc(l, Settings_Control_Right+Settings_Choice_W), center_y(rr)-sc(l, Settings_File_H*0.5), sc(l, Settings_Choice_W), sc(l, Settings_File_H))
-                draw_file_transfer_choice(l,o,fr)
+                if l.state.clipboard_settings_file_editable {
+                    draw_file_transfer_choice(l,o,fr)
+                } else {
+                    im.BeginDisabled()
+                    draw_file_transfer_choice(l,o,fr)
+                    im.EndDisabled()
+                }
             } else {
                 draw_icon(l, cd, {rr.max.x-sc(l, Settings_Lock_Right), center_y(rr)}, sc(l, Icon_Small_Size), l.colors.faint, .Lock)
             }
@@ -210,7 +216,7 @@ draw_clipboard_settings :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
                 draw_icon(l, cd, {pcx, center_y(hr)}, sc(l, Icon_Small_Size), pc, pic)
                 settings_badge_icon(l, hr.max.x-sc(l, Settings_Badge_Text_Right), center_y(hr), h.text, .Text_Kind)
                 settings_badge_icon(l, hr.max.x-sc(l, Settings_Badge_Image_Right), center_y(hr), h.image, .Picture)
-                settings_badge_icon(l, hr.max.x-sc(l, Settings_Badge_File_Right), center_y(hr), false, .File)
+                settings_badge_icon(l, hr.max.x-sc(l, Settings_Badge_File_Right), center_y(hr), h.file, .File)
                 acx := hr.max.x-sc(l, Settings_Host_Adjust_Right)+sc(l, Settings_Host_Adjust_W*0.5)
                 ar := rect(acx-sc(l, Settings_Host_Adjust_W*0.5), center_y(hr)-sc(l, Settings_Host_Adjust_W*0.5), sc(l, Settings_Host_Adjust_W), sc(l, Settings_Host_Adjust_W))
                 _ = press(l, "##host-adjust", ar, "暂未开放", false)

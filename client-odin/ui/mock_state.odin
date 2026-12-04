@@ -93,6 +93,9 @@ mock_inputs: [2]Display_Input_View
 
 mock_policy_hosts := [?]cstring{"Mac mini M4", "Arch Linux 130"}
 mock_policy_displays := [?]cstring{"工位主屏 4K", "扩展屏"}
+mock_policy_display_choices := [?]Policy_Choice_View{{id="main-4k",label="工位主屏 4K"},{id="second-4k",label="扩展屏"}}
+mock_policy_ddc_host_choices := [?]Policy_Choice_View{{id="master-windows",label="本机"},{id="mac-mini-m4",label="Mac mini M4"},{id="arch-130",label="Arch Linux 130"}}
+mock_policy_remote_choices := [?]Policy_Choice_View{{id="mac-mini-m4",label="Mac mini M4"},{id="arch-130",label="Arch Linux 130"}}
 
 mock_quick_action_rows: [6]Quick_Action_View
 mock_clipboard_host_rows := [?]Clipboard_Host_View{
@@ -207,7 +210,7 @@ mock_policy_defaults :: proc(m: ^Mock) {
     copy_buffer(m.policy_rules[0].vid[:], "0DDA")
     copy_buffer(m.policy_rules[0].pid[:], "0001")
     m.policy_rules[0].action_count = 1
-    m.policy_rules[0].actions[0] = {kind = .Ddc_Switch, host_index = 0, display_index = 0}
+    m.policy_rules[0].actions[0] = {kind = .Ddc_Switch, host_index = 1, display_index = 0}
 
     copy_buffer(m.policy_rules[1].id[:], "unlock-wake")
     m.policy_rules[1].enabled = true
@@ -250,7 +253,7 @@ mock_policy_new_editor :: proc(m: ^Mock) {
     copy_buffer(m.policy_editor.vid[:], "0DDA")
     copy_buffer(m.policy_editor.pid[:], "0001")
     m.policy_editor.action_count = 1
-    m.policy_editor.actions[0] = {kind = .Ddc_Switch, host_index = 0, display_index = 0}
+    m.policy_editor.actions[0] = {kind = .Ddc_Switch, host_index = 1, display_index = 0}
     m.policy_editor.is_new = true
 }
 
@@ -377,6 +380,8 @@ mock_snapshot :: proc(m: ^Mock, endpoint_text: string, via_choice, bind_choice: 
     s.clipboard_settings_master = m.clip_master if m.agent_connected else false
     s.clipboard_settings_text = m.clip_text if m.agent_connected else false
     s.clipboard_settings_image = m.clip_image if m.agent_connected else false
+    s.clipboard_settings_auto_fetch = m.clip_auto_fetch
+    s.clipboard_settings_file_editable = m.agent_connected
     s.clipboard_settings_editable = m.agent_connected
     s.clipboard_settings_text_editable = m.agent_connected && m.clip_master
     s.clipboard_settings_image_editable = m.agent_connected && m.clip_master
@@ -401,6 +406,7 @@ mock_snapshot :: proc(m: ^Mock, endpoint_text: string, via_choice, bind_choice: 
         s.quick_actions = mock_quick_action_rows[:]
         mock_clipboard_host_rows[0].text = m.clip_master && m.clip_text
         mock_clipboard_host_rows[0].image = m.clip_master && m.clip_image
+        mock_clipboard_host_rows[0].file = m.clip_master && m.clip_auto_fetch
         mock_clipboard_host_rows[1].text = false
         mock_clipboard_host_rows[1].image = false
         s.clipboard_hosts = mock_clipboard_host_rows[:]
@@ -469,10 +475,15 @@ mock_snapshot :: proc(m: ^Mock, endpoint_text: string, via_choice, bind_choice: 
         action := &m.policy_editor.actions[i]
         host_index := clamp(action.host_index, 0, len(mock_policy_hosts)-1)
         display_index := clamp(action.display_index, 0, len(mock_policy_displays)-1)
+        host_label := mock_policy_hosts[host_index]
+        if action.kind == .Ddc_Switch {
+            host_index = clamp(action.host_index,0,len(mock_policy_ddc_host_choices)-1)
+            host_label = mock_policy_ddc_host_choices[host_index].label
+        }
         copy_buffer(m.policy_hook_scratch[i][:],string(cstring(&action.hook_name[0])))
         m.policy_action_views[i] = {
             kind = action.kind,
-            host = mock_policy_hosts[host_index],
+            host = host_label,
             display = mock_policy_displays[display_index],
             hook_name = cstring(&m.policy_hook_scratch[i][0]),
             host_index = host_index,
@@ -496,7 +507,11 @@ mock_snapshot :: proc(m: ^Mock, endpoint_text: string, via_choice, bind_choice: 
         is_new = m.policy_editor.is_new,
         selected_index = m.policy_selected,
         validation = validation,
+        editable = true,
         actions = m.policy_action_views[:m.policy_editor.action_count],
+        display_choices = mock_policy_display_choices[:],
+        ddc_host_choices = mock_policy_ddc_host_choices[:],
+        remote_host_choices = mock_policy_remote_choices[:],
     }
     return s
 }
@@ -650,7 +665,7 @@ mock_apply :: proc(m: ^Mock, i: Intent) {
     case .Policy_Draft_Add_Action:
         if m.policy_editor.action_count < MOCK_MAX_ACTIONS {
             idx := m.policy_editor.action_count
-            m.policy_editor.actions[idx] = {kind = .Ddc_Switch, host_index = 0, display_index = 0}
+            m.policy_editor.actions[idx] = {kind = .Ddc_Switch, host_index = 1, display_index = 0}
             m.policy_editor.action_count += 1
         }
     case .Policy_Draft_Remove_Action:
@@ -665,7 +680,12 @@ mock_apply :: proc(m: ^Mock, i: Intent) {
         }
     case .Policy_Draft_Set_Host:
         if i.action_index >= 0 && i.action_index < m.policy_editor.action_count {
-            m.policy_editor.actions[i.action_index].host_index = clamp(i.host_index, 0, len(mock_policy_hosts)-1)
+            action := &m.policy_editor.actions[i.action_index]
+            if action.kind == .Ddc_Switch {
+                action.host_index = clamp(i.host_index,0,len(mock_policy_ddc_host_choices)-1)
+            } else {
+                action.host_index = clamp(i.host_index,0,len(mock_policy_remote_choices)-1)
+            }
         }
     case .Policy_Draft_Set_Display:
         if i.action_index >= 0 && i.action_index < m.policy_editor.action_count {

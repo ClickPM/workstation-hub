@@ -72,6 +72,7 @@ onboard_left :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) -> Rect {
 }
 
 onboarding_close :: proc(l: Board_Layout, o: ^Overlay_View) {
+    if o.page == .Discover do discover_close_pair(o)
     if o.page == .Ssh && (l.state.onboarding.ssh.phase == .Running || l.state.onboarding.ssh.phase == .Needs_Confirmation) {
         l.emit({kind=.Bootstrap_Cancel})
     }

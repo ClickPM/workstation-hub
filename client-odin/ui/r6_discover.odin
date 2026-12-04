@@ -3,10 +3,49 @@ package ui
 
 import "core:fmt"
 import "core:strings"
+import "core:time"
 import im "wsui_deps:imgui"
 
 R6_Pair_Code_Alphabet :: "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
 R6_Pair_Code_Len :: 8
+
+discover_start_countdown :: proc(o: ^Overlay_View) {
+    if o == nil do return
+    o.discover_countdown_started_ms = i64(time.to_unix_nanoseconds(time.now())/1_000_000)
+}
+
+discover_countdown_seconds :: proc(o: ^Overlay_View) -> int {
+    if o == nil || o.discover_countdown_started_ms == 0 do return 0
+    now_ms := i64(time.to_unix_nanoseconds(time.now())/1_000_000)
+    elapsed := now_ms-o.discover_countdown_started_ms
+    if elapsed < 0 do return R6_Pair_Ttl
+    return max(0,R6_Pair_Ttl-int(elapsed/1000))
+}
+
+discover_clear_pair_code :: proc(o: ^Overlay_View) {
+    if o == nil do return
+    o.discover_pair_code = {}
+}
+
+discover_close_pair :: proc(o: ^Overlay_View) {
+    if o == nil do return
+    o.discover_pair_open = false
+    o.discover_pair_code = {}
+    o.discover_pair_alias = {}
+    o.discover_countdown_started_ms = 0
+}
+
+discover_select_pair_device :: proc(o: ^Overlay_View, index: int) {
+    if o == nil do return
+    selected := max(index,0)
+    if o.discover_selected != selected || !o.discover_pair_open {
+        o.discover_pair_code = {}
+        o.discover_pair_alias = {}
+        discover_start_countdown(o)
+    }
+    o.discover_selected = selected
+    o.discover_pair_open = true
+}
 
 valid_pair_code :: proc(code: string) -> bool {
     count := 0
@@ -161,12 +200,16 @@ discover_device_row :: proc(l: Board_Layout, o: ^Overlay_View, d: ^im.DrawList, 
     action := rect(action_x,action_y,action_w,sc(l,R6_Button_H))
     im.PushIDInt(i32(10000+index))
     if device.bound {
-        if onboard_button(l,"##discover-merge",action,action_label,.Sync_Arrows,false,true) {
+        merge_tip := l.state.discover.merge_message if l.state.discover.merge_message_error else nil
+        if onboard_button(l,"##discover-merge",action,action_label,.Sync_Arrows,false,true,merge_tip) {
             l.emit({kind=.Discover_Merge_Endpoints,discover_index=index})
         }
     } else if onboard_button(l,"##discover-pair",action,action_label,.Key,true,true) {
-        o.discover_pair_open = !o.discover_pair_open
-        if !o.discover_pair_open do o.discover_pair_code = {}
+        if o.discover_pair_open && o.discover_selected == index {
+            discover_close_pair(o)
+        } else {
+            discover_select_pair_device(o,index)
+        }
     }
     im.PopID()
     return row_h
@@ -237,6 +280,7 @@ discover_pair_card :: proc(l: Board_Layout, o: ^Overlay_View, d: ^im.DrawList, x
     text_clip(l,Rect{{terminal.min.x+sc(l,R6_Terminal_Pad_Left+Icon_Small_Size+R6_Tiny_Gap),terminal.min.y},{terminal.max.x-sc(l,R6_Terminal_Pad_Right+R6_Copy_Button),terminal.max.y}},{terminal.min.x+sc(l,R6_Terminal_Pad_Left+Icon_Small_Size+R6_Tiny_Gap),center_y(terminal)-sc(l,Endpoint_Text_Y)},l.colors.terminal_text,command,Small_Font_Size,l.view.mono_font)
     copy_r := rect(terminal.max.x-sc(l,R6_Terminal_Pad_Right+R6_Copy_Button),center_y(terminal)-sc(l,R6_Copy_Button*R6_Half),sc(l,R6_Copy_Button),sc(l,R6_Copy_Button))
     if onboard_button(l,"##copy-pair-command",copy_r,nil,.Copy,false,true,"复制命令") {
+        discover_start_countdown(o)
         l.emit({kind=.Discover_Copy_Pair_Command,text="ws pair open --ttl 120"})
     }
 
@@ -251,29 +295,32 @@ discover_pair_card :: proc(l: Board_Layout, o: ^Overlay_View, d: ^im.DrawList, x
     code_r := rect(fields_x,step2_y,fields_w if narrow else max(sc(l,R6_Pair_Code_Min),fields_w-sc(l,R6_Alias_W+R6_Confirm_W+R6_Cancel_W+R6_Small_Gap*3)),sc(l,R6_Field_H_Large))
     if r6_input(l,"##pair-code",code_r,&o.discover_pair_code[0],len(o.discover_pair_code),"XXXX-XXXX",code_border,sc(l,R6_Input_Right_Pad)) {
         o.discover_pair_code[9] = 0
+        discover_start_countdown(o)
     }
     if code_valid do draw_icon(l,d,{code_r.max.x-sc(l,R6_Code_Check_Right),center_y(code_r)},sc(l,Icon_Normal_Size),l.colors.ok,.Check)
-    discover_countdown(l,d,{code_r.max.x-sc(l,R6_Countdown_Right),center_y(code_r)},l.state.discover.pair_seconds_remaining)
+    seconds := discover_countdown_seconds(o)
+    discover_countdown(l,d,{code_r.max.x-sc(l,R6_Countdown_Right),center_y(code_r)},seconds)
 
     alias_x := code_r.max.x+sc(l,R6_Small_Gap) if !narrow else fields_x
     alias_y := code_r.min.y if !narrow else code_r.max.y+sc(l,R6_Small_Gap)
     alias_w := sc(l,R6_Alias_W) if !narrow else fields_w
     alias_r := rect(alias_x,alias_y,alias_w,sc(l,R6_Field_H_Large))
-    _ = r6_input(l,"##pair-alias",alias_r,&o.discover_pair_alias[0],len(o.discover_pair_alias),"备注名",l.colors.line)
+    if r6_input(l,"##pair-alias",alias_r,&o.discover_pair_alias[0],len(o.discover_pair_alias),"备注名",l.colors.line) {
+        discover_start_countdown(o)
+    }
     confirm_x := alias_r.max.x+sc(l,R6_Small_Gap) if !narrow else fields_x
     confirm_y := alias_r.min.y if !narrow else alias_r.max.y+sc(l,R6_Small_Gap)
     confirm_r := rect(confirm_x,confirm_y,sc(l,R6_Confirm_W),sc(l,R6_Field_H_Large))
-    can_confirm := code_valid && l.state.discover.pair_attempts_remaining > 0 && l.state.discover.pair_seconds_remaining > 0
+    can_confirm := code_valid && l.state.discover.pair_attempts_remaining > 0 && !l.state.discover.pairing
     if onboard_button(l,"##pair-confirm",confirm_r,"确认配对",.Shield,true,can_confirm,"请输入有效的 8 位 base32 配对码") {
-        l.emit({kind=.Discover_Pair_Cpace,discover_index=0,text=cstring(&o.discover_pair_code[0]),discover_alias=cstring(&o.discover_pair_alias[0])})
+        l.emit({kind=.Discover_Pair_Cpace,discover_index=o.discover_selected,text=cstring(&o.discover_pair_code[0]),discover_alias=cstring(&o.discover_pair_alias[0])})
         o.discover_pair_code = {}
     }
     cancel_x := confirm_r.max.x+sc(l,R6_Small_Gap) if !narrow else confirm_r.max.x+sc(l,R6_Small_Gap)
     cancel_y := confirm_r.min.y
     cancel_r := rect(cancel_x,cancel_y,sc(l,R6_Cancel_W),sc(l,R6_Field_H_Large))
     if onboard_button(l,"##pair-cancel",cancel_r,"取消",.Close,false,true) {
-        o.discover_pair_open = false
-        o.discover_pair_code = {}
+        discover_close_pair(o)
     }
 
     if l.state.discover.pair_message != nil {
@@ -323,7 +370,7 @@ draw_discover :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
         narrow := w < sc(l,R6_Narrow_Threshold)
         text_at(l,{x,y},l.colors.text,"局域网发现",Title_Font_Size,l.view.strong_font)
         scan_r := rect(x+w-sc(l,R6_Icon_Button_Size),y-sc(l,R6_Tiny_Gap),sc(l,R6_Icon_Button_Size),sc(l,R6_Icon_Button_Size))
-        if icon_button(l,"##discover-scan",scan_r,.Sync,"重新扫描",true,false) do l.emit({kind=.Discover_Scan})
+        if icon_button(l,"##discover-scan",scan_r,.Sync,"重新扫描",!l.state.discover.scanning,false) do l.emit({kind=.Discover_Scan})
         status_x := x if narrow else x+measure(l.view.strong_font,Title_Font_Size,"局域网发现").x+sc(l,R6_Gap)
         status_y := y+sc(l,Onboard_Title_H+R6_Tiny_Gap) if narrow else y
         status_w := measure(l.view.mono_font,Small_Font_Size,l.state.discover.service).x+sc(l,R6_Status_Pad_X*2+Icon_Small_Size+R6_Tiny_Gap)
@@ -336,7 +383,10 @@ draw_discover :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
             y += discover_device_row(l,o,cd,x,y,w,device,index)+sc(l,R6_Small_Gap)
         }
         if o.discover_pair_open && len(l.state.discover.devices) > 0 {
-            y += discover_pair_card(l,o,cd,x,y,w,l.state.discover.devices[0])+sc(l,R6_Card_Gap)
+            selected := clamp(o.discover_selected,0,len(l.state.discover.devices)-1)
+            if !l.state.discover.devices[selected].bound {
+                y += discover_pair_card(l,o,cd,x,y,w,l.state.discover.devices[selected])+sc(l,R6_Card_Gap)
+            }
         }
         im.SetCursorScreenPos(origin)
         im.Dummy({content.max.x-content.min.x,max(sc(l,Onboard_Content_Min_H),y-origin.y)})

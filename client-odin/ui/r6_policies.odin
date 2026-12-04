@@ -206,11 +206,12 @@ policy_row :: proc(l: Board_Layout, o: ^Overlay_View, d: ^im.DrawList, x, y, w: 
 
 policy_validation_pill :: proc(l: Board_Layout, d: ^im.DrawList, r: Rect, validation: Policy_Validation, message: cstring) {
     label := cstring("校验通过") if validation == .Valid else message
+    if validation == .Unknown do label = "尚待校验"
     if label == nil do label = "校验失败"
-    col := l.colors.ok if validation == .Valid else l.colors.err
+    col := l.colors.ok if validation == .Valid else (l.colors.muted if validation == .Unknown else l.colors.err)
     w := min(measure(nil,Small_Font_Size,label).x+sc(l,R6_Status_Pad_X*2+Icon_Small_Size+R6_Tiny_Gap),r.max.x-r.min.x)
     pill := rect(r.max.x-w,center_y(r)-sc(l,R6_Status_H*R6_Half),w,sc(l,R6_Status_H))
-    fill(d,pill,l.colors.ok_soft if validation == .Valid else l.colors.err_soft,sc(l,R6_Status_H*R6_Half))
+    fill(d,pill,l.colors.ok_soft if validation == .Valid else (l.colors.hover if validation == .Unknown else l.colors.err_soft),sc(l,R6_Status_H*R6_Half))
     draw_icon(l,d,{pill.min.x+sc(l,R6_Status_Pad_X)+sc(l,Icon_Small_Size*R6_Half),center_y(pill)},sc(l,Icon_Small_Size),col,.Check if validation == .Valid else .Warning)
     text_clip(l,pill,{pill.min.x+sc(l,R6_Status_Pad_X+Icon_Small_Size+R6_Tiny_Gap),center_y(pill)-sc(l,Endpoint_Text_Y)},col,label,Small_Font_Size)
 }
@@ -288,17 +289,24 @@ policy_action_row :: proc(l: Board_Layout, o: ^Overlay_View, d: ^im.DrawList, x,
     params_x := x if narrow else type_r.max.x+sc(l,R6_Policy_Action_Gap)
     params_y := y+sc(l,R6_Policy_Action_H+R6_Policy_Action_Gap) if narrow else y
     params_w := w if narrow else avail-type_w-sc(l,R6_Policy_Action_Gap)
-    host_labels := [?]cstring{"Mac mini M4","Arch Linux 130"}
-    display_labels := [?]cstring{"工位主屏 4K","扩展屏"}
+    remote_choices := l.state.policy_editor.remote_host_choices
+    display_choices := l.state.policy_editor.display_choices
+    ddc_choices := l.state.policy_editor.ddc_host_choices
+    host_labels := make([]cstring,len(remote_choices),context.temp_allocator)
+    display_labels := make([]cstring,len(display_choices),context.temp_allocator)
+    ddc_host_labels := make([]cstring,len(ddc_choices),context.temp_allocator)
+    for choice,i in remote_choices do host_labels[i] = choice.label
+    for choice,i in display_choices do display_labels[i] = choice.label
+    for choice,i in ddc_choices do ddc_host_labels[i] = choice.label
     if action.kind == .Ddc_Switch {
         half := (params_w-sc(l,R6_Policy_Action_Gap))*R6_Half
         display_r := rect(params_x,params_y,half,sc(l,R6_Policy_Action_H))
         host_r := rect(params_x+half+sc(l,R6_Policy_Action_Gap),params_y,half,sc(l,R6_Policy_Action_H))
         im.PushIDInt(i32(12100+index))
-        if policy_combo(l,o,"##policy-display",display_r,display_labels[:],&action.display_index) {
+        if policy_combo(l,o,"##policy-display",display_r,display_labels,&action.display_index) {
             l.emit({kind=.Policy_Draft_Set_Display,action_index=index,host_index=action.display_index})
         }
-        if policy_combo(l,o,"##policy-host",host_r,host_labels[:],&action.host_index) {
+        if policy_combo(l,o,"##policy-host",host_r,ddc_host_labels,&action.host_index) {
             l.emit({kind=.Policy_Draft_Set_Host,action_index=index,host_index=action.host_index})
         }
         im.PopID()
@@ -308,7 +316,7 @@ policy_action_row :: proc(l: Board_Layout, o: ^Overlay_View, d: ^im.DrawList, x,
         host_r := rect(params_x,params_y,host_w,sc(l,R6_Policy_Action_H))
         hook_r := rect(params_x+host_w+sc(l,R6_Policy_Action_Gap),params_y,params_w-host_w-sc(l,R6_Policy_Action_Gap),sc(l,R6_Policy_Action_H))
         im.PushIDInt(i32(12200+index))
-        if policy_combo(l,o,"##policy-hook-host",host_r,host_labels[:],&action.host_index) {
+        if policy_combo(l,o,"##policy-hook-host",host_r,host_labels,&action.host_index) {
             l.emit({kind=.Policy_Draft_Set_Host,action_index=index,host_index=action.host_index})
         }
         if r6_input(l,"##policy-hook",hook_r,&action.hook_name[0],len(action.hook_name),"hook 名称",l.colors.line,sc(l,R6_Policy_Hook_Badge_W+R6_Field_Pad_X)) {
@@ -321,7 +329,7 @@ policy_action_row :: proc(l: Board_Layout, o: ^Overlay_View, d: ^im.DrawList, x,
     } else {
         host_r := rect(params_x,params_y,params_w,sc(l,R6_Policy_Action_H))
         im.PushIDInt(i32(12300+index))
-        if policy_combo(l,o,"##policy-target-host",host_r,host_labels[:],&action.host_index) {
+        if policy_combo(l,o,"##policy-target-host",host_r,host_labels,&action.host_index) {
             l.emit({kind=.Policy_Draft_Set_Host,action_index=index,host_index=action.host_index})
         }
         im.PopID()
@@ -338,11 +346,30 @@ policy_editor_height :: proc(l: Board_Layout, o: ^Overlay_View, w: f32) -> f32 {
     return h
 }
 
-policy_warning :: proc(l: Board_Layout, d: ^im.DrawList, r: Rect, host: cstring) {
+policy_overlay_sleep_host :: proc(l: Board_Layout, o: ^Overlay_View) -> cstring {
+    draft := policy_overlay_draft(o)
+    for i in 0..<draft.action_count {
+        if draft.actions[i].kind != .Display_Sleep do continue
+        choices := l.state.policy_editor.remote_host_choices
+        if len(choices) == 0 do return "远端主机"
+        idx := clamp(draft.actions[i].host_index,0,len(choices)-1)
+        return choices[idx].label
+    }
+    return "远端主机"
+}
+
+policy_warning :: proc(l: Board_Layout, d: ^im.DrawList, r: Rect, host: cstring, requires_auth, remote_allowed: bool) {
     fill(d,r,l.colors.warn_soft,sc(l,R6_Field_Radius))
     stroke(d,r,alpha(l.colors.warn,Accent_Outline_Alpha),sc(l,R6_Field_Radius),sc(l,Hairline))
     draw_icon(l,d,{r.min.x+sc(l,R6_Policy_Warning_Pad_X)+sc(l,Icon_Small_Size*R6_Half),center_y(r)},sc(l,Icon_Small_Size),l.colors.warn,.Lock)
     text := fmt.tprintf("熄屏不会锁定远端系统；需在 %s 的 daemon.toml 启用 allow_remote_display_sleep = true。",string(host))
+    if requires_auth {
+        if remote_allowed {
+            text = "熄屏不会锁定远端系统；远端熄屏授权已确认。"
+        } else {
+            text = fmt.tprintf("熄屏不会锁定远端系统；远端熄屏尚未授权，请先在 %s 的 daemon.toml 启用 allow_remote_display_sleep = true。",string(host))
+        }
+    }
     text_c,err := strings.clone_to_cstring(text,context.temp_allocator)
     if err == nil {
         text_clip(l,r,{r.min.x+sc(l,R6_Policy_Warning_Pad_X+Icon_Small_Size+R6_Tiny_Gap),center_y(r)-sc(l,Endpoint_Text_Y)},l.colors.text,text_c,Small_Font_Size)
@@ -373,7 +400,8 @@ policy_editor_card :: proc(l: Board_Layout, o: ^Overlay_View, d: ^im.DrawList, x
         l.emit({kind=.Policy_Draft_Update,policy_field=.Enabled,enabled=o.policy_enabled})
     }
     draft := policy_overlay_draft(o)
-    validation,message := policy_validate_draft(&draft)
+    validation := l.state.policy_editor.validation
+    message := l.state.policy_editor.validation_message
     validation_r := Rect{{id_r.max.x+sc(l,R6_Small_Gap),py},{card.max.x-sc(l,R6_Card_Pad_X),py+sc(l,R6_Field_H)}}
     if narrow {
         validation_r = Rect{{px,py+sc(l,R6_Field_H+R6_Tiny_Gap)},{card.max.x-sc(l,R6_Card_Pad_X),py+sc(l,R6_Field_H*2+R6_Tiny_Gap)}}
@@ -417,7 +445,7 @@ policy_editor_card :: proc(l: Board_Layout, o: ^Overlay_View, d: ^im.DrawList, x
     }
     if policy_draft_has_display_sleep(&draft) {
         warning := rect(actions_x,action_y,actions_w,sc(l,R6_Policy_Warning_Min_H))
-        policy_warning(l,d,warning,policy_draft_display_sleep_host(&draft))
+        policy_warning(l,d,warning,policy_overlay_sleep_host(l,o),l.state.policy_editor.requires_remote_sleep_auth,l.state.policy_editor.remote_sleep_allowed)
         action_y += sc(l,R6_Policy_Warning_Min_H+R6_Policy_Grid_Gap_Y)
     }
     add_label := cstring("添加动作")
@@ -444,7 +472,7 @@ policy_editor_card :: proc(l: Board_Layout, o: ^Overlay_View, d: ^im.DrawList, x
         l.emit({kind=.Policy_Draft_Reset})
         o.policy_synced = false
     }
-    if onboard_button(l,"##policy-save",save_r,"保存并热生效",.Check,true,true) {
+    if onboard_button(l,"##policy-save",save_r,"保存并热生效",.Check,true,l.state.policy_editor.editable && !l.state.policy_editor.busy,"当前 Agent 不提供完整规则或操作正在进行") {
         l.emit({kind=.Policy_Put,policy_draft=policy_intent_from_overlay(o)})
         o.policy_synced = false
     }

@@ -84,6 +84,7 @@ hide_to_tray :: proc() {
         return
     }
     app.hidden = true
+    sync_discover_timer()
     if !app.use_mock {
         ipc.live_client_set_hidden(&app.live, true)
     }
@@ -109,6 +110,7 @@ show_from_tray :: proc() {
     }
     app.minimized = false
     app.resize_pending = true
+    sync_discover_timer()
     mark_dirty()
 }
 
@@ -238,6 +240,11 @@ window_wndproc :: proc "system" (hwnd: win32.HWND, msg: win32.UINT, wparam: win3
         return 0
     case win32.WM_ERASEBKGND:
         return 1
+    case win32.WM_TIMER:
+        if wparam == win32.WPARAM(DISCOVER_TIMER_ID) && app.overlay.page == .Discover {
+            mark_dirty()
+        }
+        return 0
     case win32.WM_PAINT:
         ps: win32.PAINTSTRUCT
         win32.BeginPaint(hwnd, &ps)
@@ -271,6 +278,10 @@ window_wndproc :: proc "system" (hwnd: win32.HWND, msg: win32.UINT, wparam: win3
         }
         return 0
     case win32.WM_DESTROY:
+        if app.discover_timer_active {
+            win32.KillTimer(hwnd,DISCOVER_TIMER_ID)
+            app.discover_timer_active = false
+        }
         window_remove_tray()
         app.hwnd = nil
         win32.PostQuitMessage(0)

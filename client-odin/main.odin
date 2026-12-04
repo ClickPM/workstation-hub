@@ -42,10 +42,12 @@ App :: struct {
     recovery_pending_present: bool,
     frame_ready: bool,
     test_window: bool,
+    discover_timer_active: bool,
 }
 app: App
 
 Window_Action :: enum { Minimize, Maximize_Toggle, Close }
+DISCOVER_TIMER_ID :: win32.UINT_PTR(1)
 
 request_window_action :: proc(action: Window_Action) {
     if app.hwnd == nil {
@@ -71,8 +73,33 @@ mark_dirty :: proc(frames := 2) {
     app.dirty_frames = max(app.dirty_frames, frames)
 }
 
+sync_discover_timer :: proc() {
+    wanted := app.overlay.page == .Discover && window_visible_for_render()
+    if wanted && !app.discover_timer_active {
+        app.discover_timer_active = win32.SetTimer(app.hwnd,DISCOVER_TIMER_ID,1000,nil) != 0
+    } else if !wanted && app.discover_timer_active {
+        win32.KillTimer(app.hwnd,DISCOVER_TIMER_ID)
+        app.discover_timer_active = false
+    }
+}
+
 draw_board :: proc() {
     old_page := app.overlay.page
+    if !app.use_mock && old_page != .Discover && app.overlay.page == .Discover {
+        ipc.live_discover_open(&app.live)
+    }
+    if !app.use_mock && old_page != .Policies && app.overlay.page == .Policies {
+        ipc.live_policy_editor_open(&app.live)
+    }
+    if !app.use_mock && ipc.live_take_discover_pair_completed(&app.live) {
+        ui.discover_close_pair(&app.overlay)
+    }
+    if !app.use_mock && ipc.live_take_discover_pair_code_clear(&app.live) {
+        ui.discover_clear_pair_code(&app.overlay)
+    }
+    if !app.use_mock && ipc.live_policy_editor_ack_sync(&app.live) {
+        app.overlay.policy_synced = false
+    }
     if !app.use_mock && app.overlay.page == .Ssh && ipc.live_open_bootstrapped_endpoints(&app.live) {
         ui.reset_endpoint_draft(&app.overlay)
         ui.open_overlay(&app.overlay,.Endpoints)
@@ -87,6 +114,7 @@ draw_board :: proc() {
         overlay = &app.overlay,
     }
     ui.draw(state, view, handle_ui_intent)
+    sync_discover_timer()
     if !app.use_mock {
         ipc.live_update_policy_preflight(&app.live, state.nav == .Overview && state.has_policies && app.overlay.page == .None)
     }
@@ -97,6 +125,9 @@ draw_board :: proc() {
     if !app.use_mock && old_page == .Ssh && app.overlay.page == .None {
         ipc.live_client_handle_intent(&app.live,{kind=.Bootstrap_Cancel})
         ipc.live_bootstrap_dialog_closed(&app.live)
+    }
+    if !app.use_mock && old_page == .Discover && app.overlay.page != .Discover {
+        ui.discover_close_pair(&app.overlay)
     }
     if !app.use_mock && old_page == .Endpoints && app.overlay.page != .Endpoints {
         ipc.live_close_endpoints(&app.live)
@@ -133,7 +164,10 @@ handle_ui_intent :: proc(intent: ui.Intent) {
             im.SetClipboardText(intent.text)
         }
     case .Discover_Copy_Pair_Command:
-        if string(intent.text) == "ws pair open --ttl 120" do im.SetClipboardText(intent.text)
+        if string(intent.text) == "ws pair open --ttl 120" {
+            im.SetClipboardText(intent.text)
+            if !app.use_mock do ipc.live_discover_pair_window_reopened(&app.live)
+        }
     case:
         if app.use_mock {
             ui.mock_apply(&app.mock, intent)

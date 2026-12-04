@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package ipc
+
+import "core:strings"
+import "core:testing"
+import ui "../ui"
+
+r6_policy_summary_fixture :: proc(id, trigger: string, enabled: bool) -> []u8 {
+	w := cbor_writer_init(context.temp_allocator)
+	cbor_write_map(&w, 8)
+	cbor_write_text(&w, "id"); cbor_write_text(&w, id)
+	cbor_write_text(&w, "trigger"); cbor_write_text(&w, trigger)
+	cbor_write_text(&w, "actions_count"); cbor_write_uint(&w, 1)
+	cbor_write_text(&w, "enabled"); cbor_write_bool(&w, enabled)
+	cbor_write_text(&w, "coalesce_ms"); cbor_write_uint(&w, 250)
+	cbor_write_text(&w, "last_triggered_at"); cbor_write_text(&w, "2026-12-04T10:30:00Z")
+	cbor_write_text(&w, "actions"); cbor_write_array(&w, 1); cbor_write_text(&w, "ddc_switch")
+	cbor_write_text(&w, "action_specs"); cbor_write_array(&w, 1)
+	cbor_write_map(&w, 3)
+	cbor_write_text(&w, "type"); cbor_write_text(&w, "ddc_switch")
+	cbor_write_text(&w, "monitor_id"); cbor_write_text(&w, "main-4k")
+	cbor_write_text(&w, "target_host"); cbor_write_text(&w, "mac-1")
+	return w.buf[:]
+}
+
+r6_policy_test_client :: proc() -> (c: Live_Client) {
+	c = bootstrap_test_client()
+	append(&c.hosts, Host_Summary{id = clone_str("mac-1"), label = clone_str("Mac mini M4"), os = .Macos, enabled = true, state = .Active})
+	append(&c.hosts, Host_Summary{id = clone_str("arch-1"), label = clone_str("Arch Linux 130"), os = .Linux, enabled = true, state = .Active})
+	append(&c.displays, Display_State{host_id = clone_str("master-windows"), monitor_id = clone_str("main-4k"), label = clone_str("工位主屏 4K")})
+	append(&c.displays, Display_State{host_id = clone_str("master-windows"), monitor_id = clone_str("second-4k"), label = clone_str("扩展屏")})
+	return c
+}
+
+@(test)
+r6_policy_action_specs_lid_and_snapshot_candidates :: proc(t: ^testing.T) {
+	r := cbor_reader_init(r6_policy_summary_fixture("lid-switch", "master_lid_closed", true))
+	policy, ok := decode_policy_state(&r)
+	testing.expect(t, ok && r.pos == len(r.data), "policy summary decodes")
+	testing.expect_value(t, policy.trigger, Policy_Trigger.Lid_Closed)
+	testing.expect(t, policy.has_action_specs, "full action specs present")
+	testing.expect_value(t, len(policy.action_specs), 1)
+	testing.expect_value(t, policy.action_specs[0].monitor_id, "main-4k")
+	testing.expect_value(t, policy.action_specs[0].target_host, "mac-1")
+	testing.expect_value(t, policy.coalesce_ms, u64(250))
+
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	c.has_policies_topic = true
+	append(&c.policies, policy)
+	policy_editor_load_state(&c, &c.policies[0])
+	s := live_client_snapshot(&c)
+	testing.expect_value(t, len(s.policies), 1)
+	testing.expect_value(t, s.policies[0].trigger, "本机合盖")
+	testing.expect_value(t, s.policies[0].last_triggered, "2026-12-04T10:30:00Z")
+	testing.expect_value(t, len(s.policy_editor.display_choices), 2)
+	testing.expect_value(t, s.policy_editor.display_choices[0].label, "工位主屏 4K")
+	testing.expect_value(t, len(s.policy_editor.ddc_host_choices), 3)
+	testing.expect_value(t, s.policy_editor.ddc_host_choices[0].id, "master-windows")
+	testing.expect_value(t, s.policy_editor.ddc_host_choices[1].label, "Mac mini M4")
+	testing.expect_value(t, len(s.policy_editor.remote_host_choices), 2)
+	testing.expect_value(t, s.policy_editor.actions[0].host_index, 1)
+	testing.expect_value(t, s.policy_editor.actions[0].display_index, 0)
+}
+
+@(test)
+r6_policy_validate_codec_auth_hint_and_save_failure_preserves_draft :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	policy_editor_new(&c)
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+
+	live_policy_editor_update(&c, ui.Intent{policy_field = .Id, text = "usb-switch"})
+	testing.expect(t, c.policy_editor.validating, "form edit triggers validation")
+	testing.expect_value(t, len(cap.frames), 1)
+	valid := cbor_writer_init(context.temp_allocator)
+	cbor_write_map(&valid, 3)
+	cbor_write_text(&valid, "valid"); cbor_write_bool(&valid, true)
+	cbor_write_text(&valid, "errors"); cbor_write_array(&valid, 0)
+	cbor_write_text(&valid, "requires_remote_sleep_auth"); cbor_write_bool(&valid, false)
+	live_handle_response(&c, Response_Envelope{request_id = c.policy_editor.validate_request, method = "policy.validate", ok = true, result_raw = valid.buf[:]})
+	testing.expect_value(t, c.policy_editor.validation, Policy_Validation_State.Valid)
+
+	delete(c.policy_editor.debounce_text); c.policy_editor.debounce_text = clone_str("300")
+	delete(c.policy_editor.vid_text); c.policy_editor.vid_text = clone_str("0DDA")
+	delete(c.policy_editor.pid_text); c.policy_editor.pid_text = clone_str("0001")
+	live_policy_editor_validate(&c)
+	testing.expect_value(t, len(cap.frames), 2)
+	method, _, params, decoded := decode_request_envelope(cap.frames[1])
+	testing.expect(t, decoded && method == "policy.validate", "validate method")
+	rule_raw, rule_ok := request_param_raw(params, "rule")
+	testing.expect(t, rule_ok, "rule payload present")
+	rule_id, _ := request_param_text(rule_raw, "id")
+	trigger, _ := request_param_text(rule_raw, "trigger")
+	match, _ := request_param_text(rule_raw, "match_vid_pid")
+	coalesce, _ := request_param_uint(rule_raw, "coalesce_ms")
+	testing.expect_value(t, rule_id, "usb-switch")
+	testing.expect_value(t, trigger, "master_usb_arrived")
+	testing.expect_value(t, match, "VID_0DDA&PID_0001")
+	testing.expect_value(t, coalesce, u64(300))
+	original, has_original := request_param_text(params, "original_id")
+	testing.expect(t, !has_original && len(original) == 0, "new rule omits original id")
+
+	auth := cbor_writer_init(context.temp_allocator)
+	cbor_write_map(&auth, 4)
+	cbor_write_text(&auth, "valid"); cbor_write_bool(&auth, true)
+	cbor_write_text(&auth, "errors"); cbor_write_array(&auth, 0)
+	cbor_write_text(&auth, "requires_remote_sleep_auth"); cbor_write_bool(&auth, true)
+	cbor_write_text(&auth, "remote_sleep_allowed"); cbor_write_bool(&auth, false)
+	live_handle_response(&c, Response_Envelope{request_id = c.policy_editor.validate_request, method = "policy.validate", ok = true, result_raw = auth.buf[:]})
+	testing.expect(t, c.policy_editor.requires_remote_sleep_auth && !c.policy_editor.remote_sleep_allowed, "remote auth hint projected")
+
+	enabled_before := c.policy_editor.draft.enabled
+	live_policy_editor_put(&c)
+	testing.expect_value(t, len(cap.frames), 3)
+	put_method, _, put_params, put_decoded := decode_request_envelope(cap.frames[2])
+	testing.expect(t, put_decoded && put_method == "policy.put", "put method")
+	live_handle_response(&c, Response_Envelope{request_id = c.policy_editor.request, method = "policy.put", ok = false, err_code = "not_supported"})
+	testing.expect_value(t, c.policy_editor.draft.enabled, enabled_before)
+	testing.expect(t, c.policy_editor.dirty && !c.policy_editor.saving, "failed save preserves dirty draft")
+	testing.expect(t, strings.contains(c.policy_editor.message, "草稿已保留"), "safe save failure message")
+}
+
+@(test)
+r6_policy_put_success_delete_and_reload_regression :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	r := cbor_reader_init(r6_policy_summary_fixture("usb-switch", "master_usb_arrived", true))
+	policy, ok := decode_policy_state(&r)
+	testing.expect(t, ok, "policy fixture")
+	append(&c.policies, policy)
+	policy_editor_load_state(&c, &c.policies[0])
+	c.policy_editor.draft.enabled = false
+	c.policy_editor.dirty = true
+	cap: Captured_Frames
+	defer delete(cap.frames)
+	c.test_send_fn = capture_test_send
+	c.test_send_ctx = &cap
+
+	live_policy_editor_put(&c)
+	testing.expect_value(t, len(cap.frames), 1)
+	method, _, params, decoded := decode_request_envelope(cap.frames[0])
+	testing.expect(t, decoded && method == "policy.put", "put method")
+	original, has_original := request_param_text(params, "original_id")
+	testing.expect(t, has_original && original == "usb-switch", "update carries original id")
+	summary := r6_policy_summary_fixture("usb-switch", "master_usb_arrived", false)
+	live_handle_response(&c, Response_Envelope{request_id = c.policy_editor.request, method = "policy.put", ok = true, result_raw = summary})
+	testing.expect(t, !c.policy_editor.dirty && !c.policy_editor.is_new && !c.policy_editor.draft.enabled, "saved snapshot becomes editor baseline")
+	testing.expect(t, c.policy_editor.sync_requested, "editor sync requested")
+
+	c.policy_editor.draft.enabled = true
+	live_policy_editor_reset(&c)
+	testing.expect(t, !c.policy_editor.draft.enabled, "reset restores saved snapshot")
+
+	live_policy_editor_delete(&c, 0)
+	testing.expect_value(t, len(cap.frames), 2)
+	delete_method, _, delete_params, delete_decoded := decode_request_envelope(cap.frames[1])
+	testing.expect(t, delete_decoded && delete_method == "policy.delete", "delete method")
+	delete_id, _ := request_param_text(delete_params, "id")
+	testing.expect_value(t, delete_id, "usb-switch")
+	deleted := cbor_writer_init(context.temp_allocator)
+	cbor_write_map(&deleted, 1)
+	cbor_write_text(&deleted, "deleted"); cbor_write_bool(&deleted, true)
+	live_handle_response(&c, Response_Envelope{request_id = c.policy_editor.request, method = "policy.delete", ok = true, result_raw = deleted.buf[:]})
+	testing.expect_value(t, len(c.policies), 0)
+	testing.expect(t, c.policy_editor.is_new, "empty policy list opens new draft")
+
+	live_policy_editor_reload(&c)
+	testing.expect_value(t, len(cap.frames), 3)
+	reload_method, _, reload_params, reload_decoded := decode_request_envelope(cap.frames[2])
+	testing.expect(t, reload_decoded && reload_method == "policy.reload", "reload method")
+	reload_len, reload_map_ok := request_param_map_len(reload_params)
+	testing.expect(t, reload_map_ok && reload_len == 0, "reload params empty")
+	reloaded := cbor_writer_init(context.temp_allocator)
+	cbor_write_map(&reloaded, 1)
+	cbor_write_text(&reloaded, "rules_loaded"); cbor_write_uint(&reloaded, 0)
+	live_handle_response(&c, Response_Envelope{request_id = c.policy_editor.request, method = "policy.reload", ok = true, result_raw = reloaded.buf[:]})
+	testing.expect(t, !c.policy_editor.reloading, "reload completed")
+}

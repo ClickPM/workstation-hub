@@ -42,6 +42,7 @@ clipboard_file_state_label :: proc(state: Clipboard_File_State) -> cstring {
     case .Pulling: return "拉取中"
     case .Completed: return "已完成"
     case .Failed: return "失败"
+    case .Expired: return "已过期"
     }
     return ""
 }
@@ -49,7 +50,7 @@ clipboard_file_state_label :: proc(state: Clipboard_File_State) -> cstring {
 clipboard_file_state_color :: proc(l: Board_Layout, state: Clipboard_File_State) -> u32 {
     switch state {
     case .Completed: return l.colors.ok
-    case .Failed: return l.colors.err
+    case .Failed, .Expired: return l.colors.err
     case .Pulling: return l.colors.accent
     case .Pending: return l.colors.muted
     }
@@ -66,7 +67,7 @@ clipboard_file_action :: proc(l: Board_Layout, id: cstring, r: Rect, state: Clip
     icon := Icon.Download
     if state == .Pulling do icon = .Sync
     if state == .Completed do icon = .Check
-    if state == .Failed do icon = .Warning
+    if state == .Failed || state == .Expired do icon = .Warning
     draw_icon(l,d,{center_x(r),center_y(r)},sc(l,Icon_Small_Size),clipboard_file_state_color(l,state),icon)
     return st.pressed
 }
