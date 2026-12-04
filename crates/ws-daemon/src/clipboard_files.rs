@@ -382,7 +382,11 @@ impl FileCache {
         self.prepare()?;
         let dir = self.offer_dir(offer.offer_id);
         validate_directory_path(&dir)?;
+        let published = self.is_published(offer.offer_id)?;
         let matches = dir.is_dir() && self.metadata_matches(&dir, offer);
+        if published && !matches {
+            return Err(ClipboardFileError::Integrity);
+        }
         if dir.exists() && !matches {
             fs::remove_dir_all(&dir).map_err(|error| ClipboardFileError::Io(error.to_string()))?;
         }
@@ -402,10 +406,14 @@ impl FileCache {
     ) -> Result<bool, ClipboardFileError> {
         let dir = self.offer_dir(offer_id);
         validate_directory_path(&dir)?;
+        let files = files_dir(&dir);
+        validate_directory_path(&files)?;
         if !self.is_published(offer_id)? {
             return Ok(false);
         }
-        let files = files_dir(&dir);
+        if !self.metadata_matches(&dir, offer) {
+            return Err(ClipboardFileError::Integrity);
+        }
         for entry in &offer.entries {
             let path = files.join(&entry.name);
             match fs::symlink_metadata(&path) {
@@ -439,6 +447,28 @@ impl FileCache {
             return Ok(true);
         }
         self.published_marker_matches(offer_id)
+    }
+
+    fn forget_published_offer(&self, path: &Path) {
+        let Some(hex) = path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        if hex.len() != 32
+            || !hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return;
+        }
+        let mut bytes = [0u8; 16];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
+                .expect("validated offer id hex");
+        }
+        self.published
+            .lock()
+            .expect("published clipboard offers")
+            .remove(&OfferId::from(bytes));
     }
 
     /// 原子记录已实际发布到 OS 剪贴板的 offer。
@@ -502,10 +532,11 @@ impl FileCache {
     ) -> Result<(), ClipboardFileError> {
         let dir = self.offer_dir(offer_id);
         validate_directory_path(&dir)?;
+        let files = files_dir(&dir);
+        validate_directory_path(&files)?;
         if self.is_published(offer_id)? || !dir.exists() {
             return Ok(());
         }
-        let files = files_dir(&dir);
         for entry in &offer.entries {
             let target = files.join(&entry.name);
             match fs::symlink_metadata(&target) {
@@ -528,6 +559,7 @@ impl FileCache {
     pub fn discard_unpublished(&self, offer_id: OfferId) -> Result<(), ClipboardFileError> {
         let dir = self.offer_dir(offer_id);
         validate_directory_path(&dir)?;
+        validate_directory_path(&files_dir(&dir))?;
         if self.is_published(offer_id)? {
             return Ok(());
         }
@@ -553,6 +585,7 @@ impl FileCache {
     ) -> Result<u64, ClipboardFileError> {
         let dir = self.prepare_offer_metadata(offer)?;
         let files = files_dir(&dir);
+        validate_directory_path(&files)?;
         validate_file_batch(
             &offer.entries,
             &files,
@@ -582,6 +615,7 @@ impl FileCache {
         let dir = self.offer_dir(offer_id);
         validate_directory_path(&dir)?;
         let files = files_dir(&dir);
+        validate_directory_path(&files)?;
         validate_file_batch(
             &offer.entries,
             &files,
@@ -700,6 +734,7 @@ impl FileCache {
             if expired {
                 fs::remove_dir_all(&path)
                     .map_err(|error| ClipboardFileError::Io(error.to_string()))?;
+                self.forget_published_offer(&path);
                 total = total.saturating_sub(size);
             } else {
                 retained.push((path, size, modified));
@@ -712,6 +747,7 @@ impl FileCache {
                 break;
             }
             fs::remove_dir_all(&path).map_err(|error| ClipboardFileError::Io(error.to_string()))?;
+            self.forget_published_offer(&path);
             total = total.saturating_sub(size);
         }
         Ok(())
@@ -824,7 +860,8 @@ mod tests {
             entries: vec![entry("a.bin", 2), entry("b.bin", 2)],
             image: None,
         };
-        let dir = cache.prepare_offer(offer.offer_id).unwrap();
+        assert_eq!(cache.resume_offset(offer.offer_id, &offer).unwrap(), 0);
+        let dir = cache.offer_dir(offer.offer_id);
         let files = files_dir(&dir);
         fs::write(files.join("a.bin.part"), b"aa").unwrap();
         fs::write(files.join("b.bin.part"), b"bb").unwrap();
@@ -836,7 +873,8 @@ mod tests {
         // 模拟首次 publish_files 失败：清理未发布最终文件，重试从 0 重新接收并再次发布。
         cache.discard_unpublished(offer.offer_id).unwrap();
         assert!(!cache.is_complete(offer.offer_id, &offer).unwrap());
-        let dir = cache.prepare_offer(offer.offer_id).unwrap();
+        assert_eq!(cache.resume_offset(offer.offer_id, &offer).unwrap(), 0);
+        let dir = cache.offer_dir(offer.offer_id);
         let files = files_dir(&dir);
         fs::write(files.join("a.bin.part"), b"aa").unwrap();
         fs::write(files.join("b.bin.part"), b"bb").unwrap();
@@ -999,7 +1037,8 @@ mod tests {
             entries: vec![entry("a.bin", 4)],
             image: None,
         };
-        let dir = cache.prepare_offer(offer.offer_id).unwrap();
+        assert_eq!(cache.resume_offset(offer.offer_id, &offer).unwrap(), 0);
+        let dir = cache.offer_dir(offer.offer_id);
         let files = files_dir(&dir);
         fs::write(files.join("a.bin.part"), b"abcd").unwrap();
         cache
@@ -1014,6 +1053,151 @@ mod tests {
             .remove_unpublished_finals(offer.offer_id, &offer)
             .unwrap();
         assert_eq!(fs::read(files.join("a.bin")).unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn files_directory_symlink_is_rejected_before_read_or_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(
+            std::fs::canonicalize(temp.path())
+                .unwrap()
+                .join("clip-cache"),
+            HostId::from_bytes([0xa1; 32]),
+        );
+        let offer = ClipOffer {
+            offer_id: OfferId::from([21; 16]),
+            origin: ClipboardOrigin::Windows,
+            seq: 1,
+            kind: ClipboardKind::File,
+            mimes: vec![FILES_MIME.to_owned()],
+            total_bytes: 4,
+            entries: vec![entry("a.bin", 4)],
+            image: None,
+        };
+        let dir = cache.prepare_offer(offer.offer_id).unwrap();
+        let files = files_dir(&dir);
+        let external = temp.path().join("external");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("a.bin"), b"keep").unwrap();
+        fs::remove_dir(&files).unwrap();
+        std::os::unix::fs::symlink(&external, &files).unwrap();
+
+        assert_eq!(
+            cache.remove_unpublished_finals(offer.offer_id, &offer),
+            Err(ClipboardFileError::UnsafePath)
+        );
+        cache.mark_published_in_memory(offer.offer_id);
+        assert_eq!(
+            cache.is_complete(offer.offer_id, &offer),
+            Err(ClipboardFileError::UnsafePath)
+        );
+        assert_eq!(
+            cache.finalize_offer_with_marker(offer.offer_id, &offer, |_| Ok(())),
+            Err(ClipboardFileError::UnsafePath)
+        );
+        assert_eq!(fs::read(external.join("a.bin")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn published_offer_identity_conflicts_never_rewrite_published_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(
+            std::fs::canonicalize(temp.path())
+                .unwrap()
+                .join("clip-cache"),
+            HostId::from_bytes([0xa2; 32]),
+        );
+        let offer = ClipOffer {
+            offer_id: OfferId::from([22; 16]),
+            origin: ClipboardOrigin::Windows,
+            seq: 1,
+            kind: ClipboardKind::File,
+            mimes: vec![FILES_MIME.to_owned()],
+            total_bytes: 4,
+            entries: vec![ClipEntry {
+                name: "a.bin".into(),
+                size: 4,
+                mtime: 100,
+            }],
+            image: None,
+        };
+        assert_eq!(cache.resume_offset(offer.offer_id, &offer).unwrap(), 0);
+        let dir = cache.offer_dir(offer.offer_id);
+        let files = files_dir(&dir);
+        fs::write(files.join("a.bin.part"), b"abcd").unwrap();
+        cache
+            .finalize_offer_with_marker(offer.offer_id, &offer, |_| Ok(()))
+            .unwrap();
+        cache.mark_published(offer.offer_id).unwrap();
+        assert!(cache.is_complete(offer.offer_id, &offer).unwrap());
+
+        let mut changed_seq = offer.clone();
+        changed_seq.seq = 2;
+        let mut changed_size = offer.clone();
+        changed_size.entries[0].size = 5;
+        changed_size.total_bytes = 5;
+        let mut changed_mtime = offer.clone();
+        changed_mtime.entries[0].mtime = 101;
+        let mut changed_name = offer.clone();
+        changed_name.entries[0].name = "other.bin".into();
+        for changed in [changed_seq, changed_size, changed_mtime, changed_name] {
+            assert_eq!(
+                cache.is_complete(offer.offer_id, &changed),
+                Err(ClipboardFileError::Integrity)
+            );
+            assert_eq!(
+                cache.resume_offset(offer.offer_id, &changed),
+                Err(ClipboardFileError::Integrity)
+            );
+            assert_eq!(fs::read(files.join("a.bin")).unwrap(), b"abcd");
+        }
+        cache.published.lock().unwrap().clear();
+        assert!(cache.is_complete(offer.offer_id, &offer).unwrap());
+        let mut disk_conflict = offer.clone();
+        disk_conflict.seq = 3;
+        assert_eq!(
+            cache.resume_offset(offer.offer_id, &disk_conflict),
+            Err(ClipboardFileError::Integrity)
+        );
+        assert_eq!(fs::read(files.join("a.bin")).unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn lru_eviction_removes_published_memory_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = FileCache::new(
+            std::fs::canonicalize(temp.path())
+                .unwrap()
+                .join("clip-cache"),
+            HostId::from_bytes([0xa3; 32]),
+        );
+        let offer = ClipOffer {
+            offer_id: OfferId::from([23; 16]),
+            origin: ClipboardOrigin::Windows,
+            seq: 1,
+            kind: ClipboardKind::File,
+            mimes: vec![FILES_MIME.to_owned()],
+            total_bytes: 4,
+            entries: vec![entry("a.bin", 4)],
+            image: None,
+        };
+        let dir = cache.prepare_offer(offer.offer_id).unwrap();
+        let file = files_dir(&dir).join("a.bin");
+        fs::write(&file, b"abcd").unwrap();
+        cache.mark_published_in_memory(offer.offer_id);
+        assert!(cache.is_published(offer.offer_id).unwrap());
+        let old = SystemTime::now() - MAX_CACHE_AGE - Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+
+        cache.cleanup_lru(&[]).unwrap();
+        assert!(!dir.exists());
+        assert!(!cache.is_published(offer.offer_id).unwrap());
+        assert!(!cache.published.lock().unwrap().contains(&offer.offer_id));
     }
 
     #[test]

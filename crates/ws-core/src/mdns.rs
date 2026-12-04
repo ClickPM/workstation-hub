@@ -494,6 +494,9 @@ pub fn discovered_addresses(message: &DnsMessage) -> BTreeMap<String, BTreeSet<S
             if record.rdata.len() == 4 {
                 let octets: [u8; 4] = record.rdata[..4].try_into().unwrap();
                 let ip = Ipv4Addr::from(octets);
+                if ip.is_unspecified() || ip.is_multicast() {
+                    continue;
+                }
                 addrs.insert(SocketAddr::V4(SocketAddrV4::new(ip, port)));
             }
         }
@@ -860,6 +863,82 @@ mod tests {
             ttl: 120,
             rdata: Ipv4Addr::new(192, 168, 2, 9).octets().to_vec(),
         });
+        let found = discovered_addresses(&message);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found["ffffffffffffffff"],
+            BTreeSet::from(["192.168.2.9:7443".parse().unwrap()])
+        );
+    }
+
+    #[test]
+    fn unavailable_ipv4_addresses_do_not_consume_prefix_budget() {
+        let mut message = DnsMessage {
+            id: 3,
+            flags: 0x8400,
+            questions: Vec::new(),
+            answers: Vec::new(),
+            authority: Vec::new(),
+            additional: Vec::new(),
+        };
+        let mut push_instance = |instance: String, target: String, prefix: String, ip: Ipv4Addr| {
+            message.answers.push(DnsRecord {
+                name: SERVICE_NAME.into(),
+                rrtype: TYPE_PTR,
+                class: CLASS_IN,
+                ttl: 120,
+                rdata: encode_name(&instance).unwrap(),
+            });
+            let mut srv_rdata = vec![0, 0, 0, 0];
+            srv_rdata.extend_from_slice(&7443u16.to_be_bytes());
+            srv_rdata.extend_from_slice(&encode_name(&target).unwrap());
+            message.answers.push(DnsRecord {
+                name: instance.clone(),
+                rrtype: TYPE_SRV,
+                class: CLASS_IN,
+                ttl: 120,
+                rdata: srv_rdata,
+            });
+            let mut txt = Vec::new();
+            for value in ["v=1".to_owned(), format!("spki={prefix}")] {
+                txt.push(value.len() as u8);
+                txt.extend_from_slice(value.as_bytes());
+            }
+            message.answers.push(DnsRecord {
+                name: instance,
+                rrtype: TYPE_TXT,
+                class: CLASS_IN,
+                ttl: 120,
+                rdata: txt,
+            });
+            message.additional.push(DnsRecord {
+                name: target,
+                rrtype: TYPE_A,
+                class: CLASS_IN,
+                ttl: 120,
+                rdata: ip.octets().to_vec(),
+            });
+        };
+        for index in 0..(MAX_MDNS_DISCOVERED_PREFIXES + 6) {
+            let ip = if index % 2 == 0 {
+                Ipv4Addr::UNSPECIFIED
+            } else {
+                Ipv4Addr::new(224, 0, 0, 251)
+            };
+            push_instance(
+                format!("wsh-bad-{index:03}.{SRV_TARGET}"),
+                format!("host-bad-{index:03}.{SRV_TARGET}"),
+                format!("{index:016x}"),
+                ip,
+            );
+        }
+        push_instance(
+            format!("wsh-valid.{SRV_TARGET}"),
+            format!("host-valid.{SRV_TARGET}"),
+            "ffffffffffffffff".into(),
+            Ipv4Addr::new(192, 168, 2, 9),
+        );
+
         let found = discovered_addresses(&message);
         assert_eq!(found.len(), 1);
         assert_eq!(

@@ -159,6 +159,18 @@ impl DiscoveryService {
                                 if !valid_spki_prefix(&prefix) || addrs.is_empty() {
                                     continue;
                                 }
+                                let addrs = addrs
+                                    .into_iter()
+                                    .filter(|addr| {
+                                        addr.ip().is_ipv4()
+                                            && addr.port() != 0
+                                            && !addr.ip().is_unspecified()
+                                            && !addr.ip().is_multicast()
+                                    })
+                                    .collect::<BTreeSet<_>>();
+                                if addrs.is_empty() {
+                                    continue;
+                                }
                                 if found.len() >= MAX_MDNS_DISCOVERED_PREFIXES
                                     && !found.contains_key(&prefix)
                                 {
@@ -689,6 +701,34 @@ mod tests {
         }
         let items = aggregate_discoveries(raw, |addr| backend.classify(addr));
         assert_eq!(items.len(), MAX_MDNS_DISCOVERED_PREFIXES);
+    }
+
+    #[test]
+    fn aggregation_ignores_unavailable_ipv4_before_prefix_budget() {
+        let backend = FakeBackend {
+            interfaces: Vec::new(),
+            results: BTreeMap::new(),
+        };
+        let mut raw = BTreeMap::new();
+        for index in 0..(MAX_MDNS_DISCOVERED_PREFIXES + 6) {
+            let ip = if index % 2 == 0 {
+                Ipv4Addr::UNSPECIFIED
+            } else {
+                Ipv4Addr::new(224, 0, 0, 251)
+            };
+            raw.insert(
+                format!("{index:016x}"),
+                BTreeSet::from([SocketAddr::from((ip, 7443))]),
+            );
+        }
+        raw.insert(
+            "ffffffffffffffff".into(),
+            BTreeSet::from([SocketAddr::from((Ipv4Addr::new(192, 168, 2, 9), 7443))]),
+        );
+        let items = aggregate_discoveries(raw, |addr| backend.classify(addr));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].spki_prefix, "ffffffffffffffff");
+        assert_eq!(items[0].addrs[0].addr, "192.168.2.9:7443");
     }
 
     #[test]

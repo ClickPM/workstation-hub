@@ -561,7 +561,7 @@ async fn locally_expired_file_offer_returns_ticket_expired_on_every_pull() {
 }
 
 #[tokio::test]
-async fn remote_ticket_expired_is_terminal_and_early_failure_still_pushes_delta() {
+async fn early_failure_still_pushes_delta() {
     let (root, reg, coord, peer, session, instance) =
         setup_file_test_coord("file-terminal-failures").await;
     coord.offer(
@@ -574,23 +574,6 @@ async fn remote_ticket_expired_is_terminal_and_early_failure_still_pushes_delta(
     let offer_id = ws_proto::wire::ids::OfferId::from([1u8; 16]);
     coord.set_file_state("mac", offer_id, LocalClipboardFileState::Pulling, 0);
     let (tx, mut rx) = mpsc::channel(4);
-    let error = ws_core::client::CallError::Remote(ws_proto::wire::rpc::WireError {
-        code: ws_proto::error_code::ErrorCode::TicketExpired,
-        message: "expired".into(),
-    });
-    assert!(
-        coord
-            .expire_from_pull_error("mac", offer_id, 0, &error, &tx)
-            .await
-    );
-    assert_eq!(rx.recv().await.as_deref(), Some("mac"));
-    coord.ensure_file_failure("mac", offer_id, &tx).await;
-    assert_eq!(
-        coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
-        LocalClipboardFileState::Expired
-    );
-
-    coord.set_file_state("mac", offer_id, LocalClipboardFileState::Pulling, 0);
     coord.ensure_file_failure("mac", offer_id, &tx).await;
     assert_eq!(rx.recv().await.as_deref(), Some("mac"));
     assert_eq!(
@@ -615,16 +598,81 @@ async fn queued_file_pull_cannot_revive_expired_or_terminal_offer() {
     let offer_id = ws_proto::wire::ids::OfferId::from([1u8; 16]);
     coord.inner.lock().unwrap().files.get_mut("mac").unwrap()[0].expires =
         Instant::now() - Duration::from_millis(1);
-    assert!(!coord.try_set_file_pull_state("mac", offer_id, true, 0));
+    assert!(!coord.try_set_file_pull_state("mac", offer_id, FilePullMode::Manual, 0));
     assert_eq!(
         coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
         LocalClipboardFileState::Expired
     );
-    assert!(!coord.try_set_file_pull_state("mac", offer_id, true, 0));
+    assert!(!coord.try_set_file_pull_state("mac", offer_id, FilePullMode::Automatic, 0));
     assert_eq!(
         coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
         LocalClipboardFileState::Expired
     );
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn manual_pull_retries_unexpired_failure_but_auto_does_not() {
+    let (root, reg, coord, peer, session, instance) =
+        setup_file_test_coord("file-manual-retry").await;
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(1, 1, "a.txt", 1),
+    );
+    let offer_id = ws_proto::wire::ids::OfferId::from([1u8; 16]);
+    coord.set_file_state("mac", offer_id, LocalClipboardFileState::Failed, 0);
+    assert!(!coord.try_set_file_pull_state("mac", offer_id, FilePullMode::Automatic, 0));
+    assert_eq!(
+        coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+        LocalClipboardFileState::Failed
+    );
+    assert!(coord.try_set_file_pull_state("mac", offer_id, FilePullMode::Manual, 0));
+    assert_eq!(
+        coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+        LocalClipboardFileState::Pulling
+    );
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn disconnect_notifies_only_when_file_state_changes() {
+    let (root, reg, coord, peer, session, instance) =
+        setup_file_test_coord("file-disconnect-notify").await;
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(1, 1, "a.txt", 1),
+    );
+    let offer_id = ws_proto::wire::ids::OfferId::from([1u8; 16]);
+    coord.set_file_state("mac", offer_id, LocalClipboardFileState::Completed, 1);
+    assert!(!coord.on_control_disconnected("mac"));
+
+    coord.set_file_state("mac", offer_id, LocalClipboardFileState::Pulling, 0);
+    let (tx, mut rx) = mpsc::channel(1);
+    *coord.state_notify.lock().unwrap() = Some(tx.clone());
+    tx.try_send("occupied".into()).unwrap();
+    let task_coord = coord.clone();
+    let task = tokio::spawn(async move {
+        if task_coord.on_control_disconnected("mac") {
+            task_coord.notify_state_async("mac").await;
+        }
+    });
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+    assert_eq!(rx.recv().await.as_deref(), Some("occupied"));
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx.recv().await.as_deref(), Some("mac"));
+    assert!(!coord.on_control_disconnected("mac"));
     reg.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
@@ -801,16 +849,44 @@ mod coord_dispatch_tests {
     use ws_proto::wire::ids::OfferId;
     use ws_proto::wire::rpc::{ClipImageInfo, RpcCall, RpcResult, WireError};
 
+    struct PullGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
     struct PullCounterHandler {
         pulls: AtomicUsize,
         offers: AtomicUsize,
         offer_ids: StdMutex<Vec<OfferId>>,
+        expire_pulls: AtomicBool,
+        pull_gate: StdMutex<Option<Arc<PullGate>>>,
+        file_data: StdMutex<Option<Vec<u8>>>,
+        data_connections: AtomicUsize,
     }
 
     impl ServiceHandler for PullCounterHandler {
         async fn handle(&self, _peer: &PeerInfo, call: RpcCall) -> Result<RpcResult, WireError> {
             if matches!(call, RpcCall::ClipboardPull(_)) {
                 self.pulls.fetch_add(1, Ordering::SeqCst);
+                let gate = self.pull_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
+                if self.expire_pulls.load(Ordering::Acquire) {
+                    return Err(WireError {
+                        code: ErrorCode::TicketExpired,
+                        message: "expired".into(),
+                    });
+                }
+                if self.file_data.lock().unwrap().is_some() {
+                    return Ok(RpcResult::ClipboardPull(
+                        ws_proto::wire::rpc::ClipboardPullResult {
+                            ticket: ws_proto::clipboard::ClipboardTicket::from_bytes([0x5a; 32]),
+                            expires_in_s: ws_proto::clipboard::TICKET_TTL_S,
+                        },
+                    ));
+                }
             }
             if let RpcCall::ClipboardOffer(offer) = &call {
                 self.offers.fetch_add(1, Ordering::SeqCst);
@@ -824,6 +900,30 @@ mod coord_dispatch_tests {
 
         async fn state_snapshot(&self, _peer: &PeerInfo) -> RawCbor {
             RawCbor::from_bytes(vec![0xf6]).unwrap()
+        }
+
+        async fn on_data_connection(
+            &self,
+            _host_id: HostId,
+            _remote_addr: SocketAddr,
+            conn: ws_core::clipboard::DataConnection,
+        ) {
+            self.data_connections.fetch_add(1, Ordering::SeqCst);
+            let Some(data) = self.file_data.lock().unwrap().clone() else {
+                conn.close(0u32.into(), b"unsupported");
+                return;
+            };
+            let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                return;
+            };
+            if ws_core::clipboard::read_header(&mut recv).await.is_err() {
+                return;
+            }
+            let source: Arc<dyn ws_core::clipboard_files::FileByteSource> =
+                Arc::new(ws_core::clipboard_files::MemoryFile::new(data));
+            let sources = vec![source];
+            let _ = ws_core::clipboard_files::send_file_stream(&mut send, &sources, 0).await;
+            let _ = ws_core::clipboard::wait_applied(&mut recv).await;
         }
     }
 
@@ -853,6 +953,10 @@ mod coord_dispatch_tests {
             pulls: AtomicUsize::new(0),
             offers: AtomicUsize::new(0),
             offer_ids: StdMutex::new(Vec::new()),
+            expire_pulls: AtomicBool::new(false),
+            pull_gate: StdMutex::new(None),
+            file_data: StdMutex::new(None),
+            data_connections: AtomicUsize::new(0),
         });
         let srv = serve(
             ServerConfig {
@@ -1269,6 +1373,122 @@ mod coord_dispatch_tests {
             "valid offer with matching baseline & proof must dispatch ClipboardPull once"
         );
 
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn manual_retry_of_failed_file_offer_completes() {
+        let (root, reg, coord, port, _seq, peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("manual-file-retry").await;
+        *handler.file_data.lock().unwrap() = Some(b"abc".to_vec());
+        let offer = file_offer(1, 1, "a.txt", 3);
+        let offer_id = offer.offer_id;
+        coord.offer(
+            "mac".into(),
+            peer_id,
+            route.session_id,
+            route.instance_id,
+            offer,
+        );
+        coord.set_file_state("mac", offer_id, LocalClipboardFileState::Failed, 0);
+        let (notify_tx, mut notify_rx) = mpsc::channel(8);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            coord.process_file_pull("mac", offer_id, port.sequence(), &notify_tx),
+        )
+        .await
+        .unwrap();
+        let record = coord.inner.lock().unwrap().files.get("mac").unwrap()[0].clone();
+        assert_eq!(record.state, LocalClipboardFileState::Completed);
+        assert_eq!(record.bytes_done, 3);
+        assert_eq!(handler.pulls.load(Ordering::SeqCst), 1);
+        assert_eq!(handler.data_connections.load(Ordering::SeqCst), 1);
+        assert!(notify_rx.try_recv().is_ok());
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ticket_expired_terminal_notification_survives_lease_cancel_and_full_channel() {
+        let (root, reg, coord, port, _seq, peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("ticket-expired-notify").await;
+        let offer = file_offer(1, 1, "a.txt", 1);
+        let offer_id = offer.offer_id;
+        coord.offer(
+            "mac".into(),
+            peer_id,
+            route.session_id,
+            route.instance_id,
+            offer,
+        );
+        handler.expire_pulls.store(true, Ordering::Release);
+        let gate = Arc::new(PullGate {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        *handler.pull_gate.lock().unwrap() = Some(gate.clone());
+        let (tx, mut rx) = mpsc::channel(2);
+        let task_coord = coord.clone();
+        let task_tx = tx.clone();
+        let task = tokio::spawn(async move {
+            task_coord
+                .process_file_pull("mac", offer_id, port.sequence(), &task_tx)
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.as_deref(), Some("mac"));
+        assert_eq!(rx.recv().await.as_deref(), Some("mac"));
+        tx.try_send("occupied-1".into()).unwrap();
+        tx.try_send("occupied-2".into()).unwrap();
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let state = coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state;
+                if matches!(
+                    state,
+                    LocalClipboardFileState::Expired | LocalClipboardFileState::Failed
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+            LocalClipboardFileState::Expired
+        );
+
+        let lease = reg
+            .clipboard_hosts()
+            .await
+            .into_iter()
+            .find(|(host, _, _)| host.id == "mac")
+            .unwrap()
+            .2;
+        lease.invalidate();
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "terminal notification must not be cancelled"
+        );
+        assert_eq!(rx.recv().await.as_deref(), Some("occupied-1"));
+        assert_eq!(rx.recv().await.as_deref(), Some("occupied-2"));
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx.recv().await.as_deref(), Some("mac"));
+        assert_eq!(
+            coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+            LocalClipboardFileState::Expired
+        );
         reg.shutdown().await;
         srv.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);

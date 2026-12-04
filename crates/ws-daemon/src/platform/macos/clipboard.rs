@@ -5,7 +5,8 @@ use std::ffi::{CString, c_void};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
@@ -614,9 +615,15 @@ pub(crate) async fn publish_files(
     expected: i64,
     paths: Vec<PathBuf>,
     fingerprint: ClipFingerprint,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
     commit: impl FnOnce(&mut dyn FnMut() -> bool) -> bool + Send + 'static,
 ) -> bool {
-    if paths.is_empty() || paths.len() > 64 {
+    if paths.is_empty()
+        || paths.len() > 64
+        || Instant::now() >= deadline
+        || cancel.load(Ordering::Acquire)
+    {
         return false;
     }
     on_main(move |_| {
@@ -648,6 +655,9 @@ pub(crate) async fn publish_files(
                 .collect::<Vec<_>>();
             let objects = NSArray::<ProtocolObject<dyn NSPasteboardWriting>>::from_slice(&refs);
             let mut write = || {
+                if Instant::now() >= deadline || cancel.load(Ordering::Acquire) {
+                    return false;
+                }
                 if pb.changeCount() as i64 != expected {
                     return false;
                 }
@@ -775,6 +785,26 @@ mod tests {
         let value = read_xattr(&file, "com.apple.quarantine").unwrap();
         assert!(value.starts_with(b"0081;"));
         exclude_from_backup(temp.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_file_publish_deadline_never_commits() {
+        let called = Arc::new(AtomicBool::new(false));
+        let commit_called = called.clone();
+        let applied = publish_files(
+            0,
+            vec![PathBuf::from("/not-written")],
+            files_metadata_fingerprint(&[], &[]),
+            Instant::now() - Duration::from_millis(1),
+            Arc::new(AtomicBool::new(false)),
+            move |_| {
+                commit_called.store(true, Ordering::Release);
+                true
+            },
+        )
+        .await;
+        assert!(!applied);
+        assert!(!called.load(Ordering::Acquire));
     }
 
     #[test]

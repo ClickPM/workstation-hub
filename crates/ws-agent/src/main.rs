@@ -1352,7 +1352,9 @@ mod daemon {
                         .host_active
                         .insert(host_id.clone(), active);
                     if !active {
-                        self.clipboard.on_control_disconnected(&host_id);
+                        self.clipboard
+                            .on_control_disconnected_and_notify(&host_id)
+                            .await;
                         let mut meta_guard = self.host_meta.lock().expect("host_meta");
                         if let Some(entry) = meta_guard.get_mut(&host_id)
                             && let Some(ref mut ss) = entry.sunshine

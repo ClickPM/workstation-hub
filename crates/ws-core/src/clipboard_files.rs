@@ -809,6 +809,7 @@ where
     check_file_control(&cancel, deadline)?;
     let (result, write_guard) = tokio::task::spawn_blocking(move || {
         let result = (|| {
+            check_file_control(&cancel, deadline)?;
             let value = task()?;
             check_file_control(&cancel, deadline)?;
             Ok(value)
@@ -1060,6 +1061,46 @@ mod tests {
         assert!(lock.clone().try_lock_owned().is_ok());
     }
 
+    #[test]
+    fn blocking_file_task_rechecks_cancel_after_queueing() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let guard = lock.clone().lock_owned().await;
+            let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let task_ran = ran.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+
+            let (blocker_started_tx, blocker_started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                blocker_started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            blocker_started_rx.await.unwrap();
+
+            let mut queued = Box::pin(blocking_file_task(guard, cancel.clone(), None, move || {
+                task_ran.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }));
+            std::future::poll_fn(|cx| {
+                use std::task::Poll;
+                Poll::Ready(queued.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            cancel.store(true, Ordering::Release);
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+
+            assert!(queued.await.is_err());
+            assert_eq!(ran.load(Ordering::Relaxed), 0);
+        });
+    }
+
     #[tokio::test]
     async fn blocking_file_task_cancel_prevents_disk_work() {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -1077,26 +1118,42 @@ mod tests {
         assert!(lock.clone().try_lock_owned().is_ok());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn validation_runs_off_tokio_worker_and_honors_cancel() {
         let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let validation_ran = ran.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut started_tx = Some(started_tx);
         let validate = move || {
+            let blocking_thread = std::thread::current().id();
+            if let Some(tx) = started_tx.take() {
+                tx.send(blocking_thread).unwrap();
+            }
             std::thread::sleep(Duration::from_millis(120));
             validation_ran.fetch_add(1, Ordering::Relaxed);
             Ok(())
         };
-        let worker = tokio::spawn(async { 42u8 });
-        let _ = validate_blocking(validate, Arc::new(AtomicBool::new(false)), None)
-            .await
-            .unwrap();
+        let worker_thread = std::thread::current().id();
+        let validation = tokio::spawn(validate_blocking(
+            validate,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        ));
+        let blocking_thread = started_rx.await.unwrap();
+        assert_ne!(blocking_thread, worker_thread);
+
+        // The current-thread runtime must keep progressing while the blocking pool sleeps.
+        let bypass = tokio::spawn(async { 42u8 });
         assert_eq!(
-            tokio::time::timeout(Duration::from_millis(100), worker)
+            tokio::time::timeout(Duration::from_millis(100), bypass)
                 .await
-                .unwrap()
+                .expect("Tokio worker must not be blocked by validation")
                 .unwrap(),
             42
         );
+        assert_eq!(ran.load(Ordering::Relaxed), 0);
+        assert!(!validation.is_finished());
+        drop(validation.await.unwrap().unwrap());
         assert_eq!(ran.load(Ordering::Relaxed), 1);
 
         let cancelled_ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));

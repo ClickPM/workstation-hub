@@ -1118,6 +1118,10 @@ pub(crate) mod imp {
         paths: &[PathBuf],
         allowed: impl FnOnce() -> Option<G>,
     ) -> bool {
+        #[cfg(test)]
+        if port.test_seq.is_some() {
+            return allowed().is_some();
+        }
         let Some(body) = encode_hdrop(paths) else {
             return false;
         };
