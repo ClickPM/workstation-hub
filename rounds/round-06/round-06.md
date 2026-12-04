@@ -186,6 +186,25 @@
   19. `[P2]` `CF_HDROP` 要求双 NUL 恰好在 `GlobalSize` 结尾 → **采纳** → 遇首个双 NUL 即结束列表，兼容 Windows `GlobalAlloc` 尾部填充并继续拒绝缺终止符/截断。
   20. `[P2]` 原生文件剪贴板与画板 07/08 真实桌面交互仍缺目标机验收 → **保留待现场** → 涉及人类桌面资源管理器/Finder 复制粘贴、系统锁屏与真机界面点击（且严禁无人值守修改用户剪贴板/生产状态），按 R5 惯例保留在下方「待现场批次」，不把未做当通过。
 
+### 第 3 轮（整改 diff `69bcac5..HEAD`，基线 `abb962d`，2026-12-04）
+
+- **执行器与只读核验**：`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`），任务书 `.review/runs/20261204-213803-1280-review.prompt.md`；审查前后核验 `HEAD = abb962d939a2302791dbfefd635d76e4f8a831b1`、`git status --porcelain` 均为空。
+- **结论**：`findings: 14（high 13 / P2 1 / P3 0）` — 全部 14 条均采纳做最小精准修复并补回归单测，整改提交 `8eac2be`（R3-B Odin）与 `0f7fa62`（R3-A Rust + `02` § 1.2 契约）：
+  1. `[high]` mDNS 扫描外层截止轮先命中定时器丢弃刚就绪接口结果 → **采纳** → 外层在共同 `deadline` 后保留 100 ms 收尾窗口优先收割各接口聚合结果，补扫描层回归测试。
+  2. `[high]` 迟到错误确认收到 `Err(Closed)` 经 `unwrap_or(0)` 误关同窗已赢得提交权的连接 → **采纳** → 仅 `Ok(0)` 触发同窗关闭与 `pair_locked`，`Err(Closed)` 仅返回 `pair_window_closed`，补并发 A/B 配对回归测试。
+  3. `[high]` QUIC 总量门因 draining 连接占满而挡住另一类空闲配额，且配额测试未真实占槽 → **采纳** → 同步更新 `02` § 1.2 明确活跃信号量隔离与外层入站资源天花板（启用配对时为 `max_connections + PAIR_MAX_CONCURRENT_CONNS * 2`，默认 `64 + 8`），测试改为真实持有 `wsh-pair/1` 活跃槽并覆盖 draining 期间受信槽可用。
+  4. `[high]` CPace 契约漏写确认 transcript 的 `b"wsh-pair-context-v1"` 前缀 → **采纳** → 在 `02` § 1.2 补回精确前缀并在 `cpace.rs` 补独立公式固定向量测试断言完整 transcript 与 MAC。
+  5. `[high]` 内部缓存标记 `.offer-meta` / `.published` 与合法用户文件名冲突 → **采纳** → Windows 与 Mac 用户文件统一隔离至 `<offer_dir>/files/<sanitized_name>`，内部标记留于 `<offer_dir>/` 根层，补同名用户文件回归测试并同步 `02`。
+  6. `[high]` Mac 续传未绑定目录前缀与含 `mtime` 完整元数据、旧序号可能触碰缓存 → **采纳** → 旧序号与同序号不符在触碰缓存前直接拒绝；缓存按 `<peer_spki>/<offer_id>/` 隔离并在 `.offer-meta` 持久化完整身份与 `mtime`，不匹配则清空旧 `files/` 从 0 开始。
+  7. `[high]` Mac 已发布文件因磁盘标记失败或并发重试被误删 → **采纳** → 发布与清理共用 owned transfer guard，OS 发布成功后立即记录共享内存状态，磁盘标记失败不撤销，`is_complete` 与清理均识别内存状态。
+  8. `[high]` 取消文件流提前释放缓存写门禁，后台 `spawn_blocking` 写任务仍可修改缓存 → **采纳** → owned guard 连同取消标志与截止一起移入 `spawn_blocking` 直至任务真正退出，锁屏清理与续传不再与旧写任务交错。
+  9. `[high]` 发送端文件流仍在 Tokio worker 上同步打开与逐片校验文件身份 → **采纳** → 打开、取长度与 `validate_captured_files_with_identities` 全部移入 `spawn_blocking`，异步侧复核取消与截止后再发片。
+  10. `[high]` 已过期 Windows 文件 offer 可被排队任务改回 `Pulling` → **采纳** → 自动与手动任务转入 `Pulling` 前于状态锁内复核终态与 `expires_at`，已过期绝不复活。
+  11. `[high]` 文件拉取失败/过期终态通知使用 `try_send` 可能被静默丢弃 → **采纳** → 释放状态锁后改用 `send().await` 投递终态通知，仅进度更新保留 `try_send`。
+  12. `[high]` 策略改名保存期间遇 `resync_required` 丢弃在途保存响应并误报远端删除 → **采纳** → 同连接 `resync_required` 保留在途策略变更请求 ID 与 `saving` 状态，保存在途期间暂缓远端删除降级直至响应处理完毕；真断连仍清理。
+  13. `[high]` Mac 防回环指纹仅含 `(name, size)` 误吞另一目录同名同大小不同文件 → **采纳** → 发布与采样指纹统一纳入本地元数据 `(name, size, dev, ino, mtime)`（不读正文），区分同缓存重建 URL 与不同文件。
+  14. `[P2]` mDNS 无有效 A 记录的条目占用 64 个发现前缀名额 → **采纳** → 仅在至少有 1 个有效 A 记录时建立/保留前缀键，跨报文与跨接口合并忽略空集合。
+
 ## 失败处理
 
 同一验收项针对性整改后连续 2 次验证仍不过 → 写 `rounds/round-06/BLOCKED.md` 停下呼人，禁止放宽验收标准。
@@ -226,6 +245,10 @@
   - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**476 passed / 0 failed**）；`odin test client-odin/ipc` **59/59 通过（0 泄漏）**；`odin test client-odin/ui` **16/16 通过（0 泄漏）**；`client-odin/build.ps1` 普通与 `-Diagnostics` 均 **0 warnings / 0 errors**；Diagnostics smoke **10/10 通过**；`client-odin/ui/theme.odin` 相对 4A 收口 SHA `173df51` 为 **0 行 diff**。
   - **Mac mini (macOS)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**640 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
   - **Arch Linux 130 (Linux x86_64)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**601 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
+- **第 3 轮审查整改后三平台全量复测（2026-12-04，提交 `8eac2be` / `0f7fa62`）**：
+  - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**487 passed / 0 failed**）；`odin test client-odin/ipc` **62/62 通过（0 泄漏）**；`odin test client-odin/ui` **16/16 通过（0 泄漏）**；`client-odin/build.ps1` 普通与 `-Diagnostics` 均 **0 warnings / 0 errors**；Diagnostics smoke **10/10 通过**；`client-odin/ui/theme.odin` 相对 4A 收口 SHA `173df51` 为 **0 行 diff**。
+  - **Mac mini (macOS)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**654 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
+  - **Arch Linux 130 (Linux x86_64)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**610 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
 - **待现场批次（需真人在双机桌面前完成，不把未做当通过）**：
   - Win ↔ Mac 桌面资源管理器 / Finder 原生 `CF_HDROP` / `public.file-url` 真实文件复制粘贴、大文件断点续传中断恢复、`Zone.Identifier` / `com.apple.quarantine` 实机右键/属性检查及真机锁屏清空验证；
   - 真实桌面 `ws-ui.exe` 画板 07/08 交互点击与跨机 CPace 完整 UI 联调体验确认。
