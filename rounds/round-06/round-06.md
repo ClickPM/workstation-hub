@@ -236,6 +236,19 @@
   7. `[P2]` mDNS 跨接口前缀配额测试未走 `DiscoveryService::scan` → **采纳** → 改为经 fake backend + `DiscoveryService::scan` 喂入 70 个无效前缀与 1 个合法 LAN 前缀验证。
   8. `[P2]` 单线程 Tokio 阻塞校验测试依赖 120 ms 墙钟睡眠 → **采纳** → 改为 `oneshot + std::sync::mpsc` 确定性信号同步与线程 ID 断言。
 
+### 第 6 轮（整改 diff `0f3ebd6..HEAD`，基线 `5527482`，2026-12-04）
+
+- **执行器与只读核验**：`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`），任务书 `.review/runs/20261204-234642-187-review.prompt.md`；审查前后核验 `HEAD = 5527482f94d69bb3825ddbb22ed093a4d09f1e5a`、`git status --porcelain` 均为空。
+- **结论**：`findings: 8（high 4 / P2 4 / P3 0）` — 7 项代码/测试 finding 全部采纳整改（提交 `df32822`），#8（需真人在双机桌面前操作的原生剪贴板/锁屏交互）补记目标机自动化专项测试统计并继续诚实保留在「待现场批次」：
+  1. `[high]` Windows 完成通知可能永久漏掉本次 `recent` 条目 → **采纳** → `record_entry` 提前至 `Completed` 与完成通知之前（仍在 QUIC 确认之前），补通知时点断言测试。
+  2. `[high]` Windows 锁屏清缓存被提交后的 QUIC 确认拖住 → **采纳** → 本地提交、状态更新与收尾完成后立即释放 `cache_guard` 与活跃保护，QUIC 确认改为 `select!` 监听租约失效与截止且不回写 `Completed`。
+  3. `[high]` Windows 提交前准备阶段（`encode_hdrop`）失去取消与截止 → **采纳** → 引入 `AtomicU8` 提交相位（`Preparing / Committing / Applied / Aborted`）经 CAS 与外层超时/取消竞争：未进提交前外层立即按取消/超时落 `Failed`、阻塞任务绝不写剪贴板；已进提交后等待落定确保 `Applied` 必落 `Completed`。
+  4. `[high]` 提前置 `Completed` 解除尚未收尾文件的 LRU 保护 → **采纳** → 新增独立 `active_file_commits` 集合与 RAII `ActiveFileGuard`，`maintain_cache` 同时保护 `Pulling` 与提交收尾中目录。
+  5. `[P2]` QUIC 确认失败测试未保证客户端观察到断连 → **采纳** → 等待客户端实际观察到 QUIC 连接关闭后再放行确认并断言返回 `Err`。
+  6. `[P2]` 阻塞校验测试在回归单线程 worker 时会挂死 → **采纳** → 在 `release_rx.recv()` 前直接 `assert_ne!(current_tid, runtime_tid)`。
+  7. `[P2]` mDNS `scan` 跨接口配额测试仅配单接口 → **采纳** → 改为双假接口（接口 1 返回 64 无效前缀，接口 2 稍晚返回合法 LAN IPv4）。
+  8. `[P2]` 原生剪贴板交互缺目标机实测 → **记录专项单测 + 保留待现场** → 补记 ROG `win32::clipboard`（21 passed）/ `clipboard_cache`（5 passed）与 Mac mini `ws-daemon clipboard`（39 passed）目标机实跑统计；需真人操作的桌面资源管理器/Finder 复制粘贴与真机锁屏（严禁无人值守改写用户系统剪贴板或锁屏）继续诚实保留在「待现场批次」。
+
 ## 失败处理
 
 同一验收项针对性整改后连续 2 次验证仍不过 → 写 `rounds/round-06/BLOCKED.md` 停下呼人，禁止放宽验收标准。
@@ -287,6 +300,10 @@
 - **第 5 轮审查整改后三平台全量复测（2026-12-04，提交 `fd5debb`）**：
   - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**498 passed / 0 failed**）；Odin 未变动（延续 `003be19` 验证：IPC 63/63、UI 16/16、0 泄漏、构建 0 warning、smoke 10/10、`theme.odin` 0 diff）。
   - **Mac mini (macOS)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**665 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
+  - **Arch Linux 130 (Linux x86_64)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**613 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
+- **第 6 轮审查整改后三平台全量复测（2026-12-05，提交 `df32822`）**：
+  - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**501 passed / 0 failed**；其中 `cargo test -p ws-agent --locked win32::clipboard` **21 passed / 0 failed**、`clipboard_cache` **5 passed / 0 failed**）；Odin 未变动（延续 `003be19` 验证：IPC 63/63、UI 16/16、0 泄漏、构建 0 warning、smoke 10/10、`theme.odin` 0 diff）。
+  - **Mac mini (macOS)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**665 passed / 0 failed**（其中 `cargo test -p ws-daemon --locked clipboard` **39 passed / 0 failed**；测后清理临时源码目录，未触碰生产 `7443` PID `1257`）。
   - **Arch Linux 130 (Linux x86_64)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**613 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
 - **待现场批次（需真人在双机桌面前完成，不把未做当通过）**：
   - Win ↔ Mac 桌面资源管理器 / Finder 原生 `CF_HDROP` / `public.file-url` 真实文件复制粘贴、大文件断点续传中断恢复、`Zone.Identifier` / `com.apple.quarantine` 实机右键/属性检查及真机锁屏清空验证；
