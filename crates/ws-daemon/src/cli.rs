@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::path::PathBuf;
+use ws_proto::frame::decode_payload;
 
 const USAGE: &str = "usage:
   ws-daemon run
@@ -9,15 +10,20 @@ const USAGE: &str = "usage:
   ws-daemon trust add-client --label <name>     (spki hex from stdin)
   ws-daemon trust list
   ws-daemon trust remove <spki>
+  ws-daemon pair open [--ttl <sec>]
+  ws-daemon pair close
   ws-daemon net list --json
 ";
 
+#[derive(PartialEq, Eq)]
 pub enum Command {
     Run,
     IdentityShow,
     TrustAddClient { label: String },
     TrustList,
     TrustRemove { spki: String },
+    PairOpen { ttl_s: u32 },
+    PairClose,
     NetListJson,
 }
 
@@ -31,6 +37,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "run" if rest.is_empty() => Ok(Command::Run),
         "identity" if rest.first() == Some(&"show") && rest.len() == 1 => Ok(Command::IdentityShow),
         "trust" => parse_trust(&rest),
+        "pair" => parse_pair(&rest),
         "net" if rest == ["list", "--json"] => Ok(Command::NetListJson),
         _ => Err(USAGE.to_owned()),
     }
@@ -64,6 +71,23 @@ fn parse_trust(args: &[&str]) -> Result<Command, String> {
         "remove" if rest.len() == 1 => Ok(Command::TrustRemove {
             spki: rest[0].to_owned(),
         }),
+        _ => Err(USAGE.to_owned()),
+    }
+}
+
+fn parse_pair(args: &[&str]) -> Result<Command, String> {
+    match args {
+        ["open"] => Ok(Command::PairOpen { ttl_s: 120 }),
+        ["open", "--ttl", ttl] => {
+            let ttl_s: u32 = ttl
+                .parse()
+                .map_err(|_| format!("invalid --ttl value '{ttl}'"))?;
+            if !(10..=300).contains(&ttl_s) {
+                return Err("--ttl must be in 10..=300".to_owned());
+            }
+            Ok(Command::PairOpen { ttl_s })
+        }
+        ["close"] => Ok(Command::PairClose),
         _ => Err(USAGE.to_owned()),
     }
 }
@@ -376,6 +400,90 @@ pub fn trust_remove(spki: &str) -> i32 {
     }
 }
 
+fn format_pair_code(code: &str) -> String {
+    if code.len() == 8 && code.is_ascii() {
+        format!("{}-{}", &code[..4], &code[4..])
+    } else {
+        code.to_owned()
+    }
+}
+
+pub fn pair_open(ttl_s: u32) -> i32 {
+    let Some(path) = crate::paths::uds_path() else {
+        eprintln!("ws-daemon: cannot resolve ws.sock path");
+        return 1;
+    };
+    run_uds(|| async move {
+        let params =
+            crate::local::encode_typed_payload(&ws_proto::local::LocalTrustPairOpenParams {
+                ttl_s: Some(ttl_s),
+            });
+        match uds_call(
+            &path,
+            ws_proto::local::LocalMethod::TrustPairOpen,
+            Some(params),
+        )
+        .await
+        {
+            Ok(raw) => {
+                let result = match decode_payload::<ws_proto::local::LocalTrustPairOpenResult>(
+                    raw.as_bytes(),
+                ) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        eprintln!("ws-daemon: invalid pair_open response");
+                        return 1;
+                    }
+                };
+                println!("pair code {}", format_pair_code(&result.code));
+                println!("expires in {}s", result.ttl_s);
+                0
+            }
+            Err(e) => {
+                eprintln!("ws-daemon: pair open failed: {e}");
+                eprintln!("ws-daemon: is the daemon running on this machine?");
+                1
+            }
+        }
+    })
+}
+
+pub fn pair_close() -> i32 {
+    let Some(path) = crate::paths::uds_path() else {
+        eprintln!("ws-daemon: cannot resolve ws.sock path");
+        return 1;
+    };
+    run_uds(|| async move {
+        let params =
+            crate::local::encode_typed_payload(&ws_proto::local::LocalTrustPairCloseParams {});
+        match uds_call(
+            &path,
+            ws_proto::local::LocalMethod::TrustPairClose,
+            Some(params),
+        )
+        .await
+        {
+            Ok(raw) => {
+                match decode_payload::<ws_proto::local::LocalTrustPairCloseResult>(raw.as_bytes()) {
+                    Ok(result) => {
+                        println!("closed {}", result.closed);
+                        0
+                    }
+                    Err(_) => {
+                        eprintln!("ws-daemon: invalid pair_close response");
+                        1
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("ws-daemon: pair close failed: {e}");
+                eprintln!("ws-daemon: is the daemon running on this machine?");
+                1
+            }
+        }
+    })
+}
+
 fn decode_bool_field(raw: &ws_proto::RawCbor, field: &str) -> bool {
     let mut d = minicbor::Decoder::new(raw.as_bytes());
     let Ok(Some(len)) = d.map() else {
@@ -475,6 +583,8 @@ impl std::fmt::Debug for Command {
             Command::TrustAddClient { label } => write!(f, "TrustAddClient({label})"),
             Command::TrustList => write!(f, "TrustList"),
             Command::TrustRemove { spki } => write!(f, "TrustRemove({spki})"),
+            Command::PairOpen { ttl_s } => write!(f, "PairOpen({ttl_s})"),
+            Command::PairClose => write!(f, "PairClose"),
             Command::NetListJson => write!(f, "NetListJson"),
         }
     }
@@ -522,6 +632,24 @@ mod tests {
             other => panic!("bad parse: {other:?}"),
         }
         assert!(parse_args(&args(&["trust", "remove"])).is_err());
+    }
+
+    #[test]
+    fn parse_pair_commands() {
+        assert_eq!(
+            parse_args(&args(&["pair", "open"])).unwrap(),
+            Command::PairOpen { ttl_s: 120 }
+        );
+        assert_eq!(
+            parse_args(&args(&["pair", "open", "--ttl", "300"])).unwrap(),
+            Command::PairOpen { ttl_s: 300 }
+        );
+        assert!(parse_args(&args(&["pair", "open", "--ttl", "9"])).is_err());
+        assert!(parse_args(&args(&["pair", "open", "--ttl", "301"])).is_err());
+        assert_eq!(
+            parse_args(&args(&["pair", "close"])).unwrap(),
+            Command::PairClose
+        );
     }
 
     #[test]

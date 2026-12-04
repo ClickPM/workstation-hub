@@ -550,6 +550,15 @@ impl PairWindowManager {
         })
     }
 
+    /// 校验某次尝试仍属于当前未关闭窗口；用于持久化前拒绝旧窗口 / 已成功窗口的迟到尝试。
+    pub fn attempt_is_current(&self, window_id: u64, attempt_id: u64, now: Instant) -> bool {
+        let mut state = self.inner.lock().expect("pair window lock");
+        Self::prune_expired(&mut state, now);
+        state.current.as_ref().is_some_and(|window| {
+            window.id == window_id && attempt_id != 0 && window.remaining_attempts > 0
+        })
+    }
+
     /// 记录一次失败；返回剩余次数。第 3 次失败立即关闭窗口。
     pub fn fail_attempt(
         &self,

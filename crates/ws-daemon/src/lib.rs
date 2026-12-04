@@ -7,6 +7,8 @@ pub mod capture;
 pub mod cli;
 #[cfg(target_os = "macos")]
 pub mod clipboard;
+#[cfg(target_os = "macos")]
+pub mod clipboard_files;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod config;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -14,6 +16,8 @@ pub mod display;
 pub mod fsutil;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod local;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod mdns;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod net;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

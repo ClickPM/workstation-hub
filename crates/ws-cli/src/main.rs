@@ -32,7 +32,8 @@ commands:
   ws hosts cancel-bootstrap <bootstrap_id>
   ws trust list
   ws trust remove <spki>
-  ws pair open --ttl <sec>
+  ws pair open [--ttl <sec>]
+  ws pair close
   ws clipboard status [host_id]
   ws clipboard recent [host_id]
   ws clipboard settings <host_id> [--enabled true|false] [--text true|false] [--image true|false]
@@ -84,6 +85,7 @@ enum Command {
     PairOpen {
         ttl_s: u32,
     },
+    PairClose,
     ClipboardStatus {
         host_id: Option<String>,
         recent_only: bool,
@@ -576,16 +578,20 @@ fn parse_trust(args: &[String]) -> Result<Command, String> {
 
 fn parse_pair(args: &[String]) -> Result<Command, String> {
     match args {
+        [sub] if sub == "open" => Ok(Command::PairOpen { ttl_s: 120 }),
         [sub, flag, ttl] if sub == "open" && flag == "--ttl" => {
             let ttl_s: u32 = ttl
                 .parse()
                 .map_err(|_| format!("invalid --ttl value '{ttl}'"))?;
-            if ttl_s == 0 {
-                return Err("--ttl must be > 0".into());
+            if !(10..=300).contains(&ttl_s) {
+                return Err("--ttl must be in 10..=300".into());
             }
             Ok(Command::PairOpen { ttl_s })
         }
-        _ => Err(format!("usage: ws pair open --ttl <sec>\n{USAGE}")),
+        [sub] if sub == "close" => Ok(Command::PairClose),
+        _ => Err(format!(
+            "usage: ws pair open [--ttl <sec>] | ws pair close\n{USAGE}"
+        )),
     }
 }
 
@@ -993,6 +999,196 @@ fn format_stream_stop(res: &LocalStreamStopResult) -> String {
     )
 }
 
+#[cfg(unix)]
+mod unix_client {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+    use ws_proto::frame::{
+        MAX_CONTROL_FRAME_LEN, decode_payload, encode_frame, parse_frame_header,
+    };
+    use ws_proto::local::{
+        ClientKind, LocalHello, LocalMessage, LocalMethod, LocalRequest, LocalResponse,
+        LocalTrustPairCloseParams, LocalTrustPairCloseResult, LocalTrustPairOpenParams,
+        LocalTrustPairOpenResult, decode_raw, encode_raw,
+    };
+    use ws_proto::version::API_REVISION;
+    use ws_proto::wire::ids::RequestId;
+    use ws_proto::wire::rpc::Delivery;
+
+    fn daemon_uds_path() -> Result<PathBuf, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| "HOME is missing or not absolute".to_owned())?;
+            Ok(home.join("Library/Application Support/WorkstationHub/ws.sock"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| "XDG_RUNTIME_DIR is missing or not absolute".to_owned())?;
+            Ok(runtime.join("workstation-hub/ws.sock"))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Err("unsupported Unix platform".to_owned())
+        }
+    }
+
+    fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
+        let mut header = [0u8; 4];
+        stream
+            .read_exact(&mut header)
+            .map_err(|error| format!("read ws-local frame header: {error}"))?;
+        let len = parse_frame_header(header, MAX_CONTROL_FRAME_LEN)
+            .map_err(|error| format!("invalid ws-local frame header: {error}"))?;
+        let mut payload = vec![0u8; len];
+        stream
+            .read_exact(&mut payload)
+            .map_err(|error| format!("read ws-local frame body: {error}"))?;
+        Ok(payload)
+    }
+
+    fn write_frame(stream: &mut UnixStream, value: &LocalMessage) -> Result<(), String> {
+        let frame =
+            encode_frame(value).map_err(|error| format!("encode ws-local frame: {error}"))?;
+        stream
+            .write_all(&frame)
+            .map_err(|error| format!("write ws-local frame: {error}"))
+    }
+
+    fn call_once(
+        method: LocalMethod,
+        params: Option<ws_proto::RawCbor>,
+    ) -> Result<ws_proto::RawCbor, String> {
+        let path = daemon_uds_path()?;
+        let mut stream = UnixStream::connect(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "ws-daemon is not running (ws.sock not found: {}). Start ws-daemon on this machine.",
+                    path.display()
+                )
+            } else {
+                format!("connect {}: {error}", path.display())
+            }
+        })?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(|error| format!("set ws-local read timeout: {error}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .map_err(|error| format!("set ws-local write timeout: {error}"))?;
+        write_frame(
+            &mut stream,
+            &LocalMessage::LocalHello(LocalHello {
+                api_revision: API_REVISION,
+                client_kind: ClientKind::Cli,
+                pid: std::process::id(),
+            }),
+        )?;
+        write_frame(
+            &mut stream,
+            &LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from(rand::random::<[u8; 16]>()),
+                delivery: Delivery::AtLeastOnce,
+                method,
+                params,
+            }),
+        )?;
+        let payload = read_frame(&mut stream)?;
+        match decode_payload::<LocalMessage>(&payload)
+            .map_err(|error| format!("decode ws-local response: {error}"))?
+        {
+            LocalMessage::Response(LocalResponse { outcome, .. }) => match outcome {
+                Ok(raw) => Ok(raw),
+                Err(error) => Err(format!("{}: {}", error.code.as_str(), error.message)),
+            },
+            _ => Err("unexpected ws-local response type".to_owned()),
+        }
+    }
+
+    fn format_pair_code(code: &str) -> String {
+        if code.len() == 9 && code.as_bytes()[4] == b'-' {
+            return code.to_owned();
+        }
+        let normalized = code.replace('-', "");
+        if normalized.len() == 8 && normalized.is_ascii() {
+            format!("{}-{}", &normalized[..4], &normalized[4..])
+        } else {
+            "(invalid)".to_owned()
+        }
+    }
+
+    pub fn execute(globals: &GlobalOpts, cmd: Command) -> i32 {
+        let _ = globals;
+        match cmd {
+            Command::PairOpen { ttl_s } => {
+                let params = encode_raw(&LocalTrustPairOpenParams { ttl_s: Some(ttl_s) })
+                    .expect("encode pair open params");
+                match call_once(LocalMethod::TrustPairOpen, Some(params)).and_then(|raw| {
+                    decode_raw::<LocalTrustPairOpenResult>(&raw)
+                        .map_err(|error| format!("invalid pair_open response: {error}"))
+                }) {
+                    Ok(result) => {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                            .min(u128::from(u64::MAX)) as u64;
+                        let remaining = result.expires_at_ms.saturating_sub(now_ms) / 1000 + 1;
+                        println!("pair code {}", format_pair_code(&result.code));
+                        println!("expires in {remaining}s");
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("ws: pair open failed: {error}");
+                        1
+                    }
+                }
+            }
+            Command::PairClose => {
+                let params =
+                    encode_raw(&LocalTrustPairCloseParams {}).expect("encode pair close params");
+                match call_once(LocalMethod::TrustPairClose, Some(params)).and_then(|raw| {
+                    decode_raw::<LocalTrustPairCloseResult>(&raw)
+                        .map_err(|error| format!("invalid pair_close response: {error}"))
+                }) {
+                    Ok(result) => {
+                        println!("closed {}", result.closed);
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("ws: pair close failed: {error}");
+                        1
+                    }
+                }
+            }
+            _ => {
+                eprintln!(
+                    "ws: on macOS/Linux only 'ws pair open' and 'ws pair close' use the daemon UDS; use ws-daemon CLI for other commands"
+                );
+                2
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::format_pair_code;
+
+        #[test]
+        fn pair_code_display_is_grouped() {
+            assert_eq!(format_pair_code("ABCDEFGH"), "ABCD-EFGH");
+            assert_eq!(format_pair_code("ABCD-EFGH"), "ABCD-EFGH");
+        }
+    }
+}
+
 #[cfg(windows)]
 mod win_client {
     use super::*;
@@ -1002,7 +1198,6 @@ mod win_client {
         test_pipe_name_for_sid,
     };
     use ws_proto::RawCbor;
-    use ws_proto::error_code::ErrorCode;
     use ws_proto::local::{
         ClientKind, LocalCancelBootstrapParams, LocalCancelBootstrapResult,
         LocalClipboardStatusParams, LocalClipboardStatusResult, LocalHello,
@@ -1106,6 +1301,12 @@ mod win_client {
     }
 
     pub fn execute(globals: &GlobalOpts, cmd: Command) -> i32 {
+        if matches!(&cmd, Command::PairOpen { .. } | Command::PairClose) {
+            eprintln!(
+                "ws: pair open/close is local-only; run it on the macOS/Linux server with ws-daemon or ws pair"
+            );
+            return 1;
+        }
         let mut client = match connect_client(globals) {
             Ok(c) => c,
             Err(msg) => {
@@ -1487,32 +1688,7 @@ mod win_client {
                     }
                 }
             }
-            Command::PairOpen { ttl_s } => {
-                let _ = ttl_s;
-                match call_once(&mut client, LocalMethod::TrustPairOpen, None) {
-                    Ok(resp) => match resp.outcome {
-                        Ok(_) => {
-                            println!("pair window opened");
-                            0
-                        }
-                        Err(err) if err.code == ErrorCode::NotSupported => {
-                            eprintln!(
-                                "ws: pair open is not_supported in R3/M1 (CPace pairing window lands in R6/M3): {}",
-                                err.message
-                            );
-                            1
-                        }
-                        Err(err) => {
-                            eprintln!("ws: {}: {}", err.code.as_str(), err.message);
-                            1
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!("ws: {e}");
-                        1
-                    }
-                }
-            }
+            Command::PairOpen { .. } | Command::PairClose => 1,
             Command::StreamPair { host_id, timeout_s } => {
                 let res =
                     encode_params!(&LocalStreamPairParams { host_id, timeout_s }).and_then(|raw| {
@@ -1622,11 +1798,7 @@ fn main() {
     }
     #[cfg(not(windows))]
     {
-        let _ = (globals, cmd);
-        eprintln!(
-            "ws: Windows named pipe IPC client requires Windows; on macOS/Linux use ws-daemon CLI"
-        );
-        std::process::exit(2);
+        std::process::exit(unix_client::execute(&globals, cmd));
     }
 }
 
@@ -1742,10 +1914,18 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_cli(&args(&["pair", "open"])).unwrap().1,
+            Command::PairOpen { ttl_s: 120 }
+        );
+        assert_eq!(
             parse_cli(&args(&["pair", "open", "--ttl", "120"]))
                 .unwrap()
                 .1,
             Command::PairOpen { ttl_s: 120 }
+        );
+        assert_eq!(
+            parse_cli(&args(&["pair", "close"])).unwrap().1,
+            Command::PairClose
         );
     }
 
@@ -1774,6 +1954,8 @@ mod tests {
             .is_err()
         );
         assert!(parse_cli(&args(&["pair", "open", "--ttl", "0"])).is_err());
+        assert!(parse_cli(&args(&["pair", "open", "--ttl", "9"])).is_err());
+        assert!(parse_cli(&args(&["pair", "open", "--ttl", "301"])).is_err());
     }
 
     #[test]

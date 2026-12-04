@@ -49,6 +49,10 @@ async fn run_inner() -> i32 {
             return 2;
         }
     };
+    if let Err(error) = crate::mdns::validate_network(&cfg.network) {
+        eprintln!("ws-daemon: {error}");
+        return 2;
+    }
 
     // 3. 单实例锁。
     let Some(lock_path) = crate::paths::trust_lock_path() else {
@@ -273,10 +277,28 @@ async fn run_inner() -> i32 {
     let server = Arc::new(server);
     handle_slot.set(server.clone());
     info!(listen = ?server.local_addrs(), "listening");
+    let spki_prefix: [u8; 8] = own_host.as_bytes()[..8]
+        .try_into()
+        .expect("SPKI prefix length");
+    let mut mdns_responders = match crate::mdns::start_responders(&cfg.network, spki_prefix) {
+        Ok(responders) => responders,
+        Err(error) => {
+            eprintln!("ws-daemon: {error}");
+            server.shutdown().await;
+            return 1;
+        }
+    };
+    if !mdns_responders.is_empty() {
+        info!("mDNS responder started on allowlisted interfaces");
+    }
     drop(server);
 
     // 9. UDS accept loop；剪贴板轮询在 HandleSlot 安装后才启动。
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    #[cfg(target_os = "macos")]
+    if let Some(clipboard) = service.clipboard() {
+        clipboard.maintain_cache().await;
+    }
     #[cfg(target_os = "macos")]
     let clipboard_task = service
         .clipboard()
@@ -318,10 +340,14 @@ async fn run_inner() -> i32 {
         _ = sigterm.recv() => {}
     }
     info!("shutting down");
-    // 先停本地 UDS 并等待在途写入与 socket 清理完成，再关 QUIC 并释放 TrustLock。
+    // 先停本地 UDS 并等待在途写入完成，再关闭配对窗口与 mDNS，最后关闭 QUIC。
     let _ = stop_tx.send(true);
     if let Err(e) = uds_task.await {
         warn!(error = %e, "uds server task join error during shutdown");
+    }
+    trust_manager.close_pair_window();
+    for responder in &mut mdns_responders {
+        responder.shutdown().await;
     }
     #[cfg(target_os = "macos")]
     if let Some(mut task) = clipboard_task

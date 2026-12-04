@@ -338,6 +338,15 @@ enum ResultValue {
     Text(String),
 }
 
+pub(crate) fn encode_typed_payload<T: minicbor::Encode<()>>(value: &T) -> ws_proto::RawCbor {
+    let mut buf = Vec::new();
+    let mut enc = minicbor::Encoder::new(&mut buf);
+    value
+        .encode(&mut enc, &mut ())
+        .expect("typed local payload");
+    ws_proto::RawCbor::from_bytes(buf).expect("typed local cbor")
+}
+
 async fn dispatch(
     req: &ws_proto::local::LocalRequest,
     trust: &Arc<crate::service::TrustManager>,
@@ -415,11 +424,69 @@ async fn dispatch(
                 Err(e) => err_response(req, ErrorCode::Internal, e.to_string()),
             }
         }
-        LocalMethod::TrustPairOpen => err_response(
-            req,
-            ErrorCode::NotSupported,
-            "trust.pair_open is not supported before R6",
-        ),
+        LocalMethod::TrustPairOpen => {
+            let ttl_s = match req.params.as_ref() {
+                Some(raw) => match decode_payload::<ws_proto::local::LocalTrustPairOpenParams>(
+                    raw.as_bytes(),
+                ) {
+                    Ok(params) => params.ttl_s.unwrap_or(120),
+                    Err(_) => {
+                        return err_response(
+                            req,
+                            ErrorCode::InvalidParams,
+                            "invalid pair window params",
+                        );
+                    }
+                },
+                None => 120,
+            };
+            let opened = match trust.open_pair_window(ttl_s) {
+                Ok(opened) => opened,
+                Err(ws_core::cpace::PairWindowError::InvalidTtl) => {
+                    return err_response(
+                        req,
+                        ErrorCode::InvalidParams,
+                        "ttl_s must be in 10..=300",
+                    );
+                }
+                Err(ws_core::cpace::PairWindowError::Busy) => {
+                    return err_response(req, ErrorCode::PairBusy, "a pair window is already open");
+                }
+                Err(ws_core::cpace::PairWindowError::Closed) => {
+                    return err_response(req, ErrorCode::PairWindowClosed, "pair window is closed");
+                }
+            };
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let expires_at_ms = now_ms
+                .saturating_add(u128::from(opened.ttl_s) * 1000)
+                .min(u128::from(u64::MAX)) as u64;
+            ok_response(
+                req,
+                encode_typed_payload(&ws_proto::local::LocalTrustPairOpenResult {
+                    code: String::from_utf8(opened.code.as_bytes().to_vec())
+                        .expect("pair code is ASCII"),
+                    ttl_s: opened.ttl_s,
+                    expires_at_ms,
+                    max_attempts: ws_core::cpace::PAIR_WINDOW_MAX_ATTEMPTS,
+                }),
+            )
+        }
+        LocalMethod::TrustPairClose => {
+            if let Some(raw) = req.params.as_ref()
+                && decode_payload::<ws_proto::local::LocalTrustPairCloseParams>(raw.as_bytes())
+                    .is_err()
+            {
+                return err_response(req, ErrorCode::InvalidParams, "invalid pair close params");
+            }
+            let closed = trust.close_pair_window();
+            ok_response(
+                req,
+                encode_typed_payload(&ws_proto::local::LocalTrustPairCloseResult { closed }),
+            )
+        }
         LocalMethod::Unknown => err_response(req, ErrorCode::UnknownMethod, "unknown method"),
         _ => err_response(
             req,
@@ -590,12 +657,40 @@ mod tests {
         let params = encode_text_map(&[("spki_sha256", &spki)]);
         let resp = call(&sock, LocalMethod::TrustRemove, Some(params)).await;
         assert!(resp.outcome.is_ok());
-        // pair_open → not_supported
+        // pair_open / pair_close：本机 UDS 单窗口语义。
         let resp = call(&sock, LocalMethod::TrustPairOpen, None).await;
+        let raw = resp.outcome.expect("pair open");
+        let opened =
+            decode_payload::<ws_proto::local::LocalTrustPairOpenResult>(raw.as_bytes()).unwrap();
+        assert_eq!(opened.ttl_s, 120);
+        assert_eq!(opened.max_attempts, 3);
+        assert_eq!(opened.code.len(), 8);
+        assert!(opened.code.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+        assert!(opened.expires_at_ms > 0);
+        let busy_params =
+            encode_typed_payload(&ws_proto::local::LocalTrustPairOpenParams { ttl_s: Some(30) });
+        let resp = call(&sock, LocalMethod::TrustPairOpen, Some(busy_params)).await;
         assert_eq!(
             resp.outcome.as_ref().unwrap_err().code,
-            ws_proto::error_code::ErrorCode::NotSupported
+            ws_proto::error_code::ErrorCode::PairBusy
         );
+        let invalid_params =
+            encode_typed_payload(&ws_proto::local::LocalTrustPairOpenParams { ttl_s: Some(9) });
+        let resp = call(&sock, LocalMethod::TrustPairOpen, Some(invalid_params)).await;
+        assert_eq!(
+            resp.outcome.as_ref().unwrap_err().code,
+            ws_proto::error_code::ErrorCode::InvalidParams
+        );
+        let resp = call(&sock, LocalMethod::TrustPairClose, None).await;
+        let raw = resp.outcome.expect("pair close");
+        let closed =
+            decode_payload::<ws_proto::local::LocalTrustPairCloseResult>(raw.as_bytes()).unwrap();
+        assert!(closed.closed);
+        let resp = call(&sock, LocalMethod::TrustPairClose, None).await;
+        let raw = resp.outcome.expect("pair close idempotent");
+        let closed =
+            decode_payload::<ws_proto::local::LocalTrustPairCloseResult>(raw.as_bytes()).unwrap();
+        assert!(!closed.closed);
         // hosts.list（目录内）→ not_supported
         let resp = call(&sock, LocalMethod::HostsList, None).await;
         assert_eq!(
@@ -718,7 +813,7 @@ mod tests {
             "hosts.list with array params must be not_supported, got {:?}",
             resp.outcome.as_ref().unwrap_err()
         );
-        // trust.pair_open（目录内、R6 前未实现）带数组参数 ⇒ not_supported。
+        // trust.pair_open（已实现）带数组参数 ⇒ invalid_params。
         let resp = call_once(
             &sock,
             &request(LocalMethod::TrustPairOpen, Some(encode_array_params())),
@@ -727,7 +822,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             resp.outcome.as_ref().unwrap_err().code,
-            ws_proto::error_code::ErrorCode::NotSupported
+            ws_proto::error_code::ErrorCode::InvalidParams
         );
         // 目录外的方法带数组参数 ⇒ unknown_method，响应 method 写 unknown。
         let resp = call_raw_method_array_params(&sock, "bogus.method").await;

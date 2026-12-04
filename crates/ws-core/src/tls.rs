@@ -353,6 +353,80 @@ impl ServerCertVerifier for PairServerCertVerifier {
     }
 }
 
+/// 配对 / 控制 / 数据连接共用的证书校验器。
+///
+/// 它只验证证书有效期与 TLS 1.3 CertificateVerify 签名，不把“证书有效”
+/// 误当作“已信任”。控制与数据连接必须在读取任何应用流之前由服务端
+/// 对照实时 TrustStore 复核 SPKI；配对连接则继续走 CPace 确认。
+pub struct AlpnClientCertVerifier {
+    provider: Arc<CryptoProvider>,
+}
+
+impl fmt::Debug for AlpnClientCertVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlpnClientCertVerifier")
+            .finish_non_exhaustive()
+    }
+}
+
+impl AlpnClientCertVerifier {
+    /// 创建校验器。
+    pub fn new(provider: Arc<CryptoProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+impl ClientCertVerifier for AlpnClientCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        checked_host_id(end_entity, now)?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Err(tls12_error())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        crypto_verify_tls13(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ED25519]
+    }
+}
+
 /// 配对专用服务端校验器：允许未信任自签证书，但强制有效期与 TLS 1.3 签名。
 pub struct PairClientCertVerifier {
     provider: Arc<CryptoProvider>,
@@ -486,14 +560,23 @@ pub fn pair_server_tls_config(
 }
 
 #[doc(hidden)]
-pub fn server_tls_config(identity: &Identity, trust: TrustStore) -> Result<ServerConfig, Error> {
-    let verifier = Arc::new(PinnedClientVerifier::new(trust, ring_provider()));
+pub fn server_tls_config(identity: &Identity, _trust: TrustStore) -> Result<ServerConfig, Error> {
+    // quinn 的单个 Endpoint 只能配置一个 ClientCertVerifier，且 rustls 的
+    // ClientCertVerifier 看不到协商后的 ALPN。因此这里只做所有 ALPN 共用的
+    // 证书真实性 / 有效期 / TLS 1.3 签名验证；wsh/1 与 wsh-data/1 的信任
+    // 判定由 server::handle_connection 在读取任何应用流之前按实时 TrustStore
+    // 立即执行。wsh-pair/1 则由 CPace 双向确认完成配对。
+    let verifier = Arc::new(AlpnClientCertVerifier::new(ring_provider()));
     let mut cfg = ServerConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| Error::General(format!("TLS13 only: {err}")))?
         .with_client_cert_verifier(verifier)
         .with_single_cert(identity.certificate_chain(), identity.private_key_der())?;
-    cfg.alpn_protocols = vec![crate::ALPN_CONTROL.to_vec(), crate::ALPN_DATA.to_vec()];
+    cfg.alpn_protocols = vec![
+        crate::ALPN_CONTROL.to_vec(),
+        crate::ALPN_DATA.to_vec(),
+        crate::ALPN_PAIR.to_vec(),
+    ];
     Ok(cfg)
 }
 
@@ -508,6 +591,24 @@ mod tests {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap(),
         )
+    }
+
+    #[test]
+    fn alpn_server_verifier_accepts_valid_untrusted_certificate_but_rejects_expiry() {
+        let identity = Identity::generate().unwrap();
+        let verifier = AlpnClientCertVerifier::new(ring_provider());
+        verifier
+            .verify_client_cert(identity.certificate_der(), &[], now())
+            .unwrap();
+
+        let past = SystemTime::now() - Duration::from_secs(3600);
+        let expired = identity
+            .with_validity(past - Duration::from_secs(60), past)
+            .unwrap();
+        assert!(matches!(
+            verifier.verify_client_cert(expired.certificate_der(), &[], now()),
+            Err(Error::InvalidCertificate(CertificateError::Expired))
+        ));
     }
 
     #[test]

@@ -101,13 +101,21 @@ impl DnsMessage {
         self.flags & 0x8000 != 0
     }
 
-    /// 是否查询本项目 PTR 服务。
+    /// 是否查询本项目服务名、实例 SRV/TXT 或固定 target A 记录。
     pub fn is_service_query(&self) -> bool {
         !self.is_response()
             && self.questions.iter().any(|question| {
                 question.qclass == CLASS_IN
-                    && matches!(question.qtype, TYPE_PTR | TYPE_ANY)
-                    && question.name.eq_ignore_ascii_case(SERVICE_NAME)
+                    && match question.qtype {
+                        TYPE_PTR | TYPE_ANY => {
+                            question.name.eq_ignore_ascii_case(SERVICE_NAME)
+                                || question.name.eq_ignore_ascii_case(INSTANCE_NAME)
+                                || question.name.eq_ignore_ascii_case(SRV_TARGET)
+                        }
+                        TYPE_SRV | TYPE_TXT => question.name.eq_ignore_ascii_case(INSTANCE_NAME),
+                        TYPE_A => question.name.eq_ignore_ascii_case(SRV_TARGET),
+                        _ => false,
+                    }
             })
     }
 }
@@ -566,6 +574,17 @@ impl MdnsResponder {
         }
         self.tasks.clear();
     }
+
+    /// 停止并回收全部接口应答任务，确保优雅退出后没有后台任务残留。
+    pub async fn shutdown(&mut self) {
+        let tasks = std::mem::take(&mut self.tasks);
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
 }
 
 impl Drop for MdnsResponder {
@@ -684,6 +703,24 @@ mod tests {
             discovered_addresses(&message)["0123456789abcdef"],
             BTreeSet::from(["127.0.0.1:7443".parse().unwrap()])
         );
+    }
+
+    #[test]
+    fn direct_srv_txt_and_a_queries_are_answered() {
+        for (name, qtype) in [
+            (INSTANCE_NAME, TYPE_SRV),
+            (INSTANCE_NAME, TYPE_TXT),
+            (SRV_TARGET, TYPE_A),
+        ] {
+            let mut packet = Vec::new();
+            packet.extend_from_slice(&[0, 7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+            packet.extend_from_slice(&encode_name(name).unwrap());
+            packet.extend_from_slice(&qtype.to_be_bytes());
+            packet.extend_from_slice(&CLASS_IN.to_be_bytes());
+            let query = parse_dns_message(&packet).unwrap();
+            assert!(query.is_service_query());
+            assert!(encode_advertisement(&query, 7443, &[Ipv4Addr::LOCALHOST], [0xaa; 8]).is_ok());
+        }
     }
 
     #[test]

@@ -322,8 +322,8 @@ async fn server_rejects_not_yet_valid_client_cert() {
 }
 
 #[tokio::test]
-async fn peer_rejected_certificate_maps_to_pinned_key_mismatch() {
-    // 服务端信任库不含本机 SPKI：握手后服务端以 TLS alert 拒绝 → PeerRejectedCertificate。
+async fn untrusted_control_is_closed_before_hello() {
+    // 服务端信任库不含本机 SPKI：TLS 真实性校验通过后，必须在读取 Hello 前立即断开。
     let (server_id, client_id) = ids();
     let other = Identity::generate().unwrap();
     let handler = Arc::new(TestHandler::default());
@@ -335,7 +335,7 @@ async fn peer_rejected_certificate_maps_to_pinned_key_mismatch() {
         session: Default::default(),
         limits: Default::default(),
     };
-    let server = ws_core::server::serve(cfg, handler).await.unwrap();
+    let server = ws_core::server::serve(cfg, handler.clone()).await.unwrap();
     let err = connect_control(ConnectOptions::new(
         server.local_addrs()[0],
         client_id,
@@ -344,10 +344,22 @@ async fn peer_rejected_certificate_maps_to_pinned_key_mismatch() {
     .await
     .unwrap_err();
     assert!(
-        matches!(err, ConnectError::PeerRejectedCertificate),
-        "expected PeerRejectedCertificate, got {err:?}"
+        matches!(
+            err,
+            ConnectError::PeerRejectedCertificate | ConnectError::Io(_) | ConnectError::Protocol(_)
+        ),
+        "untrusted control connection must be rejected, got {err:?}"
     );
-    assert_eq!(err.code(), ErrorCode::PinnedKeyMismatch);
+    assert_eq!(
+        handler.connected.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        handler
+            .executions
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
     server.shutdown().await;
 }
 

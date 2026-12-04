@@ -233,6 +233,16 @@ impl DaemonConfig {
                 errors.push(invalid(path, "unspecified address is not allowed"));
             }
         }
+        let mut mdns_seen = HashSet::new();
+        for (i, name) in self.network.mdns_interfaces.iter().enumerate() {
+            let path = format!("network.mdns_interfaces[{i}]");
+            if name.trim().is_empty() || name.chars().any(char::is_control) {
+                errors.push(invalid(path.clone(), "must be a non-empty interface name"));
+            }
+            if !mdns_seen.insert(name.as_str()) {
+                errors.push(invalid(path.clone(), "duplicate mDNS interface"));
+            }
+        }
         let enforce = &self.sunshine.enforce;
         if enforce.origin_web_ui_allowed != "pc" {
             errors.push(invalid(
@@ -274,5 +284,30 @@ impl DaemonConfig {
             ));
         }
         errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mdns_interface_names_must_be_unique_and_non_empty() {
+        let base = r#"
+[network]
+listen = ["10.0.0.2:7443"]
+mdns_interfaces = ["bridge0"]
+"#;
+        assert!(DaemonConfig::from_toml_str(base).is_ok());
+        let duplicate = base.replace(
+            "mdns_interfaces = [\"bridge0\"]",
+            "mdns_interfaces = [\"bridge0\", \"bridge0\"]",
+        );
+        assert!(DaemonConfig::from_toml_str(&duplicate).is_err());
+        let empty = base.replace(
+            "mdns_interfaces = [\"bridge0\"]",
+            "mdns_interfaces = [\"\"]",
+        );
+        assert!(DaemonConfig::from_toml_str(&empty).is_err());
     }
 }

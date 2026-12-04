@@ -431,10 +431,12 @@ pub async fn handle_pair_connection<P: PairTrustPersistence>(
         conn.close(0u32.into(), b"pair rejected");
         return Err(PairError::ConfirmationFailed);
     }
-    persistence
-        .persist(client_spki, &response.client_label)
-        .await
-        .map_err(|_| PairError::PersistenceFailed)?;
+    let now = std::time::Instant::now();
+    if !manager.attempt_is_current(attempt.window_id, attempt.attempt_id, now) {
+        conn.close(0u32.into(), b"pair window closed");
+        return Err(PairError::WindowClosed);
+    }
+    // 先停止接受新配对，使其它在途尝试立即失效；随后才原子持久化信任。
     manager
         .complete_attempt(
             attempt.window_id,
@@ -442,6 +444,10 @@ pub async fn handle_pair_connection<P: PairTrustPersistence>(
             std::time::Instant::now(),
         )
         .map_err(|_| PairError::WindowClosed)?;
+    persistence
+        .persist(client_spki, &response.client_label)
+        .await
+        .map_err(|_| PairError::PersistenceFailed)?;
     let finish = PairMessage::Finish(PairFinish {
         server_mac: server_mac(
             &isk,

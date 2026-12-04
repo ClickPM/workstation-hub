@@ -296,7 +296,7 @@ impl FileByteSource for File {
     #[cfg(unix)]
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         use std::os::unix::fs::FileExt;
-        self.read_at(buf, offset)
+        FileExt::read_at(self, buf, offset)
     }
 
     #[cfg(windows)]

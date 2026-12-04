@@ -147,6 +147,15 @@ pub trait ServiceHandler: Send + Sync + 'static {
             conn.close(0u32.into(), b"unsupported");
         }
     }
+    /// 配对连接回调；仅 `wsh-pair/1` 会到达这里。
+    ///
+    /// 默认实现立即拒绝；启用 CPace 的服务端必须覆盖此方法，并且只能
+    /// 在本机 UDS 已打开配对窗口后接受连接。
+    fn on_pair_connection(&self, conn: quinn::Connection) -> impl Future<Output = ()> + Send {
+        async move {
+            conn.close(0u32.into(), b"pair unsupported");
+        }
+    }
 }
 
 /// 服务端统计。
@@ -715,6 +724,10 @@ async fn handle_connection<H: ServiceHandler>(
         .stats
         .connections_accepted
         .fetch_add(1, Ordering::Relaxed);
+    if alpn(&conn).as_deref() == Some(crate::ALPN_PAIR) {
+        handler.on_pair_connection(conn).await;
+        return;
+    }
     if alpn(&conn).as_deref() == Some(crate::ALPN_DATA) {
         let Some(host) = peer_cert_host(&conn) else {
             conn.close(0u32.into(), b"missing peer certificate");
@@ -741,6 +754,10 @@ async fn handle_connection<H: ServiceHandler>(
         handler
             .on_data_connection(host, conn.remote_address(), conn)
             .await;
+        return;
+    }
+    if alpn(&conn).as_deref() != Some(crate::ALPN_CONTROL) {
+        conn.close(0u32.into(), b"unsupported alpn");
         return;
     }
     let Some(host) = peer_cert_host(&conn) else {
@@ -1552,6 +1569,99 @@ mod tests {
             .await
             .expect("wait must not hang");
         assert_eq!(got, Some(response));
+    }
+
+    #[derive(Default)]
+    struct CountingHandler {
+        rpc_calls: AtomicU64,
+        data_connections: AtomicU64,
+    }
+
+    impl ServiceHandler for CountingHandler {
+        async fn handle(&self, _peer: &PeerInfo, _call: RpcCall) -> Result<RpcResult, WireError> {
+            self.rpc_calls.fetch_add(1, Ordering::Relaxed);
+            Err(wire_error(ErrorCode::NotSupported, "not supported"))
+        }
+
+        async fn state_snapshot(&self, _peer: &PeerInfo) -> RawCbor {
+            RawCbor::from_bytes(vec![0xf6]).expect("null")
+        }
+
+        async fn on_data_connection(
+            &self,
+            _host_id: HostId,
+            _remote_addr: SocketAddr,
+            conn: quinn::Connection,
+        ) {
+            self.data_connections.fetch_add(1, Ordering::Relaxed);
+            conn.close(0u32.into(), b"unsupported");
+        }
+    }
+
+    #[tokio::test]
+    async fn untrusted_control_and_data_are_rejected_before_any_stream_even_with_pair_window_open()
+    {
+        let server_id = crate::identity::Identity::generate().unwrap();
+        let client_id = crate::identity::Identity::generate().unwrap();
+        // 配对窗口打开只影响 wsh-pair/1，绝不能放宽控制 / 数据连接的信任判定。
+        let pair_windows = Arc::new(crate::cpace::PairWindowManager::default());
+        pair_windows.open(10, Instant::now()).unwrap();
+        let handler = Arc::new(CountingHandler::default());
+        let server = serve(
+            ServerConfig {
+                listen: vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))],
+                identity: server_id.clone(),
+                trust: crate::tls::TrustStore::new([]),
+                capabilities: vec![],
+                session: Default::default(),
+                limits: Default::default(),
+            },
+            handler.clone(),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addrs()[0];
+        for alpn in [crate::ALPN_CONTROL, crate::ALPN_DATA] {
+            let opts =
+                crate::client::ConnectOptions::new(addr, client_id.clone(), server_id.host_id());
+            match crate::client::connect_quic(&opts, alpn).await {
+                Ok(quic) => {
+                    let conn = quic.connection();
+                    assert!(
+                        tokio::time::timeout(Duration::from_secs(2), conn.closed())
+                            .await
+                            .is_ok(),
+                        "untrusted {alpn:?} connection must be closed immediately"
+                    );
+                    if let Ok(Ok((mut send, _recv))) =
+                        tokio::time::timeout(Duration::from_millis(100), conn.open_bi()).await
+                        && tokio::time::timeout(
+                            Duration::from_millis(100),
+                            send.write_all(b"not-a-rpc"),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        let _ = send.finish();
+                        assert!(
+                            !matches!(
+                                tokio::time::timeout(Duration::from_millis(100), send.stopped(),)
+                                    .await,
+                                Ok(Ok(None))
+                            ),
+                            "untrusted {alpn:?} stream must not be accepted by the server"
+                        );
+                    }
+                }
+                Err(_) => {
+                    // 立即拒绝同样安全；某些平台上服务端关闭可能先于客户端握手 Future 返回。
+                }
+            }
+        }
+        assert_eq!(handler.rpc_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(handler.data_connections.load(Ordering::Relaxed), 0);
+        assert!(pair_windows.begin_attempt(Instant::now()).is_ok());
+        server.shutdown().await;
     }
 
     struct GateHandler {
