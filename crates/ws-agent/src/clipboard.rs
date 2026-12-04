@@ -343,6 +343,12 @@ struct FileConfirmGate {
     confirm_ok: StdMutex<Option<bool>>,
 }
 
+#[cfg(test)]
+struct CacheMaintenanceGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 /// 当前任务租约的 RAII 清理：无论完成 / 超时 / 取消 / abort 路径退出，
 /// `active` 都被清空，绝不把失效任务留给下一次判定。
 struct ActiveGuard<'a> {
@@ -414,6 +420,10 @@ pub struct ClipboardCoordinator {
     file_confirm_gate: StdMutex<Option<Arc<FileConfirmGate>>>,
     #[cfg(test)]
     completion_notify_hook: StdMutex<Option<CompletionNotifyHook>>,
+    #[cfg(test)]
+    platform_task_done_hook: StdMutex<Option<CompletionNotifyHook>>,
+    #[cfg(test)]
+    cache_maintenance_gate: StdMutex<Option<Arc<CacheMaintenanceGate>>>,
 }
 
 impl ClipboardCoordinator {
@@ -463,6 +473,10 @@ impl ClipboardCoordinator {
             file_confirm_gate: StdMutex::new(None),
             #[cfg(test)]
             completion_notify_hook: StdMutex::new(None),
+            #[cfg(test)]
+            platform_task_done_hook: StdMutex::new(None),
+            #[cfg(test)]
+            cache_maintenance_gate: StdMutex::new(None),
         })
     }
 
@@ -645,7 +659,6 @@ impl ClipboardCoordinator {
         if route.session_id != session || route.instance_id != instance {
             return false;
         }
-        self.maintain_cache().await;
         self.offer(host_id, peer, session, instance, offer);
         true
     }
@@ -662,7 +675,6 @@ impl ClipboardCoordinator {
                 message: "session is locked",
             });
         }
-        self.maintain_cache().await;
         let hosts = self.registry.clipboard_hosts().await;
         let Some((host, handle, lease)) = hosts.into_iter().find(|(host, _, _)| host.id == host_id)
         else {
@@ -770,6 +782,9 @@ impl ClipboardCoordinator {
         // recent 与文件终态必须从同一 Inner 快照读取：否则 on_applied 在两次读取之间
         // 原子发布时，UI 可能看到 Completed 却缺少本次 recent。
         let inner = self.inner.lock().expect("clipboard inner");
+        if inner.session_locked {
+            return (Vec::new(), Vec::new());
+        }
         let recent = inner
             .recent
             .get(host_id)
@@ -971,6 +986,17 @@ impl ClipboardCoordinator {
         // 与接收 / 提交共用同一门禁；必须先在门禁内采样最新活跃集合，再把 owned
         // 守卫移入阻塞清理，覆盖扫描与淘汰全过程。
         let cache_guard = self.cache_lock.clone().lock_owned().await;
+        #[cfg(test)]
+        let cache_maintenance_gate = self
+            .cache_maintenance_gate
+            .lock()
+            .expect("clipboard cache maintenance gate")
+            .clone();
+        #[cfg(test)]
+        if let Some(gate) = cache_maintenance_gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
         let root = self.registry.paths().clipboard_cache_dir();
         let active = self.active_file_ids();
         #[cfg(test)]
@@ -1726,6 +1752,14 @@ impl ClipboardCoordinator {
                 // 失效订阅，select! 此后只轮询接收端，绝不阻塞 Tokio worker。
                 let registry_invalidated = registry_lease.invalidated_receiver();
                 let job_invalidated = job_lease.invalidated_receiver();
+                #[cfg(test)]
+                let platform_task_done_hook = self
+                    .platform_task_done_hook
+                    .lock()
+                    .expect("clipboard platform task done hook")
+                    .clone();
+                #[cfg(test)]
+                let platform_task_done_host = host_id.to_owned();
                 // 准备阶段可被原子取消；一旦 CAS 进入 Committing，就必须等待 OS 提交收尾，
                 // 绝不能把仍在提交或已经写入 OS 的传输误判为 Failed。cache_guard 始终
                 // 留在异步外层：准备超时赢得 CAS 后可立即释放，无需等待脱离的阻塞任务。
@@ -1747,14 +1781,19 @@ impl ClipboardCoordinator {
                         let job_guard = apply_job.lock_live()?;
                         Some((registry_guard, job_guard, write_route))
                     };
-                    apply_port.apply_files(
+                    let applied_result = apply_port.apply_files(
                         expected_seq,
                         &apply_paths,
                         control,
                         &apply_completed,
                         on_applied,
                         apply_check,
-                    )
+                    );
+                    #[cfg(test)]
+                    if let Some(hook) = platform_task_done_hook {
+                        hook(&platform_task_done_host);
+                    }
+                    applied_result
                 });
                 let wait_result = tokio::select! {
                     biased;

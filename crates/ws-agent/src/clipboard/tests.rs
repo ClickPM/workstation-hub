@@ -439,6 +439,97 @@ async fn lock_waits_for_cache_writer_and_rejects_new_offers_until_unlock() {
 }
 
 #[tokio::test]
+async fn locked_snapshot_is_empty_while_cache_cleanup_waits_for_maintenance() {
+    let (root, reg, coord, peer, session, instance) =
+        setup_file_test_coord("locked-snapshot-maintenance").await;
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(71, 1, "a.txt", 1),
+    );
+    let lease = reg
+        .clipboard_hosts()
+        .await
+        .into_iter()
+        .find(|(host, _, _)| host.id == "mac")
+        .unwrap()
+        .2;
+    coord.record_entry("mac", &peer, &lease, test_entry(1));
+    assert_eq!(
+        coord
+            .inner
+            .lock()
+            .unwrap()
+            .recent
+            .get("mac")
+            .unwrap()
+            .1
+            .len(),
+        1
+    );
+    assert_eq!(
+        coord.inner.lock().unwrap().files.get("mac").unwrap().len(),
+        1
+    );
+
+    let gate = Arc::new(CacheMaintenanceGate {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    *coord.cache_maintenance_gate.lock().unwrap() = Some(gate.clone());
+    let maintenance_coord = coord.clone();
+    let maintenance = tokio::spawn(async move {
+        maintenance_coord.maintain_cache().await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .expect("cache maintenance must enter while holding the cache lock");
+
+    coord.on_session_locked();
+    {
+        let inner = coord.inner.lock().unwrap();
+        assert!(inner.session_locked);
+        assert_eq!(inner.recent.get("mac").unwrap().1.len(), 1);
+        assert_eq!(inner.files.get("mac").unwrap().len(), 1);
+    }
+    let snapshot = tokio::time::timeout(Duration::from_secs(1), coord.snapshot(Some("mac")))
+        .await
+        .expect("locked snapshot must not wait for cache cleanup");
+    assert!(snapshot.items[0].recent.is_empty());
+    assert!(snapshot.items[0].pending_files.as_ref().unwrap().is_empty());
+    let (row, _) = tokio::time::timeout(Duration::from_secs(1), coord.snapshot_row("mac"))
+        .await
+        .expect("locked row snapshot must not wait for cache cleanup");
+    let row = row.unwrap();
+    assert!(row.recent.is_empty());
+    assert!(row.pending_files.as_ref().unwrap().is_empty());
+
+    gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), maintenance)
+        .await
+        .expect("cache maintenance must finish after release")
+        .expect("cache maintenance join");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let cleared = {
+                let inner = coord.inner.lock().unwrap();
+                inner.recent.is_empty() && inner.files.is_empty()
+            };
+            if cleared {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("lock cleanup must finish after cache maintenance releases its lock");
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn pending_file_metadata_is_bounded_and_oversized_names_never_enqueue() {
     let (root, reg, coord, peer, session, instance) = setup_file_test_coord("file-meta-cap").await;
     coord.offer(
@@ -1085,6 +1176,50 @@ mod coord_dispatch_tests {
     }
 
     #[tokio::test]
+    async fn registry_notification_and_duplicate_pull_do_not_wait_for_cache_lock() {
+        let (root, reg, coord, _port, _seq, peer_id, route, _handler, srv) =
+            setup_live_clipboard_coord("cache-lock-notifications").await;
+        let file = file_offer(61, 1, "a.txt", 1);
+        let offer_id = file.offer_id;
+        coord.offer(
+            "mac".into(),
+            peer_id,
+            route.session_id,
+            route.instance_id,
+            file,
+        );
+        coord.set_file_state("mac", offer_id, LocalClipboardFileState::Pulling, 0);
+
+        // 在途传输持有缓存门禁时，registry 通知桥与同连接重复拉取都必须立即返回。
+        let cache_guard = coord.cache_lock.clone().lock_owned().await;
+        let offer_coord = coord.clone();
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(1),
+            offer_coord.offer_authenticated(
+                "mac".into(),
+                peer_id,
+                route.session_id,
+                route.instance_id,
+                text_offer(2),
+            ),
+        )
+        .await
+        .expect("offer notification must not wait for cache maintenance");
+        assert!(accepted);
+        let duplicate =
+            tokio::time::timeout(Duration::from_secs(1), coord.pull_file("mac", offer_id))
+                .await
+                .expect("duplicate pull must not wait for cache maintenance")
+                .unwrap();
+        assert_eq!(duplicate.status, LocalClipboardPullStatus::Pulling);
+        drop(cache_guard);
+
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn clipboard_delayed_offer_baseline_not_resampled() {
         let (root, reg, coord, port, seq, peer_id, route, handler, srv) =
             setup_live_clipboard_coord("baseline").await;
@@ -1607,8 +1742,27 @@ mod coord_dispatch_tests {
             coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
             LocalClipboardFileState::Completed
         );
-        // on_applied 已返回但平台收尾仍阻塞：快照必须原子同时包含 Completed 与 recent。
+        // on_applied 已返回但平台收尾仍阻塞：先证明慢收尾没有继续持有 registry 租约锁。
+        let lease_probe = registry_lease.clone();
+        let lease_available = match tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::task::spawn_blocking(move || lease_probe.live()),
+        )
+        .await
+        {
+            Ok(Ok(available)) => available,
+            outcome => {
+                release_tx.send(()).unwrap();
+                panic!("lease probe failed: {outcome:?}");
+            }
+        };
+        if !lease_available {
+            release_tx.send(()).unwrap();
+            panic!("lease guards must be dropped before slow platform finish");
+        }
+        // 租约已释放且平台慢收尾仍被阻塞：快照必须原子同时包含 Completed 与 recent。
         let snapshot = coord.snapshot(Some("mac")).await;
+        release_tx.send(()).unwrap();
         let item = &snapshot.items[0];
         assert_eq!(item.recent.len(), 1);
         assert_eq!(
@@ -1618,20 +1772,6 @@ mod coord_dispatch_tests {
         assert_eq!(
             item.pending_files.as_ref().unwrap()[0].state,
             LocalClipboardFileState::Completed
-        );
-        // 平台慢收尾不得继续持有 registry 租约锁。
-        let lease_probe = registry_lease.clone();
-        let lease_available = tokio::time::timeout(
-            Duration::from_secs(1),
-            tokio::task::spawn_blocking(move || lease_probe.live()),
-        )
-        .await;
-        release_tx.send(()).unwrap();
-        assert!(
-            lease_available
-                .expect("lease probe")
-                .expect("lease probe join"),
-            "lease guards must be dropped before slow platform finish"
         );
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
@@ -1660,6 +1800,10 @@ mod coord_dispatch_tests {
         });
         let port = ClipboardPort::new_mock_with_prepare_gate(seq, gate);
         let mut coord = ClipboardCoordinator::new(reg.clone(), Some(port.clone()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        *coord.platform_task_done_hook.lock().unwrap() = Some(Arc::new(move |_| {
+            let _ = done_tx.send(());
+        }));
         Arc::get_mut(&mut coord).unwrap().file_transfer_timeout = Duration::from_millis(500);
         let offer = file_offer(35, 1, "a.bin", 4);
         let offer_id = offer.offer_id;
@@ -1714,6 +1858,14 @@ mod coord_dispatch_tests {
 
         // 只有清理成功后才放行旧任务；原子相位已 Aborted，绝不会补做 OS 提交。
         release_tx.send(()).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || done_rx.recv()),
+        )
+        .await
+        .expect("detached prepare task must observe release")
+        .expect("detached prepare task join")
+        .expect("detached prepare task must exit");
         assert_eq!(port.test_apply_count.load(Ordering::SeqCst), 0);
         reg.shutdown().await;
         srv.shutdown().await;
@@ -1722,6 +1874,10 @@ mod coord_dispatch_tests {
 
     #[tokio::test]
     async fn completed_commit_guard_protects_offer_from_lru_until_finish() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
         let (root, reg, coord, peer, session, instance) =
             setup_file_test_coord("completed-commit-guard").await;
         let mut coord = coord;
@@ -1757,8 +1913,13 @@ mod coord_dispatch_tests {
         let cleanup = tokio::spawn(async move {
             cleanup_coord.maintain_cache().await;
         });
-        tokio::task::yield_now().await;
-        assert!(!cleanup.is_finished());
+        let mut cleanup = pin!(cleanup);
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        assert!(
+            matches!(cleanup.as_mut().poll(&mut context), Poll::Pending),
+            "cleanup task must be polled into the cache-lock wait before the active guard exists"
+        );
         let guard = ActiveFileGuard::new(&coord.inner, (peer, active_id));
         assert!(coord.active_file_ids().contains(&(peer, active_id)));
         drop(cache_guard);
