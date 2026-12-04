@@ -39,6 +39,7 @@
    - **`ClientHello`**：`api_revision`、`api_min_revision`、`capabilities`、`resume: { session_id, last_event_seq }?`。续接既有会话（`resume`）时，`ClientHello.capabilities` 中是否声明 `clipboard` 必须与该会话建立时一致；若发生翻转，服务端主动关闭该连接。
    - **`ServerHello`**：`api_revision`、`api_min_revision`、`capabilities`（如 `ddc`、`power_display`、`clipboard`、`sunshine`、`virtual_display`）、`instance_id`、`session_id`、`resume_result: replayed | snapshot_required`
    - macOS daemon 在剪贴板功能已启用且配置了唯一对端 SPKI 时宣告 `clipboard` 能力；启动时的信任库内容不参与能力宣告。mTLS 仍校验当前信任库；剪贴板 RPC、公告与数据传输还须校验已配置对端及实时会话授权。
+- **QUIC 连接配额**：配对与常规连接共享同一监听端口与 QUIC Endpoint。入站 QUIC 总连接上限为 `max_connections + pair_headroom`；启用配对时 `pair_headroom = 4`（默认 `64 + 4`），未启用配对时为 `max_connections`。TLS 握手阶段受 `hello_timeout` 约束，防止未完成握手长期占用 headroom。握手完成识别 ALPN 后按两套独立信号量记账：`wsh/1` 与 `wsh-data/1` 合计占用 `max_connections`（默认 64）个受信槽位，`wsh-pair/1` 只占用独立 4 槽位。已建立的配对连接绝不挤占受信控制 / 数据连接配额，满载的受信连接也绝不阻塞配对配额。
 4. **任何自声明的 `host_id` 字段都不参与身份判定。** 版本协商规则：双方兼容当且仅当各自 `api_revision ≥ 对方 api_min_revision`；协商结果为双方 `api_revision` 的较小值。版本区间不兼容时，服务端发送 `hello_reject { code: "version_incompatible", api_revision, api_min_revision, message }` 代替 `server_hello`，在拒绝帧送达后（最长等 Hello 超时）主动关闭连接，不等对端关闭；`message` 必须写清双方区间并指出应升级哪一侧。
 
 #### CPace 配对握手（R6）
@@ -56,11 +57,17 @@
 | 3 | C→S | `pair_response` | `{ client_msg: bytes(32), client_mac: bytes(32), client_label: string }`；`client_msg` 是 Ristretto255 压缩群元素，`client_label` 为 1..=128 字节、无控制字符的展示名 |
 | 4 | S→C | `pair_finish` | `{ server_mac: bytes(32), os: "macos"\|"linux", hostname: string, listen_addrs: [string] }`；`hostname` 为无控制字符且不超过 255 字节的展示名，`listen_addrs` 为 0..=32 个合法 socket 地址。仅在 `client_mac` 校验成功、`trust.toml` 原子写入成功且窗口停止接受新连接后发送 |
 
-- **CPace 派生**：`DSI = b"wsh-cpace-ristretto255-sha512-v1"`，群为 Ristretto255，哈希为 SHA-512，口令为规范化配对码 ASCII。令 `context = b"wsh-pair-context-v1" || client_spki_sha256 || server_spki_sha256 || client_nonce || server_nonce`，并取 `CI = b"wsh-pair-ci-v1" || context`、`AD = b"wsh-pair-ad-v1" || context`，使双方 SPKI 与双方 nonce 同时绑定进 CPace 上下文。`client_msg` / `server_msg` 为 CPace 公共消息，`ISK` 为 RFC 9807 输出的 32 字节中间共享密钥。
-- **双向确认**：确认用 transcript 精确定义为 `b"wsh-pair-transcript-v1" || context || server_msg || client_msg || u32be(client_label_len) || client_label`。`client_mac = BLAKE3-keyed(ISK, b"wsh-pair-client-confirm" || transcript)`，`server_mac = BLAKE3-keyed(ISK, b"wsh-pair-server-confirm" || transcript)`，输出均为 32 字节；校验必须常量时间。`client_label` 取 agent 本机主机名（净化后），不可用时使用 `Windows`。客户端须先验证 `server_mac`，再把完整 `server_spki_sha256` 锚定进 `hosts.toml`。
+- **CPace 派生**：严格采用 **`draft-irtf-cfrg-cpace-18`（2026-02）`CPaceRistretto255` Initiator-Responder 模式**（不是 RFC 9807；RFC 9807 是 OPAQUE）。`G.DSI = b"CPaceRistretto255"`、`G.DSI_ISK = b"CPaceRistretto255_ISK"`、`H = SHA-512`（`H.s_in_bytes = 128`）；`prepend_len` 为 LEB128 变长前缀，`lv_cat(*args)` 为依次 `prepend_len(arg)` 拼接。`generator_string(DSI, PRS, CI, sid, 128) = lv_cat(DSI, PRS, zero_bytes(max(0, 128 - 1 - len(prepend_len(PRS)) - len(prepend_len(DSI)))), CI, sid)`，`g = RistrettoPoint::from_uniform_bytes(SHA-512(generator_string))`。因服务端先发 `server_msg`、客户端后发 `client_msg`，CPace Initiator（Party A）= 服务端（`Ya = server_msg`），CPace Responder（Party B）= 客户端（`Yb = client_msg`）。协议输入精确定义为：
+  - `PRS` = 规范化 8 字节 ASCII 配对码；
+  - `sid = b"wsh-pair-sid-v1" || client_nonce || server_nonce`；
+  - `CI = lv_cat(b"wsh-pair-ci-v1", server_spki_sha256, client_spki_sha256)`；
+  - `ADa = b"wsh-pair-ada-v1" || server_spki_sha256 || server_nonce`；
+  - `ADb = b"wsh-pair-adb-v1" || client_spki_sha256 || client_nonce`。
+  双方校验对端群元素合法且非单位元，计算 `K = encode(ya * decode(Yb)) = encode(yb * decode(Ya))`，并拒绝 `K == identity`。`transcript_ir(Ya, ADa, Yb, ADb) = lv_cat(Ya, ADa) || lv_cat(Yb, ADb)`；`ISK = SHA-512(lv_cat(b"CPaceRistretto255_ISK", sid, K) || transcript_ir(Ya, ADa, Yb, ADb))`，输出完整 64 字节，内存以 `Zeroizing` 托管。
+- **双向确认**：`confirm_key = blake3::derive_key("wsh-pair-confirm-key-v1", &ISK)`（32 字节，`Zeroizing`）；`confirm_transcript = b"wsh-pair-transcript-v1" || client_spki_sha256 || server_spki_sha256 || client_nonce || server_nonce || server_msg || client_msg || u32be(client_label_len) || client_label`。`client_mac = BLAKE3-keyed(confirm_key, b"wsh-pair-client-confirm" || confirm_transcript)`、`server_mac = BLAKE3-keyed(confirm_key, b"wsh-pair-server-confirm" || confirm_transcript)`，输出均为 32 字节；校验必须常量时间。`client_label` 取 agent 本机主机名（净化后），不可用时使用 `Windows`。客户端须先验证 `server_mac`，再把完整 `server_spki_sha256` 锚定进 `hosts.toml`。
 - **失败与窗口状态机**：服务端校验 `client_mac` 失败时失败计数 +1；剩余 2 / 1 次时返回 `pair_reject { code: "pin_rejected", remaining_attempts: 2\|1, message }`，窗口在 TTL 内保持打开，客户端可用新连接重试；第 3 次失败立即关闭窗口与全部在途配对连接，并返回 `pair_reject { code: "pair_locked", remaining_attempts: 0, message }`。成功或 TTL 到期同样自动关闭窗口；已关闭窗口上的新尝试返回 `pair_window_closed`。`pair_locked` 只锁当前窗口，新的本机 `trust.pair_open` 会生成新配对码并将计数重置为 3。同一时间至多一个窗口，已有窗口时 `trust.pair_open` 返回 `pair_busy`。成功时先停止接受新配对连接、原子写入 `trust.toml`，再允许当前已认证连接发送 `pair_finish`，最后关闭该连接。
 - **本地边界**：配对窗口只能由服务端本机 UDS 的 `trust.pair_open` 打开，远端 QUIC 一律拒绝；`trust.pair_close` 可提前关闭。`pair_finish` 的 `os` / `hostname` / `listen_addrs` 是只读、非认证的展示与初始配置参考；最终身份、能力与端点仍以常规 `wsh/1` 控制连接为准。
-- **资源与窗口隔离**：配对连接使用独立于已信任控制连接槽位的至多 4 条在途配额。窗口关闭时最多等首条流 2 秒以发送 `pair_window_closed` 后关闭；窗口打开时整次交互截止时间为 `min(window_remaining_ttl, 15s)`。每个窗口分配单调递增 `window_id`；成功提交只关闭同 `window_id` 的其它连接，绝不关闭正在发送 `pair_finish` 的已验证连接，旧连接退出也不得影响新窗口。
+- **资源与窗口隔离**：配对连接使用独立于已信任控制 / 数据连接槽位的至多 4 条在途配额。窗口关闭时最多等首条流 2 秒以发送 `pair_window_closed` 后关闭；窗口打开时整次交互截止时间为 `min(window_remaining_ttl, 15s)`。每个窗口分配单调递增 `window_id`；成功提交只关闭同 `window_id` 的其它连接，绝不关闭正在发送 `pair_finish` 的已验证连接，旧连接退出也不得影响新窗口。信任提交（原子写盘与运行时 TrustStore 刷新）在独立任务中顺序完成，外层连接超时只能停止等待结果 / 发送 `pair_finish`，不能取消已开始的提交。
 
 ### 1.3 RPC 与事件目录
 

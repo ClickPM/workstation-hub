@@ -13,6 +13,68 @@ fn test_entry(ts: u64) -> LocalClipboardEntry {
 }
 
 #[test]
+fn snapshot_file_metadata_has_global_budget_across_hosts() {
+    use ws_proto::local::LocalClipboardFileEntry;
+
+    let mut items = Vec::new();
+    for host_index in 0..20usize {
+        let entries = (0..64)
+            .map(|entry_index| {
+                let suffix = format!("-{host_index}-{entry_index}");
+                let name = format!("{}{suffix}", "x".repeat(240 - suffix.len()));
+                assert_eq!(name.len(), 240);
+                LocalClipboardFileEntry { name, size: 1 }
+            })
+            .collect::<Vec<_>>();
+        let state = if host_index == 0 {
+            LocalClipboardFileState::Pulling
+        } else {
+            LocalClipboardFileState::Pending
+        };
+        items.push(LocalClipboardState {
+            host_id: format!("host-{host_index}"),
+            enabled: true,
+            text: true,
+            image: true,
+            supported: true,
+            recent: Vec::new(),
+            auto_fetch_files: Some(false),
+            pending_files: Some(vec![LocalClipboardFileOffer {
+                offer_id: OfferId::from([host_index as u8; 16]),
+                direction: ClipboardDirection::Incoming,
+                timestamp_ms: host_index as u64 + 1,
+                total_bytes: 64,
+                file_count: 64,
+                display_name: "64 files".into(),
+                entries,
+                state,
+                bytes_done: Some(0),
+            }]),
+        });
+    }
+    trim_snapshot_file_budget(&mut items);
+    let retained = items
+        .iter()
+        .flat_map(|item| item.pending_files.iter().flatten())
+        .count();
+    assert!(retained < 20, "global budget must trim older hosts");
+    assert!(
+        items[0]
+            .pending_files
+            .as_ref()
+            .is_some_and(|files| files.len() == 1)
+    );
+    let file_bytes = items
+        .iter()
+        .flat_map(|item| item.pending_files.iter().flatten())
+        .map(encoded_file_offer_bytes)
+        .sum::<usize>();
+    assert!(file_bytes <= MAX_SNAPSHOT_FILE_METADATA_BYTES);
+    let encoded = ws_proto::local::encode_raw(&SnapshotClipboard { items }).unwrap();
+    assert!(encoded.as_bytes().len() < 1024 * 1024);
+}
+
+#[test]
 fn clipboard_cancel_current_does_not_poison_next_job() {
     // 取消语义的核心：每次任务使用全新 ClipboardLease；
     // 取消当前任务只失效当前租约，下一次任务的租约完全不受影响。
@@ -263,7 +325,8 @@ async fn file_pending_snapshot_and_session_lock_clear_cache() {
     );
 
     let cache = reg.paths().clipboard_cache_dir();
-    let dir = clipboard_cache::offer_dir(&cache, ws_proto::wire::ids::OfferId::from([9u8; 16]));
+    let dir =
+        clipboard_cache::offer_dir(&cache, &peer, ws_proto::wire::ids::OfferId::from([9u8; 16]));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("safe.txt.part"), b"abc").unwrap();
     coord.on_session_locked();
@@ -293,7 +356,8 @@ async fn lock_waits_for_cache_writer_and_rejects_new_offers_until_unlock() {
         file_offer(1, 1, "a.txt", 1),
     );
     let cache = reg.paths().clipboard_cache_dir();
-    let dir = clipboard_cache::offer_dir(&cache, ws_proto::wire::ids::OfferId::from([1u8; 16]));
+    let dir =
+        clipboard_cache::offer_dir(&cache, &peer, ws_proto::wire::ids::OfferId::from([1u8; 16]));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.txt.part"), b"a").unwrap();
 
@@ -459,6 +523,71 @@ async fn pull_with_stale_session_expires_offer_and_returns_ticket_expired() {
     assert_eq!(
         coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
         LocalClipboardFileState::Expired
+    );
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn locally_expired_file_offer_returns_ticket_expired_on_every_pull() {
+    let (root, reg, coord, peer, session, instance) =
+        setup_file_test_coord("file-local-expiry").await;
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(1, 1, "a.txt", 1),
+    );
+    coord.inner.lock().unwrap().files.get_mut("mac").unwrap()[0].expires =
+        Instant::now() - Duration::from_millis(1);
+    for _ in 0..2 {
+        let error = coord
+            .pull_file("mac", ws_proto::wire::ids::OfferId::from([1u8; 16]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ws_proto::error_code::ErrorCode::TicketExpired);
+        assert_eq!(
+            coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+            LocalClipboardFileState::Expired
+        );
+    }
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn remote_ticket_expired_is_terminal_and_early_failure_still_pushes_delta() {
+    let (root, reg, coord, peer, session, instance) =
+        setup_file_test_coord("file-terminal-failures").await;
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(1, 1, "a.txt", 1),
+    );
+    let offer_id = ws_proto::wire::ids::OfferId::from([1u8; 16]);
+    coord.set_file_state("mac", offer_id, LocalClipboardFileState::Pulling, 0);
+    let (tx, mut rx) = mpsc::channel(4);
+    let error = ws_core::client::CallError::Remote(ws_proto::wire::rpc::WireError {
+        code: ws_proto::error_code::ErrorCode::TicketExpired,
+        message: "expired".into(),
+    });
+    assert!(coord.expire_from_pull_error("mac", offer_id, 0, &error, &tx));
+    assert_eq!(rx.recv().await.as_deref(), Some("mac"));
+    coord.ensure_file_failure("mac", offer_id, &tx);
+    assert_eq!(
+        coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+        LocalClipboardFileState::Expired
+    );
+
+    coord.set_file_state("mac", offer_id, LocalClipboardFileState::Pulling, 0);
+    coord.ensure_file_failure("mac", offer_id, &tx);
+    assert_eq!(rx.recv().await.as_deref(), Some("mac"));
+    assert_eq!(
+        coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+        LocalClipboardFileState::Failed
     );
     reg.shutdown().await;
     let _ = std::fs::remove_dir_all(root);

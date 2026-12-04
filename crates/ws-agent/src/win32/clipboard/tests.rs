@@ -162,10 +162,17 @@ fn hdrop_parser_accepts_only_complete_bounded_lists() {
             PathBuf::from("D:\\tmp\\b.txt")
         ]
     );
+    let mut padded = bytes.clone();
+    padded.extend_from_slice(&[0x55; 14]);
+    assert_eq!(imp::parse_hdrop_paths(&padded).unwrap().len(), 2);
     let mut truncated = bytes.clone();
     truncated.pop();
     truncated.pop();
     assert!(imp::parse_hdrop_paths(&truncated).is_none());
+    let mut missing_double_nul = bytes.clone();
+    let end = missing_double_nul.len();
+    missing_double_nul[end - 2..].copy_from_slice(&[0x41, 0x00]);
+    assert!(imp::parse_hdrop_paths(&missing_double_nul).is_none());
     let mut bad_offset = bytes.clone();
     bad_offset[..4].copy_from_slice(&4u32.to_le_bytes());
     assert!(imp::parse_hdrop_paths(&bad_offset).is_none());

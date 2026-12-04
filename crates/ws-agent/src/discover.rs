@@ -5,11 +5,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 use ws_core::channel::Egress;
-use ws_core::mdns::{MdnsError, legacy_query};
+use ws_core::mdns::{
+    MAX_MDNS_ADDRS_PER_PREFIX, MAX_MDNS_DISCOVERED_PREFIXES, MdnsError, legacy_query_before,
+};
 use ws_proto::config::hosts::LinkKind;
 use ws_proto::local::{
     LocalDiscoverResult, LocalDiscoverScanParams, LocalDiscoveredAddr, LocalDiscoveredDevice,
@@ -25,7 +28,7 @@ pub const MIN_DISCOVER_TIMEOUT_MS: u32 = 250;
 /// 最大发现窗口。
 pub const MAX_DISCOVER_TIMEOUT_MS: u32 = 5000;
 /// 每个 SPKI 前缀保留的最大地址数。
-pub const MAX_DISCOVERED_ADDRS: usize = 32;
+pub const MAX_DISCOVERED_ADDRS: usize = MAX_MDNS_ADDRS_PER_PREFIX;
 
 /// 发现查询的聚合结果。
 pub type DiscoveryQueryResult = BTreeMap<String, BTreeSet<std::net::SocketAddr>>;
@@ -43,7 +46,7 @@ pub trait DiscoveryBackend: Send + Sync {
     fn query(
         &self,
         bind_ip: std::net::Ipv4Addr,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Pin<Box<dyn Future<Output = Result<DiscoveryQueryResult, MdnsError>> + Send + '_>>;
 }
 
@@ -62,9 +65,9 @@ impl DiscoveryBackend for Win32DiscoveryBackend {
     fn query(
         &self,
         bind_ip: std::net::Ipv4Addr,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Pin<Box<dyn Future<Output = Result<DiscoveryQueryResult, MdnsError>> + Send + '_>> {
-        Box::pin(legacy_query(Some(bind_ip), timeout))
+        Box::pin(legacy_query_before(Some(bind_ip), deadline))
     }
 }
 
@@ -129,10 +132,18 @@ impl DiscoveryService {
             if remaining.is_zero() {
                 break;
             }
-            queries.push((Box::pin(self.backend.query(interface.ip, remaining)), true));
+            queries.push((Box::pin(self.backend.query(interface.ip, deadline)), true));
         }
         // 同一个全局 deadline 内并发轮询所有允许接口；慢接口不能饿死后续接口。
+        let deadline_timer = tokio::time::sleep_until(deadline);
+        tokio::pin!(deadline_timer);
         let collect = std::future::poll_fn(|cx| {
+            if deadline_timer.as_mut().poll(cx).is_ready() {
+                for (_, active) in &mut queries {
+                    *active = false;
+                }
+                return Poll::Ready(());
+            }
             let mut all_done = true;
             for (query, active) in &mut queries {
                 if !*active {
@@ -144,9 +155,14 @@ impl DiscoveryService {
                         if let Ok(result) = result {
                             for (prefix, addrs) in result.into_iter() {
                                 if valid_spki_prefix(&prefix) {
+                                    if found.len() >= MAX_MDNS_DISCOVERED_PREFIXES
+                                        && !found.contains_key(&prefix)
+                                    {
+                                        continue;
+                                    }
                                     let entry = found.entry(prefix).or_default();
                                     for addr in addrs {
-                                        if entry.len() < MAX_DISCOVERED_ADDRS * 4 {
+                                        if entry.len() < MAX_DISCOVERED_ADDRS {
                                             entry.insert(addr);
                                         }
                                     }
@@ -163,7 +179,7 @@ impl DiscoveryService {
                 Poll::Pending
             }
         });
-        let _ = tokio::time::timeout(timeout, collect).await;
+        let _ = collect.await;
         let mut items = aggregate_discoveries(found, |addr| self.backend.classify(addr));
         let hosts = self.registry.list_hosts().await.hosts;
         bind_to_hosts(&mut items, &hosts);
@@ -235,6 +251,9 @@ pub fn aggregate_discoveries(
             )
         });
         if !accepted.is_empty() {
+            if items.len() >= MAX_MDNS_DISCOVERED_PREFIXES {
+                break;
+            }
             items.push(LocalDiscoveredDevice {
                 spki_prefix: prefix,
                 addrs: accepted,
@@ -330,7 +349,7 @@ mod tests {
         fn query(
             &self,
             _bind_ip: Ipv4Addr,
-            _timeout: Duration,
+            _deadline: Instant,
         ) -> Pin<Box<dyn Future<Output = Result<DiscoveryQueryResult, MdnsError>> + Send + '_>>
         {
             Box::pin(async { Ok(self.results.clone()) })
@@ -404,13 +423,13 @@ mod tests {
         fn query(
             &self,
             bind_ip: Ipv4Addr,
-            timeout: Duration,
+            deadline: Instant,
         ) -> Pin<Box<dyn Future<Output = Result<DiscoveryQueryResult, MdnsError>> + Send + '_>>
         {
             self.calls.lock().unwrap().push(bind_ip);
             Box::pin(async move {
                 if bind_ip == Ipv4Addr::new(10, 0, 0, 1) {
-                    tokio::time::sleep(timeout).await;
+                    tokio::time::sleep_until(deadline).await;
                     return Ok(BTreeMap::new());
                 }
                 Ok(BTreeMap::from([(
@@ -564,6 +583,23 @@ mod tests {
                 .iter()
                 .all(|addr| addr.runtime_kind == LocalLinkKind::Wired)
         );
+    }
+
+    #[test]
+    fn aggregation_caps_total_spki_prefixes_at_64() {
+        let backend = FakeBackend {
+            interfaces: Vec::new(),
+            results: BTreeMap::new(),
+        };
+        let mut raw = BTreeMap::new();
+        for index in 0..80u8 {
+            raw.insert(
+                format!("{index:016x}"),
+                BTreeSet::from([format!("192.168.2.{}:7443", index + 1).parse().unwrap()]),
+            );
+        }
+        let items = aggregate_discoveries(raw, |addr| backend.classify(addr));
+        assert_eq!(items.len(), MAX_MDNS_DISCOVERED_PREFIXES);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! macOS clipboard application service: offer tickets, bounded data transfer and polling.
 //! No clipboard body, ticket or full hash is logged or persisted here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,11 +20,11 @@ use ws_proto::clipboard::{ClipboardTicket, TICKET_TTL_S, validate_offer};
 use ws_proto::error_code::ErrorCode;
 use ws_proto::wire::ids::{OfferId, SessionId};
 use ws_proto::wire::rpc::{
-    ClipOffer, ClipboardKind, ClipboardOfferResult, ClipboardOrigin, ClipboardPullParams,
-    ClipboardPullResult, WireError,
+    ClipEntry, ClipOffer, ClipboardKind, ClipboardOfferResult, ClipboardOrigin,
+    ClipboardPullParams, ClipboardPullResult, WireError,
 };
 
-use crate::clipboard_files::{FileCache, FileClip};
+use crate::clipboard_files::{FileCache, FileClip, files_metadata_fingerprint};
 use crate::service::HandleSlot;
 
 pub(crate) struct ClipboardService {
@@ -50,6 +50,23 @@ struct PendingTicket {
     file_dir: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileOfferIdentity {
+    offer_id: OfferId,
+    total_bytes: u64,
+    entries: Vec<ClipEntry>,
+}
+
+impl FileOfferIdentity {
+    fn of(offer: &ClipOffer) -> Self {
+        Self {
+            offer_id: offer.offer_id,
+            total_bytes: offer.total_bytes,
+            entries: offer.entries.clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum LatestContent {
     Body(Arc<ClipPayload>),
@@ -72,6 +89,10 @@ struct State {
     source_seq: u64,
     incoming_generation: u64,
     received_seq: HashMap<SessionId, u64>,
+    /// 每个会话最近一次文件 offer 的完整身份；同 seq 续传必须逐字段一致。
+    file_offers: HashMap<SessionId, FileOfferIdentity>,
+    /// 最近一次实际发布到 OS 剪贴板的文件 offer。
+    published_offer: Option<OfferId>,
     /// 活跃文件 offer 目录；LRU 清理时跳过。
     active_file_dirs: Vec<PathBuf>,
     /// trust 撤销纪元：采样前捕获、缓存 / 发布前比对，撤销后绝不复活旧数据。
@@ -225,6 +246,10 @@ impl ClipboardService {
                     .as_ref()
                     .is_some_and(|h| h.clipboard_session_retained(&peer, *session))
             });
+            let retained: HashSet<SessionId> = state.received_seq.keys().copied().collect();
+            state
+                .file_offers
+                .retain(|session, _| retained.contains(session));
         }
     }
 
@@ -232,7 +257,24 @@ impl ClipboardService {
         state.latest = None;
         state.outgoing = None;
         state.active_file_dirs.clear();
+        state.published_offer = None;
         Self::invalidate_incoming_locked(state);
+    }
+
+    /// 同 seq 文件重试必须复用完全相同的 offer 身份；在创建缓存目录 / 出票前调用。
+    fn validate_file_retry_locked(
+        state: &State,
+        session: SessionId,
+        offer: &ClipOffer,
+    ) -> Result<(), WireError> {
+        let high = state.received_seq.get(&session).copied().unwrap_or(0);
+        if offer.seq < high || (offer.seq == high && high != 0) {
+            let identity = FileOfferIdentity::of(offer);
+            if state.file_offers.get(&session) != Some(&identity) {
+                return Err(expired());
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn offer(
@@ -320,6 +362,10 @@ impl ClipboardService {
             .map_err(|_| wire_err(ErrorCode::InvalidParams, "invalid clipboard metadata"))?;
         validate_batch_names(offer.entries.iter().map(|entry| entry.name.as_str()))
             .map_err(file_error)?;
+        {
+            let state = self.state.lock().expect("clipboard state poisoned");
+            Self::validate_file_retry_locked(&state, peer.session_id, &offer)?;
+        }
         if !self.auto_fetch_files
             || offer.total_bytes > self.auto_fetch_max_bytes
             || offer
@@ -340,6 +386,9 @@ impl ClipboardService {
         {
             return Err(expired());
         }
+        cache
+            .remove_unpublished_finals(offer.offer_id, &offer)
+            .map_err(file_error)?;
         let offset = cache
             .resume_offset(offer.offer_id, &offer)
             .map_err(file_error)?;
@@ -357,6 +406,7 @@ impl ClipboardService {
             return Err(unsupported());
         }
         self.prune_locked(&mut state, now);
+        Self::validate_file_retry_locked(&state, peer.session_id, &offer)?;
         if state.received_seq.len() >= 8 && !state.received_seq.contains_key(&peer.session_id) {
             return Err(wire_err(
                 ErrorCode::Internal,
@@ -383,6 +433,7 @@ impl ClipboardService {
         }
         let token = ClipboardTicket::from_bytes(rand::random::<[u8; 32]>());
         let offer_seq = offer.seq;
+        let file_identity = FileOfferIdentity::of(&offer);
         state.incoming_generation = state.incoming_generation.wrapping_add(1);
         let generation = state.incoming_generation;
         let file_dir = cache.offer_dir(offer.offer_id);
@@ -398,6 +449,7 @@ impl ClipboardService {
             file_dir: Some(file_dir),
         });
         state.received_seq.insert(peer.session_id, offer_seq);
+        state.file_offers.insert(peer.session_id, file_identity);
         Ok(ClipboardOfferResult {
             ticket: Some(token),
             expires_in_s: Some(TICKET_TTL_S),
@@ -518,6 +570,7 @@ impl ClipboardService {
         state.revocation_epoch = state.revocation_epoch.wrapping_add(1);
         Self::clear_transfer_state_locked(&mut state);
         state.received_seq.clear();
+        state.file_offers.clear();
         f()
     }
 
@@ -584,18 +637,25 @@ impl ClipboardService {
         if !self.authorized(&host, pending.session) {
             return Err(());
         }
-        let paths = cache
-            .finalize_offer(pending.offer.offer_id, &pending.offer)
-            .map_err(|_| ())?;
+        let cache_for_finalize = cache.clone();
+        let offer_for_finalize = pending.offer.clone();
+        let paths = tokio::task::spawn_blocking(move || {
+            cache_for_finalize.finalize_offer(offer_for_finalize.offer_id, &offer_for_finalize)
+        })
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
         let deadline = Instant::now() + Duration::from_secs(30);
         let service = self.clone();
         let session = pending.session;
         let seq = pending.offer.seq;
         let generation = pending.generation;
         let apply_conn = conn.clone();
+        let fingerprint = files_metadata_fingerprint(&pending.offer.entries);
         let applied = crate::platform::macos::clipboard::publish_files(
             pending.expected_seq,
             paths,
+            fingerprint,
             move |write| {
                 let Some(_guard) =
                     service.apply_guard(session, seq, generation, deadline, &apply_conn)
@@ -607,8 +667,25 @@ impl ClipboardService {
         )
         .await;
         if !applied {
+            let cache_for_cleanup = cache.clone();
+            let offer_id = pending.offer.offer_id;
+            let _ = tokio::task::spawn_blocking(move || {
+                cache_for_cleanup.discard_unpublished(offer_id)
+            })
+            .await;
+            let mut state = self.state.lock().expect("clipboard state poisoned");
+            if state.published_offer == Some(offer_id) {
+                state.published_offer = None;
+            }
             return Err(());
         }
+        cache
+            .mark_published(pending.offer.offer_id)
+            .map_err(|_| ())?;
+        self.state
+            .lock()
+            .expect("clipboard state poisoned")
+            .published_offer = Some(pending.offer.offer_id);
         drop(active);
         self.maintain_cache().await;
         send_applied(send).await.map_err(|_| ())?;
@@ -635,10 +712,11 @@ impl ClipboardService {
         let LatestContent::Files(files) = &latest.content else {
             return Err(());
         };
-        let sources = files.open_sources().map_err(|_| ())?;
-        let sources = sources
-            .iter()
-            .map(|source| source as &dyn FileByteSource)
+        let sources = files
+            .open_sources()
+            .map_err(|_| ())?
+            .into_iter()
+            .map(|source| Arc::new(source) as Arc<dyn FileByteSource>)
             .collect::<Vec<_>>();
         send_file_stream(send, &sources, pending.offset)
             .await
@@ -931,6 +1009,27 @@ mod tests {
             .offer(ClipboardOrigin::Windows, seq)
     }
 
+    fn file_offer(seq: u64, id: u8, entries: Vec<ClipEntry>, total_bytes: u64) -> ClipOffer {
+        ClipOffer {
+            offer_id: OfferId::from([id; 16]),
+            origin: ClipboardOrigin::Windows,
+            seq,
+            kind: ClipboardKind::File,
+            mimes: vec![ws_proto::clipboard::FILES_MIME.to_owned()],
+            total_bytes,
+            entries,
+            image: None,
+        }
+    }
+
+    fn file_entry(name: &str, size: u64) -> ClipEntry {
+        ClipEntry {
+            name: name.to_owned(),
+            size,
+            mtime: 0,
+        }
+    }
+
     fn pending(seq: u64, token: u8, session: SessionId) -> PendingTicket {
         PendingTicket {
             token: ClipboardTicket::from_bytes([token; 32]),
@@ -1100,6 +1199,58 @@ mod tests {
             ..Default::default()
         };
         assert!(!ClipboardService::advertises(&no_peer));
+    }
+
+    #[test]
+    fn same_seq_file_retry_requires_identical_offer_identity_before_cache_creation() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_root = temp.path().join("clip-cache");
+        let mut service = test_service(host(1));
+        Arc::get_mut(&mut service).unwrap().cache_root = Some(cache_root.clone());
+        let session = SessionId::from([3; 16]);
+        let original = file_offer(
+            7,
+            9,
+            vec![file_entry("a.bin", 2), file_entry("b.bin", 3)],
+            5,
+        );
+        {
+            let mut state = service.state.lock().unwrap();
+            state.received_seq.insert(session, 7);
+            state
+                .file_offers
+                .insert(session, FileOfferIdentity::of(&original));
+        }
+        assert!(
+            ClipboardService::validate_file_retry_locked(
+                &service.state.lock().unwrap(),
+                session,
+                &original,
+            )
+            .is_ok()
+        );
+        let mut changed_id = original.clone();
+        changed_id.offer_id = OfferId::from([10; 16]);
+        let mut changed_size = original.clone();
+        changed_size.entries[0].size = 4;
+        changed_size.total_bytes = 7;
+        let mut changed_order = original.clone();
+        changed_order.entries.reverse();
+        let mut changed_name = original.clone();
+        changed_name.entries[0].name = "other.bin".into();
+        for changed in [changed_id, changed_size, changed_order, changed_name] {
+            let error = ClipboardService::validate_file_retry_locked(
+                &service.state.lock().unwrap(),
+                session,
+                &changed,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::TicketExpired);
+        }
+        assert!(
+            !cache_root.exists(),
+            "identity rejection must not create cache directories"
+        );
     }
 
     #[test]

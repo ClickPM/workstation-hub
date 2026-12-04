@@ -18,7 +18,7 @@ use objc2_core_graphics::{
     CGDisplayIsAsleep, CGEventSource, CGEventSourceStateID, CGEventType, CGMainDisplayID,
 };
 use objc2_foundation::{NSArray, NSData, NSNumber, NSString, NSURL, NSURLIsExcludedFromBackupKey};
-use ws_core::clipboard::{ClipPayload, RecentWrites};
+use ws_core::clipboard::{ClipFingerprint, ClipPayload, RecentWrites};
 use ws_proto::clipboard::{MAX_MAC_PNG_BYTES, MAX_TEXT_BYTES, ORIGIN_MARKER};
 use ws_proto::wire::rpc::ClipboardKind;
 
@@ -407,6 +407,12 @@ pub(crate) async fn sample(
                 let Some(clip) = sample_files(&pb, &item_types, seq) else {
                     return Some(empty(seq, delay));
                 };
+                let now = Instant::now();
+                let mut state = write_state().lock().ok()?;
+                if state.recent.contains(clip.metadata_fingerprint(), now) {
+                    return Some(empty(seq, delay));
+                }
+                drop(state);
                 return Some(PasteboardSample {
                     seq,
                     delay,
@@ -607,6 +613,7 @@ fn read_xattr(path: &Path, name: &str) -> io::Result<Vec<u8>> {
 pub(crate) async fn publish_files(
     expected: i64,
     paths: Vec<PathBuf>,
+    fingerprint: ClipFingerprint,
     commit: impl FnOnce(&mut dyn FnMut() -> bool) -> bool + Send + 'static,
 ) -> bool {
     if paths.is_empty() || paths.len() > 64 {
@@ -656,6 +663,7 @@ pub(crate) async fn publish_files(
             let seq = pb.changeCount() as i64;
             if let Ok(mut state) = write_state().lock() {
                 state.own_seq = Some(seq);
+                state.recent.record(fingerprint, Instant::now());
             }
             true
         })
@@ -667,6 +675,7 @@ pub(crate) async fn publish_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard_files::files_metadata_fingerprint;
 
     fn tiny_rgb_tiff(width: u32, height: u32) -> Vec<u8> {
         let entries = 10u16;
@@ -700,6 +709,29 @@ mod tests {
         }
         out.extend_from_slice(&[120, 20, 30].repeat((width * height) as usize));
         out
+    }
+
+    #[test]
+    fn recent_file_metadata_suppresses_rebuilt_urls_but_not_different_files() {
+        let entry = |name: &str, size: u64| ws_proto::wire::rpc::ClipEntry {
+            name: name.to_owned(),
+            size,
+            mtime: 0,
+        };
+        let first =
+            files_metadata_fingerprint(&[entry("recent-a.bin", 10), entry("recent-b.bin", 20)]);
+        let same =
+            files_metadata_fingerprint(&[entry("recent-a.bin", 10), entry("recent-b.bin", 20)]);
+        let different =
+            files_metadata_fingerprint(&[entry("recent-a.bin", 11), entry("recent-b.bin", 20)]);
+        let now = Instant::now();
+        {
+            let mut state = write_state().lock().unwrap();
+            state.recent.record(first, now);
+            assert!(state.recent.contains(first, now));
+            assert!(state.recent.contains(same, now));
+            assert!(!state.recent.contains(different, now));
+        }
     }
 
     #[test]

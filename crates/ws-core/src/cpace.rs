@@ -1,7 +1,7 @@
-//! RFC CPace-Ristretto255-SHA512、无歧义配对码与单窗口状态机。
+//! `draft-irtf-cfrg-cpace-18` CPaceRistretto255、无歧义配对码与单窗口状态机。
 //!
-//! R6 profile 使用架构文档固定的 DSI / context / CI，并将 CPace 的 64 字节
-//! SHA-512 输出截取前 32 字节作为 ISK。所有秘密值在 drop 时清零。
+//! R6 profile 使用 Initiator/Responder 模式的完整 64 字节 ISK，并显式绑定双方
+//! SPKI 与 nonce。所有秘密值在 drop 时清零。
 
 use crate::HostId;
 use blake3::Hasher;
@@ -14,14 +14,22 @@ use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-/// R6 CPace profile 的域分隔标识。
-pub const CPACE_DSI: &[u8] = b"wsh-cpace-ristretto255-sha512-v1";
-/// 配对上下文前缀。
+/// `draft-irtf-cfrg-cpace-18` 的 Ristretto255 DSI。
+pub const CPACE_DSI: &[u8] = b"CPaceRistretto255";
+/// `draft-irtf-cfrg-cpace-18` 的 Ristretto255 ISK DSI。
+pub const CPACE_DSI_ISK: &[u8] = b"CPaceRistretto255_ISK";
+/// 配对上下文前缀（仅用于显式确认 transcript）。
 pub const PAIR_CONTEXT_PREFIX: &[u8] = b"wsh-pair-context-v1";
 /// 配对 CI 前缀。
 pub const PAIR_CI_PREFIX: &[u8] = b"wsh-pair-ci-v1";
-/// 配对 AD 前缀。
-pub const PAIR_AD_PREFIX: &[u8] = b"wsh-pair-ad-v1";
+/// Initiator（服务端）AD 前缀。
+pub const PAIR_ADA_PREFIX: &[u8] = b"wsh-pair-ada-v1";
+/// Responder（客户端）AD 前缀。
+pub const PAIR_ADB_PREFIX: &[u8] = b"wsh-pair-adb-v1";
+/// 配对 sid 前缀。
+pub const PAIR_SID_PREFIX: &[u8] = b"wsh-pair-sid-v1";
+/// 确认密钥派生上下文。
+pub const PAIR_CONFIRM_KEY_CONTEXT: &str = "wsh-pair-confirm-key-v1";
 /// 确认 transcript 前缀。
 pub const PAIR_TRANSCRIPT_PREFIX: &[u8] = b"wsh-pair-transcript-v1";
 /// 无歧义 base32 字母表（31 个符号）。
@@ -34,6 +42,8 @@ pub const PAIR_WINDOW_MAX_TTL_S: u32 = 300;
 pub const PAIR_WINDOW_MAX_ATTEMPTS: u8 = 3;
 /// 每个窗口最多允许的在途配对连接数；与控制连接槽位完全独立。
 pub const PAIR_WINDOW_MAX_INFLIGHT: usize = 4;
+/// 配对 ALPN 的独立并发连接上限。
+pub const PAIR_MAX_CONCURRENT_CONNS: usize = PAIR_WINDOW_MAX_INFLIGHT;
 /// 配对连接硬截止上限（窗口 TTL 可能更长，但单次交互不得超过此时长）。
 pub const PAIR_CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 /// 窗口关闭时等待首条配对流的短超时。
@@ -169,19 +179,39 @@ pub fn pair_context(
     out
 }
 
-/// 构造 CPace CI。
-pub fn pair_ci(context: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(PAIR_CI_PREFIX.len() + context.len());
-    out.extend_from_slice(PAIR_CI_PREFIX);
-    out.extend_from_slice(context);
+/// 构造 CPace sid：`b"wsh-pair-sid-v1" || client_nonce || server_nonce`。
+pub fn pair_sid(client_nonce: [u8; 16], server_nonce: [u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PAIR_SID_PREFIX.len() + 32);
+    out.extend_from_slice(PAIR_SID_PREFIX);
+    out.extend_from_slice(&client_nonce);
+    out.extend_from_slice(&server_nonce);
     out
 }
 
-/// 构造 CPace associated data；R6 帧仅传输压缩群元素，AD 由 context 隐式确定。
-pub fn pair_ad(context: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(PAIR_AD_PREFIX.len() + context.len());
-    out.extend_from_slice(PAIR_AD_PREFIX);
-    out.extend_from_slice(context);
+/// 构造 CPace CI：`lv_cat(prefix, server_spki, client_spki)`。
+pub fn pair_ci(server_spki: &HostId, client_spki: &HostId) -> Vec<u8> {
+    lv_cat(&[
+        PAIR_CI_PREFIX,
+        server_spki.as_bytes(),
+        client_spki.as_bytes(),
+    ])
+}
+
+/// Initiator（服务端）associated data。
+pub fn pair_ad_a(server_spki: &HostId, server_nonce: [u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PAIR_ADA_PREFIX.len() + 32 + 16);
+    out.extend_from_slice(PAIR_ADA_PREFIX);
+    out.extend_from_slice(server_spki.as_bytes());
+    out.extend_from_slice(&server_nonce);
+    out
+}
+
+/// Responder（客户端）associated data。
+pub fn pair_ad_b(client_spki: &HostId, client_nonce: [u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PAIR_ADB_PREFIX.len() + 32 + 16);
+    out.extend_from_slice(PAIR_ADB_PREFIX);
+    out.extend_from_slice(client_spki.as_bytes());
+    out.extend_from_slice(&client_nonce);
     out
 }
 
@@ -222,9 +252,9 @@ pub enum CpaceError {
 /// CPace 一方状态；秘密标量在 drop 时清零。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CpaceRole {
-    /// 客户端 / initiator。
+    /// Initiator（Party A）；R6 中由先发 `server_msg` 的服务端承担。
     Initiator,
-    /// 服务端 / responder。
+    /// Responder（Party B）；R6 中由后发 `client_msg` 的客户端承担。
     Responder,
 }
 
@@ -232,7 +262,9 @@ pub(crate) enum CpaceRole {
 pub struct CpaceAttempt {
     role: CpaceRole,
     scalar: Zeroizing<Scalar>,
-    context: Vec<u8>,
+    sid: Vec<u8>,
+    ad_a: Vec<u8>,
+    ad_b: Vec<u8>,
     server_msg: [u8; 32],
     client_msg: [u8; 32],
 }
@@ -241,7 +273,7 @@ impl fmt::Debug for CpaceAttempt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CpaceAttempt")
             .field("role", &self.role)
-            .field("context_len", &self.context.len())
+            .field("sid_len", &self.sid.len())
             .finish_non_exhaustive()
     }
 }
@@ -255,9 +287,9 @@ impl CpaceAttempt {
         client_nonce: [u8; 16],
         server_nonce: [u8; 16],
     ) -> Result<Self, CpaceError> {
-        let context = pair_context(client_spki, server_spki, client_nonce, server_nonce);
-        let ci = pair_ci(&context);
-        let generator = generator_from_parts(CPACE_DSI, code.as_bytes(), &ci, &context);
+        let sid = pair_sid(client_nonce, server_nonce);
+        let ci = pair_ci(server_spki, client_spki);
+        let generator = generator_from_parts(CPACE_DSI, code.as_bytes(), &ci, &sid);
         if is_identity(&generator) {
             return Err(CpaceError::IdentityGenerator);
         }
@@ -270,19 +302,21 @@ impl CpaceAttempt {
         };
         let public = (generator * scalar).compress().to_bytes();
         let (client_msg, server_msg) = match role {
-            CpaceRole::Initiator => (public, [0u8; 32]),
-            CpaceRole::Responder => ([0u8; 32], public),
+            CpaceRole::Initiator => ([0u8; 32], public),
+            CpaceRole::Responder => (public, [0u8; 32]),
         };
         Ok(Self {
             role,
             scalar: Zeroizing::new(scalar),
-            context,
+            sid,
+            ad_a: pair_ad_a(server_spki, server_nonce),
+            ad_b: pair_ad_b(client_spki, client_nonce),
             server_msg,
             client_msg,
         })
     }
 
-    /// 客户端收到 challenge 后创建 initiator 状态。
+    /// 客户端收到 challenge 后创建 Responder 状态。
     pub fn initiator(
         code: &PairCode,
         client_spki: &HostId,
@@ -292,7 +326,7 @@ impl CpaceAttempt {
         server_msg: [u8; 32],
     ) -> Result<Self, CpaceError> {
         let mut attempt = Self::new(
-            CpaceRole::Initiator,
+            CpaceRole::Responder,
             code,
             client_spki,
             server_spki,
@@ -303,7 +337,7 @@ impl CpaceAttempt {
         Ok(attempt)
     }
 
-    /// 服务端收到 start 后创建 responder 状态。
+    /// 服务端收到 start 后创建 Initiator 状态（先发 `server_msg`）。
     pub fn responder(
         code: &PairCode,
         client_spki: &HostId,
@@ -312,7 +346,7 @@ impl CpaceAttempt {
         server_nonce: [u8; 16],
     ) -> Result<Self, CpaceError> {
         Self::new(
-            CpaceRole::Responder,
+            CpaceRole::Initiator,
             code,
             client_spki,
             server_spki,
@@ -324,8 +358,8 @@ impl CpaceAttempt {
     /// 本端公共消息。
     pub fn public_message(&self) -> [u8; 32] {
         match self.role {
-            CpaceRole::Initiator => self.client_msg,
-            CpaceRole::Responder => self.server_msg,
+            CpaceRole::Initiator => self.server_msg,
+            CpaceRole::Responder => self.client_msg,
         }
     }
 
@@ -334,8 +368,8 @@ impl CpaceAttempt {
         self.server_msg
     }
 
-    /// 接收对端公共消息并派生 32 字节 ISK。
-    pub fn finish(&self, peer_message: [u8; 32]) -> Result<Zeroizing<[u8; 32]>, CpaceError> {
+    /// 接收对端公共消息并派生完整 64 字节 ISK。
+    pub fn finish(&self, peer_message: [u8; 32]) -> Result<Zeroizing<[u8; 64]>, CpaceError> {
         let peer = CompressedRistretto(peer_message)
             .decompress()
             .ok_or(CpaceError::InvalidPeerMessage)?;
@@ -346,23 +380,38 @@ impl CpaceAttempt {
         if is_identity(&shared) {
             return Err(CpaceError::IdentityElement);
         }
-        // initiator/responder 角色固定，transcript 顺序恒为 client_msg || server_msg。
-        // responder 在收到对端消息前不知道 client_msg，因此此处用 peer_message 补齐。
         let (client_msg, server_msg) = match self.role {
-            CpaceRole::Initiator => (self.client_msg, self.server_msg),
-            CpaceRole::Responder => (peer_message, self.server_msg),
+            CpaceRole::Initiator => (peer_message, self.server_msg),
+            CpaceRole::Responder => (self.client_msg, self.server_msg),
         };
-        let mut transcript = Vec::with_capacity(64);
-        transcript.extend_from_slice(&client_msg);
-        transcript.extend_from_slice(&server_msg);
-        let shared = shared.compress().to_bytes();
-        let mut input = lv_cat(&[&[CPACE_DSI, b"_ISK"].concat(), &self.context, &shared]);
-        input.extend_from_slice(&transcript);
-        let digest = Sha512::digest(input);
-        let mut isk = [0u8; 32];
-        isk.copy_from_slice(&digest[..32]);
-        Ok(Zeroizing::new(isk))
+        Ok(derive_isk(
+            &self.sid,
+            shared.compress().to_bytes(),
+            &server_msg,
+            &self.ad_a,
+            &client_msg,
+            &self.ad_b,
+        ))
     }
+}
+
+fn transcript_ir(ya: &[u8; 32], ad_a: &[u8], yb: &[u8; 32], ad_b: &[u8]) -> Vec<u8> {
+    let mut out = lv_cat(&[ya, ad_a]);
+    out.extend_from_slice(&lv_cat(&[yb, ad_b]));
+    out
+}
+
+fn derive_isk(
+    sid: &[u8],
+    shared: [u8; 32],
+    ya: &[u8; 32],
+    ad_a: &[u8],
+    yb: &[u8; 32],
+    ad_b: &[u8],
+) -> Zeroizing<[u8; 64]> {
+    let mut input = lv_cat(&[CPACE_DSI_ISK, sid, &shared]);
+    input.extend_from_slice(&transcript_ir(ya, ad_a, yb, ad_b));
+    Zeroizing::new(Sha512::digest(input).into())
 }
 
 fn confirmation_transcript(
@@ -384,8 +433,8 @@ fn confirmation_transcript(
     out
 }
 
-fn confirmation_mac(isk: &[u8; 32], domain: &[u8], transcript: &[u8]) -> [u8; 32] {
-    let mut hasher = Hasher::new_keyed(isk);
+fn confirmation_mac(key: &[u8; 32], domain: &[u8], transcript: &[u8]) -> [u8; 32] {
+    let mut hasher = Hasher::new_keyed(key);
     hasher.update(domain);
     hasher.update(transcript);
     *hasher.finalize().as_bytes()
@@ -393,14 +442,15 @@ fn confirmation_mac(isk: &[u8; 32], domain: &[u8], transcript: &[u8]) -> [u8; 32
 
 /// 计算 `client_mac`。
 pub fn client_mac(
-    isk: &[u8; 32],
+    isk: &[u8; 64],
     context: &[u8],
     server_msg: &[u8; 32],
     client_msg: &[u8; 32],
     client_label: &[u8],
 ) -> [u8; 32] {
+    let key = Zeroizing::new(blake3::derive_key(PAIR_CONFIRM_KEY_CONTEXT, isk));
     confirmation_mac(
-        isk,
+        &key,
         b"wsh-pair-client-confirm",
         &confirmation_transcript(context, server_msg, client_msg, client_label),
     )
@@ -408,14 +458,15 @@ pub fn client_mac(
 
 /// 计算 `server_mac`。
 pub fn server_mac(
-    isk: &[u8; 32],
+    isk: &[u8; 64],
     context: &[u8],
     server_msg: &[u8; 32],
     client_msg: &[u8; 32],
     client_label: &[u8],
 ) -> [u8; 32] {
+    let key = Zeroizing::new(blake3::derive_key(PAIR_CONFIRM_KEY_CONTEXT, isk));
     confirmation_mac(
-        isk,
+        &key,
         b"wsh-pair-server-confirm",
         &confirmation_transcript(context, server_msg, client_msg, client_label),
     )
@@ -721,34 +772,104 @@ mod tests {
         assert!(!format!("{code:?}").contains("ABCD"));
     }
 
+    fn hex<const N: usize>(value: &str) -> [u8; N] {
+        assert_eq!(value.len(), N * 2);
+        let mut out = [0u8; N];
+        for (index, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        out
+    }
+
     #[test]
-    fn cpace_generator_matches_ristretto255_sha512_vector() {
+    fn cpace_draft18_appendix_b3_full_vector() {
         let dsi = b"CPaceRistretto255";
         let password = b"Password";
-        let ci = b"\nAinitiator\nBresponder";
-        let sid = [
-            0x7e, 0x4b, 0x47, 0x91, 0xd6, 0xa8, 0xef, 0x01, 0x9b, 0x93, 0x6c, 0x79, 0xfb, 0x7f,
-            0x2c, 0x57,
-        ];
-        let digest = Sha512::digest(generator_string(dsi, password, ci, &sid));
-        assert_eq!(
-            &digest[..],
-            &[
-                0xa5, 0xce, 0x44, 0x6f, 0x63, 0xa1, 0xae, 0x6d, 0x1f, 0xee, 0x80, 0xfa, 0x67, 0xd0,
-                0xb4, 0x00, 0x4a, 0x4b, 0x12, 0x83, 0xec, 0x55, 0x49, 0xa4, 0x62, 0xbf, 0x33, 0xa6,
-                0xc1, 0xae, 0x06, 0xa0, 0x87, 0x1f, 0x9b, 0xf4, 0x85, 0x45, 0xf4, 0x9b, 0x2a, 0x79,
-                0x2e, 0xed, 0x25, 0x5a, 0xc0, 0x4f, 0x52, 0x75, 0x8c, 0x9c, 0x60, 0x44, 0x83, 0x06,
-                0x81, 0x0b, 0x44, 0xe9, 0x86, 0xe3, 0xdc, 0xbb,
-            ]
+        let ci = hex::<26>("6f630b425f726573706f6e6465720b415f696e69746961746f72");
+        let sid = hex::<16>("7e4b4791d6a8ef019b936c79fb7f2c57");
+        let mut expected_generator = Vec::new();
+        expected_generator.extend_from_slice(&hex::<28>(
+            "11435061636552697374726574746f3235350850617373776f726464",
+        ));
+        expected_generator.extend_from_slice(&[0u8; 100]);
+        expected_generator.extend_from_slice(
+            &hex::<44>("1a6f630b425f726573706f6e6465720b415f696e69746961746f72107e4b4791d6a8ef019b936c79fb7f2c57"),
         );
-        let generator = generator_from_parts(dsi, password, ci, &sid);
-        // draft-irtf-cfrg-cpace-09 修正了 08 的 Ristretto 测试向量。
-        let expected = [
-            0x5e, 0x25, 0x41, 0x1c, 0xa1, 0xad, 0x7c, 0x9d, 0xeb, 0xfd, 0x0b, 0x33, 0xad, 0x98,
-            0x7a, 0x95, 0xce, 0xfe, 0xf2, 0xd3, 0xf1, 0x5d, 0xcc, 0x8b, 0xd2, 0x64, 0x15, 0xa5,
-            0xdf, 0xe2, 0xe1, 0x5a,
-        ];
-        assert_eq!(generator.compress().to_bytes(), expected);
+        assert_eq!(expected_generator.len(), 172);
+        assert_eq!(
+            generator_string(dsi, password, &ci, &sid),
+            expected_generator
+        );
+        assert_eq!(
+            Sha512::digest(generator_string(dsi, password, &ci, &sid)).as_slice(),
+            &hex::<64>(
+                "c63a5750e2439c17ccd8213be14fde2f87e1bc637001a97f5929c77b30ea0e08afbc75ace5d3d73b2842a79d01488c5fd7ea30d475ee609545af1bfd1ff77c8e"
+            ),
+        );
+        let generator = generator_from_parts(dsi, password, &ci, &sid);
+        assert_eq!(
+            generator.compress().to_bytes(),
+            hex::<32>("a6fc82c3b8968fbb2e06fee81ca858586dea50d248f0c7ca6a18b0902a30b36b"),
+        );
+
+        let ya = Scalar::from_bytes_mod_order(hex::<32>(
+            "da3d23700a9e5699258aef94dc060dfda5ebb61f02a5ea77fad53f4ff0976d08",
+        ));
+        let yb = Scalar::from_bytes_mod_order(hex::<32>(
+            "d2316b454718c35362d83d69df6320f38578ed5984651435e2949762d900b80d",
+        ));
+        let point_a = (generator * ya).compress().to_bytes();
+        let point_b = (generator * yb).compress().to_bytes();
+        assert_eq!(
+            point_a,
+            hex::<32>("d40fb265a7abeaee7939d91a585fe59f7053f982c296ec413c624c669308f87a"),
+        );
+        assert_eq!(
+            point_b,
+            hex::<32>("08bcf6e9777a9c313a3db6daa510f2d398403319c2341bd506a92e672eb7e307"),
+        );
+        let shared = (generator * ya * yb).compress().to_bytes();
+        assert_eq!(
+            shared,
+            hex::<32>("e22b1ef7788f661478f3cddd4c600774fc0f41e6b711569190ff88fa0e607e09"),
+        );
+        let isk = derive_isk(&sid, shared, &point_a, b"ADa", &point_b, b"ADb");
+        assert_eq!(
+            &*isk,
+            &hex::<64>(
+                "4c5469a16b2364c4b944ebc1a79e51d1674ad47db26e8718154f59faebfaa52d8346f30aa58377117eb20d527f2cbc5c76381f7fd372e89df8239f87f2e02ed1"
+            ),
+        );
+    }
+
+    #[test]
+    fn cpace_rejects_tampered_ad_ci_or_sid() {
+        let sid = [7u8; 16];
+        let shared = hex::<32>("e22b1ef7788f661478f3cddd4c600774fc0f41e6b711569190ff88fa0e607e09");
+        let ya = [1u8; 32];
+        let yb = [2u8; 32];
+        let context = b"wsh-pair-context-v1";
+        let base = derive_isk(&sid, shared, &ya, b"ADa", &yb, b"ADb");
+        let expected = client_mac(&base, context, &ya, &yb, b"Windows");
+        for changed in [
+            derive_isk(&sid, shared, &ya, b"ADx", &yb, b"ADb"),
+            derive_isk(&sid, shared, &ya, b"ADa", &yb, b"ADx"),
+            derive_isk(&[8u8; 16], shared, &ya, b"ADa", &yb, b"ADb"),
+        ] {
+            assert_ne!(&*base, &*changed);
+            assert!(!verify_mac(
+                &expected,
+                &client_mac(&changed, context, &ya, &yb, b"Windows"),
+            ));
+        }
+        let changed_ci_generator =
+            generator_from_parts(CPACE_DSI, b"Password", b"different CI", &sid);
+        assert_ne!(
+            changed_ci_generator.compress().to_bytes(),
+            generator_from_parts(CPACE_DSI, b"Password", b"ADa", &sid)
+                .compress()
+                .to_bytes(),
+        );
     }
 
     #[test]

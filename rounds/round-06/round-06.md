@@ -11,7 +11,7 @@
 ## 目标
 
 完成 M3 里程碑全部三项核心能力及其 `ws-ui` / `ws-cli` 端到端闭环：
-1. **mDNS 局域网发现 + CPace 配对**：服务端仅在 `daemon.toml` 允许接口广播 `_workstation-hub._udp.local.`（仅暴露 `v=1` 与 SPKI 前 8 字节）；主控端按 E12 结论使用 RFC 6762 § 6.7 legacy 单播应答查询（不绑 5353、无防火墙弹窗）；服务端仅经本地 UDS 打开单窗口 CPace 配对（8 位无歧义 base32 配对码、最多 3 次失败即关闭、TTL 自动过期），主控端经 `wsh-pair/1` 完成绑定双方 TLS SPKI 的 RFC 9807 CPace 密钥交换与双向确认并原子写入信任库与 `hosts.toml`；已绑定主机发现新地址支持安全合并到端点。
+1. **mDNS 局域网发现 + CPace 配对**：服务端仅在 `daemon.toml` 允许接口广播 `_workstation-hub._udp.local.`（仅暴露 `v=1` 与 SPKI 前 8 字节）；主控端按 E12 结论使用 RFC 6762 § 6.7 legacy 单播应答查询（不绑 5353、无防火墙弹窗）；服务端仅经本地 UDS 打开单窗口 CPace 配对（8 位无歧义 base32 配对码、最多 3 次失败即关闭、TTL 自动过期），主控端经 `wsh-pair/1` 完成绑定双方 TLS SPKI 的 `draft-irtf-cfrg-cpace-18` CPaceRistretto255 密钥交换与双向确认并原子写入信任库与 `hosts.toml`；已绑定主机发现新地址支持安全合并到端点。
 2. **Win ↔ Mac 文件剪贴板（仅 Windows ↔ macOS，D4）**：扩展 `clipboard.offer` / `clipboard.pull` 与 `wsh-data/1` 支持 `kind = file`、分片 BLAKE3 校验与 `offset` 断点续传（`.part` 原子重命名）；默认按需拉取，按主机可选开启小文件自动落盘（默认关闭，单项及总量 ≤ 8 MiB，从不自动拉取文件夹，D6）；严格执行路径与文件名净化（含 NFC/NFD 与大小写冲突检测）、权限位剥离、Windows `Zone.Identifier` (`ZoneId=3`) / macOS `com.apple.quarantine` 来源标记、`0700` `clip-cache/`（macOS 排除备份与 Spotlight、LRU 2 GiB / 6 h、主控锁屏清空）及三层防回环；敏感条目一律不同步。
 3. **环境策略编辑器与全量画板收尾**：补齐第 5 种触发器 `master_lid_closed` 与 `ws-local` 策略增删改/校验/热生效接口（继续强走 `display_sleep` 实时远端授权核验、`custom_hook` 强制 `at_most_once`、严禁远程锁屏）；按两段式（4A 固定样例收口 SHA → 4B 只改数据绑定）落地画板 07（局域网发现与 CPace 配对）、画板 08（设置 · 环境策略编辑器）并解锁画板 01/02/03/04/05/06/09 中的全部 R6 区域。
 
@@ -27,7 +27,7 @@
 | # | 问题 | 推荐 | 备选 | 理由 / 状态 |
 |---|---|---|---|---|
 | 1 | mDNS 实现方式与依赖 | **自实现精简 RFC 6762 § 6.7 模块，直接依赖已在锁文件中的 `socket2`（MIT OR Apache-2.0）** | 引入 `mdns-sd` crate | E12 实测 `mdns-sd` 默认绑 5353 会在 Windows Public 触发防火墙弹窗；自写极简 DNS-SD 收发可精确控制临时端口单播查询与服务端 `mdns_interfaces` 白名单，且空闲零额外后台轮询。**按推荐项开工，待确认** |
-| 2 | CPace 密码学原语与传输通道 | **RFC 9807 CPace-Ristretto255-SHA512（新增直接依赖 `curve25519-dalek`，BSD-3-Clause）+ 独立 QUIC ALPN `wsh-pair/1`（配对专用 TLS 1.3 校验器调用 `verify_tls13_signature` 导出双方真实 SPKI，CPace 密钥确认严格绑定 `client_spki_sha256 \|\| server_spki_sha256`）** | 引入第三方小众 `cpace` crate 或跑在无 TLS UDP 上 | `curve25519-dalek` 为 Rust 生态主流审计级实现、BSD-3-Clause 兼容 GPL-3.0、`ws-core` 保持 `#![forbid(unsafe_code)]`；`wsh-pair/1` 复用 quinn 传输可靠性且坚持规则 4/7「身份只从已验证 TLS 握手推导」。**按推荐项开工，待确认** |
+| 2 | CPace 密码学原语与传输通道 | **`draft-irtf-cfrg-cpace-18` CPaceRistretto255（新增直接依赖 `curve25519-dalek`，BSD-3-Clause）+ 独立 QUIC ALPN `wsh-pair/1`（配对专用 TLS 1.3 校验器调用 `verify_tls13_signature` 导出双方真实 SPKI，CPace 密钥确认严格绑定 `client_spki_sha256 \|\| server_spki_sha256`）** | 引入第三方小众 `cpace` crate 或跑在无 TLS UDP 上 | `curve25519-dalek` 为 Rust 生态主流审计级实现、BSD-3-Clause 兼容 GPL-3.0、`ws-core` 保持 `#![forbid(unsafe_code)]`；`wsh-pair/1` 复用 quinn 传输可靠性且坚持规则 4/7「身份只从已验证 TLS 握手推导」。**按推荐项开工，待确认** |
 | 3 | 文件剪贴板条目边界（目录与符号链接） | **仅支持普通文件（单文件或多普通文件）；遇到目录、符号链接、硬链接或特殊文件一律在源端/接收端拒绝，不打包目录** | 递归打包目录为 tar/zip | 03 § 2 明确「从不自动拉取文件夹」、research/04 § 4.4 明确拒绝符号链接与硬链接；禁止目录打包避免路径穿越/zip 炸弹与大目录同步阻塞，完全覆盖画板 01/03/06 文件传输边界。**按推荐项开工，待确认** |
 | 4 | 文件名 Unicode NFC/NFD 冲突检测依赖 | **新增直接依赖 `unicode-normalization`（MIT OR Apache-2.0）** | 手写简化 ASCII 折叠 | research/04 § 4.4 明确要求处理大小写与 Unicode NFC/NFD 冲突（NTFS ↔ APFS 典型安全坑），`unicode-normalization` 轻小、纯安全 Rust、许可证完全兼容。**按推荐项开工，待确认** |
 | 5 | `ws pair open --ttl <sec>` 服务端入口 | **同时支持 `ws-daemon pair open --ttl <sec>` 与 `ws-cli`（Unix 侧经 `ws.sock` UDS 调用 `trust.pair_open`），Windows 侧 `ws.exe pair open` 继续返回 `not_supported`** | 仅 `ws-daemon pair open` | 画板 07 与 04 § 1.3 展示的命令均为 `ws pair open --ttl 120`；两端同构让服务端直接复制命令即可用，同时严守「配对窗口仅限服务端本机 UDS」安全边界。**按推荐项开工，待确认** |
@@ -38,7 +38,7 @@
 | Crate | 许可证 | 用途与理由 | 归属 Crate |
 |---|---|---|---|
 | `socket2` | `MIT OR Apache-2.0` | mDNS 服务端在 `ws-daemon` 平台层绑定 / 加入组播；核心客户端 legacy 查询使用 Tokio UDP | `ws-core` / `ws-daemon`（服务端仅 macOS / Linux） |
-| `curve25519-dalek` | `BSD-3-Clause` | RFC 9807 CPace-Ristretto255-SHA512 群运算与哈希到曲线，支持纯安全 API | `ws-core` |
+| `curve25519-dalek` | `BSD-3-Clause` | `draft-irtf-cfrg-cpace-18` CPaceRistretto255 群运算与哈希到曲线，支持纯安全 API | `ws-core` |
 | `subtle` | `BSD-3-Clause` | CPace 确认 MAC 的常量时间比较，避免配对确认时序侧信道 | `ws-core` |
 | `zeroize` | `Apache-2.0 OR MIT` | CPace ISK、配对码与配对秘密在 drop 时内存清零 | `ws-core` |
 | `unicode-normalization` | `(MIT OR Apache-2.0) AND Unicode-3.0` | 文件剪贴板跨 NTFS/APFS 的 Unicode NFC/NFD 冲突检测与文件名净化 | `ws-core` |
@@ -58,7 +58,7 @@
 ### 批次 1：`ws-proto` + `ws-core`
 - `crates/ws-proto/`（保持 `#![forbid(unsafe_code)]`）：配置 Schema 更新、线协议文件/断点续传/CPace 类型、`ws-local` 全部 M3 方法与结构（向后兼容旧版可选字段）。
 - `crates/ws-core/`（保持 `#![forbid(unsafe_code)]`）：
-  - `cpace.rs`：RFC 9807 CPace-Ristretto255-SHA512、8 位 Crockford/无歧义 base32 配对码（`XXXX-XXXX`）、双向 MAC 密钥确认、配对窗口状态机（单窗口、TTL、3 次失败锁死）；
+  - `cpace.rs`：`draft-irtf-cfrg-cpace-18` CPaceRistretto255、8 位 Crockford/无歧义 base32 配对码（`XXXX-XXXX`）、双向 MAC 密钥确认、配对窗口状态机（单窗口、TTL、3 次失败锁死）；
   - `tls.rs` + `pair.rs`：`wsh-pair/1` 专用配对认证校验器（严格调用 `verify_tls13_signature` + 证书有效性检查，导出真实对端 SPKI，带完整负向测试）与 QUIC 配对端/服务端流程；
   - `mdns.rs`：RFC 6762 § 6.7 DNS-SD 报文编解码、服务端接口绑定应答器（仅 `_workstation-hub._udp.local.`，TXT 仅 `v=1` + `spki=<16hex>`）、客户端临时端口 legacy 单播查询与 SPKI 聚合；
   - `clipboard_files.rs`（或扩展 `clipboard.rs`）：跨平台文件路径与文件名净化器（绝对路径、`..`、保留设备名、NTFS ADS `:`、尾点/空格、控制字符、大小写冲突、NFC/NFD 冲突、`MAX_PATH`、符号链接/硬链接拒绝）与 `wsh-data/1` 文件分片 + `offset` 断点续传协议。

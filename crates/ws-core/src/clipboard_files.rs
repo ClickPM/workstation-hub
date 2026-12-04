@@ -3,6 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 use ws_proto::clipboard::{MAX_CHUNK_BYTES, MAX_FILE_ENTRIES, MAX_FILE_TOTAL_BYTES};
 use ws_proto::wire::rpc::ClipEntry;
@@ -602,20 +603,41 @@ pub fn receive_file_chunks<R: Read>(
 /// 在 QUIC 发送流上写入跨文件 `Chunk` 帧并 FIN；调用方负责整体截止时间。
 pub async fn send_file_stream(
     send: &mut quinn::SendStream,
-    sources: &[&dyn FileByteSource],
+    sources: &[Arc<dyn FileByteSource>],
     offset: u64,
 ) -> Result<(), ClipboardFileError> {
     send_file_stream_validated(send, sources, offset, || Ok(())).await
 }
 
+async fn read_chunk_blocking(
+    sources: &[Arc<dyn FileByteSource>],
+    global: u64,
+    len: usize,
+) -> Result<Vec<u8>, ClipboardFileError> {
+    let sources = sources.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let refs = sources
+            .iter()
+            .map(|source| source.as_ref())
+            .collect::<Vec<_>>();
+        fill_chunk(&refs, global, len)
+    })
+    .await
+    .map_err(|_| ClipboardFileError::Io("file read task failed".into()))?
+}
+
 /// 文件流发送缝：每片读取前调用 `validate`，来源元数据变化时立即中止。
 pub async fn send_file_stream_validated(
     send: &mut quinn::SendStream,
-    sources: &[&dyn FileByteSource],
+    sources: &[Arc<dyn FileByteSource>],
     offset: u64,
     mut validate: impl FnMut() -> Result<(), ClipboardFileError>,
 ) -> Result<(), ClipboardFileError> {
-    let total = source_total(sources)?;
+    let refs = sources
+        .iter()
+        .map(|source| source.as_ref())
+        .collect::<Vec<_>>();
+    let total = source_total(&refs)?;
     if offset > total {
         return Err(ClipboardFileError::InvalidOffset);
     }
@@ -623,7 +645,9 @@ pub async fn send_file_stream_validated(
     while global < total {
         validate()?;
         let len = (total - global).min(MAX_CHUNK_BYTES as u64) as usize;
-        let raw = fill_chunk(sources, global, len)?;
+        let sources_for_chunk = sources.to_vec();
+        let raw = read_chunk_blocking(&sources_for_chunk, global, len).await?;
+        validate()?;
         let mut head = [0u8; 36];
         head[..4].copy_from_slice(&(raw.len() as u32).to_be_bytes());
         head[4..].copy_from_slice(blake3::hash(&raw).as_bytes());
@@ -658,18 +682,26 @@ pub async fn receive_file_stream_with_progress(
     offset: u64,
     mut progress: impl FnMut(u64),
 ) -> Result<u64, ClipboardFileError> {
-    validate_file_batch(entries, offer_dir, platform_max_path())?;
-    validate_directory_path(offer_dir)?;
-    let total = entries
-        .iter()
-        .try_fold(0u64, |sum, entry| sum.checked_add(entry.size))
-        .filter(|value| *value <= MAX_FILE_TOTAL_BYTES)
-        .ok_or(ClipboardFileError::InvalidBatch)?;
-    if offset != validated_resume_offset(entries, offer_dir)? || offset > total {
+    let entries_owned = entries.to_vec();
+    let dir_owned = offer_dir.to_path_buf();
+    let (total, existing) = tokio::task::spawn_blocking(move || {
+        validate_file_batch(&entries_owned, &dir_owned, platform_max_path())?;
+        validate_directory_path(&dir_owned)?;
+        let total = entries_owned
+            .iter()
+            .try_fold(0u64, |sum, entry| sum.checked_add(entry.size))
+            .filter(|value| *value <= MAX_FILE_TOTAL_BYTES)
+            .ok_or(ClipboardFileError::InvalidBatch)?;
+        let existing = validated_resume_offset(&entries_owned, &dir_owned)?;
+        std::fs::create_dir_all(&dir_owned).map_err(io_error)?;
+        validate_directory_path(&dir_owned)?;
+        Ok::<_, ClipboardFileError>((total, existing))
+    })
+    .await
+    .map_err(|_| ClipboardFileError::Io("file receive setup task failed".into()))??;
+    if offset != existing || offset > total {
         return Err(ClipboardFileError::InvalidOffset);
     }
-    std::fs::create_dir_all(offer_dir).map_err(io_error)?;
-    validate_directory_path(offer_dir)?;
     let mut global = offset;
     while global < total {
         let mut head = [0u8; 36];
@@ -687,8 +719,15 @@ pub async fn receive_file_stream_with_progress(
         if blake3::hash(&raw).as_bytes() != &head[4..] {
             return Err(ClipboardFileError::Integrity);
         }
-        commit_raw_chunk(entries, offer_dir, global, &raw)?;
-        global += raw.len() as u64;
+        let raw_len = raw.len() as u64;
+        let entries_for_commit = entries.to_vec();
+        let dir_for_commit = offer_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            commit_raw_chunk(&entries_for_commit, &dir_for_commit, global, &raw)
+        })
+        .await
+        .map_err(|_| ClipboardFileError::Io("file commit task failed".into()))??;
+        global += raw_len;
         progress(global);
     }
     let mut extra = [0u8; 1];
@@ -700,15 +739,22 @@ pub async fn receive_file_stream_with_progress(
     {
         return Err(ClipboardFileError::Integrity);
     }
-    for entry in entries {
-        let path = part_path(offer_dir, &entry.name);
-        if entry.size == 0 && !path.exists() {
-            continue;
+    let entries_for_verify = entries.to_vec();
+    let dir_for_verify = offer_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        for entry in &entries_for_verify {
+            let path = part_path(&dir_for_verify, &entry.name);
+            if entry.size == 0 && !path.exists() {
+                continue;
+            }
+            if validate_regular_file(&path)?.len() != entry.size {
+                return Err(ClipboardFileError::Integrity);
+            }
         }
-        if validate_regular_file(&path)?.len() != entry.size {
-            return Err(ClipboardFileError::Integrity);
-        }
-    }
+        Ok::<_, ClipboardFileError>(())
+    })
+    .await
+    .map_err(|_| ClipboardFileError::Io("file verify task failed".into()))??;
     Ok(total)
 }
 
@@ -780,6 +826,7 @@ pub fn finalize_files(entries: &[ClipEntry], offer_dir: &Path) -> Result<(), Cli
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn entry(name: &str, size: u64) -> ClipEntry {
         ClipEntry {
@@ -804,6 +851,54 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|| path.clone());
         path
+    }
+
+    struct SlowFile {
+        data: Vec<u8>,
+        delay: Duration,
+    }
+
+    impl FileByteSource for SlowFile {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            std::thread::sleep(self.delay);
+            let start = offset as usize;
+            let len = buf.len().min(self.data.len().saturating_sub(start));
+            buf[..len].copy_from_slice(&self.data[start..start + len]);
+            Ok(len)
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_file_read_is_cancellable_without_blocking_tokio_worker() {
+        let source: Arc<dyn FileByteSource> = Arc::new(SlowFile {
+            data: b"abcdef".to_vec(),
+            delay: Duration::from_millis(250),
+        });
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_millis(30),
+            read_chunk_blocking(&[source], 0, 6),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_millis(200));
+        let worker = tokio::spawn(async {
+            tokio::task::yield_now().await;
+            42u8
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), worker)
+                .await
+                .unwrap()
+                .unwrap(),
+            42
+        );
+        // 等待已取消的底层有界读任务自然结束，避免测试间共享 blocking pool。
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
     #[test]

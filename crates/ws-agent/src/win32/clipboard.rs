@@ -883,7 +883,7 @@ pub(crate) mod imp {
         let mut paths = Vec::new();
         let mut terminated = false;
         if wide == 1 {
-            if !body.len().is_multiple_of(2) {
+            if !body.len().is_multiple_of(2) || !offset.is_multiple_of(2) {
                 return None;
             }
             let units: Vec<u16> = body
@@ -898,7 +898,7 @@ pub(crate) mod imp {
                     continue;
                 }
                 if index == start {
-                    if paths.is_empty() || index + 1 != units.len() {
+                    if paths.is_empty() {
                         return None;
                     }
                     terminated = true;
@@ -921,7 +921,7 @@ pub(crate) mod imp {
                     continue;
                 }
                 if index == start {
-                    if paths.is_empty() || index + 1 != body.len() {
+                    if paths.is_empty() {
                         return None;
                     }
                     terminated = true;

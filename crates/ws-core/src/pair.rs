@@ -202,8 +202,16 @@ async fn connect_pair(
     let connecting = endpoint
         .connect(opts.addr, "workstation-hub")
         .map_err(|err| PairError::Connect(err.to_string()))?;
-    let conn = connecting.await.map_err(|_| PairError::PinnedKeyMismatch)?;
-    ensure_pair_alpn(&conn)?;
+    let conn = match connecting.await {
+        Ok(conn) => conn,
+        Err(_) if verifier.prefix_mismatched() => return Err(PairError::PinnedKeyMismatch),
+        Err(_) => {
+            return Err(PairError::Connect(
+                "TLS/QUIC handshake failed or timed out".into(),
+            ));
+        }
+    };
+    ensure_pair_alpn(&conn).map_err(|_| PairError::Connect("unexpected pairing ALPN".into()))?;
     let server = verifier
         .authenticated_peer()
         .ok_or_else(|| PairError::Protocol("missing authenticated server identity".into()))?;
@@ -338,7 +346,7 @@ async fn send_reject(
 ///
 /// 仅当 `client_mac` 验证通过、调用方持久化回调成功且窗口停止接受新连接后，
 /// 才发送 `pair_finish`。`server_spki` 必须来自服务端本机身份，不得取自帧内字段。
-/// 成功取得提交权时关闭同窗口其它配对连接；参数为单调递增 window_id。
+/// 窗口提交 / 锁定时关闭同窗口其它配对连接；参数为单调递增 window_id。
 pub type PairCommitHook = Arc<dyn Fn(u64) + Send + Sync>;
 
 struct ExtraStreamMonitor {
@@ -488,6 +496,10 @@ async fn handle_pair_connection_inner<P: PairTrustPersistence>(
             )
             .unwrap_or(0);
         if remaining == 0 {
+            // 第 3 次失败只关闭同 window_id 的其它在途连接；当前连接仍用于发送终止帧。
+            if let Some(on_close) = on_commit {
+                on_close(attempt.window_id);
+            }
             send_reject(
                 &mut send,
                 ErrorCode::PairLocked,
@@ -523,9 +535,16 @@ async fn handle_pair_connection_inner<P: PairTrustPersistence>(
     if let Some(on_commit) = on_commit {
         on_commit(attempt.window_id);
     }
-    persistence
-        .persist(client_spki, &response.client_label)
+    // 提交任务独立于连接等待：外层超时只能取消等待 / pair_finish，不能留下
+    // trust.toml 已写而运行时 TrustStore 未刷新的分裂状态。
+    let persistence_task = {
+        let persistence = persistence.clone();
+        let client_label = response.client_label.clone();
+        tokio::spawn(async move { persistence.persist(client_spki, &client_label).await })
+    };
+    persistence_task
         .await
+        .map_err(|_| PairError::PersistenceFailed)?
         .map_err(|_| PairError::PersistenceFailed)?;
     let finish = PairMessage::Finish(PairFinish {
         server_mac: server_mac(
@@ -572,6 +591,7 @@ mod tests {
     use super::*;
     use crate::tls::PairClientCertVerifier;
     use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
 
     #[derive(Default)]
@@ -594,6 +614,40 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((client_spki_sha256, client_label.to_owned()));
+                Ok(())
+            })
+        }
+    }
+
+    struct SlowPersistence {
+        disk: Mutex<std::collections::HashSet<HostId>>,
+        memory: crate::tls::TrustStore,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl Default for SlowPersistence {
+        fn default() -> Self {
+            Self {
+                disk: Mutex::new(std::collections::HashSet::new()),
+                memory: crate::tls::TrustStore::new([]),
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
+    impl PairTrustPersistence for SlowPersistence {
+        fn persist<'a>(
+            &'a self,
+            client_spki_sha256: HostId,
+            _client_label: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), PairError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                self.disk.lock().unwrap().insert(client_spki_sha256);
+                self.memory.insert(client_spki_sha256);
                 Ok(())
             })
         }
@@ -641,6 +695,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timed_out_pair_wait_does_not_cancel_trust_commit() {
+        let server_identity = Identity::generate().unwrap();
+        let client_identity = Identity::generate().unwrap();
+        let manager = Arc::new(PairWindowManager::default());
+        let opened = manager.open(10, Instant::now()).unwrap();
+        let persistence = Arc::new(SlowPersistence::default());
+        let verifier = Arc::new(PairClientCertVerifier::new(ring_provider()));
+        let config = pair_quic_server_config(&server_identity, verifier).unwrap();
+        let endpoint = Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let server_host = server_identity.host_id();
+        let server_persistence = persistence.clone();
+        let server = tokio::spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            tokio::time::timeout(
+                Duration::from_millis(80),
+                handle_pair_connection_inner(
+                    conn,
+                    manager,
+                    server_persistence,
+                    PairFinishInfo {
+                        os: PairOs::Macos,
+                        hostname: "test-mac".into(),
+                        listen_addrs: vec![addr.to_string()],
+                    },
+                    server_host,
+                    None,
+                ),
+            )
+            .await
+        });
+        let mut opts = options(addr, &client_identity, &opened.code);
+        opts.spki_prefix = server_identity.host_id().as_bytes()[..8]
+            .try_into()
+            .unwrap();
+        let client = tokio::spawn(run_pair_client(opts));
+        tokio::time::timeout(Duration::from_secs(2), persistence.started.notified())
+            .await
+            .unwrap();
+        let server_result: Result<Result<(), PairError>, tokio::time::error::Elapsed> =
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(server_result.is_err(), "{server_result:?}");
+        persistence.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if persistence
+                    .disk
+                    .lock()
+                    .unwrap()
+                    .contains(&client_identity.host_id())
+                    && persistence.memory.contains(&client_identity.host_id())
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        client.abort();
+        let _ = client.await;
+    }
+
+    #[tokio::test]
     async fn pair_client_server_roundtrip_persists_authenticated_identity() {
         let server_identity = Identity::generate().unwrap();
         let client_identity = Identity::generate().unwrap();
@@ -667,6 +788,128 @@ mod tests {
             &[(client_identity.host_id(), "Windows".into())]
         );
         assert!(manager.begin_attempt(Instant::now()).is_err());
+    }
+
+    #[tokio::test]
+    async fn third_failure_closes_only_other_connections_in_same_window() {
+        let server_identity = Identity::generate().unwrap();
+        let client_identity = Identity::generate().unwrap();
+        let manager = Arc::new(PairWindowManager::default());
+        let opened = manager.open(10, Instant::now()).unwrap();
+        let persistence = Arc::new(MemoryPersistence::default());
+        let verifier = Arc::new(PairClientCertVerifier::new(ring_provider()));
+        let config = pair_quic_server_config(&server_identity, verifier).unwrap();
+        let endpoint = Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let server_host = server_identity.host_id();
+        let registry = Arc::new(Mutex::new(std::collections::HashMap::<
+            u64,
+            (u64, Connection),
+        >::new()));
+        let next_id = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let server_registry = registry.clone();
+        let server_next = next_id.clone();
+        let server_manager = manager.clone();
+        let server_persistence = persistence.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let conn = endpoint.accept().await.unwrap().await.unwrap();
+                let id = server_next.fetch_add(1, Ordering::Relaxed);
+                let window = server_manager.current_window_id().unwrap_or(0);
+                server_registry
+                    .lock()
+                    .unwrap()
+                    .insert(id, (window, conn.clone()));
+                let hook_registry = server_registry.clone();
+                let on_commit: PairCommitHook = Arc::new(move |window_id| {
+                    let mut state = hook_registry.lock().unwrap();
+                    if let Some((window, _)) = state.get_mut(&id) {
+                        *window = window_id;
+                    }
+                    let close = state
+                        .iter()
+                        .filter(|(other_id, (window, _))| *window == window_id && **other_id != id)
+                        .map(|(_, (_, conn))| conn.clone())
+                        .collect::<Vec<_>>();
+                    drop(state);
+                    for conn in close {
+                        conn.close(0u32.into(), b"pair window locked");
+                    }
+                });
+                let manager = server_manager.clone();
+                let persistence = server_persistence.clone();
+                let registry = server_registry.clone();
+                tokio::spawn(async move {
+                    let _ = handle_pair_connection(
+                        conn,
+                        manager,
+                        persistence,
+                        PairFinishInfo {
+                            os: PairOs::Macos,
+                            hostname: "test-mac".into(),
+                            listen_addrs: vec![addr.to_string()],
+                        },
+                        server_host,
+                        Some(on_commit),
+                    )
+                    .await;
+                    registry.lock().unwrap().remove(&id);
+                });
+            }
+        });
+        let mut base = options(addr, &client_identity, &opened.code);
+        base.spki_prefix = server_identity.host_id().as_bytes()[..8]
+            .try_into()
+            .unwrap();
+        let wrong = PairCode::normalize("22222222").unwrap();
+        for _ in 0..2 {
+            let mut opts = base.clone();
+            opts.code = wrong.clone();
+            assert!(matches!(
+                run_pair_client(opts).await,
+                Err(PairError::Rejected { .. })
+            ));
+        }
+
+        let (stalled, _stalled_endpoint, _server_id) = connect_pair(&base).await.unwrap();
+        let (mut send, mut recv) = stalled.open_bi().await.unwrap();
+        write_pair(
+            &mut send,
+            &PairMessage::Start(PairStart {
+                client_nonce: [9; 16],
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_pair(&mut recv).await.unwrap(),
+            PairMessage::Challenge(_)
+        ));
+        let stalled_for_close = stalled.clone();
+        let stalled_closed = tokio::spawn(async move { stalled_for_close.closed().await });
+
+        let mut third = base;
+        third.code = wrong;
+        assert!(matches!(
+            run_pair_client(third).await,
+            Err(PairError::Rejected {
+                code: ErrorCode::PairLocked,
+                remaining_attempts: Some(0),
+                ..
+            })
+        ));
+        tokio::time::timeout(Duration::from_secs(1), stalled_closed)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let reopened = manager.open(10, Instant::now()).unwrap();
+        let mut fresh = options(addr, &client_identity, &reopened.code);
+        fresh.spki_prefix = server_identity.host_id().as_bytes()[..8]
+            .try_into()
+            .unwrap();
+        run_pair_client(fresh).await.unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -796,6 +1039,20 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, PairError::Timeout));
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn refused_candidate_is_transport_error_not_pinned_mismatch() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        drop(socket);
+        let identity = Identity::generate().unwrap();
+        let opts = options(addr, &identity, &PairCode::normalize("ABCDEFGH").unwrap());
+        let error = run_pair_client(opts).await.unwrap_err();
+        assert!(
+            matches!(error, PairError::Connect(_) | PairError::Timeout),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[tokio::test]

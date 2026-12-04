@@ -23,7 +23,7 @@ use ws_core::clipboard::{
     write_header,
 };
 use ws_core::clipboard_files::{self, ClipboardFileError, FileByteSource};
-use ws_proto::clipboard::{FILES_MIME, MAX_IMAGE_PIXELS, validate_offer};
+use ws_proto::clipboard::{FILES_MIME, MAX_IMAGE_PIXELS, TICKET_TTL_S, validate_offer};
 use ws_proto::local::{
     ClipboardDirection, LocalClipboardEntry, LocalClipboardFileOffer, LocalClipboardFileState,
     LocalClipboardPullResult, LocalClipboardPullStatus, LocalClipboardState, SnapshotClipboard,
@@ -44,6 +44,8 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RECENT: usize = 8;
 const MAX_PENDING_FILES: usize = 64;
 const MAX_PENDING_FILE_METADATA_BYTES: usize = 64 * 1024;
+/// 全部主机 `pending_files` 的 CBOR 编码总预算；为其它 snapshot topic 留足余量。
+pub const MAX_SNAPSHOT_FILE_METADATA_BYTES: usize = 256 * 1024;
 const FILE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const FILE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -134,6 +136,54 @@ fn pending_file_metadata_bytes(offer: &ClipOffer) -> usize {
         .saturating_add(128)
 }
 
+fn encoded_file_offer_bytes(offer: &LocalClipboardFileOffer) -> usize {
+    ws_proto::local::encode_raw(offer)
+        .map(|raw| raw.as_bytes().len())
+        .unwrap_or(usize::MAX)
+}
+
+/// 按确定性顺序裁剪较旧条目；活跃 / 最新优先，单主机 64 KiB 上限仍由入队路径保证。
+fn trim_snapshot_file_budget(items: &mut [LocalClipboardState]) {
+    let mut candidates = Vec::new();
+    for (host_index, item) in items.iter().enumerate() {
+        if let Some(files) = &item.pending_files {
+            for (file_index, offer) in files.iter().enumerate() {
+                let priority = match offer.state {
+                    LocalClipboardFileState::Pulling => 0,
+                    LocalClipboardFileState::Pending => 1,
+                    LocalClipboardFileState::Completed
+                    | LocalClipboardFileState::Failed
+                    | LocalClipboardFileState::Expired => 2,
+                    LocalClipboardFileState::Unknown => 3,
+                };
+                candidates.push((
+                    priority,
+                    std::cmp::Reverse(offer.timestamp_ms),
+                    host_index,
+                    file_index,
+                    *offer.offer_id.as_bytes(),
+                    encoded_file_offer_bytes(offer),
+                ));
+            }
+        }
+    }
+    candidates.sort_by_key(|a| (a.0, a.1, a.2, a.4));
+    let mut selected = vec![HashSet::<[u8; 16]>::new(); items.len()];
+    let mut used = 0usize;
+    for (_, _, host_index, _, offer_id, bytes) in candidates {
+        if used.saturating_add(bytes) > MAX_SNAPSHOT_FILE_METADATA_BYTES {
+            continue;
+        }
+        used += bytes;
+        selected[host_index].insert(offer_id);
+    }
+    for (item, keep) in items.iter_mut().zip(selected) {
+        if let Some(files) = item.pending_files.as_mut() {
+            files.retain(|offer| keep.contains(offer.offer_id.as_bytes()));
+        }
+    }
+}
+
 fn validate_captured_files_with_identities(
     captured: &CapturedFiles,
     identities: &[[u64; 2]],
@@ -203,6 +253,8 @@ struct FileRecord {
     session: SessionId,
     instance: InstanceId,
     timestamp_ms: u64,
+    /// Mac→Win 文件 offer 的本地保守截止（契约 TTL 60 秒）。
+    expires: Instant,
     state: LocalClipboardFileState,
     bytes_done: u64,
 }
@@ -451,6 +503,7 @@ impl ClipboardCoordinator {
                 session,
                 instance,
                 timestamp_ms: now_ms(),
+                expires: Instant::now() + Duration::from_secs(u64::from(TICKET_TTL_S)),
                 state: LocalClipboardFileState::Pending,
                 bytes_done: 0,
             });
@@ -562,7 +615,8 @@ impl ClipboardCoordinator {
             let route_matches = route.as_ref().is_some_and(|route| {
                 route.session_id == record.session && route.instance_id == record.instance
             });
-            let expired = record.peer != peer || !route_matches;
+            let expired = record.state != LocalClipboardFileState::Completed
+                && (record.expires <= Instant::now() || record.peer != peer || !route_matches);
             if expired {
                 record.state = LocalClipboardFileState::Expired;
             }
@@ -728,6 +782,7 @@ impl ClipboardCoordinator {
                 pending_files: Some(self.pending_file_offers(&host.id, pinned, &_lease)),
             });
         }
+        trim_snapshot_file_budget(&mut items);
         SnapshotClipboard { items }
     }
 
@@ -1152,7 +1207,7 @@ impl ClipboardCoordinator {
         }
     }
 
-    fn active_file_ids(&self) -> HashSet<OfferId> {
+    fn active_file_ids(&self) -> HashSet<(HostId, OfferId)> {
         self.inner
             .lock()
             .expect("clipboard inner")
@@ -1160,12 +1215,91 @@ impl ClipboardCoordinator {
             .values()
             .flatten()
             .filter(|record| record.state == LocalClipboardFileState::Pulling)
-            .map(|record| record.offer.offer_id)
+            .map(|record| (record.peer, record.offer.offer_id))
             .collect()
+    }
+
+    fn expire_from_pull_error(
+        &self,
+        host_id: &str,
+        offer_id: OfferId,
+        bytes_done: u64,
+        error: &ws_core::client::CallError,
+        notify: &mpsc::Sender<String>,
+    ) -> bool {
+        if error.code() != ws_proto::error_code::ErrorCode::TicketExpired {
+            return false;
+        }
+        self.set_file_state(
+            host_id,
+            offer_id,
+            LocalClipboardFileState::Expired,
+            bytes_done,
+        );
+        let _ = notify.try_send(host_id.to_owned());
+        true
+    }
+
+    fn ensure_file_failure(&self, host_id: &str, offer_id: OfferId, notify: &mpsc::Sender<String>) {
+        let changed = {
+            let mut inner = self.inner.lock().expect("clipboard inner");
+            let Some(record) = inner.files.get_mut(host_id).and_then(|records| {
+                records
+                    .iter_mut()
+                    .find(|record| record.offer.offer_id == offer_id)
+            }) else {
+                return;
+            };
+            if matches!(
+                record.state,
+                LocalClipboardFileState::Pending | LocalClipboardFileState::Pulling
+            ) {
+                record.state = LocalClipboardFileState::Failed;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let _ = notify.try_send(host_id.to_owned());
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn transfer_file(
+        &self,
+        host_id: &str,
+        peer: &HostId,
+        record: FileRecord,
+        handle: &ChannelHandle,
+        route: &ClipboardRoute,
+        registry_lease: &ClipboardLease,
+        job_lease: &ClipboardLease,
+        expected_seq: u32,
+        notify: &mpsc::Sender<String>,
+    ) -> bool {
+        let offer_id = record.offer.offer_id;
+        let completed = self
+            .transfer_file_inner(
+                host_id,
+                peer,
+                record,
+                handle,
+                route,
+                registry_lease,
+                job_lease,
+                expected_seq,
+                notify,
+            )
+            .await;
+        if !completed {
+            self.ensure_file_failure(host_id, offer_id, notify);
+        }
+        completed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn transfer_file_inner(
         &self,
         host_id: &str,
         peer: &HostId,
@@ -1191,18 +1325,8 @@ impl ClipboardCoordinator {
         if clipboard_cache::ensure_root(&root).is_err() {
             return false;
         }
-        let dir = clipboard_cache::offer_dir(&root, record.offer.offer_id);
-        let offset = match clipboard_files::validated_resume_offset(&record.offer.entries, &dir) {
-            Ok(offset) => offset,
-            Err(_) => {
-                self.set_file_state(
-                    host_id,
-                    record.offer.offer_id,
-                    LocalClipboardFileState::Failed,
-                    0,
-                );
-                return false;
-            }
+        let Ok((dir, offset)) = clipboard_cache::prepare_offer(&root, peer, &record.offer) else {
+            return false;
         };
         if offset > record.offer.total_bytes {
             self.set_file_state(
@@ -1232,7 +1356,7 @@ impl ClipboardCoordinator {
             if current.session_id != record.session || current.instance_id != record.instance {
                 return None;
             }
-            let pull = handle
+            let pull = match handle
                 .call(
                     RpcCall::ClipboardPull(ClipboardPullParams {
                         offer_id: record.offer.offer_id,
@@ -1241,9 +1365,19 @@ impl ClipboardCoordinator {
                     Delivery::AtMostOnce,
                 )
                 .await
-                .ok()?;
-            let RpcResult::ClipboardPull(result) = pull else {
-                return None;
+            {
+                Ok(RpcResult::ClipboardPull(result)) => result,
+                Ok(_) => return None,
+                Err(error) => {
+                    self.expire_from_pull_error(
+                        host_id,
+                        record.offer.offer_id,
+                        offset,
+                        &error,
+                        notify,
+                    );
+                    return None;
+                }
             };
             if !registry2.live() || !job2.live() || port.sequence() != expected_seq {
                 return None;
@@ -1254,7 +1388,7 @@ impl ClipboardCoordinator {
             }
             let conn = connect_data(refreshed.options.clone()).await.ok()?;
             let (mut send, mut recv) = conn.open_bi().await.ok()?;
-            write_header(&mut send, record.offer.offer_id, &result.ticket)
+            write_header(&mut send, record.offer.offer_id, &pull.ticket)
                 .await
                 .ok()?;
             let mut last_progress = Instant::now() - FILE_PROGRESS_INTERVAL;
@@ -1355,7 +1489,7 @@ impl ClipboardCoordinator {
             let _ = send_applied(&mut send).await;
             let _ = confirm_sent(&mut send).await;
             let mut active = self.active_file_ids();
-            active.insert(record.offer.offer_id);
+            active.insert((*peer, record.offer.offer_id));
             let _ = clipboard_cache::cleanup(&root, &active, std::time::SystemTime::now());
             let _ = notify.send(host_id.to_owned()).await;
             Some(true)
@@ -1367,13 +1501,7 @@ impl ClipboardCoordinator {
             result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), op) => result.unwrap_or(None).unwrap_or(false),
         };
         if !completed {
-            self.set_file_state(
-                host_id,
-                record.offer.offer_id,
-                LocalClipboardFileState::Failed,
-                clipboard_files::validated_resume_offset(&record.offer.entries, &dir).unwrap_or(0),
-            );
-            let _ = notify.send(host_id.to_owned()).await;
+            self.ensure_file_failure(host_id, record.offer.offer_id, notify);
             self.maintain_cache().await;
         }
         completed
@@ -1831,7 +1959,10 @@ impl ClipboardCoordinator {
                 .iter()
                 .map(|path| std::fs::File::open(path).ok())
                 .collect::<Option<_>>()?;
-            let sources: Vec<&dyn FileByteSource> = files.iter().map(|file| file as _).collect();
+            let sources: Vec<std::sync::Arc<dyn FileByteSource>> = files
+                .into_iter()
+                .map(|file| std::sync::Arc::new(file) as std::sync::Arc<dyn FileByteSource>)
+                .collect();
             let identities = captured.identities.clone();
             let validate = || validate_captured_files_with_identities(captured, &identities);
             validate().ok()?;

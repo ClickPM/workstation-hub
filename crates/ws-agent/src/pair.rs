@@ -361,6 +361,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ws_proto::wire::pair::PairListenAddrs;
 
     fn params() -> LocalHostsPairCpaceParams {
         LocalHostsPairCpaceParams {
@@ -397,6 +398,95 @@ mod tests {
         bad = params();
         bad.host_id = Some("-bad".into());
         assert!(validate_params(&bad).is_err());
+    }
+
+    async fn registry(tag: &str) -> (std::path::PathBuf, Arc<HostRegistry>) {
+        use crate::check::CheckOptions;
+        use crate::paths::AgentPaths;
+        use crate::registry::RegistryConfig;
+        use ws_core::channel::{ChannelParams, ManualEnvironment};
+        use ws_core::identity::Identity;
+
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pair-{tag}-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let registry = Arc::new(
+            HostRegistry::load_and_start(RegistryConfig {
+                paths,
+                identity: Identity::generate().unwrap(),
+                env: Arc::new(ManualEnvironment::new()),
+                channel_params: ChannelParams::default(),
+                capabilities: vec![],
+                check_options: CheckOptions::default(),
+                self_write_suppressor: None,
+                notifications: None,
+            })
+            .await
+            .unwrap(),
+        );
+        (root, registry)
+    }
+
+    fn successful_outcome() -> PairClientOutcome {
+        let mut spki = [0x42; 32];
+        spki[..8].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+        PairClientOutcome {
+            server_spki: HostId::from_bytes(spki),
+            finish: PairFinish {
+                server_mac: [0; 32],
+                os: PairOs::Macos,
+                hostname: "Mac mini".into(),
+                listen_addrs: PairListenAddrs::new(vec!["192.168.1.2:7443".into()]),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_failure_falls_back_to_next_candidate() {
+        let (root, registry) = registry("fallback").await;
+        let mut params = params();
+        params.addrs = vec!["192.168.1.2:7443".into(), "192.168.1.3:7443".into()];
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner_calls = calls.clone();
+        let result = pair_cpace_with_runner(registry.clone(), params, move |opts| {
+            runner_calls.lock().unwrap().push(opts.addr);
+            async move {
+                if opts.addr.port() == 7443 && opts.addr.ip().to_string() == "192.168.1.2" {
+                    Err(PairError::Connect("connection refused".into()))
+                } else {
+                    Ok(successful_outcome())
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.status, LocalPairCpaceStatus::Paired);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        registry.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn pinned_mismatch_stops_without_trying_later_candidates() {
+        let (root, registry) = registry("pinned-stop").await;
+        let mut params = params();
+        params.addrs = vec!["192.168.1.2:7443".into(), "192.168.1.3:7443".into()];
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner_calls = calls.clone();
+        let error = pair_cpace_with_runner(registry.clone(), params, move |opts| {
+            runner_calls.lock().unwrap().push(opts.addr);
+            async { Err(PairError::PinnedKeyMismatch) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PinnedKeyMismatch);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        registry.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

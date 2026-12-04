@@ -13,7 +13,10 @@ use rustls::{
 };
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 /// 运行期可修改的已信任 host_id 集合。
 #[derive(Clone, Default)]
@@ -271,6 +274,7 @@ pub struct PairServerCertVerifier {
     expected_prefix: [u8; 8],
     provider: Arc<CryptoProvider>,
     authenticated: Arc<Mutex<Option<HostId>>>,
+    prefix_mismatched: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for PairServerCertVerifier {
@@ -291,12 +295,18 @@ impl PairServerCertVerifier {
             expected_prefix,
             provider,
             authenticated: Arc::new(Mutex::new(None)),
+            prefix_mismatched: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// 返回最近一次通过证书校验的真实对端 host_id。
     pub fn authenticated_peer(&self) -> Option<HostId> {
         *self.authenticated.lock().expect("pair auth lock")
+    }
+
+    /// 是否已校验证书身份但其 SPKI 前缀与发现值不符。
+    pub fn prefix_mismatched(&self) -> bool {
+        self.prefix_mismatched.load(Ordering::Acquire)
     }
 }
 
@@ -311,6 +321,7 @@ impl ServerCertVerifier for PairServerCertVerifier {
     ) -> Result<ServerCertVerified, Error> {
         let actual = checked_host_id(end_entity, now)?;
         if actual.as_bytes()[..8] != self.expected_prefix {
+            self.prefix_mismatched.store(true, Ordering::Release);
             return Err(Error::InvalidCertificate(CertificateError::Other(
                 OtherError(Arc::new(PinnedKeyMismatchError {
                     expected: HostId::from_bytes({
@@ -662,6 +673,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(wrong.authenticated_peer(), None);
+        assert!(wrong.prefix_mismatched());
 
         let past = SystemTime::now() - Duration::from_secs(3600);
         let expired = identity

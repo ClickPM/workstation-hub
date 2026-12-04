@@ -30,6 +30,10 @@ pub const TYPE_TXT: u16 = 16;
 pub const TYPE_SRV: u16 = 33;
 /// ANY 查询。
 pub const TYPE_ANY: u16 = 255;
+/// 单次发现聚合保留的最大不同 SPKI 前缀数。
+pub const MAX_MDNS_DISCOVERED_PREFIXES: usize = 64;
+/// 每个 SPKI 前缀保留的最大地址数。
+pub const MAX_MDNS_ADDRS_PER_PREFIX: usize = 32;
 
 /// legacy 查询首次发送失败后的重试间隔。
 const QUERY_RETRY_DELAY: Duration = Duration::from_millis(350);
@@ -427,6 +431,9 @@ pub fn discovered_addresses(message: &DnsMessage) -> BTreeMap<String, BTreeSet<S
         }
     }
     for instance in instances {
+        if out.len() >= MAX_MDNS_DISCOVERED_PREFIXES {
+            break;
+        }
         let Some(srv) = message
             .answers
             .iter()
@@ -481,6 +488,9 @@ pub fn discovered_addresses(message: &DnsMessage) -> BTreeMap<String, BTreeSet<S
             .chain(message.additional.iter())
             .filter(|record| record.rrtype == TYPE_A && record.name.eq_ignore_ascii_case(&target))
         {
+            if entry.len() >= MAX_MDNS_ADDRS_PER_PREFIX {
+                break;
+            }
             if record.rdata.len() == 4 {
                 let octets: [u8; 4] = record.rdata[..4].try_into().unwrap();
                 let ip = Ipv4Addr::from(octets);
@@ -496,6 +506,17 @@ async fn query_to(
     destination: SocketAddr,
     timeout: Duration,
 ) -> Result<BTreeMap<String, BTreeSet<SocketAddr>>, MdnsError> {
+    query_to_before(bind_ip, destination, tokio::time::Instant::now() + timeout).await
+}
+
+async fn query_to_before(
+    bind_ip: Option<Ipv4Addr>,
+    destination: SocketAddr,
+    deadline: tokio::time::Instant,
+) -> Result<BTreeMap<String, BTreeSet<SocketAddr>>, MdnsError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Ok(BTreeMap::new());
+    }
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|err| MdnsError::Io(err.to_string()))?;
     socket
@@ -514,13 +535,13 @@ async fn query_to(
     let std: StdUdpSocket = socket.into();
     let socket = UdpSocket::from_std(std).map_err(|err| MdnsError::Io(err.to_string()))?;
     let query = encode_service_query();
-    socket
-        .send_to(&query, destination)
-        .await
-        .map_err(|err| MdnsError::Io(err.to_string()))?;
+    match tokio::time::timeout_at(deadline, socket.send_to(&query, destination)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => return Err(MdnsError::Io(err.to_string())),
+        Err(_) => return Ok(BTreeMap::new()),
+    }
     let mut found: BTreeMap<String, BTreeSet<SocketAddr>> = BTreeMap::new();
     let started = tokio::time::Instant::now();
-    let deadline = started + timeout;
     let mut retried = false;
     loop {
         let now = tokio::time::Instant::now();
@@ -534,16 +555,31 @@ async fn query_to(
             remaining.min(QUERY_RETRY_DELAY.saturating_sub(started.elapsed()))
         };
         let mut buf = vec![0u8; 9021];
-        let received = tokio::time::timeout(wait, socket.recv_from(&mut buf)).await;
+        let received = tokio::time::timeout_at(now + wait, socket.recv_from(&mut buf)).await;
         match received {
             Ok(Ok((len, _source))) => {
                 if let Ok(message) = parse_dns_message(&buf[..len]) {
                     for (prefix, addrs) in discovered_addresses(&message) {
-                        found.entry(prefix).or_default().extend(addrs);
+                        if found.len() >= MAX_MDNS_DISCOVERED_PREFIXES
+                            && !found.contains_key(&prefix)
+                        {
+                            continue;
+                        }
+                        let entry = found.entry(prefix).or_default();
+                        for addr in addrs {
+                            if entry.len() < MAX_MDNS_ADDRS_PER_PREFIX {
+                                entry.insert(addr);
+                            }
+                        }
                     }
                 }
             }
-            Ok(Err(err)) => return Err(MdnsError::Io(err.to_string())),
+            Ok(Err(err)) => {
+                if !found.is_empty() {
+                    break;
+                }
+                return Err(MdnsError::Io(err.to_string()));
+            }
             Err(_) => {
                 if retried {
                     break;
@@ -554,14 +590,31 @@ async fn query_to(
                     break;
                 }
                 // 单次 UDP 丢包时补发一次；仍使用同一个临时端口与允许出口。
-                socket
-                    .send_to(&query, destination)
-                    .await
-                    .map_err(|err| MdnsError::Io(err.to_string()))?;
+                match tokio::time::timeout_at(deadline, socket.send_to(&query, destination)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => return Err(MdnsError::Io(err.to_string())),
+                    Err(_) => break,
+                }
             }
         }
     }
     Ok(found)
+}
+
+/// RFC 6762 § 6.7 legacy 单播查询：临时端口、不绑定 5353、不加入组播组。
+pub async fn legacy_query_before(
+    bind_ip: Option<Ipv4Addr>,
+    deadline: tokio::time::Instant,
+) -> Result<BTreeMap<String, BTreeSet<SocketAddr>>, MdnsError> {
+    if bind_ip.is_some_and(|ip| ip.is_multicast()) {
+        return Err(MdnsError::Config("invalid query bind address".into()));
+    }
+    query_to_before(
+        bind_ip,
+        SocketAddr::new(MDNS_GROUP.into(), MDNS_PORT),
+        deadline,
+    )
+    .await
 }
 
 /// RFC 6762 § 6.7 legacy 单播查询：临时端口、不绑定 5353、不加入组播组。
@@ -649,6 +702,68 @@ mod tests {
         assert!(parse_dns_message(&long_label).is_err());
     }
 
+    #[test]
+    fn discovered_addresses_caps_prefixes_and_addresses() {
+        let mut message = DnsMessage {
+            id: 1,
+            flags: 0x8400,
+            questions: Vec::new(),
+            answers: Vec::new(),
+            authority: Vec::new(),
+            additional: Vec::new(),
+        };
+        let target = encode_name(SRV_TARGET).unwrap();
+        let mut srv_rdata = vec![0, 0, 0, 0];
+        srv_rdata.extend_from_slice(&7443u16.to_be_bytes());
+        srv_rdata.extend_from_slice(&target);
+        for index in 0..(MAX_MDNS_DISCOVERED_PREFIXES + 1) {
+            let instance = format!("wsh-{index}.{SRV_TARGET}");
+            let prefix = format!("{index:016x}");
+            message.answers.push(DnsRecord {
+                name: SERVICE_NAME.into(),
+                rrtype: TYPE_PTR,
+                class: CLASS_IN,
+                ttl: 120,
+                rdata: encode_name(&instance).unwrap(),
+            });
+            message.answers.push(DnsRecord {
+                name: instance.clone(),
+                rrtype: TYPE_SRV,
+                class: CLASS_IN,
+                ttl: 120,
+                rdata: srv_rdata.clone(),
+            });
+            let mut txt = Vec::new();
+            for value in ["v=1".to_owned(), format!("spki={prefix}")] {
+                txt.push(value.len() as u8);
+                txt.extend_from_slice(value.as_bytes());
+            }
+            message.answers.push(DnsRecord {
+                name: instance,
+                rrtype: TYPE_TXT,
+                class: CLASS_IN,
+                ttl: 120,
+                rdata: txt,
+            });
+        }
+        for last in 0..(MAX_MDNS_ADDRS_PER_PREFIX + 4) {
+            message.additional.push(DnsRecord {
+                name: SRV_TARGET.into(),
+                rrtype: TYPE_A,
+                class: CLASS_IN,
+                ttl: 120,
+                rdata: Ipv4Addr::new(192, 168, 2, last as u8).octets().to_vec(),
+            });
+        }
+        let found = discovered_addresses(&message);
+        assert_eq!(found.len(), MAX_MDNS_DISCOVERED_PREFIXES);
+        assert!(
+            found
+                .values()
+                .all(|addrs| addrs.len() == MAX_MDNS_ADDRS_PER_PREFIX)
+        );
+    }
+
     #[tokio::test]
     async fn legacy_query_uses_ephemeral_port_and_aggregates_local_loopback() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -674,6 +789,34 @@ mod tests {
             found["aaaaaaaaaaaaaaaa"],
             BTreeSet::from(["127.0.0.1:7443".parse().unwrap()])
         );
+    }
+
+    #[tokio::test]
+    async fn query_before_keeps_responses_received_until_shared_deadline() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 9021];
+            let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+            let query = parse_dns_message(&buf[..len]).unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let response =
+                encode_advertisement(&query, 7443, &[Ipv4Addr::LOCALHOST], [0xcc; 8]).unwrap();
+            server.send_to(&response, peer).await.unwrap();
+        });
+        let found = timeout(
+            Duration::from_secs(2),
+            query_to_before(
+                Some(Ipv4Addr::LOCALHOST),
+                addr,
+                tokio::time::Instant::now() + Duration::from_millis(500),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        task.await.unwrap();
+        assert_eq!(found["cccccccccccccccc"].len(), 1);
     }
 
     #[tokio::test]
