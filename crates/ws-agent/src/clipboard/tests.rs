@@ -215,12 +215,16 @@ mod coord_dispatch_tests {
 
     struct PullCounterHandler {
         pulls: AtomicUsize,
+        offers: AtomicUsize,
     }
 
     impl ServiceHandler for PullCounterHandler {
         async fn handle(&self, _peer: &PeerInfo, call: RpcCall) -> Result<RpcResult, WireError> {
             if matches!(call, RpcCall::ClipboardPull(_)) {
                 self.pulls.fetch_add(1, Ordering::SeqCst);
+            }
+            if matches!(call, RpcCall::ClipboardOffer(_)) {
+                self.offers.fetch_add(1, Ordering::SeqCst);
             }
             Err(WireError {
                 code: ErrorCode::NotSupported,
@@ -257,6 +261,7 @@ mod coord_dispatch_tests {
         let srv_id = Identity::generate().unwrap();
         let handler = Arc::new(PullCounterHandler {
             pulls: AtomicUsize::new(0),
+            offers: AtomicUsize::new(0),
         });
         let srv = serve(
             ServerConfig {
@@ -475,6 +480,67 @@ mod coord_dispatch_tests {
             .await;
         assert_eq!(handler.pulls.load(Ordering::SeqCst), 0);
         assert!(notify_rx.try_recv().is_err());
+
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn clipboard_outbound_refuses_sequence_advanced_before_offer() {
+        let (root, reg, coord, port, seq, _peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("outseq").await;
+        let payload = ClipPayload::new(ClipboardKind::Text, b"hello".to_vec(), MAX_IMAGE_PIXELS)
+            .expect("payload");
+        let handle = reg
+            .active_channel_handle("mac")
+            .await
+            .expect("active channel");
+        let registry_lease = reg
+            .clipboard_hosts()
+            .await
+            .into_iter()
+            .find(|(h, _, _)| h.id == "mac")
+            .expect("host")
+            .2;
+        let job_lease = ClipboardLease::new();
+        // 正对照：相同参数、当前序号仍为 100 时必须到达 ClipboardOffer
+        //（测试 stub 随后拒绝，因此不会继续正文传输）。
+        assert!(
+            !coord
+                .transfer_outbound(
+                    "mac",
+                    &handle,
+                    &route,
+                    &port,
+                    100,
+                    &payload,
+                    1,
+                    &registry_lease,
+                    &job_lease,
+                )
+                .await
+        );
+        assert_eq!(handler.offers.load(Ordering::SeqCst), 1);
+        // 捕获完成后的有效序号是 100；发送前系统序号已推进到 101，
+        // 必须在首个 ClipboardOffer RPC 之前拒绝。
+        seq.store(101, Ordering::Relaxed);
+        assert!(
+            !coord
+                .transfer_outbound(
+                    "mac",
+                    &handle,
+                    &route,
+                    &port,
+                    100,
+                    &payload,
+                    1,
+                    &registry_lease,
+                    &job_lease,
+                )
+                .await
+        );
+        assert_eq!(handler.offers.load(Ordering::SeqCst), 1);
 
         reg.shutdown().await;
         srv.shutdown().await;

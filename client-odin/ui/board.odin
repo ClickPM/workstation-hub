@@ -86,7 +86,16 @@ text_right :: proc(l: Board_Layout, r: Rect, c: u32, text: cstring, size: f32 = 
 }
 
 press :: proc(l: Board_Layout, id: cstring, r: Rect, tip: cstring = nil, enabled: bool = true) -> Button_State {
-    if !enabled do return {}
+    if !enabled {
+        if tip == nil do return {}
+        im.BeginDisabled()
+        im.SetCursorScreenPos(r.min)
+        _ = im.InvisibleButton(id, {r.max.x - r.min.x, r.max.y - r.min.y}, {.EnableNav})
+        hovered := im.IsItemHovered({.AllowWhenDisabled})
+        if hovered do im.SetTooltip("%s", tip)
+        im.EndDisabled()
+        return {}
+    }
     im.SetCursorScreenPos(r.min)
     pressed := im.InvisibleButton(id, {r.max.x - r.min.x, r.max.y - r.min.y}, {.EnableNav})
     out := Button_State{pressed, im.IsItemHovered(), im.IsItemFocused()}
@@ -164,8 +173,19 @@ draw_sidebar :: proc(l: Board_Layout, r: Rect) {
 
     ix := r.max.x - sc(l, Sidebar_Top_Right_W)
     draw_icon(l, d, {ix, y + sc(l, Sidebar_Brand_Inset)}, sc(l, Sidebar_Brand_Size), l.colors.muted, .Search)
-    draw_icon(l, d, {ix + sc(l, Sidebar_Command_Offset), y + sc(l, Sidebar_Brand_Inset)}, sc(l, Sidebar_Brand_Size), l.colors.muted, .Command)
-    draw_icon(l, d, {ix + sc(l, Sidebar_Plus_Offset), y + sc(l, Sidebar_Brand_Inset)}, sc(l, Sidebar_Brand_Size), l.colors.muted, .Plus)
+    bw := sc(l, Sidebar_Theme_W)
+    cmdc := im.Vec2{ix + sc(l, Sidebar_Command_Offset), y + sc(l, Sidebar_Brand_Inset)}
+    plusc := im.Vec2{ix + sc(l, Sidebar_Plus_Offset), y + sc(l, Sidebar_Brand_Inset)}
+    if l.view.overlay != nil {
+        cr := rect(cmdc.x-bw*0.5, cmdc.y-bw*0.5, bw, bw)
+        if icon_button(l, "##open-switcher", cr, .Command, "快速切换 · Ctrl+K") do open_overlay(l.view.overlay, .Switcher)
+        pr := rect(plusc.x-bw*0.5, plusc.y-bw*0.5, bw, bw)
+        onboarding_tip: cstring = "添加主机 · Ctrl+Shift+N" if l.state.onboarding_available else "暂未开放"
+        if icon_button(l, "##open-ssh", pr, .Plus, onboarding_tip, l.state.onboarding_available) { open_overlay(l.view.overlay, .Ssh); l.emit({kind = .Bootstrap_Open}) }
+    } else {
+        draw_icon(l, d, cmdc, sc(l, Sidebar_Brand_Size), l.colors.muted, .Command)
+        draw_icon(l, d, plusc, sc(l, Sidebar_Brand_Size), l.colors.muted, .Plus)
+    }
 
     y += sc(l, Sidebar_Header_H)
     row_radius := sc(l, Sidebar_Row_Radius)
@@ -223,7 +243,14 @@ draw_sidebar :: proc(l: Board_Layout, r: Rect) {
     }
 
     by := r.max.y - sc(l, Sidebar_Bottom_H)
-    draw_icon(l, d, {r.min.x + sc(l, Sidebar_Bottom_Icon_X), by}, sc(l, Icon_Small_Size), l.colors.muted, .Sliders)
+    scenter := im.Vec2{r.min.x + sc(l, Sidebar_Bottom_Icon_X), by}
+    if l.view.overlay != nil {
+        bw2 := sc(l, Sidebar_Theme_W)
+        sr := rect(scenter.x-bw2*0.5, scenter.y-bw2*0.5, bw2, bw2)
+        if icon_button(l, "##open-settings", sr, .Sliders, "设置") do open_overlay(l.view.overlay, .Settings)
+    } else {
+        draw_icon(l, d, scenter, sc(l, Icon_Small_Size), l.colors.muted, .Sliders)
+    }
     draw_icon(l, d, {r.max.x - sc(l, Sidebar_Network_Right), by}, sc(l, Icon_Small_Size), l.colors.muted, .Network)
     tr := rect(r.max.x - sc(l, Sidebar_Theme_Right), by - sc(l, Sidebar_Theme_Y_Inset), sc(l, Sidebar_Theme_W), sc(l, Sidebar_Theme_H))
     im.PushIDInt(9)
@@ -291,7 +318,7 @@ draw_header :: proc(l: Board_Layout, r: Rect) {
 
     mr := rect(r.max.x - sc(l, Header_Action_Right), cy - sc(l, Header_Action_W * 0.5), sc(l, Header_Action_W), sc(l, Header_Action_W))
     im.PushIDInt(311)
-    _ = icon_button(l, "##more", mr, .More, "更多操作", false, false)
+    _ = icon_button(l, "##more", mr, .More, "更多操作 · 暂未开放", false, false)
     im.PopID()
 }
 
@@ -342,6 +369,7 @@ dashed :: proc(d: ^im.DrawList, x0, x1, y: f32, c: u32, dash, gap, thick: f32) {
 
 link_icon :: proc(link: Link) -> Icon {
     switch link {
+    case .None: return .Network
     case .Thunderbolt: return .Bolt
     case .Ethernet: return .Network
     case .Wifi: return .Wifi
@@ -635,7 +663,28 @@ draw_cards :: proc(l: Board_Layout, work: Rect) {
             if row_h > 0 do y2 += row_h + gap
             if l.state.has_stream {
                 stream_card(l, rect(ox, y2, cw, sc(l, Stream_Card_H)))
-                content = y2 - oy + sc(l, Stream_Card_H + Cards_Two_Column_Bottom)
+            }
+            if l.state.has_clipboard {
+                clipboard_card(l, rect(ox + cw + gap, y2, cw, sc(l, Clipboard_Card_H)))
+            }
+            stream_h := sc(l, Stream_Card_H) if l.state.has_stream else f32(0)
+            clipboard_h := sc(l, Clipboard_Card_H) if l.state.has_clipboard else f32(0)
+            row2_h := max(stream_h, clipboard_h)
+            y3 := y2
+            if row2_h > 0 do y3 += row2_h + gap
+            if l.state.has_policies {
+                policy_card(l, rect(ox, y3, cw, sc(l, Policy_Card_H)))
+            }
+            if l.state.has_events {
+                events_card(l, rect(ox + cw + gap, y3, cw, sc(l, Events_Card_H)))
+            }
+            policy_h := sc(l, Policy_Card_H) if l.state.has_policies else f32(0)
+            events_h := sc(l, Events_Card_H) if l.state.has_events else f32(0)
+            row3_h := max(policy_h, events_h)
+            if row3_h > 0 {
+                content = y3 - oy + row3_h + sc(l, Cards_Two_Column_Bottom)
+            } else if row2_h > 0 {
+                content = y2 - oy + row2_h + sc(l, Cards_Two_Column_Bottom)
             } else {
                 content = y2 - oy + sc(l, Cards_Content_Bottom)
             }
@@ -652,6 +701,18 @@ draw_cards :: proc(l: Board_Layout, work: Rect) {
             if l.state.has_stream {
                 stream_card(l, rect(ox, yy, cw, sc(l, Stream_Card_H)))
                 yy += sc(l, Stream_Card_H + Card_Gap)
+            }
+            if l.state.has_clipboard {
+                clipboard_card(l, rect(ox, yy, cw, sc(l, Clipboard_Card_H)))
+                yy += sc(l, Clipboard_Card_H + Card_Gap)
+            }
+            if l.state.has_policies {
+                policy_card(l, rect(ox, yy, cw, sc(l, Policy_Card_H)))
+                yy += sc(l, Policy_Card_H + Card_Gap)
+            }
+            if l.state.has_events {
+                events_card(l, rect(ox, yy, cw, sc(l, Events_Card_H)))
+                yy += sc(l, Events_Card_H + Card_Gap)
             }
             content = yy - oy + sc(l, Cards_Content_Bottom)
         }
@@ -683,6 +744,7 @@ draw :: proc(state: Ui_State, view: Board_View, emit: Emit_Intent) {
         draw_header(l, header)
         draw_cards(l, Rect{{work.min.x, pos.y}, work.max})
         draw_status(l, Rect{{work.min.x, pos.y + size.y - sc(l, Status_H)}, work.max})
+        if l.view.overlay != nil do draw_overlay(l, Rect{pos, {pos.x + size.x, pos.y + size.y}})
     }
     im.End()
     im.PopStyleVar(2)

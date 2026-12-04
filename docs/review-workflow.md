@@ -48,6 +48,13 @@ scripts/review.sh --scope since --base <sha> --note "<本轮要点>"
 
 > 每登记一种，写清：所有者指定日期、命令原文、实测平台、耗时基线、踩过的坑。**未登记的执行器第一次用时，按 § 0 的失败口径谨慎判断。**
 
+### Round 05 阶段二（`round-05-ui`）：T3 `delegate_task` → `pi` `openai-codex/gpt-6.2-sol`（`thinking: xhigh`）（所有者 2026-12-03 指定）
+
+- 主控为 Antigravity `Gemini 4 Neon (High)`，开发者为 T3 驱动 `pi` `cliproxy-dmit/yzrs/step-5`（`thinking: max`）；独立只读审查由所有者 2026-12-03 指定为 T3 驱动 `pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`，非 CLIProxy），三角色跨模型独立。
+- 2026-12-03 冒烟实测通过（`executedModel: openai-codex/gpt-6.2-sol`，6 s 返回 `READY`）。
+- 发起方式：先在目标工作树通过 Git Bash（`"C:\Program Files\Git\bin\bash.exe"`，配合 `/c/Python314/python` shim）跑不带 `--exec` 的 `scripts/review.sh` 生成 `.review/runs/<时间戳>-review.prompt.md`，再为每轮审查新开独立 `delegate_task`（`role: "review"`, `providerInstanceId: "pi"`, `model: "openai-codex/gpt-6.2-sol"`, `options: {"thinking": "xhigh"}`），提示词强制只读（不改文件、不做 git 写操作、不跑构建/测试），审查前后比对 `git status --porcelain` 与 `git rev-parse HEAD` 验证零修改，并将终稿保存为 `.review/runs/<时间戳>-review.out.md`。
+- 坑：`pi` 目录中另存在 `cliproxy-dmit/gpt-6.2-sol` 与 `openai/gpt-6.2-sol-healthcare`，`orchestrator_capabilities` 默认前几项会省略 `openai-codex/gpt-6.2-sol`，须用 `search: "openai-codex"` 或 `"sol"` 检索确认准确 model ID。
+
 ### Round 05 复审：`agy` CLI `claude-opus-5-5-high`（所有者 2026-12-03 指定）
 
 - 开发者为 Antigravity `Gemini 4 Neon`；本机未装 `codex`，所有者 2026-12-03 指定改用 Mac mini 上的 `/Users/clcik/.local/bin/agy` CLI 调度 `claude-opus-5-5-high` 承担独立只读审查（跨模型独立）。

@@ -4,7 +4,7 @@
 
 **本文只留未关闭条目。** 已处理的连同结论压成一行移到 [`BACKLOG-CLOSED.md`](BACKLOG-CLOSED.md)；
 实现与画板不一致的地方收在 [`design/DIVERGENCE.md`](../design/DIVERGENCE.md)，本文不重备一份（AGENTS.md 规则 3）。
-当前 **27 条未关闭项**。
+当前 **31 条未关闭项**。
 
 ## 怎么读这份表
 
@@ -17,12 +17,12 @@
 | 档 | 条数 | 这档是什么 |
 |---|---|---|
 | **P0 真缺陷** | 1 | 会丢数据、漏凭据、作用到错的主机 / 显示器、吃光资源、静默失败、状态脑裂。撞上就是事故，排进最近的轮次。 |
-| **P1 看得见的粗糙** | 4 | 用户看得见的不一致、缺等待态、行为不符直觉。能用但膈应，攒批做。 |
-| **P2 功能缺口** | 1 | 该有没有的能力。**全部需所有者裁定**，界面类还要先补画板（规则 3）。 |
+| **P1 看得见的粗糙** | 3 | 用户看得见的不一致、缺等待态、行为不符直觉。能用但膈应，攒批做。 |
+| **P2 功能缺口** | 3 | 该有没有的能力。**全部需所有者裁定**，界面类还要先补画板（规则 3）。 |
 | **P3 设计稿欠账** | — | 不用：实现与画板的偏离记 `design/DIVERGENCE.md`。 |
 | **P4 平台与分发** | 3 | 安装、签名、打包、三平台构建链、现场清单。 |
-| **P5 内部工程与验收** | 18 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
-| | **27** | |
+| **P5 内部工程与验收** | 21 | 测试、门禁脚本、验收自动化这类用户无感的问题。 |
+| | **31** | |
 
 **新增条目**：挑一档追在该档末尾，照同样的三行格式写；不新开档位，一条只进一档。
 **只收本项目自己的问题**：出在上游（Sunshine、moonlight-qt、Dear ImGui、OS）的不进本表；实现因此与画板对不上的，记 `design/DIVERGENCE.md`。
@@ -33,7 +33,7 @@
   - **产品**：雷电在线时串流可能悄悄走 Wi‑Fi，画质和延迟明显变差，界面上看不出来。
   - **技术**：moonlight-qt 会改用 mDNS 学到的主机地址（`192.168.100.169`），不理会命令行给出的 `10.0.0.2`（E4）。R0 里雷电路径能用，靠的是旧仓库 `Workstation-USB4-RouteWatch` 加的 `/32` 主机路由，规则 7 禁止产品这样做。R3 开工前要定方案并实测，候选：关闭 moonlight 的 mDNS 发现；按信道维护独立的 moonlight 主机条目。（R0，2026-12-01）
 
-## P1 · 看得见的粗糙（4）
+## P1 · 看得见的粗糙（3）
 
 - **标题**：`--absolute-mouse` 的跟手收益与切流恢复时间冲突
   - **产品**：带上它，光标可以自由进出窗口，配合本地光标接近 Parsec 的跟手；但每次启动或切流都要多等 3–4 s。
@@ -44,15 +44,20 @@
 - **标题**：`ws-agent` 的 `sensor_task` 串行等待策略远端 RPC，会延后后续 `NetworkChanged` 与亮屏取消事件
   - **产品**：极少见时序下（如远端掉线超时瞬间同时拔下带网卡的 USB‑C 扩展坞，或策略耗时等待期间立刻亮屏/解锁），网络切备或 `coalesce_ms` 熄屏取消可能多等一个远端超时窗口。
   - **技术**：`crates/ws-agent/src/main.rs` 的 `sensor_task` 在单循环里直接 `sensor_policy.on_sensor_event(other).await`，而 `PolicyEngine` 内部串行等待 `report_master_state` / `ddc_switch` / `exec_action`。R3 审查第 1 轮 #6 按评审边界不新增队列/派发机制，后续迭代评估将网络通知/状态取消与耗时策略执行解耦。（R3，2026-12-02）
-- **标题**：`Topic::Displays` 在远端拔屏或删除主机时不发射 `DeltaOpKind::Remove`
-  - **产品**：R5 界面上线后，远端热拔掉物理显示器/关闭虚拟屏或用户移除主机期间，订阅 `state.subscribe` 的 UI 列表可能短暂保留旧显示器条目直到下次重同步。
-  - **技术**：`crates/ws-agent/src/main.rs` 的 `DisplayChanged` / `hosts_remove` / `trust_remove` / `Applied` 当前只发 `Displays` `Upsert` 或三主题 `Remove`，尚未维护每主机已发射的 `<host_id>:<edid_hash_or_connector>` 键集合。R3 审查第 3 轮 #4 按评审边界不新增追踪状态表，排入 R5 `ws-ui` 接线前补齐。（R3，2026-12-02）
 
-## P2 · 功能缺口（1）
+## P2 · 功能缺口（3）
 
 - **标题**：`custom_hook` 在服务端没有定义，一律返回 `unknown_hook`
   - **产品**：`policies.toml` 里写了 `custom_hook`（如暂停 Arch 上的任务）的规则不会生效，触发时报 `unknown_hook`；M1 的三条核心规则不受影响。
   - **技术**：02 § 3.3 只有客户端一侧的 `custom_hook { name, delivery = "at_most_once" }`，`daemon.toml` 里没有 hook 名到命令的映射。R2 裁定 2 按推荐执行：只实现 `at_most_once` 落账框架，`custom_hook` 返回 `unknown_hook`；hook 定义（是否在 `daemon.toml` 加 `[hooks]`、命令怎么写、以谁的身份执行）待所有者裁定后先改 02 再实现。（R2，2026-12-01）
+
+- **标题**：端点编辑器缺少 agent 提供的本机绑定地址列表
+  - **产品**：画板 09 的绑定下拉可先接「自动」和已配置的绑定值；如果一个本机地址从未被配置，就不应凭样例把它展示为可选或已验证。
+  - **技术**：现有 `ws-local` 端点摘要提供 `bind_local_ip`，但没有本机候选地址清单。先复用已有字段，只有候选探测确认才显示 RTT；后续评估由 `ws-agent` 提供有界、只读的候选地址列表，UI 不直接枚举网卡。（R5 阶段二）
+
+- **标题**：现场清单接口不区分已通过与未检查
+  - **产品**：画板 05 的完成比不能直接用当前返回的列表计算；仅看见待处理项，不代表其余检查已通过。
+  - **技术**：`host.privacy_status.onsite_checklist` 是服务端生成的待处理文本列表，没有总项数、检查 ID 或逐项状态。先沿用只读重检与真实待处理项，完成比保持未知；若要显示完整进度与复制命令，再由 agent 提供明确状态和白名单命令标识。（R5 阶段二）
 
 ## P4 · 平台与分发（3）
 
@@ -67,7 +72,7 @@
   - **产品**：全仓声明 GPL-3.0-or-later，但仓库里没有许可证全文，下游拿到源码或二进制时看不到条款。
   - **技术**：各 crate 的 `Cargo.toml` 已写 `license = "GPL-3.0-or-later"`，仓库根没有 `LICENSE` / `COPYING`。最小修法是放入 GPL-3.0 全文；属于纯文档，由所有者决定放进哪个分支。（R1，2026-12-01）
 
-## P5 · 内部工程与验收（18）
+## P5 · 内部工程与验收（21）
 
 - **标题**：Sunshine 长时间压测
   - **产品**：长时间 4K60 串流是否稳定（掉帧、编码器异常、内存）还没有数据。
@@ -123,3 +128,12 @@
 - **标题**：Windows 剪贴板入向提交在截止时刻附近与外层 `timeout_at` 存在极窄竞态
   - **产品**：极少见时序下（接近 15 s 传输截止时才完成剪贴板提交），Windows 剪贴板已变为新内容，但本机 `recent` 记录与对 Mac 的 `0x00` 确认可能因外层超时同时触发而丢失。
   - **技术**：`crates/ws-agent/src/clipboard.rs` 内 `apply_check` 复核 `Instant::now() < deadline` 后执行平台层 `EmptyClipboard` + `SetClipboardData`，随后外层 `tokio::time::timeout_at(deadline, ...)` 可能抢先返回。R5 第 2 轮审查记为 P3；可结合后续重构给 `apply_check` 预留余量或拆分超时阶段。（R5，2026-12-03）
+- **标题**：R4 旧版崩溃遗留的无专属标记便携 Moonlight 目录不在升级时启发式自动清理
+  - **产品**：仅当用户曾运行过未引入 `.ws-agent-managed` 的 R4 旧版并在串流期间异常崩溃时，旧托管子目录里残留的便携 `Moonlight.ini` 不会被 R5 批量清理自动删除；R5 自身创建的所有便携目录均带 `.ws-agent-managed` 专属标记并在配对/退出/启动/关停时全量清理。
+  - **技术**：`crates/ws-agent/src/stream.rs` 按规则 9（绝不误删归属不明文件）取消了「净化名 + 通用 `portable.dat`」的启发式放行，只清理带专属 `.ws-agent-managed` 常规标记的目录；若后续确需一次性迁移清理历史无标记目录，须设计明确归属凭据后再评估。（R5 阶段二审查第 5 轮，2026-12-04）
+- **标题**：便携 Moonlight 目录校验与原子写之间存在同用户进程级文件系统 TOCTOU 窗口
+  - **产品**：仅当同一 Windows 用户下的恶意或并发外部进程在微秒级窗口内将 `%LOCALAPPDATA%\workstation-hub\moonlight\hosts\<hash>\Moonlight Game Streaming Project` 替换为指向托管根外的 junction 时，才会绕过写入前路径校验；同用户进程原本即可直接访问 DPAPI `moonlight.state.dpapi` 与本机命名管道。
+  - **技术**：`crates/ws-agent/src/stream.rs` 的 `prepare_host_portable_dir` 已在写入前逐层校验托管根/`hosts`/主机目录/子目录及 canonical 前缀并独占 `.ws-agent.lock`；彻底消除同用户文件系统 TOCTOU 需引入目录句柄绑定写入与替换（Windows `CreateFileW` + `SetFileInformationByHandle(FileRenameInfoEx)` / Unix `openat` + `renameat`）的新 `unsafe` FFI 或新依赖，超出当前威胁模型及规则 1/6 与审查边界，留待所有者按需立项评估。（R5 阶段二审查第 8 轮，2026-12-04）
+- **标题**：特制 ACL 同时允许删除标记文件却禁止删除空暂存目录及重建标记时，可能残留 0 字节空暂存目录
+  - **产品**：极端定制 ACL 下（允许删 `staging/init-*/.ws-agent-managed`，同时禁止删除该空目录与在其中新建文件），可能残留一个不含文件的空目录；权限恢复后也不会自动清理，但不含任何凭据或用户文件，不影响主机配对或串流。
+  - **技术**：`crates/ws-agent/src/stream.rs` 的 `remove_managed_staging_dir` 须先清空目录方可执行 `remove_dir`，失败时已按 `create_new` 尝试恢复 `.ws-agent-managed` 并向上报告恢复失败错误；因文件系统原语限制无法在目录内同时保持非空与可删，且不可放宽无标记目录校验，按审查边界记录于此待所有者评估。（R5 阶段二审查第 12 轮，2026-12-04）

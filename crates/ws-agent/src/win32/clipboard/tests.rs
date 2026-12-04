@@ -221,7 +221,7 @@ fn clipboard_recent_writes_window_expires() {
 #[test]
 fn clipboard_text_utf16_conversion_strict() {
     let utf8 = "hello 剪贴板".as_bytes();
-    let utf16 = utf8_to_utf16le_nul(utf8).expect("encode");
+    let (utf16, _) = utf8_to_utf16le_nul(utf8).expect("encode");
     assert_eq!(&utf16[utf16.len() - 2..], &[0, 0]);
     let back = utf16le_to_utf8(&utf16).expect("decode");
     assert_eq!(back, utf8);
@@ -320,4 +320,277 @@ fn dword_flag_exactly_one() {
     assert!(!super::imp::dword_flag_allows(Some(
         &0xFFFF_FFFFu32.to_le_bytes()
     )));
+}
+
+fn utf16le_nul_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn clipboard_text_encoder_normalizes_lf_for_windows_representation() {
+    let cases = [
+        ("a\nb\r\nc", "a\r\nb\r\nc"),
+        ("\nleading", "\r\nleading"),
+        ("bare\rcarriage", "bare\rcarriage"),
+        ("unicode 雪\nend", "unicode 雪\r\nend"),
+        ("already\r\nunchanged", "already\r\nunchanged"),
+    ];
+    for (input, expected) in cases {
+        let (encoded, digest) = utf8_to_utf16le_nul(input.as_bytes()).expect("encode");
+        let decoded = utf16le_to_utf8(&encoded).expect("roundtrip decode");
+        assert_eq!(decoded, expected.as_bytes(), "input {input:?}");
+        assert_eq!(
+            digest,
+            ClipFingerprint::of(ClipboardKind::Text, expected.as_bytes()),
+            "fingerprint must match the actual normalized representation"
+        );
+    }
+}
+
+#[test]
+fn clipboard_capture_locked_text_representation_digest_suppresses_echo_only() {
+    use std::cell::Cell;
+    let port = test_port();
+    let normalized = "line one\r\nline two";
+    let utf16 = utf16le_nul_bytes(normalized);
+    let digest = ClipFingerprint::of(ClipboardKind::Text, normalized.as_bytes());
+    {
+        let mut state = port.state.lock().expect("state");
+        state.recent.record(digest, Instant::now());
+    }
+    let seq = Cell::new(100u32);
+    let reads = Cell::new(0usize);
+    let formats = [(CF_UNICODETEXT, None)];
+    let read = |format: u32, _cap: usize| {
+        reads.set(reads.get() + 1);
+        seq.set(101);
+        assert_eq!(format, CF_UNICODETEXT);
+        Some(utf16.clone())
+    };
+    let sequence = || seq.get();
+    assert!(
+        super::imp::capture_locked(
+            &port,
+            100,
+            &formats,
+            (true, false),
+            |_| true,
+            read,
+            sequence,
+        )
+        .is_none()
+    );
+    assert_eq!(reads.get(), 1);
+
+    let other = utf16le_nul_bytes("different\r\ncontent");
+    seq.set(100);
+    let read_other = |format: u32, _cap: usize| {
+        assert_eq!(format, CF_UNICODETEXT);
+        seq.set(101);
+        Some(other.clone())
+    };
+    let (payload, effective) = super::imp::capture_locked(
+        &port,
+        100,
+        &formats,
+        (true, false),
+        |_| true,
+        read_other,
+        sequence,
+    )
+    .expect("different text must capture");
+    assert_eq!(effective, 101);
+    assert_eq!(payload.bytes(), b"different\r\ncontent");
+}
+
+#[test]
+fn clipboard_capture_locked_delayed_rendering_effective_seq_and_authorization() {
+    use std::cell::Cell;
+    let port = test_port();
+    let text = utf16le_nul_bytes("hello\r\n");
+    let formats = [(CF_UNICODETEXT, None)];
+    let seq = Cell::new(100u32);
+    let reads = Cell::new(0usize);
+    let read = |format: u32, _cap: usize| {
+        reads.set(reads.get() + 1);
+        assert_eq!(format, CF_UNICODETEXT);
+        seq.set(101);
+        Some(text.clone())
+    };
+    let sequence = || seq.get();
+    let (payload, effective) = super::imp::capture_locked(
+        &port,
+        100,
+        &formats,
+        (true, false),
+        |_| true,
+        read,
+        sequence,
+    )
+    .expect("synthetic delayed text rendering");
+    assert_eq!(payload.bytes(), b"hello\r\n");
+    assert_eq!(effective, 101);
+
+    let read_count = Cell::new(0usize);
+    assert!(
+        super::imp::capture_locked(
+            &port,
+            99,
+            &formats,
+            (true, false),
+            |_| true,
+            |format, _| {
+                read_count.set(read_count.get() + 1);
+                assert_eq!(format, CF_UNICODETEXT);
+                Some(text.clone())
+            },
+            sequence,
+        )
+        .is_none()
+    );
+    assert_eq!(read_count.get(), 0);
+
+    let read_count = Cell::new(0usize);
+    let auth_calls = Cell::new(0usize);
+    seq.set(100);
+    assert!(
+        super::imp::capture_locked(
+            &port,
+            100,
+            &formats,
+            (true, false),
+            |_| {
+                auth_calls.set(auth_calls.get() + 1);
+                auth_calls.get() == 1
+            },
+            |format, _| {
+                read_count.set(read_count.get() + 1);
+                assert_eq!(format, CF_UNICODETEXT);
+                Some(text.clone())
+            },
+            sequence,
+        )
+        .is_none()
+    );
+    assert_eq!(read_count.get(), 0);
+    assert_eq!(auth_calls.get(), 2);
+
+    seq.set(100);
+    let auth_calls = Cell::new(0usize);
+    assert!(
+        super::imp::capture_locked(
+            &port,
+            100,
+            &formats,
+            (true, false),
+            |_| {
+                auth_calls.set(auth_calls.get() + 1);
+                auth_calls.get() <= 2
+            },
+            |format, _| {
+                assert_eq!(format, CF_UNICODETEXT);
+                seq.set(101);
+                Some(text.clone())
+            },
+            sequence,
+        )
+        .is_none()
+    );
+    assert_eq!(auth_calls.get(), 3);
+}
+
+#[test]
+fn clipboard_capture_locked_png_tail_truncated_before_digest_and_validation() {
+    use std::cell::Cell;
+    let port = test_port();
+    let png = make_png(2, 2, 9);
+    let original_digest = ClipFingerprint::of(ClipboardKind::Image, &png);
+    let mut padded = png.clone();
+    padded.extend_from_slice(b"tail-padding-that-must-not-ship");
+    let png_format = 0xC001u32;
+    let formats = [(png_format, Some("PNG".to_string()))];
+    let seq = Cell::new(100u32);
+    let read = |format: u32, _cap: usize| {
+        assert_eq!(format, png_format);
+        seq.set(101);
+        Some(padded.clone())
+    };
+    let sequence = || seq.get();
+    let (payload, effective) = super::imp::capture_locked(
+        &port,
+        100,
+        &formats,
+        (false, true),
+        |_| true,
+        read,
+        sequence,
+    )
+    .expect("valid padded png");
+    assert_eq!(effective, 101);
+    assert_eq!(payload.bytes(), &png);
+    assert_eq!(payload.fingerprint(), original_digest);
+
+    {
+        let mut state = port.state.lock().expect("state");
+        state.recent.record(original_digest, Instant::now());
+    }
+    seq.set(100);
+    assert!(
+        super::imp::capture_locked(
+            &port,
+            100,
+            &formats,
+            (false, true),
+            |_| true,
+            |format, _| {
+                assert_eq!(format, png_format);
+                seq.set(101);
+                Some(padded.clone())
+            },
+            sequence,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn clipboard_truncate_png_rejects_incomplete_or_invalid_frames() {
+    let png = make_png(1, 1, 4);
+    let iend_type = png
+        .windows(4)
+        .position(|w| w == b"IEND")
+        .expect("IEND type");
+    let iend_len = iend_type - 4;
+
+    let mut padded = png.clone();
+    padded.extend_from_slice(b"ignored trailing bytes");
+    let mut truncated = padded.clone();
+    assert!(truncate_png(&mut truncated).is_some());
+    assert_eq!(truncated, png);
+
+    let mut missing = png[..iend_len].to_vec();
+    assert!(truncate_png(&mut missing).is_none(), "missing IEND");
+
+    let mut short = png.clone();
+    short.truncate(short.len() - 2);
+    assert!(truncate_png(&mut short).is_none(), "truncated frame");
+
+    let mut bad_crc = png.clone();
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 1;
+    assert!(truncate_png(&mut bad_crc).is_none(), "bad CRC");
+
+    let mut bad_iend = png.clone();
+    bad_iend[iend_len..iend_len + 4].copy_from_slice(&1u32.to_be_bytes());
+    assert!(truncate_png(&mut bad_iend).is_none(), "non-empty IEND");
+
+    let mut repeated_ihdr = png.clone();
+    let second = png[8..iend_len].to_vec();
+    repeated_ihdr.splice(iend_len..iend_len, second);
+    assert!(truncate_png(&mut repeated_ihdr).is_none(), "repeated IHDR");
 }

@@ -14,7 +14,7 @@ use crate::display::DisplayCoordinator;
 use crate::paths::AgentPaths;
 use crate::registry::HostRegistry;
 use crate::win32::sensors::{DeviceInterfaceClass, SensorEvent};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,7 +24,9 @@ use tokio::sync::Mutex as TokioMutex;
 use ws_core::client::CallError;
 use ws_proto::config::policies::{Action, PoliciesFile, PolicyDelivery, Rule, Trigger};
 use ws_proto::error_code::ErrorCode;
-use ws_proto::local::{LocalPolicyListResult, LocalPolicyReloadResult, LocalPolicyRuleSummary};
+use ws_proto::local::{
+    LocalPolicyActionKind, LocalPolicyListResult, LocalPolicyReloadResult, LocalPolicyRuleSummary,
+};
 use ws_proto::wire::rpc::{
     Delivery, ExecActionParams, MasterState, PowerAction, ReportMasterStateParams, RpcCall,
 };
@@ -35,16 +37,23 @@ pub enum PolicyError {
     /// `policies.toml` 解析或 Schema 校验失败。
     #[error("invalid policies.toml: {0}")]
     InvalidConfig(String),
-    /// 磁盘读取错误。
-    #[error("failed to read policies.toml: {0}")]
+    /// 磁盘读取/写入或原子替换错误。
+    #[error("policies.toml I/O failed: {0}")]
     Io(String),
+    /// 当前操作不受支持或未获远端授权。
+    #[error("operation not supported: {0}")]
+    NotSupported(String),
+    /// 参数无效或磁盘配置与活动状态冲突。
+    #[error("invalid policy params: {0}")]
+    InvalidParams(String),
 }
 
 impl PolicyError {
     /// 映射为协议错误码。
     pub fn error_code(&self) -> ErrorCode {
         match self {
-            Self::InvalidConfig(_) => ErrorCode::InvalidParams,
+            Self::InvalidConfig(_) | Self::InvalidParams(_) => ErrorCode::InvalidParams,
+            Self::NotSupported(_) => ErrorCode::NotSupported,
             Self::Io(_) => ErrorCode::Internal,
         }
     }
@@ -63,6 +72,8 @@ pub enum PolicyExecError {
 
 /// 异步 Future 别名。
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+type TriggerObserver = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// 策略动作执行后端抽象（生产环境接线 `HostRegistry` + `DisplayCoordinator`，单测可注入 mock）。
 pub trait PolicyExecutor: Send + Sync {
@@ -88,6 +99,10 @@ pub trait PolicyExecutor: Send + Sync {
     ) -> BoxFuture<'_, Result<(), PolicyExecError>>;
     /// 返回当前已启用/活跃的远端主机 id 列表。
     fn active_hosts(&self) -> BoxFuture<'_, Vec<String>>;
+    /// 实时查询目标是否明确允许远端熄屏；默认 fail-closed。
+    fn display_sleep_allowed(&self, _host_id: &str) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// 生产环境策略执行器：委托给 [`HostRegistry`] 与 [`DisplayCoordinator`]。
@@ -186,15 +201,63 @@ impl PolicyExecutor for LivePolicyExecutor {
                 .collect()
         })
     }
+
+    fn display_sleep_allowed(&self, host_id: &str) -> BoxFuture<'_, bool> {
+        let host_id = host_id.to_owned();
+        Box::pin(async move {
+            self.registry
+                .fetch_privacy_status(&host_id)
+                .await
+                .and_then(|status| status.allow_remote_display_sleep)
+                == Some(true)
+        })
+    }
 }
 
 struct PolicyState {
     file: PoliciesFile,
+    rule_generations: HashMap<String, u64>,
+    next_rule_generation: u64,
+    unverified_sleep_rules: HashSet<String>,
     last_triggered_at: HashMap<String, String>,
-    pending_display_off: HashMap<String, tokio::task::AbortHandle>,
+    pending_display_off: HashMap<String, (u64, tokio::task::AbortHandle)>,
+    next_pending_token: u64,
     last_master_state: Option<MasterState>,
     last_display_state: Option<u32>,
     last_lid_open: Option<bool>,
+}
+
+impl PolicyState {
+    fn new(file: PoliciesFile) -> Self {
+        let mut rule_generations = HashMap::with_capacity(file.rules.len());
+        let mut unverified_sleep_rules = HashSet::new();
+        let mut next_rule_generation: u64 = 1;
+        for rule in &file.rules {
+            rule_generations.insert(rule.id.clone(), next_rule_generation);
+            next_rule_generation = next_rule_generation.saturating_add(1);
+            if rule.effective_enabled() && has_display_sleep(rule) {
+                unverified_sleep_rules.insert(rule.id.clone());
+            }
+        }
+        Self {
+            file,
+            rule_generations,
+            next_rule_generation,
+            unverified_sleep_rules,
+            last_triggered_at: HashMap::new(),
+            pending_display_off: HashMap::new(),
+            next_pending_token: 1,
+            last_master_state: None,
+            last_display_state: None,
+            last_lid_open: None,
+        }
+    }
+}
+
+fn has_display_sleep(rule: &Rule) -> bool {
+    rule.actions
+        .iter()
+        .any(|action| matches!(action, Action::DisplaySleep { .. }))
 }
 
 /// 策略引擎：负责规则加载、热重载、防抖调度与 `SensorEvent` 驱动执行。
@@ -202,6 +265,8 @@ pub struct PolicyEngine {
     paths: AgentPaths,
     executor: Arc<dyn PolicyExecutor>,
     state: Arc<TokioMutex<PolicyState>>,
+    config_lock: TokioMutex<()>,
+    on_trigger: Option<TriggerObserver>,
 }
 
 impl PolicyEngine {
@@ -211,14 +276,9 @@ impl PolicyEngine {
         Ok(Self {
             paths,
             executor,
-            state: Arc::new(TokioMutex::new(PolicyState {
-                file,
-                last_triggered_at: HashMap::new(),
-                pending_display_off: HashMap::new(),
-                last_master_state: None,
-                last_display_state: None,
-                last_lid_open: None,
-            })),
+            state: Arc::new(TokioMutex::new(PolicyState::new(file))),
+            config_lock: TokioMutex::new(()),
+            on_trigger: None,
         })
     }
 
@@ -231,27 +291,69 @@ impl PolicyEngine {
         Self {
             paths,
             executor,
-            state: Arc::new(TokioMutex::new(PolicyState {
-                file,
-                last_triggered_at: HashMap::new(),
-                pending_display_off: HashMap::new(),
-                last_master_state: None,
-                last_display_state: None,
-                last_lid_open: None,
-            })),
+            state: Arc::new(TokioMutex::new(PolicyState::new(file))),
+            config_lock: TokioMutex::new(()),
+            on_trigger: None,
         }
+    }
+
+    /// 注册规则触发观察者；参数仅为已配置规则 id，回调在动作开始前触发。
+    pub fn with_trigger_observer(mut self, observer: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        self.on_trigger = Some(observer);
+        self
     }
 
     /// 重新加载并校验 `policies.toml`（`policy.reload`）；失败时保留原有规则不破坏运行态。
     pub async fn reload_from_disk(&self) -> Result<LocalPolicyReloadResult, PolicyError> {
+        let _config_guard = self.config_lock.lock().await;
         let paths = self.paths.clone();
         let new_file = tokio::task::spawn_blocking(move || load_policies_file(&paths))
             .await
             .map_err(|e| PolicyError::Io(format!("policies.toml reload join error: {e}")))??;
         let count = u32::try_from(new_file.rules.len()).unwrap_or(u32::MAX);
+        let current_file = self.state.lock().await.file.clone();
+        if current_file == new_file {
+            return Ok(LocalPolicyReloadResult {
+                rules_loaded: count,
+            });
+        }
+
+        // 热重载同样受实时授权门禁约束：新增、启用或修改含 display_sleep 的规则时，
+        // 必须逐个目标重新查询远端授权；失败则完整保留当前内存配置。
+        let sleep_rules: Vec<Rule> = new_file
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.effective_enabled()
+                    && has_display_sleep(rule)
+                    && current_file.rules.iter().find(|old| old.id == rule.id) != Some(*rule)
+            })
+            .cloned()
+            .collect();
+        for rule in &sleep_rules {
+            if !self.sleep_targets_allowed(rule).await {
+                return Err(PolicyError::NotSupported(
+                    "remote display sleep is not authorized".into(),
+                ));
+            }
+        }
+
+        let current_ids: HashSet<String> = new_file.rules.iter().map(|r| r.id.clone()).collect();
         let mut st = self.state.lock().await;
-        for (_, h) in st.pending_display_off.drain() {
+        for (_, (_, h)) in st.pending_display_off.drain() {
             h.abort();
+        }
+        st.last_triggered_at
+            .retain(|id, _| current_ids.contains(id));
+        update_rule_generations(&mut st, &current_file, &new_file);
+        st.unverified_sleep_rules.retain(|id| {
+            new_file
+                .rules
+                .iter()
+                .any(|rule| &rule.id == id && rule.effective_enabled() && has_display_sleep(rule))
+        });
+        for rule in sleep_rules {
+            st.unverified_sleep_rules.remove(&rule.id);
         }
         st.file = new_file;
         Ok(LocalPolicyReloadResult {
@@ -262,20 +364,93 @@ impl PolicyEngine {
     /// 列出当前加载的策略规则摘要（`policy.list`）。
     pub async fn list_rules(&self) -> LocalPolicyListResult {
         let st = self.state.lock().await;
-        let rules = st
-            .file
-            .rules
-            .iter()
-            .map(|r| LocalPolicyRuleSummary {
-                id: r.id.clone(),
-                trigger: trigger_name(r.trigger).to_owned(),
-                actions_count: u32::try_from(r.actions.len()).unwrap_or(u32::MAX),
-                match_vid_pid: r.match_vid_pid.clone(),
-                coalesce_ms: r.coalesce_ms,
-                last_triggered_at: st.last_triggered_at.get(&r.id).cloned(),
-            })
-            .collect();
+        let rules = st.file.rules.iter().map(|r| rule_summary(&st, r)).collect();
         LocalPolicyListResult { rules }
+    }
+
+    async fn sleep_targets_allowed(&self, rule: &Rule) -> bool {
+        sleep_targets_allowed(self.executor.as_ref(), rule).await
+    }
+
+    /// 只读预检一条规则当前是否允许从禁用切换为启用；不写盘、不执行动作。
+    pub async fn check_enable(&self, id: &str) -> Result<bool, PolicyError> {
+        let rule = {
+            let st = self.state.lock().await;
+            st.file
+                .rules
+                .iter()
+                .find(|r| r.id == id)
+                .cloned()
+                .ok_or_else(|| PolicyError::InvalidParams(format!("unknown policy rule '{id}'")))?
+        };
+        let allowed = self.sleep_targets_allowed(&rule).await;
+        let st = self.state.lock().await;
+        let current_rule = st.file.rules.iter().find(|r| r.id == id);
+        Ok(allowed && current_rule == Some(&rule))
+    }
+
+    /// 原子启用/禁用一条既有策略规则并持久化；启用 `display_sleep` 规则前实时核验远端授权。
+    pub async fn set_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<LocalPolicyRuleSummary, PolicyError> {
+        let _config_guard = self.config_lock.lock().await;
+        let before = self.state.lock().await.file.clone();
+        let Some(index) = before.rules.iter().position(|r| r.id == id) else {
+            return Err(PolicyError::InvalidParams(format!(
+                "unknown policy rule '{id}'"
+            )));
+        };
+        let rule = before.rules[index].clone();
+        if enabled && !rule.effective_enabled() && !self.sleep_targets_allowed(&rule).await {
+            return Err(PolicyError::NotSupported(
+                "remote display sleep is not authorized".into(),
+            ));
+        }
+        if rule.effective_enabled() == enabled {
+            let st = self.state.lock().await;
+            if st.file.rules.get(index).map(|r| r.id.as_str()) != Some(id) {
+                return Err(PolicyError::InvalidParams(format!(
+                    "unknown policy rule '{id}'"
+                )));
+            }
+            return Ok(rule_summary(&st, &st.file.rules[index]));
+        }
+
+        let before_for_check = before.clone();
+        let mut after = before;
+        after.rules[index].enabled = Some(enabled);
+        let paths = self.paths.clone();
+        let after_for_write = after.clone();
+        let before_for_write = before_for_check.clone();
+        tokio::task::spawn_blocking(move || {
+            let current = load_policies_file(&paths)?;
+            if current != before_for_write {
+                return Err(PolicyError::InvalidParams(
+                    "policies.toml changed on disk".into(),
+                ));
+            }
+            let serialized = after_for_write
+                .to_toml_string()
+                .map_err(|e| PolicyError::Io(e.to_string()))?;
+            crate::registry::atomic_write_file(
+                paths.policies_toml().as_path(),
+                serialized.as_bytes(),
+            )
+            .map_err(PolicyError::Io)
+        })
+        .await
+        .map_err(|e| PolicyError::Io(format!("policies.toml write join error: {e}")))??;
+
+        let mut st = self.state.lock().await;
+        if let Some((_, handle)) = st.pending_display_off.remove(id) {
+            handle.abort();
+        }
+        update_rule_generations(&mut st, &before_for_check, &after);
+        st.unverified_sleep_rules.remove(id);
+        st.file = after;
+        Ok(rule_summary(&st, &st.file.rules[index]))
     }
 
     /// 处理一条来自 Win32 感知子系统的 [`SensorEvent`]。
@@ -300,6 +475,21 @@ impl PolicyEngine {
                 return;
             }
             _ => {}
+        }
+
+        // 亮屏/解锁必须先取消待执行熄屏任务，再进入可能缓慢的远端状态上报。
+        let cancel_pending_display_off = matches!(
+            &event,
+            SensorEvent::DisplayState {
+                state: 1 | 2,
+                initial: false,
+            } | SensorEvent::SessionUnlocked
+        );
+        if cancel_pending_display_off {
+            let mut st = self.state.lock().await;
+            for (_, (_, handle)) in st.pending_display_off.drain() {
+                handle.abort();
+            }
         }
 
         // 2. 推导并上报主控端电源状态（`policy.report_master_state`）。
@@ -343,15 +533,22 @@ impl PolicyEngine {
                     st.file
                         .rules
                         .iter()
-                        .filter(|r| {
-                            r.trigger == Trigger::MasterUsbArrived
+                        .filter_map(|r| {
+                            if r.trigger == Trigger::MasterUsbArrived
+                                && r.effective_enabled()
                                 && usb_link_matches(&symbolic_link, r.match_vid_pid.as_deref())
+                            {
+                                let expected_gen =
+                                    st.rule_generations.get(&r.id).copied().unwrap_or(0);
+                                Some((r.clone(), expected_gen))
+                            } else {
+                                None
+                            }
                         })
-                        .cloned()
                         .collect::<Vec<_>>()
                 };
-                for rule in matched {
-                    self.execute_rule(&rule).await;
+                for (rule, expected_gen) in matched {
+                    self.execute_rule(&rule, expected_gen).await;
                 }
             }
             SensorEvent::DisplayState {
@@ -364,17 +561,28 @@ impl PolicyEngine {
                     st.file
                         .rules
                         .iter()
-                        .filter(|r| r.trigger == Trigger::MasterDisplayOff)
-                        .cloned()
+                        .filter_map(|r| {
+                            if r.trigger == Trigger::MasterDisplayOff && r.effective_enabled() {
+                                let expected_gen =
+                                    st.rule_generations.get(&r.id).copied().unwrap_or(0);
+                                Some((r.clone(), expected_gen))
+                            } else {
+                                None
+                            }
+                        })
                         .collect::<Vec<_>>()
                 };
-                for rule in matched {
+                for (rule, expected_gen) in matched {
                     let delay_ms = rule.coalesce_ms.unwrap_or(0);
                     if delay_ms == 0 {
-                        self.execute_rule(&rule).await;
+                        self.execute_rule(&rule, expected_gen).await;
                     } else {
-                        self.schedule_debounced_display_off(rule, Duration::from_millis(delay_ms))
-                            .await;
+                        self.schedule_debounced_display_off(
+                            rule,
+                            expected_gen,
+                            Duration::from_millis(delay_ms),
+                        )
+                        .await;
                     }
                 }
             }
@@ -384,28 +592,27 @@ impl PolicyEngine {
             } => {
                 let mut st = self.state.lock().await;
                 st.last_display_state = Some(state);
-                if state == 1 {
-                    // 显示器重新亮起：立即取消尚在 coalesce_ms 窗口内的熄屏防抖任务。
-                    for (_, h) in st.pending_display_off.drain() {
-                        h.abort();
-                    }
-                }
             }
             SensorEvent::SessionUnlocked => {
                 let matched = {
-                    let mut st = self.state.lock().await;
-                    for (_, h) in st.pending_display_off.drain() {
-                        h.abort();
-                    }
+                    let st = self.state.lock().await;
                     st.file
                         .rules
                         .iter()
-                        .filter(|r| r.trigger == Trigger::MasterSessionUnlocked)
-                        .cloned()
+                        .filter_map(|r| {
+                            if r.trigger == Trigger::MasterSessionUnlocked && r.effective_enabled()
+                            {
+                                let expected_gen =
+                                    st.rule_generations.get(&r.id).copied().unwrap_or(0);
+                                Some((r.clone(), expected_gen))
+                            } else {
+                                None
+                            }
+                        })
                         .collect::<Vec<_>>()
                 };
-                for rule in matched {
-                    self.execute_rule(&rule).await;
+                for (rule, expected_gen) in matched {
+                    self.execute_rule(&rule, expected_gen).await;
                 }
             }
             SensorEvent::SessionLocked => {
@@ -414,12 +621,19 @@ impl PolicyEngine {
                     st.file
                         .rules
                         .iter()
-                        .filter(|r| r.trigger == Trigger::MasterSessionLocked)
-                        .cloned()
+                        .filter_map(|r| {
+                            if r.trigger == Trigger::MasterSessionLocked && r.effective_enabled() {
+                                let expected_gen =
+                                    st.rule_generations.get(&r.id).copied().unwrap_or(0);
+                                Some((r.clone(), expected_gen))
+                            } else {
+                                None
+                            }
+                        })
                         .collect::<Vec<_>>()
                 };
-                for rule in matched {
-                    self.execute_rule(&rule).await;
+                for (rule, expected_gen) in matched {
+                    self.execute_rule(&rule, expected_gen).await;
                 }
             }
             SensorEvent::LidState {
@@ -445,45 +659,226 @@ impl PolicyEngine {
     /// 优雅停止全部尚未触发的防抖定时器。
     pub async fn shutdown(&self) {
         let mut st = self.state.lock().await;
-        for (_, h) in st.pending_display_off.drain() {
+        for (_, (_, h)) in st.pending_display_off.drain() {
             h.abort();
         }
     }
 
-    async fn schedule_debounced_display_off(&self, rule: Rule, delay: Duration) {
+    async fn schedule_debounced_display_off(&self, rule: Rule, expected_gen: u64, delay: Duration) {
         let state_ref = self.state.clone();
         let executor = self.executor.clone();
+        let on_trigger = self.on_trigger.clone();
         let rule_id = rule.id.clone();
 
+        let token = {
+            let mut st = self.state.lock().await;
+            if !rule_is_current_enabled(&st, &rule)
+                || st.rule_generations.get(&rule.id).copied().unwrap_or(0) != expected_gen
+            {
+                return;
+            }
+            let token = st.next_pending_token;
+            st.next_pending_token = st.next_pending_token.saturating_add(1);
+            token
+        };
+        let task_rule = rule.clone();
         let task = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
+            if prepare_rule_execution(
+                &state_ref,
+                executor.as_ref(),
+                &task_rule,
+                expected_gen,
+                Some(token),
+            )
+            .await
             {
-                let mut st = state_ref.lock().await;
-                st.pending_display_off.remove(&rule.id);
-                st.last_triggered_at
-                    .insert(rule.id.clone(), now_rfc3339_utc());
+                if let Some(observer) = &on_trigger {
+                    observer(&task_rule.id);
+                }
+                run_actions(&state_ref, executor.as_ref(), &task_rule, expected_gen).await;
             }
-            run_actions(executor.as_ref(), &rule).await;
         });
 
         let mut st = self.state.lock().await;
-        if let Some(prev) = st.pending_display_off.insert(rule_id, task.abort_handle()) {
+        if !rule_is_current_enabled(&st, &rule)
+            || st.rule_generations.get(&rule.id).copied().unwrap_or(0) != expected_gen
+        {
+            task.abort();
+            return;
+        }
+        if let Some((_, prev)) = st
+            .pending_display_off
+            .insert(rule_id, (token, task.abort_handle()))
+        {
             prev.abort();
         }
     }
 
-    async fn execute_rule(&self, rule: &Rule) {
-        self.state
-            .lock()
-            .await
-            .last_triggered_at
-            .insert(rule.id.clone(), now_rfc3339_utc());
-        run_actions(self.executor.as_ref(), rule).await;
+    async fn execute_rule(&self, rule: &Rule, expected_gen: u64) {
+        if prepare_rule_execution(
+            &self.state,
+            self.executor.as_ref(),
+            rule,
+            expected_gen,
+            None,
+        )
+        .await
+        {
+            if let Some(observer) = &self.on_trigger {
+                observer(&rule.id);
+            }
+            run_actions(&self.state, self.executor.as_ref(), rule, expected_gen).await;
+        }
     }
 }
 
-async fn run_actions(executor: &dyn PolicyExecutor, rule: &Rule) {
+async fn prepare_rule_execution(
+    state: &TokioMutex<PolicyState>,
+    executor: &dyn PolicyExecutor,
+    rule: &Rule,
+    expected_gen: u64,
+    pending_token: Option<u64>,
+) -> bool {
+    {
+        let mut st = state.lock().await;
+        if !rule_is_current_enabled(&st, rule)
+            || st.rule_generations.get(&rule.id).copied().unwrap_or(0) != expected_gen
+            || pending_token.is_some_and(|token| {
+                st.pending_display_off
+                    .get(&rule.id)
+                    .map(|(current, _)| *current)
+                    != Some(token)
+            })
+        {
+            return false;
+        }
+        if !st.unverified_sleep_rules.contains(&rule.id) {
+            if let Some(token) = pending_token
+                && st
+                    .pending_display_off
+                    .get(&rule.id)
+                    .is_some_and(|(current, _)| *current == token)
+            {
+                st.pending_display_off.remove(&rule.id);
+            }
+            st.last_triggered_at
+                .insert(rule.id.clone(), now_rfc3339_utc());
+            return true;
+        }
+    }
+
+    if !sleep_targets_allowed(executor, rule).await {
+        if let Some(token) = pending_token {
+            let mut st = state.lock().await;
+            if st
+                .pending_display_off
+                .get(&rule.id)
+                .is_some_and(|(current, _)| *current == token)
+            {
+                st.pending_display_off.remove(&rule.id);
+            }
+        }
+        return false;
+    }
+
+    let mut st = state.lock().await;
+    let current = rule_is_current_enabled(&st, rule)
+        && st.rule_generations.get(&rule.id).copied().unwrap_or(0) == expected_gen;
+    let token_matches = pending_token.is_none_or(|token| {
+        st.pending_display_off
+            .get(&rule.id)
+            .is_some_and(|(current, _)| *current == token)
+    });
+    if !current || !token_matches {
+        if pending_token.is_some()
+            && st
+                .pending_display_off
+                .get(&rule.id)
+                .is_some_and(|(current, _)| Some(*current) == pending_token)
+        {
+            st.pending_display_off.remove(&rule.id);
+        }
+        return false;
+    }
+    if let Some(token) = pending_token
+        && st
+            .pending_display_off
+            .get(&rule.id)
+            .is_some_and(|(current, _)| *current == token)
+    {
+        st.pending_display_off.remove(&rule.id);
+    }
+    st.unverified_sleep_rules.remove(&rule.id);
+    st.last_triggered_at
+        .insert(rule.id.clone(), now_rfc3339_utc());
+    true
+}
+
+async fn sleep_targets_allowed(executor: &dyn PolicyExecutor, rule: &Rule) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut seen = HashSet::new();
+        for action in &rule.actions {
+            if let Action::DisplaySleep { host } = action
+                && seen.insert(host.as_str())
+                && !executor.display_sleep_allowed(host).await
+            {
+                return false;
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn bump_rule_generation(st: &mut PolicyState, rule_id: &str) {
+    let generation = st.next_rule_generation;
+    st.next_rule_generation = st.next_rule_generation.saturating_add(1);
+    st.rule_generations.insert(rule_id.to_owned(), generation);
+}
+
+fn update_rule_generations(st: &mut PolicyState, old_file: &PoliciesFile, new_file: &PoliciesFile) {
+    let old_by_id: HashMap<&str, &Rule> = old_file
+        .rules
+        .iter()
+        .map(|rule| (rule.id.as_str(), rule))
+        .collect();
+    let new_ids: HashSet<&str> = new_file.rules.iter().map(|rule| rule.id.as_str()).collect();
+    for rule in &new_file.rules {
+        if old_by_id.get(rule.id.as_str()) != Some(&rule) {
+            bump_rule_generation(st, &rule.id);
+        }
+    }
+    for rule in &old_file.rules {
+        if !new_ids.contains(rule.id.as_str()) {
+            st.rule_generations.remove(&rule.id);
+        }
+    }
+}
+
+fn rule_is_current_enabled(st: &PolicyState, rule: &Rule) -> bool {
+    st.file
+        .rules
+        .iter()
+        .any(|current| current == rule && current.effective_enabled())
+}
+
+async fn run_actions(
+    state: &TokioMutex<PolicyState>,
+    executor: &dyn PolicyExecutor,
+    rule: &Rule,
+    expected_gen: u64,
+) {
     for action in &rule.actions {
+        let still_enabled = {
+            let st = state.lock().await;
+            rule_is_current_enabled(&st, rule)
+                && st.rule_generations.get(&rule.id).copied().unwrap_or(0) == expected_gen
+        };
+        if !still_enabled {
+            return;
+        }
         let res = match action {
             Action::DdcSwitch {
                 monitor_id,
@@ -587,6 +982,28 @@ fn derive_master_state(event: &SensorEvent) -> Option<MasterState> {
     }
 }
 
+fn action_kind(action: &Action) -> LocalPolicyActionKind {
+    match action {
+        Action::DdcSwitch { .. } => LocalPolicyActionKind::DdcSwitch,
+        Action::DisplaySleep { .. } => LocalPolicyActionKind::DisplaySleep,
+        Action::DisplayWake { .. } => LocalPolicyActionKind::DisplayWake,
+        Action::CustomHook { .. } => LocalPolicyActionKind::CustomHook,
+    }
+}
+
+fn rule_summary(st: &PolicyState, r: &Rule) -> LocalPolicyRuleSummary {
+    LocalPolicyRuleSummary {
+        id: r.id.clone(),
+        trigger: trigger_name(r.trigger).to_owned(),
+        actions_count: u32::try_from(r.actions.len()).unwrap_or(u32::MAX),
+        match_vid_pid: r.match_vid_pid.clone(),
+        coalesce_ms: r.coalesce_ms,
+        last_triggered_at: st.last_triggered_at.get(&r.id).cloned(),
+        enabled: Some(r.effective_enabled()),
+        actions: Some(r.actions.iter().map(action_kind).collect()),
+    }
+}
+
 fn trigger_name(t: Trigger) -> &'static str {
     match t {
         Trigger::MasterUsbArrived => "master_usb_arrived",
@@ -628,6 +1045,7 @@ fn format_unix_rfc3339(unix_secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap as StdHashMap;
     use std::sync::Mutex as StdMutex;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -652,6 +1070,7 @@ mod tests {
         hosts: Vec<String>,
         calls: StdMutex<Vec<RecordedCall>>,
         sleep_not_supported: bool,
+        sleep_allowed: StdMutex<StdHashMap<String, bool>>,
     }
 
     impl MockExecutor {
@@ -660,7 +1079,15 @@ mod tests {
                 hosts,
                 calls: StdMutex::new(Vec::new()),
                 sleep_not_supported,
+                sleep_allowed: StdMutex::new(StdHashMap::new()),
             }
+        }
+
+        fn allow_sleep(&self, host_id: &str, allowed: bool) {
+            self.sleep_allowed
+                .lock()
+                .unwrap()
+                .insert(host_id.to_owned(), allowed);
         }
 
         fn snapshot(&self) -> Vec<RecordedCall> {
@@ -725,6 +1152,161 @@ mod tests {
             let hosts = self.hosts.clone();
             Box::pin(async move { hosts })
         }
+
+        fn display_sleep_allowed(&self, host_id: &str) -> BoxFuture<'_, bool> {
+            let allowed = self
+                .sleep_allowed
+                .lock()
+                .unwrap()
+                .get(host_id)
+                .copied()
+                .unwrap_or(false);
+            Box::pin(async move { allowed })
+        }
+    }
+
+    struct BlockingExecutor {
+        calls: StdMutex<Vec<RecordedCall>>,
+        block_first_ddc: StdMutex<bool>,
+        ddc_started: Arc<tokio::sync::Notify>,
+        ddc_release: Arc<tokio::sync::Notify>,
+    }
+
+    impl PolicyExecutor for BlockingExecutor {
+        fn ddc_switch(
+            &self,
+            monitor_id: &str,
+            target_host: &str,
+        ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+            self.calls.lock().unwrap().push(RecordedCall::DdcSwitch {
+                monitor_id: monitor_id.to_owned(),
+                target_host: target_host.to_owned(),
+            });
+            let block = {
+                let mut first = self.block_first_ddc.lock().unwrap();
+                let block = *first;
+                *first = false;
+                block
+            };
+            let started = self.ddc_started.clone();
+            let release = self.ddc_release.clone();
+            Box::pin(async move {
+                if block {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                Ok(())
+            })
+        }
+
+        fn exec_action(
+            &self,
+            host_id: &str,
+            action: PowerAction,
+            hook_name: Option<String>,
+            delivery: Delivery,
+        ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+            self.calls.lock().unwrap().push(RecordedCall::ExecAction {
+                host_id: host_id.to_owned(),
+                action,
+                hook_name,
+                delivery,
+            });
+            Box::pin(async { Ok(()) })
+        }
+
+        fn report_master_state(
+            &self,
+            _host_id: &str,
+            _state: MasterState,
+        ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn active_hosts(&self) -> BoxFuture<'_, Vec<String>> {
+            Box::pin(async { Vec::new() })
+        }
+    }
+
+    struct AuthorizationBlockingExecutor {
+        calls: StdMutex<Vec<RecordedCall>>,
+        authorization_started: Arc<tokio::sync::Notify>,
+        authorization_release: Arc<tokio::sync::Notify>,
+        report_started: Arc<tokio::sync::Notify>,
+        report_release: Arc<tokio::sync::Notify>,
+    }
+
+    impl AuthorizationBlockingExecutor {
+        fn new() -> Self {
+            Self {
+                calls: StdMutex::new(Vec::new()),
+                authorization_started: Arc::new(tokio::sync::Notify::new()),
+                authorization_release: Arc::new(tokio::sync::Notify::new()),
+                report_started: Arc::new(tokio::sync::Notify::new()),
+                report_release: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+    }
+
+    impl PolicyExecutor for AuthorizationBlockingExecutor {
+        fn ddc_switch(
+            &self,
+            monitor_id: &str,
+            target_host: &str,
+        ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+            self.calls.lock().unwrap().push(RecordedCall::DdcSwitch {
+                monitor_id: monitor_id.to_owned(),
+                target_host: target_host.to_owned(),
+            });
+            Box::pin(async { Ok(()) })
+        }
+
+        fn exec_action(
+            &self,
+            host_id: &str,
+            action: PowerAction,
+            hook_name: Option<String>,
+            delivery: Delivery,
+        ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+            self.calls.lock().unwrap().push(RecordedCall::ExecAction {
+                host_id: host_id.to_owned(),
+                action,
+                hook_name,
+                delivery,
+            });
+            Box::pin(async { Ok(()) })
+        }
+
+        fn report_master_state(
+            &self,
+            _host_id: &str,
+            state: MasterState,
+        ) -> BoxFuture<'_, Result<(), PolicyExecError>> {
+            if state != MasterState::Awake {
+                return Box::pin(async { Ok(()) });
+            }
+            let started = self.report_started.clone();
+            let release = self.report_release.clone();
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(())
+            })
+        }
+
+        fn active_hosts(&self) -> BoxFuture<'_, Vec<String>> {
+            Box::pin(async { vec!["mac-mini-m4".into()] })
+        }
+
+        fn display_sleep_allowed(&self, _host_id: &str) -> BoxFuture<'_, bool> {
+            let started = self.authorization_started.clone();
+            let release = self.authorization_release.clone();
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                true
+            })
+        }
     }
 
     const SAMPLE_POLICIES: &str = r#"
@@ -737,6 +1319,7 @@ actions = [{ type = "ddc_switch", monitor_id = "main-4k", target_host = "master-
 [[rules]]
 id = "master-sleep-save-display"
 trigger = "master_display_off"
+enabled = true
 coalesce_ms = 120
 actions = [
   { host = "mac-mini-m4", type = "display_sleep" },
@@ -753,6 +1336,95 @@ id = "custom-lock-hook"
 trigger = "master_session_locked"
 actions = [{ host = "arch-130", type = "custom_hook", name = "pause-jobs", delivery = "at_most_once" }]
 "#;
+
+    #[tokio::test]
+    async fn display_off_authorization_wait_remains_cancellable_by_wake_or_unlock() {
+        const POLICIES: &str = r#"
+[[rules]]
+id = "guarded-display-off"
+trigger = "master_display_off"
+enabled = true
+coalesce_ms = 20
+actions = [
+  { type = "ddc_switch", monitor_id = "main-4k", target_host = "master-windows" },
+  { host = "mac-mini-m4", type = "display_sleep" },
+]
+"#;
+
+        for unlock in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "wsh-pol-auth-cancel-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let exec = Arc::new(AuthorizationBlockingExecutor::new());
+            let engine = Arc::new(PolicyEngine::from_file(
+                AgentPaths::from_root(&root),
+                PoliciesFile::from_toml_str(POLICIES).unwrap(),
+                exec.clone(),
+            ));
+            engine
+                .on_sensor_event(SensorEvent::DisplayState {
+                    state: 0,
+                    initial: false,
+                })
+                .await;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                exec.authorization_started.notified(),
+            )
+            .await
+            .expect("display-off task must reach authorization");
+
+            let wake_engine = engine.clone();
+            let wake = tokio::spawn(async move {
+                if unlock {
+                    wake_engine
+                        .on_sensor_event(SensorEvent::SessionUnlocked)
+                        .await;
+                } else {
+                    wake_engine
+                        .on_sensor_event(SensorEvent::DisplayState {
+                            state: 1,
+                            initial: false,
+                        })
+                        .await;
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(2), exec.report_started.notified())
+                .await
+                .expect("wake/unlock must reach the blocked Awake report");
+            assert!(
+                engine.state.lock().await.pending_display_off.is_empty(),
+                "pending display-off must be cancelled before Awake reporting completes"
+            );
+
+            exec.authorization_release.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            assert!(
+                !exec.calls.lock().unwrap().iter().any(|call| matches!(
+                    call,
+                    RecordedCall::DdcSwitch { .. }
+                        | RecordedCall::ExecAction {
+                            action: PowerAction::DisplaySleep,
+                            ..
+                        }
+                )),
+                "wake/unlock during authorization must cancel every display-off action"
+            );
+            assert!(
+                engine.state.lock().await.pending_display_off.is_empty(),
+                "cancelled pending display-off entry must be removed"
+            );
+            exec.report_release.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), wake)
+                .await
+                .expect("wake/unlock event must finish after report release")
+                .unwrap();
+            engine.shutdown().await;
+        }
+    }
 
     #[tokio::test]
     async fn initial_sensor_events_are_strictly_suppressed() {
@@ -800,6 +1472,8 @@ actions = [{ host = "arch-130", type = "custom_hook", name = "pause-jobs", deliv
             vec!["mac-mini-m4".into(), "arch-130".into()],
             true,
         ));
+        exec.allow_sleep("mac-mini-m4", true);
+        exec.allow_sleep("arch-130", true);
         let engine = PolicyEngine::from_file(paths, file, exec.clone());
 
         // 1. USB Hub 到达：不匹配的 VID/PID 忽略，匹配的触发 ddc_switch。
@@ -950,6 +1624,721 @@ actions = [{ host = "arch-130", type = "custom_hook", name = "x", delivery = "at
             Err(PolicyError::InvalidConfig(_))
         ));
         assert_eq!(engine.list_rules().await.rules.len(), 4);
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reload_rechecks_newly_enabled_display_sleep_rules() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-reload-sleepauth-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let disabled = r#"
+[[rules]]
+id = "mixed-sleep"
+trigger = "master_usb_arrived"
+enabled = false
+actions = [
+  { type = "ddc_switch", monitor_id = "main-4k", target_host = "master-windows" },
+  { host = "mac", type = "display_sleep" },
+]
+"#;
+        std::fs::write(paths.policies_toml(), disabled).unwrap();
+        let exec = Arc::new(MockExecutor::new(vec![], false));
+        let engine = PolicyEngine::load(paths.clone(), exec.clone()).unwrap();
+
+        let enabled = disabled.replace("enabled = false", "enabled = true");
+        std::fs::write(paths.policies_toml(), enabled.clone()).unwrap();
+        assert!(matches!(
+            engine.reload_from_disk().await,
+            Err(PolicyError::NotSupported(_))
+        ));
+        assert_eq!(
+            engine.list_rules().await.rules[0].enabled,
+            Some(false),
+            "rejected reload must preserve the old disabled rule"
+        );
+
+        exec.allow_sleep("mac", true);
+        let reloaded = engine.reload_from_disk().await.unwrap();
+        assert_eq!(reloaded.rules_loaded, 1);
+        assert_eq!(engine.list_rules().await.rules[0].enabled, Some(true));
+
+        let added_target = enabled.replace(
+            "  { host = \"mac\", type = \"display_sleep\" },",
+            "  { host = \"mac\", type = \"display_sleep\" },\n  { host = \"other\", type = \"display_sleep\" },",
+        );
+        std::fs::write(paths.policies_toml(), added_target).unwrap();
+        assert!(matches!(
+            engine.reload_from_disk().await,
+            Err(PolicyError::NotSupported(_))
+        ));
+        assert_eq!(
+            engine.list_rules().await.rules[0].actions_count,
+            2,
+            "a newly added unauthorized sleep target must not be applied"
+        );
+        exec.allow_sleep("other", true);
+        engine.reload_from_disk().await.unwrap();
+        assert_eq!(engine.list_rules().await.rules[0].actions_count, 3);
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn startup_unverified_mixed_sleep_rule_waits_for_live_authorization() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-startup-sleepauth-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let toml = r#"
+[[rules]]
+id = "mixed-sleep"
+trigger = "master_usb_arrived"
+enabled = true
+actions = [
+  { type = "ddc_switch", monitor_id = "main-4k", target_host = "master-windows" },
+  { host = "mac", type = "display_sleep" },
+]
+"#;
+        std::fs::write(paths.policies_toml(), toml).unwrap();
+        let disk_before = std::fs::read_to_string(paths.policies_toml()).unwrap();
+        let exec = Arc::new(MockExecutor::new(vec![], false));
+        let triggered = Arc::new(StdMutex::new(Vec::new()));
+        let observer_triggered = triggered.clone();
+        let engine = PolicyEngine::load(paths.clone(), exec.clone())
+            .unwrap()
+            .with_trigger_observer(Arc::new(move |id| {
+                observer_triggered.lock().unwrap().push(id.to_owned());
+            }));
+        let event = SensorEvent::DeviceArrival {
+            class: DeviceInterfaceClass::UsbHub,
+            symbolic_link: r"\\?\USB#vid_1a86&pid_8091#test".into(),
+        };
+
+        engine.on_sensor_event(event.clone()).await;
+        assert!(
+            exec.snapshot().is_empty(),
+            "unauthorized startup rule must not run DDC or DisplaySleep actions"
+        );
+        assert!(triggered.lock().unwrap().is_empty());
+        assert!(
+            engine.list_rules().await.rules[0]
+                .last_triggered_at
+                .is_none()
+        );
+        assert!(
+            engine
+                .state
+                .lock()
+                .await
+                .unverified_sleep_rules
+                .contains("mixed-sleep")
+        );
+        assert_eq!(
+            std::fs::read_to_string(paths.policies_toml()).unwrap(),
+            disk_before,
+            "startup authorization checks must never rewrite policies.toml"
+        );
+
+        exec.allow_sleep("mac", true);
+        engine.on_sensor_event(event).await;
+        assert_eq!(
+            triggered.lock().unwrap().as_slice(),
+            &["mixed-sleep".to_owned()]
+        );
+        assert!(exec.snapshot().iter().any(|call| matches!(
+            call,
+            RecordedCall::DdcSwitch { monitor_id, target_host }
+                if monitor_id == "main-4k" && target_host == "master-windows"
+        )));
+        assert!(exec.snapshot().iter().any(|call| matches!(
+            call,
+            RecordedCall::ExecAction {
+                host_id,
+                action: PowerAction::DisplaySleep,
+                ..
+            } if host_id == "mac"
+        )));
+        assert!(
+            !engine
+                .state
+                .lock()
+                .await
+                .unverified_sleep_rules
+                .contains("mixed-sleep")
+        );
+        assert_eq!(
+            std::fs::read_to_string(paths.policies_toml()).unwrap(),
+            disk_before
+        );
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn disable_reenable_invalidates_in_flight_rule_actions() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-generation-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let toml = r#"
+[[rules]]
+id = "multi-action"
+trigger = "master_usb_arrived"
+enabled = true
+actions = [
+  { type = "ddc_switch", monitor_id = "main-4k", target_host = "master-windows" },
+  { host = "mac", type = "custom_hook", name = "after-switch", delivery = "at_most_once" },
+]
+"#;
+        std::fs::write(paths.policies_toml(), toml).unwrap();
+        let exec = Arc::new(BlockingExecutor {
+            calls: StdMutex::new(Vec::new()),
+            block_first_ddc: StdMutex::new(true),
+            ddc_started: Arc::new(tokio::sync::Notify::new()),
+            ddc_release: Arc::new(tokio::sync::Notify::new()),
+        });
+        let engine = Arc::new(PolicyEngine::load(paths, exec.clone()).unwrap());
+        let event = SensorEvent::DeviceArrival {
+            class: DeviceInterfaceClass::UsbHub,
+            symbolic_link: r"\\?\USB#vid_1a86&pid_8091#test".into(),
+        };
+
+        let first = tokio::spawn({
+            let engine = engine.clone();
+            let event = event.clone();
+            async move { engine.on_sensor_event(event).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), exec.ddc_started.notified())
+            .await
+            .expect("first action must start");
+        engine.set_enabled("multi-action", false).await.unwrap();
+        engine.set_enabled("multi-action", true).await.unwrap();
+        exec.ddc_release.notify_one();
+        first.await.unwrap();
+        assert_eq!(
+            exec.calls.lock().unwrap().len(),
+            1,
+            "old trigger must not run actions after a disable/re-enable generation change"
+        );
+
+        engine.on_sensor_event(event).await;
+        {
+            let calls = exec.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3, "a fresh trigger must run every action");
+            assert!(matches!(
+                calls[2],
+                RecordedCall::ExecAction {
+                    action: PowerAction::CustomHook,
+                    ..
+                }
+            ));
+        }
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn matched_rule_generations_are_captured_before_sequential_execution() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-matched-gen-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let toml = r#"
+[[rules]]
+id = "first"
+trigger = "master_usb_arrived"
+enabled = true
+actions = [{ type = "ddc_switch", monitor_id = "first-monitor", target_host = "master-windows" }]
+
+[[rules]]
+id = "second"
+trigger = "master_usb_arrived"
+enabled = true
+actions = [{ type = "ddc_switch", monitor_id = "second-monitor", target_host = "master-windows" }]
+"#;
+        std::fs::write(paths.policies_toml(), toml).unwrap();
+        let exec = Arc::new(BlockingExecutor {
+            calls: StdMutex::new(Vec::new()),
+            block_first_ddc: StdMutex::new(true),
+            ddc_started: Arc::new(tokio::sync::Notify::new()),
+            ddc_release: Arc::new(tokio::sync::Notify::new()),
+        });
+        let engine = Arc::new(PolicyEngine::load(paths, exec.clone()).unwrap());
+        let event = SensorEvent::DeviceArrival {
+            class: DeviceInterfaceClass::UsbHub,
+            symbolic_link: r"\\?\USB#vid_1a86&pid_8091#test".into(),
+        };
+
+        let first = tokio::spawn({
+            let engine = engine.clone();
+            let event = event.clone();
+            async move { engine.on_sensor_event(event).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), exec.ddc_started.notified())
+            .await
+            .expect("first rule must start");
+        engine.set_enabled("second", false).await.unwrap();
+        engine.set_enabled("second", true).await.unwrap();
+        exec.ddc_release.notify_one();
+        first.await.unwrap();
+        {
+            let calls = exec.calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "old matched trigger must not run re-enabled second rule"
+            );
+            assert!(matches!(
+                calls[0],
+                RecordedCall::DdcSwitch { ref monitor_id, .. } if monitor_id == "first-monitor"
+            ));
+        }
+
+        engine.on_sensor_event(event).await;
+        {
+            let calls = exec.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3, "a fresh trigger must run both rules");
+            assert!(matches!(
+                calls[2],
+                RecordedCall::DdcSwitch { ref monitor_id, .. } if monitor_id == "second-monitor"
+            ));
+        }
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn matched_debounced_rule_generation_is_captured_before_waiting() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-debounce-gen-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let toml = r#"
+[[rules]]
+id = "immediate"
+trigger = "master_display_off"
+enabled = true
+actions = [{ type = "ddc_switch", monitor_id = "immediate-monitor", target_host = "master-windows" }]
+
+[[rules]]
+id = "debounced"
+trigger = "master_display_off"
+enabled = true
+coalesce_ms = 80
+actions = [{ type = "ddc_switch", monitor_id = "debounced-monitor", target_host = "master-windows" }]
+"#;
+        std::fs::write(paths.policies_toml(), toml).unwrap();
+        let exec = Arc::new(BlockingExecutor {
+            calls: StdMutex::new(Vec::new()),
+            block_first_ddc: StdMutex::new(true),
+            ddc_started: Arc::new(tokio::sync::Notify::new()),
+            ddc_release: Arc::new(tokio::sync::Notify::new()),
+        });
+        let engine = Arc::new(PolicyEngine::load(paths, exec.clone()).unwrap());
+        let event = SensorEvent::DisplayState {
+            state: 0,
+            initial: false,
+        };
+
+        let first = tokio::spawn({
+            let engine = engine.clone();
+            let event = event.clone();
+            async move { engine.on_sensor_event(event).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), exec.ddc_started.notified())
+            .await
+            .expect("immediate rule must start");
+        engine.set_enabled("debounced", false).await.unwrap();
+        engine.set_enabled("debounced", true).await.unwrap();
+        exec.ddc_release.notify_one();
+        first.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(
+            exec.calls.lock().unwrap().len(),
+            1,
+            "old matched trigger must not schedule a re-enabled debounced rule"
+        );
+
+        engine.on_sensor_event(event).await;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(
+            exec.calls.lock().unwrap().len(),
+            3,
+            "a fresh trigger must run immediate and debounced rules"
+        );
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn set_enabled_persists_and_disabled_rules_do_not_execute() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-toggle-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        std::fs::write(paths.policies_toml(), SAMPLE_POLICIES).unwrap();
+        let exec = Arc::new(MockExecutor::new(vec![], false));
+        let engine = PolicyEngine::load(paths.clone(), exec.clone()).unwrap();
+
+        let usb_disabled = engine
+            .set_enabled("usb-hub-switch-to-master", false)
+            .await
+            .unwrap();
+        assert_eq!(usb_disabled.enabled, Some(false));
+        let wake_disabled = engine
+            .set_enabled("master-unlock-wake", false)
+            .await
+            .unwrap();
+        assert_eq!(wake_disabled.enabled, Some(false));
+        assert!(
+            std::fs::read_to_string(paths.policies_toml())
+                .unwrap()
+                .contains("enabled = false")
+        );
+
+        // 新引擎从磁盘重载后，USB 与 wake 两条既有启用规则都必须保持禁用。
+        let reloaded = PolicyEngine::load(paths.clone(), exec.clone()).unwrap();
+        let reload_rules = reloaded.list_rules().await.rules;
+        for id in ["usb-hub-switch-to-master", "master-unlock-wake"] {
+            assert_eq!(
+                reload_rules.iter().find(|r| r.id == id).unwrap().enabled,
+                Some(false),
+                "reloaded engine must preserve disabled {id}"
+            );
+        }
+
+        engine
+            .on_sensor_event(SensorEvent::DeviceArrival {
+                class: DeviceInterfaceClass::UsbHub,
+                symbolic_link: r"\\?\USB#vid_1a86&pid_8091#5&1234#{f18a0e88}".into(),
+            })
+            .await;
+        engine.on_sensor_event(SensorEvent::SessionUnlocked).await;
+        assert!(
+            exec.snapshot().is_empty(),
+            "disabled USB/wake rules must not execute"
+        );
+
+        let usb_enabled = engine
+            .set_enabled("usb-hub-switch-to-master", true)
+            .await
+            .unwrap();
+        assert_eq!(usb_enabled.enabled, Some(true));
+        let wake_enabled = engine
+            .set_enabled("master-unlock-wake", true)
+            .await
+            .unwrap();
+        assert_eq!(wake_enabled.enabled, Some(true));
+        engine
+            .on_sensor_event(SensorEvent::DeviceArrival {
+                class: DeviceInterfaceClass::UsbHub,
+                symbolic_link: r"\\?\USB#vid_1a86&pid_8091#5&1234#{f18a0e88}".into(),
+            })
+            .await;
+        engine.on_sensor_event(SensorEvent::SessionUnlocked).await;
+        assert!(exec.snapshot().iter().any(|call| matches!(
+            call,
+            RecordedCall::DdcSwitch { monitor_id, target_host }
+                if monitor_id == "main-4k" && target_host == "master-windows"
+        )));
+        assert!(exec.snapshot().iter().any(|call| matches!(
+            call,
+            RecordedCall::ExecAction {
+                host_id,
+                action: PowerAction::DisplayWake,
+                ..
+            } if host_id == "mac-mini-m4"
+        )));
+
+        engine.shutdown().await;
+        reloaded.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn display_sleep_enable_requires_live_authorization_and_disable_cancels_pending() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-sleepauth-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let toml = r#"
+[[rules]]
+id = "sleep-default-off"
+trigger = "master_display_off"
+coalesce_ms = 100
+actions = [
+  { host = "mac", type = "display_sleep" },
+  { host = "other", type = "display_sleep" },
+  { host = "mac", type = "display_sleep" },
+]
+"#;
+        std::fs::write(paths.policies_toml(), toml).unwrap();
+        let exec = Arc::new(MockExecutor::new(vec![], false));
+        let engine = PolicyEngine::load(paths.clone(), exec.clone()).unwrap();
+        assert_eq!(engine.list_rules().await.rules[0].enabled, Some(false));
+
+        assert!(matches!(
+            engine.check_enable("missing").await,
+            Err(PolicyError::InvalidParams(_))
+        ));
+        assert!(
+            !exec
+                .snapshot()
+                .iter()
+                .any(|call| matches!(call, RecordedCall::ExecAction { .. }))
+        );
+
+        // 未报告授权（unknown）与显式 false 都 fail closed，且不写盘。
+        let disk_before = std::fs::read_to_string(paths.policies_toml()).unwrap();
+        assert!(!engine.check_enable("sleep-default-off").await.unwrap());
+        assert!(matches!(
+            engine.set_enabled("sleep-default-off", true).await,
+            Err(PolicyError::NotSupported(_))
+        ));
+        exec.allow_sleep("mac", false);
+        exec.allow_sleep("other", false);
+        assert!(matches!(
+            engine.set_enabled("sleep-default-off", true).await,
+            Err(PolicyError::NotSupported(_))
+        ));
+
+        // 单个目标授权但另一个去重目标拒绝时，预检与实际启用都 fail closed。
+        exec.allow_sleep("mac", true);
+        assert!(!engine.check_enable("sleep-default-off").await.unwrap());
+        assert!(matches!(
+            engine.set_enabled("sleep-default-off", true).await,
+            Err(PolicyError::NotSupported(_))
+        ));
+
+        // 两个不同目标全部授权后预检为 true；预检本身绝不写盘。
+        exec.allow_sleep("other", true);
+        assert!(engine.check_enable("sleep-default-off").await.unwrap());
+        assert_eq!(
+            std::fs::read_to_string(paths.policies_toml()).unwrap(),
+            disk_before,
+            "read-only preflight must leave policies.toml byte-for-byte unchanged"
+        );
+
+        // 预检不是授权凭证：撤销任一目标后，真正的启用转换必须重新核验并失败。
+        exec.allow_sleep("other", false);
+        assert!(matches!(
+            engine.set_enabled("sleep-default-off", true).await,
+            Err(PolicyError::NotSupported(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(paths.policies_toml()).unwrap(),
+            disk_before,
+            "failed authorization must leave policies.toml byte-for-byte unchanged"
+        );
+        assert!(!disk_before.contains("enabled = true"));
+        assert_eq!(engine.list_rules().await.rules[0].enabled, Some(false));
+
+        exec.allow_sleep("other", true);
+        let summary = engine.set_enabled("sleep-default-off", true).await.unwrap();
+        assert_eq!(summary.enabled, Some(true));
+        assert!(
+            std::fs::read_to_string(paths.policies_toml())
+                .unwrap()
+                .contains("enabled = true")
+        );
+
+        // 关闭授权后禁用不需要远端连接；同时取消尚未开始的防抖执行。
+        exec.allow_sleep("mac", false);
+        engine
+            .on_sensor_event(SensorEvent::DisplayState {
+                state: 0,
+                initial: false,
+            })
+            .await;
+        let disabled = engine
+            .set_enabled("sleep-default-off", false)
+            .await
+            .unwrap();
+        assert_eq!(disabled.enabled, Some(false));
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(!exec.snapshot().iter().any(|call| matches!(
+            call,
+            RecordedCall::ExecAction {
+                action: PowerAction::DisplaySleep,
+                ..
+            }
+        )));
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn same_config_reload_does_not_cancel_pending_debounce() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-reload-same-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let toml = r#"
+[[rules]]
+id = "sleep-enabled"
+trigger = "master_display_off"
+enabled = true
+coalesce_ms = 100
+actions = [{ host = "mac", type = "display_sleep" }]
+"#;
+        std::fs::write(paths.policies_toml(), toml).unwrap();
+        let exec = Arc::new(MockExecutor::new(vec![], false));
+        let engine = PolicyEngine::load(paths.clone(), exec.clone()).unwrap();
+        exec.allow_sleep("mac", true);
+
+        engine
+            .on_sensor_event(SensorEvent::DisplayState {
+                state: 0,
+                initial: false,
+            })
+            .await;
+        let reloaded = engine.reload_from_disk().await.unwrap();
+        assert_eq!(reloaded.rules_loaded, 1);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(exec.snapshot().iter().any(|call| matches!(
+            call,
+            RecordedCall::ExecAction {
+                host_id,
+                action: PowerAction::DisplaySleep,
+                ..
+            } if host_id == "mac"
+        )));
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn rule_generations_track_only_current_rules_and_never_reuse_ids() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-rule-gen-bounded-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let exec = Arc::new(MockExecutor::new(vec![], false));
+        let engine = PolicyEngine::load(paths.clone(), exec).unwrap();
+        let rule_toml = |id: &str| {
+            format!(
+                r#"
+[[rules]]
+id = "{id}"
+trigger = "master_usb_arrived"
+enabled = true
+actions = [{{ type = "ddc_switch", monitor_id = "main-4k", target_host = "master-windows" }}]
+"#
+            )
+        };
+
+        std::fs::write(paths.policies_toml(), rule_toml("reused")).unwrap();
+        engine.reload_from_disk().await.unwrap();
+        let first_generation = engine
+            .state
+            .lock()
+            .await
+            .rule_generations
+            .get("reused")
+            .copied()
+            .unwrap();
+        for index in 0..16 {
+            std::fs::write(paths.policies_toml(), rule_toml(&format!("rule-{index}"))).unwrap();
+            engine.reload_from_disk().await.unwrap();
+            let st = engine.state.lock().await;
+            assert_eq!(st.rule_generations.len(), st.file.rules.len());
+            assert!(!st.rule_generations.contains_key("reused"));
+        }
+        std::fs::write(paths.policies_toml(), "").unwrap();
+        engine.reload_from_disk().await.unwrap();
+        assert!(engine.state.lock().await.rule_generations.is_empty());
+
+        std::fs::write(paths.policies_toml(), rule_toml("reused")).unwrap();
+        engine.reload_from_disk().await.unwrap();
+        let st = engine.state.lock().await;
+        assert_eq!(st.rule_generations.len(), st.file.rules.len());
+        assert!(
+            st.rule_generations.get("reused").copied().unwrap() > first_generation,
+            "recreated rule id must receive a fresh monotonic generation"
+        );
+        drop(st);
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn set_enabled_rejects_missing_rule_and_disk_conflict_without_clobbering() {
+        let root = std::env::temp_dir().join(format!(
+            "wsh-pol-conflict-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let paths = AgentPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        std::fs::write(paths.policies_toml(), SAMPLE_POLICIES).unwrap();
+        let exec = Arc::new(MockExecutor::new(vec![], false));
+        let engine = PolicyEngine::load(paths.clone(), exec).unwrap();
+
+        assert!(matches!(
+            engine.set_enabled("missing", false).await,
+            Err(PolicyError::InvalidParams(_))
+        ));
+
+        // 外部编辑器先落盘：set_enabled 必须失败并保留内存与外部磁盘内容，绝不回写覆盖。
+        let external = SAMPLE_POLICIES.replace(
+            "id = \"custom-lock-hook\"",
+            "id = \"custom-lock-hook\"\nenabled = false",
+        );
+        std::fs::write(paths.policies_toml(), &external).unwrap();
+        assert!(matches!(
+            engine.set_enabled("usb-hub-switch-to-master", false).await,
+            Err(PolicyError::InvalidParams(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(paths.policies_toml()).unwrap(),
+            external
+        );
+        assert_eq!(
+            engine
+                .list_rules()
+                .await
+                .rules
+                .iter()
+                .find(|r| r.id == "usb-hub-switch-to-master")
+                .unwrap()
+                .enabled,
+            Some(true)
+        );
 
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);

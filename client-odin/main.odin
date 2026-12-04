@@ -33,6 +33,7 @@ App :: struct {
     exit_code: int,
     use_mock: bool,
     mock: ui.Mock,
+    overlay: ui.Overlay_View,
     live: ipc.Live_Client,
     pipe_suffix: string,
     agent_exe: string,
@@ -71,8 +72,37 @@ mark_dirty :: proc(frames := 2) {
 }
 
 draw_board :: proc() {
-    state := ui.mock_snapshot(app.mock) if app.use_mock else ipc.live_client_snapshot(&app.live)
-    ui.draw(state, ui.Board_View{app.appearance, app.scale, win32.IsZoomed(app.hwnd) != win32.FALSE, app.strong_font, app.mono_font}, handle_ui_intent)
+    old_page := app.overlay.page
+    if !app.use_mock && app.overlay.page == .Ssh && ipc.live_open_bootstrapped_endpoints(&app.live) {
+        ui.reset_endpoint_draft(&app.overlay)
+        ui.open_overlay(&app.overlay,.Endpoints)
+    }
+    state := ui.mock_snapshot(&app.mock,string(cstring(&app.overlay.endpoint_address[0])),app.overlay.via_choice,app.overlay.bind_choice) if app.use_mock else ipc.live_client_snapshot(&app.live)
+    view := ui.Board_View{
+        appearance = app.appearance,
+        scale = app.scale,
+        maximized = win32.IsZoomed(app.hwnd) != win32.FALSE,
+        strong_font = app.strong_font,
+        mono_font = app.mono_font,
+        overlay = &app.overlay,
+    }
+    ui.draw(state, view, handle_ui_intent)
+    if !app.use_mock {
+        ipc.live_update_policy_preflight(&app.live, state.nav == .Overview && state.has_policies && app.overlay.page == .None)
+    }
+    if !app.use_mock && old_page != .Settings && app.overlay.page == .Settings {
+        ipc.live_request_clipboard_privacy(&app.live)
+        mark_dirty()
+    }
+    if !app.use_mock && old_page == .Ssh && app.overlay.page == .None {
+        ipc.live_client_handle_intent(&app.live,{kind=.Bootstrap_Cancel})
+        ipc.live_bootstrap_dialog_closed(&app.live)
+    }
+    if !app.use_mock && old_page == .Endpoints && app.overlay.page != .Endpoints {
+        ipc.live_close_endpoints(&app.live)
+        ui.reset_endpoint_draft(&app.overlay)
+        if app.overlay.page == .None do ipc.live_bootstrap_dialog_closed(&app.live)
+    }
 }
 
 handle_ui_intent :: proc(intent: ui.Intent) {
@@ -82,9 +112,30 @@ handle_ui_intent :: proc(intent: ui.Intent) {
     case .Close: request_window_action(.Close)
     case .Toggle_Theme:
         app.appearance = .Light if app.appearance == .Dark else .Dark
+    case .Edit_Endpoints:
+        if app.use_mock {
+            ui.open_overlay(&app.overlay, .Endpoints)
+        } else if ipc.live_open_endpoints(&app.live) {
+            ui.open_overlay(&app.overlay, .Endpoints)
+        }
+    case .Quick_Action:
+        if app.use_mock {
+            ui.mock_apply(&app.mock, intent)
+        } else if intent.quick_action.kind == .Checklist {
+            if !ipc.live_open_endpoints(&app.live,intent.quick_action.host_index) do ui.open_overlay(&app.overlay,.Switcher)
+        } else {
+            ipc.live_client_handle_intent(&app.live, intent)
+        }
+    case .Copy_Instructions:
+        if app.use_mock {
+            ui.mock_apply(&app.mock, intent)
+        } else if ipc.bootstrap_copy_command(intent.text) {
+            im.SetClipboardText(intent.text)
+        }
     case:
         if app.use_mock {
             ui.mock_apply(&app.mock, intent)
+            if intent.kind == .Bootstrap_Confirm && app.mock.ssh_phase == .Complete do app.overlay.page = .Endpoints
         } else {
             ipc.live_client_handle_intent(&app.live, intent)
         }
@@ -430,6 +481,28 @@ run_app :: proc() -> int {
         if probe.mock_nav_set {
             app.use_mock = true
             app.mock.nav = probe.mock_nav
+        }
+        if probe.mock_overlay_set {
+            app.use_mock = true
+            ui.open_overlay(&app.overlay, probe.mock_overlay)
+            if probe.mock_overlay == .Switcher do app.overlay.switch_selected = 2
+            if probe.mock_overlay == .Ssh {
+                app.overlay.ssh_target = {}
+                target := "130"
+                for i in 0..<len(target) do app.overlay.ssh_target[i] = target[i]
+                app.overlay.focus_target = false
+                app.mock.ssh_phase = .Needs_Confirmation
+            }
+            if probe.mock_overlay == .Endpoints {
+                app.mock.trusted_arch = true
+                app.mock.ssh_phase = .Complete
+                if probe.mock_endpoint_add {
+                    app.overlay.endpoint_open = true
+                    app.overlay.focus_endpoint = true
+                    sample := "192.168.100.135"
+                    for i in 0..<len(sample) do app.overlay.endpoint_address[i] = sample[i]
+                }
+            }
         }
     }
     if !app.use_mock {

@@ -476,6 +476,10 @@ impl NetEnvironment for Win32NetEnvironment {
         self.probe(remote).egress
     }
 
+    fn egress_with_bind(&self, remote: SocketAddr, bind: Option<IpAddr>) -> Egress {
+        probe_egress(remote, bind).egress
+    }
+
     fn host_up(&self, host: &str) -> bool {
         self.inner
             .lock()

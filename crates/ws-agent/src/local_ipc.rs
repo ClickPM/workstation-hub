@@ -11,6 +11,7 @@
 //! 4. **R4 / R5 方法路由边界**：`stream.*`（R4）与 `clipboard.status|settings|cancel`（R5）已接入 `LocalService`；R6（`clipboard.pull`、`trust.pair_open`）及
 //!    daemon 专属 `trust.add_client` 一律返回 `ErrorCode::NotSupported`；未知方法返回 `UnknownMethod`。
 
+use crate::bootstrap::BootstrapObserver;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -19,20 +20,23 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex as TokioMutex, Notify, Semaphore, watch};
+use tokio::sync::{Mutex as TokioMutex, Notify, Semaphore, mpsc, watch};
 use ws_proto::RawCbor;
 use ws_proto::error_code::ErrorCode;
 use ws_proto::frame::{MAX_CONTROL_FRAME_LEN, decode_payload, encode_frame, parse_frame_header};
 use ws_proto::local::{
-    LocalCancelBootstrapParams, LocalCancelBootstrapResult, LocalChannelForceParams,
-    LocalChannelForceResult, LocalClipboardCancelParams, LocalClipboardCancelResult,
-    LocalClipboardSettingsParams, LocalClipboardState, LocalClipboardStatusParams,
-    LocalClipboardStatusResult, LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams,
-    LocalDisplayListResult, LocalDisplayReadVcpParams, LocalDisplaySetVcpParams,
-    LocalDisplaySetVcpResult, LocalHello, LocalHostsBootstrapParams, LocalHostsBootstrapResult,
-    LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams,
-    LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult, LocalMessage, LocalMethod,
-    LocalPolicyListResult, LocalPolicyReloadResult, LocalRequest, LocalResponse,
+    LocalBootstrapProgress, LocalCancelBootstrapParams, LocalCancelBootstrapResult,
+    LocalChannelForceParams, LocalChannelForceResult, LocalClipboardCancelParams,
+    LocalClipboardCancelResult, LocalClipboardSettingsParams, LocalClipboardState,
+    LocalClipboardStatusParams, LocalClipboardStatusResult, LocalDisplayEnsureCaptureTargetParams,
+    LocalDisplayListParams, LocalDisplayListResult, LocalDisplayReadVcpParams,
+    LocalDisplaySetVcpParams, LocalDisplaySetVcpResult, LocalHello, LocalHostPrivacyStatusParams,
+    LocalHostPrivacyStatusResult, LocalHostsBootstrapParams, LocalHostsBootstrapResult,
+    LocalHostsCheckParams, LocalHostsCheckResult, LocalHostsListResult,
+    LocalHostsPutEndpointsParams, LocalHostsPutParams, LocalHostsPutResult, LocalHostsRemoveParams,
+    LocalHostsRemoveResult, LocalMessage, LocalMethod, LocalPolicyCheckEnableParams,
+    LocalPolicyCheckEnableResult, LocalPolicyListResult, LocalPolicyReloadResult,
+    LocalPolicyRuleSummary, LocalPolicySetEnabledParams, LocalRequest, LocalResponse,
     LocalStreamPairParams, LocalStreamPairResult, LocalStreamStartParams, LocalStreamStartResult,
     LocalStreamStopParams, LocalStreamStopResult, LocalSubscribeResult, LocalTrustListResult,
     LocalTrustRemoveParams, LocalTrustRemoveResult, ResyncRequired, SUBSCRIBER_QUEUE_LEN,
@@ -101,6 +105,11 @@ pub trait LocalService: SnapshotProvider {
         &self,
         params: LocalHostsPutParams,
     ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>>;
+    /// `hosts.put_endpoints`。
+    fn hosts_put_endpoints(
+        &self,
+        params: LocalHostsPutEndpointsParams,
+    ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>>;
     /// `hosts.remove`。
     fn hosts_remove(
         &self,
@@ -122,6 +131,14 @@ pub trait LocalService: SnapshotProvider {
                 "hosts.bootstrap not wired",
             ))
         })
+    }
+    /// 带同连接进度观察者的 `hosts.bootstrap`；默认回退普通同步实现。
+    fn hosts_bootstrap_observed(
+        &self,
+        params: LocalHostsBootstrapParams,
+        _observer: BootstrapObserver,
+    ) -> BoxFuture<'_, Result<LocalHostsBootstrapResult, WireError>> {
+        self.hosts_bootstrap(params)
     }
     /// `hosts.cancel_bootstrap`（Batch 3B 实现，默认返回 `not_supported`）。
     fn hosts_cancel_bootstrap(
@@ -164,6 +181,42 @@ pub trait LocalService: SnapshotProvider {
     fn policy_list(&self) -> BoxFuture<'_, Result<LocalPolicyListResult, WireError>>;
     /// `policy.reload`。
     fn policy_reload(&self) -> BoxFuture<'_, Result<LocalPolicyReloadResult, WireError>>;
+    /// `host.privacy_status`（默认未接线）。
+    fn host_privacy_status(
+        &self,
+        _params: LocalHostPrivacyStatusParams,
+    ) -> BoxFuture<'_, Result<LocalHostPrivacyStatusResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "host.privacy_status not wired",
+            ))
+        })
+    }
+    /// `policy.set_enabled`（默认未接线）。
+    fn policy_set_enabled(
+        &self,
+        _params: LocalPolicySetEnabledParams,
+    ) -> BoxFuture<'_, Result<LocalPolicyRuleSummary, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "policy.set_enabled not wired",
+            ))
+        })
+    }
+    /// `policy.check_enable`（默认未接线）。
+    fn policy_check_enable(
+        &self,
+        _params: LocalPolicyCheckEnableParams,
+    ) -> BoxFuture<'_, Result<LocalPolicyCheckEnableResult, WireError>> {
+        Box::pin(async {
+            Err(wire_err(
+                ErrorCode::NotSupported,
+                "policy.check_enable not wired",
+            ))
+        })
+    }
     /// `trust.list`。
     fn trust_list(&self) -> BoxFuture<'_, Result<LocalTrustListResult, WireError>>;
     /// `trust.remove`。
@@ -261,6 +314,13 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
             Ok(p) => service.hosts_put(p).await.and_then(|r| encode_result(&r)),
             Err(e) => Err(e),
         },
+        LocalMethod::HostsPutEndpoints => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .hosts_put_endpoints(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
         LocalMethod::HostsRemove => match decode_required_params(req.params.as_ref()) {
             Ok(p) => service
                 .hosts_remove(p)
@@ -273,13 +333,23 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
                 Some(raw) => decode_raw::<LocalHostsCheckParams>(raw).map_err(|e| {
                     wire_err(ErrorCode::InvalidParams, format!("invalid params: {e}"))
                 }),
-                None => Ok(LocalHostsCheckParams { host_id: None }),
+                None => Ok(LocalHostsCheckParams {
+                    host_id: None,
+                    candidate_endpoints: None,
+                }),
             };
             match parsed {
                 Ok(p) => service.hosts_check(p).await.and_then(|r| encode_result(&r)),
                 Err(e) => Err(e),
             }
         }
+        LocalMethod::HostPrivacyStatus => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .host_privacy_status(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
         LocalMethod::HostsBootstrap => match decode_required_params(req.params.as_ref()) {
             Ok(p) => service
                 .hosts_bootstrap(p)
@@ -295,6 +365,9 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
                 None => Ok(LocalCancelBootstrapParams { bootstrap_id: None }),
             };
             match parsed {
+                Ok(p) if p.bootstrap_id.is_none() => {
+                    encode_result(&LocalCancelBootstrapResult { cancelled: false })
+                }
                 Ok(p) => service
                     .hosts_cancel_bootstrap(p)
                     .await
@@ -352,6 +425,20 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
             .policy_reload()
             .await
             .and_then(|r| encode_result(&r)),
+        LocalMethod::PolicySetEnabled => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .policy_set_enabled(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
+        LocalMethod::PolicyCheckEnable => match decode_required_params(req.params.as_ref()) {
+            Ok(p) => service
+                .policy_check_enable(p)
+                .await
+                .and_then(|r| encode_result(&r)),
+            Err(e) => Err(e),
+        },
         LocalMethod::TrustList => service.trust_list().await.and_then(|r| encode_result(&r)),
         LocalMethod::TrustRemove => match decode_required_params(req.params.as_ref()) {
             Ok(p) => service
@@ -563,6 +650,28 @@ impl StateBroadcaster {
     }
 }
 
+struct BootstrapRun<'a> {
+    response: BoxFuture<'a, LocalResponse>,
+    progress: mpsc::Receiver<LocalBootstrapProgress>,
+    cancel: watch::Sender<bool>,
+}
+
+enum BootstrapTick {
+    Progress(LocalBootstrapProgress),
+    Finished(LocalResponse),
+}
+
+async fn advance_bootstrap(run: &mut Option<BootstrapRun<'_>>) -> BootstrapTick {
+    let Some(run) = run.as_mut() else {
+        return std::future::pending::<BootstrapTick>().await;
+    };
+    tokio::select! {
+        biased;
+        Some(step) = run.progress.recv() => BootstrapTick::Progress(step),
+        response = &mut run.response => BootstrapTick::Finished(response),
+    }
+}
+
 enum NextPush {
     Resync,
     Delta(StateDelta),
@@ -642,12 +751,68 @@ pub async fn serve_connection<S, H>(
     let mut sub_id: Option<u64> = None;
     let mut push_task: Option<tokio::task::JoinHandle<()>> = None;
     let baseline_seq = Arc::new(AtomicU64::new(0));
+    let mut running: Option<BootstrapRun<'_>> = None;
 
-    // 2. 请求循环（空闲等待首字节不超时，允许 UI 订阅长连接；读体与写出均带严格超时）。
-    loop {
-        let next_msg = tokio::select! {
-            res = read_local_frame(&mut reader, None, cfg.frame_read_timeout) => res,
-            _ = shutdown.wait_for(|v| *v) => break,
+    // 2. 请求循环。opt-in bootstrap 的 Response future 与同一条帧读取 future 并列轮询：
+    // 进度写出既不重启部分读取的帧，也不创建额外 reader/writer 任务。
+    'connection: loop {
+        let next_msg = {
+            let pending_read = read_local_frame(&mut reader, None, cfg.frame_read_timeout);
+            tokio::pin!(pending_read);
+            if *shutdown.borrow() {
+                break 'connection;
+            }
+            loop {
+                tokio::select! {
+                    res = &mut pending_read => break res,
+                    _ = async {
+                        let _ = shutdown.wait_for(|v| *v).await;
+                    } => break Ok(None),
+                    tick = advance_bootstrap(&mut running) => {
+                        match tick {
+                            BootstrapTick::Progress(progress) => {
+                                if write_local_frame(
+                                    &writer,
+                                    &LocalMessage::BootstrapProgress(progress),
+                                    cfg.write_timeout,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break 'connection;
+                                }
+                            }
+                            BootstrapTick::Finished(response) => {
+                                let Some(mut run) = running.take() else {
+                                    unreachable!()
+                                };
+                                while let Ok(progress) = run.progress.try_recv() {
+                                    if write_local_frame(
+                                        &writer,
+                                        &LocalMessage::BootstrapProgress(progress),
+                                        cfg.write_timeout,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break 'connection;
+                                    }
+                                }
+                                if write_local_frame(
+                                    &writer,
+                                    &LocalMessage::Response(response),
+                                    cfg.write_timeout,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break 'connection;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         };
         let msg = match next_msg {
             Ok(Some(m)) => m,
@@ -657,6 +822,85 @@ pub async fn serve_connection<S, H>(
         let LocalMessage::Request(req) = msg else {
             break;
         };
+
+        if let Some(run) = running.as_ref() {
+            let request_id = req.request_id;
+            let method = req.method;
+            let outcome = if method == LocalMethod::HostsCancelBootstrap {
+                let parsed = match req.params.as_ref() {
+                    Some(raw) => decode_raw::<LocalCancelBootstrapParams>(raw).map_err(|e| {
+                        wire_err(ErrorCode::InvalidParams, format!("invalid params: {e}"))
+                    }),
+                    None => Ok(LocalCancelBootstrapParams { bootstrap_id: None }),
+                };
+                match parsed {
+                    Ok(p) if p.bootstrap_id.is_none() => {
+                        run.cancel.send_replace(true);
+                        encode_result(&LocalCancelBootstrapResult { cancelled: true })
+                    }
+                    Ok(_) => {
+                        let forward = LocalRequest {
+                            request_id,
+                            delivery: req.delivery,
+                            method,
+                            params: req.params.clone(),
+                        };
+                        dispatch_request(service.as_ref(), forward).await.outcome
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                Err(wire_err(
+                    ErrorCode::InvalidParams,
+                    "bootstrap request in progress",
+                ))
+            };
+            let resp = LocalMessage::Response(LocalResponse {
+                request_id,
+                method,
+                outcome,
+            });
+            if write_local_frame(&writer, &resp, cfg.write_timeout)
+                .await
+                .is_err()
+            {
+                break 'connection;
+            }
+            continue 'connection;
+        }
+
+        if req.method == LocalMethod::HostsBootstrap
+            && let Ok(params) =
+                decode_required_params::<LocalHostsBootstrapParams>(req.params.as_ref())
+            && params.progress == Some(true)
+        {
+            let request_id = req.request_id;
+            let (progress_tx, progress) = mpsc::channel(8);
+            let (cancel, _) = watch::channel(false);
+            let observer = BootstrapObserver {
+                request_id,
+                steps: progress_tx,
+                cancel: cancel.clone(),
+            };
+            let svc = service.clone();
+            let response = Box::pin(async move {
+                let outcome = svc
+                    .hosts_bootstrap_observed(params, observer)
+                    .await
+                    .and_then(|r| encode_result(&r));
+                LocalResponse {
+                    request_id,
+                    method: LocalMethod::HostsBootstrap,
+                    outcome,
+                }
+            });
+            running = Some(BootstrapRun {
+                response,
+                progress,
+                cancel,
+            });
+            continue 'connection;
+        }
 
         if req.method == LocalMethod::StateSubscribe {
             let parsed = match req.params.as_ref() {
@@ -825,6 +1069,10 @@ pub async fn serve_connection<S, H>(
     if let Some(t) = push_task {
         t.abort();
     }
+    if let Some(run) = running {
+        run.cancel.send_replace(true);
+        let _ = run.response.await;
+    }
 }
 
 /// 带最大并发数（16）限制的连接接纳包装器（Windows 管道与测试通用）。
@@ -878,48 +1126,60 @@ impl LocalIpcServer {
         let broadcaster_for_loop = broadcaster.clone();
 
         let accept_task = tokio::spawn(async move {
-            let mut current = first_instance;
             let mut shut = shutdown_rx.clone();
-            loop {
-                let connected = tokio::select! {
-                    res = current.connect() => res,
-                    _ = shut.wait_for(|v| *v) => break,
-                };
-                if connected.is_err() {
-                    break;
-                }
-                let next_instance = match create_pipe_instance(&pipe_for_loop, &user_sid, false) {
-                    Ok(inst) => inst,
-                    Err(_) => {
-                        // 无法创建新监听实例：仍然处理已连接客户端后退出循环。
-                        if let Some(permit) = limiter.try_acquire() {
-                            let svc = service.clone();
-                            let bc = broadcaster_for_loop.clone();
-                            let c = cfg.clone();
-                            let s = shutdown_rx.clone();
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                serve_connection(current, svc, bc, c, s).await;
-                            });
-                        }
+            let mut clients = tokio::task::JoinSet::new();
+            {
+                let mut current = first_instance;
+                loop {
+                    let connected = tokio::select! {
+                        res = current.connect() => res,
+                        _ = shut.wait_for(|v| *v) => break,
+                        _ = clients.join_next(), if !clients.is_empty() => continue,
+                    };
+                    if connected.is_err() {
                         break;
                     }
-                };
-                let client_pipe = std::mem::replace(&mut current, next_instance);
-                if let Some(permit) = limiter.try_acquire() {
-                    let svc = service.clone();
-                    let bc = broadcaster_for_loop.clone();
-                    let c = cfg.clone();
-                    let s = shutdown_rx.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        serve_connection(client_pipe, svc, bc, c, s).await;
-                    });
-                } else {
-                    // 超出 MAX_LOCAL_CLIENTS（16）：立即释放管道实例拒绝连接。
-                    drop(client_pipe);
+                    let next_instance = match create_pipe_instance(&pipe_for_loop, &user_sid, false)
+                    {
+                        Ok(inst) => inst,
+                        Err(_) => {
+                            // 无法创建新监听实例：仍然处理已连接客户端后退出循环。
+                            if let Some(permit) = limiter.try_acquire() {
+                                let svc = service.clone();
+                                let bc = broadcaster_for_loop.clone();
+                                let c = cfg.clone();
+                                let s = shutdown_rx.clone();
+                                clients.spawn(async move {
+                                    let _permit = permit;
+                                    serve_connection(current, svc, bc, c, s).await;
+                                });
+                            }
+                            break;
+                        }
+                    };
+                    let client_pipe = std::mem::replace(&mut current, next_instance);
+                    if let Some(permit) = limiter.try_acquire() {
+                        let svc = service.clone();
+                        let bc = broadcaster_for_loop.clone();
+                        let c = cfg.clone();
+                        let s = shutdown_rx.clone();
+                        clients.spawn(async move {
+                            let _permit = permit;
+                            serve_connection(client_pipe, svc, bc, c, s).await;
+                        });
+                    } else {
+                        // 超出 MAX_LOCAL_CLIENTS（16）：立即释放管道实例拒绝连接。
+                        drop(client_pipe);
+                    }
                 }
             }
+            if !clients.is_empty() {
+                let _ = shut.wait_for(|v| *v).await;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(30), async {
+                while clients.join_next().await.is_some() {}
+            })
+            .await;
         });
 
         Ok(Self {
@@ -964,20 +1224,51 @@ impl LocalIpcServer {
 mod tests {
     use super::*;
     use ws_proto::local::{
-        ClientKind, DeltaOp, DeltaOpKind, SnapshotChannels, SnapshotDisplays, SnapshotHealth,
-        SnapshotHosts, SnapshotTransfers,
+        ClientKind, DeltaOp, DeltaOpKind, LocalBootstrapStatus, LocalEndpointSpec, LocalLinkKind,
+        SnapshotChannels, SnapshotDisplays, SnapshotHealth, SnapshotHosts, SnapshotTransfers,
     };
     use ws_proto::wire::ids::RequestId;
     use ws_proto::wire::rpc::Delivery;
 
     struct FakeLocalService {
         seq: AtomicU64,
+        cancel_notify: Option<Arc<Notify>>,
+        cleanup_release: Option<Arc<Notify>>,
+        next_progress: Option<Arc<Notify>>,
+        last_put_endpoints: StdMutex<Option<LocalHostsPutEndpointsParams>>,
     }
 
     impl FakeLocalService {
         fn new() -> Self {
             Self {
                 seq: AtomicU64::new(1),
+                cancel_notify: None,
+                cleanup_release: None,
+                next_progress: None,
+                last_put_endpoints: StdMutex::new(None),
+            }
+        }
+
+        fn with_cancel_notify(cancel_notify: Arc<Notify>) -> Self {
+            Self {
+                cancel_notify: Some(cancel_notify),
+                ..Self::new()
+            }
+        }
+
+        #[cfg(windows)]
+        fn with_cleanup(cancel_notify: Arc<Notify>, cleanup_release: Arc<Notify>) -> Self {
+            Self {
+                cancel_notify: Some(cancel_notify),
+                cleanup_release: Some(cleanup_release),
+                ..Self::new()
+            }
+        }
+
+        fn with_next_progress(next_progress: Arc<Notify>) -> Self {
+            Self {
+                next_progress: Some(next_progress),
+                ..Self::new()
             }
         }
     }
@@ -994,6 +1285,8 @@ mod tests {
                     transfers: encode_raw(&SnapshotTransfers { items: vec![] }).unwrap(),
                     health: encode_raw(&SnapshotHealth { items: vec![] }).unwrap(),
                     clipboard: None,
+                    policies: None,
+                    events: None,
                 }
             })
         }
@@ -1009,6 +1302,16 @@ mod tests {
         ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
             Box::pin(async { Err(wire_err(ErrorCode::InvalidParams, "mock")) })
         }
+        fn hosts_put_endpoints(
+            &self,
+            params: LocalHostsPutEndpointsParams,
+        ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
+            *self
+                .last_put_endpoints
+                .lock()
+                .expect("put endpoints params") = Some(params);
+            Box::pin(async { Err(wire_err(ErrorCode::InvalidParams, "mock endpoints")) })
+        }
         fn hosts_remove(
             &self,
             _params: LocalHostsRemoveParams,
@@ -1019,7 +1322,61 @@ mod tests {
             &self,
             _params: LocalHostsCheckParams,
         ) -> BoxFuture<'_, Result<LocalHostsCheckResult, WireError>> {
-            Box::pin(async { Ok(LocalHostsCheckResult { results: vec![] }) })
+            Box::pin(async {
+                Ok(LocalHostsCheckResult {
+                    results: vec![],
+                    candidate_checked: None,
+                })
+            })
+        }
+        fn hosts_bootstrap_observed(
+            &self,
+            _params: LocalHostsBootstrapParams,
+            observer: BootstrapObserver,
+        ) -> BoxFuture<'_, Result<LocalHostsBootstrapResult, WireError>> {
+            let cancel_notify = self.cancel_notify.clone();
+            let cleanup_release = self.cleanup_release.clone();
+            let next_progress = self.next_progress.clone();
+            Box::pin(async move {
+                let _ = observer.steps.try_send(LocalBootstrapProgress {
+                    request_id: observer.request_id,
+                    bootstrap_id: "bs-fake".into(),
+                    step: 0,
+                });
+                if let Some(notify) = next_progress {
+                    notify.notified().await;
+                    let _ = observer.steps.try_send(LocalBootstrapProgress {
+                        request_id: observer.request_id,
+                        bootstrap_id: "bs-fake".into(),
+                        step: 1,
+                    });
+                }
+                let mut cancel_rx = observer.cancel.subscribe();
+                let _ = cancel_rx.wait_for(|v| *v).await;
+                if let Some(notify) = cancel_notify {
+                    notify.notify_one();
+                }
+                if let Some(release) = cleanup_release {
+                    release.notified().await;
+                }
+                Ok(LocalHostsBootstrapResult {
+                    status: LocalBootstrapStatus::Cancelled,
+                    bootstrap_id: Some("bs-fake".into()),
+                    host: None,
+                    port: None,
+                    key_type: None,
+                    sha256_fingerprint: None,
+                    known_hosts_line: None,
+                    host_id: None,
+                    pinned_spki_sha256: None,
+                    os: None,
+                    suggested_endpoints: None,
+                    suggested_listen: None,
+                    checks: None,
+                    onsite_checklist: None,
+                    steps: None,
+                })
+            })
         }
         fn channel_force(
             &self,
@@ -1214,6 +1571,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hosts_put_endpoints_dispatch_decodes_baseline_and_requires_params() {
+        let svc = FakeLocalService::new();
+        let baseline = LocalEndpointSpec {
+            id: "lan".into(),
+            priority: 4,
+            addr: "192.0.2.10:7443".into(),
+            kind_hint: LocalLinkKind::Wired,
+            via_host: None,
+            bind_local_ip: Some("192.0.2.2".into()),
+        };
+        let mut replacement = baseline.clone();
+        replacement.id = "tb".into();
+        replacement.priority = 0;
+        replacement.kind_hint = LocalLinkKind::Usb4Tb;
+        let params = LocalHostsPutEndpointsParams {
+            id: "mac-1".into(),
+            expected_spki_sha256: "ab".repeat(32),
+            expected_endpoints: vec![baseline],
+            endpoints: vec![replacement],
+        };
+        let resp = dispatch_request(
+            &svc,
+            LocalRequest {
+                request_id: RequestId::from([44u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::HostsPutEndpoints,
+                params: Some(encode_raw(&params).unwrap()),
+            },
+        )
+        .await;
+        assert_eq!(resp.method, LocalMethod::HostsPutEndpoints);
+        assert_eq!(resp.outcome.unwrap_err().code, ErrorCode::InvalidParams);
+        {
+            let captured = svc.last_put_endpoints.lock().expect("captured params");
+            let captured = captured.as_ref().expect("handler called");
+            assert_eq!(captured.id, "mac-1");
+            assert_eq!(captured.expected_spki_sha256, "ab".repeat(32));
+            assert_eq!(captured.expected_endpoints.len(), 1);
+            assert_eq!(
+                captured.expected_endpoints[0].bind_local_ip.as_deref(),
+                Some("192.0.2.2")
+            );
+            assert_eq!(captured.endpoints[0].id, "tb");
+            assert_eq!(captured.endpoints[0].priority, 0);
+        }
+
+        let missing = dispatch_request(
+            &svc,
+            LocalRequest {
+                request_id: RequestId::from([45u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::HostsPutEndpoints,
+                params: None,
+            },
+        )
+        .await;
+        assert_eq!(missing.method, LocalMethod::HostsPutEndpoints);
+        assert_eq!(missing.outcome.unwrap_err().code, ErrorCode::InvalidParams);
+    }
+
+    #[tokio::test]
     async fn subscriber_overflow_at_256_drops_deltas_sends_resync_required_and_fresh_snapshot() {
         let svc = Arc::new(FakeLocalService::new());
         let bc = StateBroadcaster::new();
@@ -1349,6 +1767,8 @@ mod tests {
                         transfers: empty.clone(),
                         health: empty,
                         clipboard: None,
+                        policies: None,
+                        events: None,
                     }
                 })
             }
@@ -1363,6 +1783,12 @@ mod tests {
                 p: LocalHostsPutParams,
             ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
                 self.inner.hosts_put(p)
+            }
+            fn hosts_put_endpoints(
+                &self,
+                p: LocalHostsPutEndpointsParams,
+            ) -> BoxFuture<'_, Result<LocalHostsPutResult, WireError>> {
+                self.inner.hosts_put_endpoints(p)
             }
             fn hosts_remove(
                 &self,
@@ -1500,6 +1926,238 @@ mod tests {
         let _ = srv_task.await;
     }
 
+    fn progress_bootstrap_params(progress: Option<bool>) -> LocalHostsBootstrapParams {
+        LocalHostsBootstrapParams {
+            ssh_target: "ssh://invalid".into(),
+            host_id: None,
+            label: None,
+            dry_run: Some(true),
+            no_sunshine_pair: None,
+            artifact_path: None,
+            confirm_host_key: None,
+            progress,
+        }
+    }
+
+    async fn hello_cli<W: AsyncWrite + Unpin>(client: &mut W) {
+        send_msg(
+            client,
+            &LocalMessage::LocalHello(LocalHello {
+                api_revision: API_REVISION,
+                client_kind: ClientKind::Cli,
+                pid: std::process::id(),
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_progress_cancel_midframe_and_same_connection_recovers() {
+        let next_progress = Arc::new(Notify::new());
+        let svc = Arc::new(FakeLocalService::with_next_progress(next_progress.clone()));
+        let bc = StateBroadcaster::new();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv_task = tokio::spawn(serve_connection(
+            server,
+            svc,
+            bc,
+            LocalIpcConfig::default(),
+            shut_rx,
+        ));
+        hello_cli(&mut client).await;
+
+        let bootstrap_id = RequestId::from([31u8; 16]);
+        send_msg(
+            &mut client,
+            &LocalMessage::Request(LocalRequest {
+                request_id: bootstrap_id,
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::HostsBootstrap,
+                params: Some(encode_raw(&progress_bootstrap_params(Some(true))).unwrap()),
+            }),
+        )
+        .await;
+        let first = tokio::time::timeout(Duration::from_secs(2), recv_msg(&mut client))
+            .await
+            .expect("expected bootstrap progress before terminal response");
+        let LocalMessage::BootstrapProgress(progress) = first else {
+            panic!("expected BootstrapProgress, got {first:?}");
+        };
+        assert_eq!(progress.request_id, bootstrap_id);
+        assert_eq!(progress.step, 0);
+
+        // 取消帧拆成两次写入：进度/响应交错不得重启或破坏已部分读取的帧。
+        let cancel_id = RequestId::from([32u8; 16]);
+        let cancel_frame = encode_frame(&LocalMessage::Request(LocalRequest {
+            request_id: cancel_id,
+            delivery: Delivery::AtLeastOnce,
+            method: LocalMethod::HostsCancelBootstrap,
+            params: None,
+        }))
+        .unwrap();
+        client.write_all(&cancel_frame[..2]).await.unwrap();
+        next_progress.notify_one();
+        let interleaved = tokio::time::timeout(Duration::from_secs(2), recv_msg(&mut client))
+            .await
+            .expect("progress must interleave while cancel frame is incomplete");
+        assert!(
+            matches!(interleaved, LocalMessage::BootstrapProgress(ref p) if p.step == 1),
+            "expected step 1 progress before frame remainder, got {interleaved:?}"
+        );
+        client.write_all(&cancel_frame[2..]).await.unwrap();
+
+        let cancel_msg = tokio::time::timeout(Duration::from_secs(2), recv_msg(&mut client))
+            .await
+            .expect("expected own cancel response");
+        let LocalMessage::Response(cancel_resp) = cancel_msg else {
+            panic!("expected cancel Response, got {cancel_msg:?}");
+        };
+        assert_eq!(cancel_resp.request_id, cancel_id);
+        let cancel_result: LocalCancelBootstrapResult =
+            decode_raw(&cancel_resp.outcome.expect("cancel outcome")).unwrap();
+        assert!(cancel_result.cancelled);
+
+        let final_msg = tokio::time::timeout(Duration::from_secs(2), recv_msg(&mut client))
+            .await
+            .expect("expected terminal bootstrap response");
+        let LocalMessage::Response(final_resp) = final_msg else {
+            panic!("expected final bootstrap Response, got {final_msg:?}");
+        };
+        assert_eq!(final_resp.request_id, bootstrap_id);
+        assert_eq!(final_resp.method, LocalMethod::HostsBootstrap);
+        let terminal: LocalHostsBootstrapResult =
+            decode_raw(&final_resp.outcome.expect("typed cancelled outcome")).unwrap();
+        assert_eq!(terminal.status, LocalBootstrapStatus::Cancelled);
+        assert_eq!(terminal.bootstrap_id.as_deref(), Some("bs-fake"));
+
+        let late_cancel_id = RequestId::from([34u8; 16]);
+        send_msg(
+            &mut client,
+            &LocalMessage::Request(LocalRequest {
+                request_id: late_cancel_id,
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::HostsCancelBootstrap,
+                params: None,
+            }),
+        )
+        .await;
+        let late_msg = tokio::time::timeout(Duration::from_secs(2), recv_msg(&mut client))
+            .await
+            .expect("late no-id cancel must receive a response");
+        let LocalMessage::Response(late_resp) = late_msg else {
+            panic!("expected late cancel Response, got {late_msg:?}");
+        };
+        assert_eq!(late_resp.request_id, late_cancel_id);
+        let late_cancel: LocalCancelBootstrapResult =
+            decode_raw(&late_resp.outcome.expect("late cancel outcome")).unwrap();
+        assert!(!late_cancel.cancelled);
+
+        send_msg(
+            &mut client,
+            &LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from([33u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::HostsList,
+                params: None,
+            }),
+        )
+        .await;
+        let normal = tokio::time::timeout(Duration::from_secs(2), recv_msg(&mut client))
+            .await
+            .expect("same connection must recover after terminal response");
+        assert!(matches!(normal, LocalMessage::Response(r) if r.outcome.is_ok()));
+
+        let _ = shut_tx.send(true);
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+    }
+
+    #[tokio::test]
+    async fn bootstrap_progress_disconnect_cancels_and_waits_for_cleanup() {
+        let cancel_seen = Arc::new(Notify::new());
+        let svc = Arc::new(FakeLocalService::with_cancel_notify(cancel_seen.clone()));
+        let bc = StateBroadcaster::new();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv_task = tokio::spawn(serve_connection(
+            server,
+            svc,
+            bc,
+            LocalIpcConfig::default(),
+            shut_rx,
+        ));
+        hello_cli(&mut client).await;
+        send_msg(
+            &mut client,
+            &LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from([41u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::HostsBootstrap,
+                params: Some(encode_raw(&progress_bootstrap_params(Some(true))).unwrap()),
+            }),
+        )
+        .await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), recv_msg(&mut client))
+                .await
+                .expect("expected initial progress"),
+            LocalMessage::BootstrapProgress(_)
+        ));
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), cancel_seen.notified())
+            .await
+            .expect("disconnect must signal cancellation to the bootstrap handler");
+        tokio::time::timeout(Duration::from_secs(2), srv_task)
+            .await
+            .expect("connection task must exit after bounded cleanup")
+            .expect("connection task must not panic");
+        let _ = shut_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_without_progress_opt_in_uses_legacy_response_only() {
+        let svc = Arc::new(FakeLocalService::new());
+        let bc = StateBroadcaster::new();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv_task = tokio::spawn(serve_connection(
+            server,
+            svc,
+            bc,
+            LocalIpcConfig::default(),
+            shut_rx,
+        ));
+        hello_cli(&mut client).await;
+        send_msg(
+            &mut client,
+            &LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from([51u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::HostsBootstrap,
+                params: Some(encode_raw(&progress_bootstrap_params(None)).unwrap()),
+            }),
+        )
+        .await;
+        let msg = tokio::time::timeout(Duration::from_secs(2), recv_msg(&mut client))
+            .await
+            .expect("legacy bootstrap must receive direct response");
+        let LocalMessage::Response(resp) = msg else {
+            panic!("legacy request must not emit progress first: {msg:?}");
+        };
+        assert_eq!(resp.method, LocalMethod::HostsBootstrap);
+        assert_eq!(
+            resp.outcome
+                .expect_err("fake legacy bootstrap is not wired")
+                .code,
+            ErrorCode::NotSupported
+        );
+        let _ = shut_tx.send(true);
+        drop(client);
+        let _ = srv_task.await;
+    }
+
     #[test]
     fn max_16_concurrent_clients_limiter_enforces_cap() {
         let limiter = ConnectionLimiter::new(MAX_LOCAL_CLIENTS);
@@ -1598,5 +2256,65 @@ mod tests {
         }
 
         server.shutdown().await;
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rog_live_named_pipe_shutdown_waits_for_bootstrap_cleanup() {
+        use crate::win32::ipc::{current_user_sid_string, test_pipe_name_for_sid};
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let sid = current_user_sid_string().expect("current SID");
+        let pipe_name = test_pipe_name_for_sid(
+            &sid,
+            &format!("shut-{}-{:016x}", std::process::id(), rand::random::<u64>()),
+        );
+        let cancel_seen = Arc::new(Notify::new());
+        let cleanup_release = Arc::new(Notify::new());
+        let svc = Arc::new(FakeLocalService::with_cleanup(
+            cancel_seen.clone(),
+            cleanup_release.clone(),
+        ));
+        let server = LocalIpcServer::start(
+            pipe_name.clone(),
+            svc,
+            StateBroadcaster::new(),
+            LocalIpcConfig::default(),
+        )
+        .expect("start shutdown-test pipe server");
+        let mut client = ClientOptions::new()
+            .open(&pipe_name)
+            .expect("open ephemeral named pipe");
+        hello_cli(&mut client).await;
+        send_msg(
+            &mut client,
+            &LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from([91u8; 16]),
+                delivery: Delivery::AtLeastOnce,
+                method: LocalMethod::HostsBootstrap,
+                params: Some(encode_raw(&progress_bootstrap_params(Some(true))).unwrap()),
+            }),
+        )
+        .await;
+        let first = tokio::time::timeout(Duration::from_secs(2), recv_msg(&mut client))
+            .await
+            .expect("expected pipe bootstrap progress");
+        assert!(matches!(first, LocalMessage::BootstrapProgress(_)));
+
+        let mut shutdown = tokio::spawn(server.shutdown());
+        tokio::time::timeout(Duration::from_secs(2), cancel_seen.notified())
+            .await
+            .expect("shutdown must cancel active bootstrap");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut shutdown)
+                .await
+                .is_err(),
+            "shutdown must wait for fake cleanup release"
+        );
+        cleanup_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), &mut shutdown)
+            .await
+            .expect("shutdown must finish after cleanup release")
+            .expect("shutdown task must not panic");
+        drop(client);
     }
 }

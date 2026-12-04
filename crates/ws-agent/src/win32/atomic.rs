@@ -147,7 +147,7 @@ mod imp {
         Ok(true)
     }
 
-    pub fn atomic_write_with_backup(path: &Path, bytes: &[u8]) -> Result<(), AtomicError> {
+    fn atomic_write(path: &Path, bytes: &[u8], backup: bool) -> Result<(), AtomicError> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -157,8 +157,7 @@ mod imp {
         let tmp = unique_tmp_path(path, "tmp")?;
         write_and_flush_tmp(&tmp, bytes)?;
 
-        // 先尝试备份当前文件（备份前可能已被另一方占用：读失败则清理 tmp 并返回，原文件不受影响）。
-        if let Err(err) = snapshot_existing_to_backup(path) {
+        if backup && let Err(err) = snapshot_existing_to_backup(path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
@@ -168,6 +167,14 @@ mod imp {
             return Err(err.into());
         }
         Ok(())
+    }
+
+    pub fn atomic_write_with_backup(path: &Path, bytes: &[u8]) -> Result<(), AtomicError> {
+        atomic_write(path, bytes, true)
+    }
+
+    pub fn atomic_write_without_backup(path: &Path, bytes: &[u8]) -> Result<(), AtomicError> {
+        atomic_write(path, bytes, false)
     }
 
     pub fn rollback_from_backup(path: &Path) -> Result<bool, AtomicError> {
@@ -192,6 +199,19 @@ pub fn atomic_write_with_backup(path: &Path, bytes: &[u8]) -> Result<(), AtomicE
     #[cfg(windows)]
     {
         imp::atomic_write_with_backup(path, bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, bytes);
+        Err(AtomicError::UnsupportedPlatform)
+    }
+}
+
+/// 原子写入目标文件但不生成 `.bak`（仅用于不得落明文备份的托管临时配置）。
+pub fn atomic_write_without_backup(path: &Path, bytes: &[u8]) -> Result<(), AtomicError> {
+    #[cfg(windows)]
+    {
+        imp::atomic_write_without_backup(path, bytes)
     }
     #[cfg(not(windows))]
     {
@@ -314,5 +334,16 @@ mod tests {
             "no temporary files may remain: {:?}",
             tmp_entries(&dir.0)
         );
+    }
+
+    #[test]
+    fn atomic_write_without_backup_overwrites_without_creating_bak() {
+        let dir = TempDir::new("no-backup");
+        let target = dir.0.join("Moonlight.ini");
+        atomic_write_without_backup(&target, b"v1").unwrap();
+        atomic_write_without_backup(&target, b"v2").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"v2");
+        assert!(!backup_path_for(&target).exists());
+        assert!(tmp_entries(&dir.0).is_empty());
     }
 }

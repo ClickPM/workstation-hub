@@ -355,6 +355,15 @@ struct CoordinatorState {
     cached_owners: HashMap<String, DerivedOwner>,
 }
 
+/// 显示器刷新结果及本次成功观测到的主机集合。
+#[derive(Clone, Debug, Default)]
+pub struct DisplayRefresh {
+    /// 本次刷新派生出的本机与远端显示器状态。
+    pub displays: Vec<LocalDisplayState>,
+    /// 本次确实完成枚举的主机；空显示器列表的成功观测也包含在内。
+    pub observed_hosts: Vec<String>,
+}
+
 /// 跨端显示器协调器。
 pub struct DisplayCoordinator {
     master_spki_hex: String,
@@ -511,6 +520,19 @@ impl DisplayCoordinator {
         &self,
         host_filter: Option<&str>,
     ) -> Result<LocalDisplayListResult, DisplayError> {
+        Ok(LocalDisplayListResult {
+            displays: self.refresh_displays(host_filter).await?.displays,
+        })
+    }
+
+    /// 刷新显示器列表，并返回本次成功观测到的主机集合。
+    ///
+    /// 全量刷新中单个远端失败会被跳过；调用方只能用 `observed_hosts`
+    /// 区分“成功观测但无显示器”与“主机不可达 / 枚举失败”，不得把未观测主机当作拔屏。
+    pub async fn refresh_displays(
+        &self,
+        host_filter: Option<&str>,
+    ) -> Result<DisplayRefresh, DisplayError> {
         let monitors = self.state.lock().await.displays.monitors.clone();
         let mut owners_by_edid: HashMap<String, DerivedOwner> = HashMap::new();
         for mon in &monitors {
@@ -519,12 +541,14 @@ impl DisplayCoordinator {
         }
 
         let mut out = Vec::new();
+        let mut observed_hosts = Vec::new();
         let include_master = host_filter.is_none() || host_filter == Some(MASTER_HOST_ID);
         if include_master {
             let local = self.local.clone();
             if let Ok(Ok(local_displays)) =
                 tokio::task::spawn_blocking(move || local.enumerate()).await
             {
+                observed_hosts.push(MASTER_HOST_ID.to_owned());
                 for d in local_displays {
                     let matched_mon = d
                         .edid_hash
@@ -567,6 +591,7 @@ impl DisplayCoordinator {
         for host_id in remote_hosts {
             match self.remote.list_displays(&host_id).await {
                 Ok(list) => {
+                    observed_hosts.push(host_id.clone());
                     for d in list {
                         let matched_mon = d.edid_hash.as_ref().and_then(|eh| {
                             monitors
@@ -608,7 +633,10 @@ impl DisplayCoordinator {
             }
         }
 
-        Ok(LocalDisplayListResult { displays: out })
+        Ok(DisplayRefresh {
+            displays: out,
+            observed_hosts,
+        })
     }
 
     /// 生成 `state_snapshot.displays` 节。

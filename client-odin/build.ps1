@@ -30,8 +30,10 @@ try {
 
     $pin = (Read-Utf8 (Join-Path $repo 'pins/upstream.json') | ConvertFrom-Json).'odin-imgui'
     $vendor = Join-Path $repo $pin.dest
-    $vendorHead = & git -C $vendor rev-parse HEAD 2>$null | Select-Object -First 1
-    if ($LASTEXITCODE -ne 0 -or -not $vendorHead) { throw 'Run scripts/fetch-imgui.sh from the repository root first' }
+    $vendorHeadLines = @(& git -C $vendor rev-parse HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0) { throw 'Run scripts/fetch-imgui.sh from the repository root first' }
+    $vendorHead = if ($vendorHeadLines.Count -gt 0) { [string]$vendorHeadLines[0] } else { '' }
+    if (-not $vendorHead) { throw 'Run scripts/fetch-imgui.sh from the repository root first' }
     if ($vendorHead.Trim() -ne $pin.commit) {
         throw "odin-imgui vendor HEAD is $vendorHead, expected $($pin.commit). Run scripts/fetch-imgui.sh from the repository root; this script does not re-fetch vendor."
     }
@@ -63,8 +65,10 @@ try {
         }
         Invoke-Checked 'git' @('clone', '--depth', '1', '--branch', $imguiTag, 'https://github.com/ocornut/imgui.git', $imgui)
     }
-    $actualImguiTag = (& git -C $imgui describe --tags --exact-match HEAD 2>$null | Select-Object -First 1)
-    if ($LASTEXITCODE -ne 0 -or $actualImguiTag.Trim() -ne $imguiTag) {
+    $actualImguiTagLines = @(& git -C $imgui describe --tags --exact-match HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0) { throw "ImGui checkout does not exactly match $imguiTag" }
+    $actualImguiTag = if ($actualImguiTagLines.Count -gt 0) { [string]$actualImguiTagLines[0] } else { '' }
+    if ($actualImguiTag.Trim() -ne $imguiTag) {
         throw "ImGui checkout does not exactly match $imguiTag"
     }
     $imguiStatus = @(& git -C $imgui status --porcelain --untracked-files=no)
@@ -78,8 +82,10 @@ try {
         }
         Invoke-Checked 'git' @('clone', '--depth', '1', '--branch', $bindingsTag, 'https://github.com/dearimgui/dear_bindings.git', $generator)
     }
-    $actualBindingsTag = (& git -C $generator describe --tags --exact-match --match $bindingsTag HEAD 2>$null | Select-Object -First 1)
-    if ($LASTEXITCODE -ne 0 -or $actualBindingsTag.Trim() -ne $bindingsTag) {
+    $actualBindingsTagLines = @(& git -C $generator describe --tags --exact-match --match $bindingsTag HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0) { throw "Dear Bindings generator checkout does not exactly match $bindingsTag" }
+    $actualBindingsTag = if ($actualBindingsTagLines.Count -gt 0) { [string]$actualBindingsTagLines[0] } else { '' }
+    if ($actualBindingsTag.Trim() -ne $bindingsTag) {
         throw "Dear Bindings generator checkout does not exactly match $bindingsTag"
     }
     $generatorStatus = @(& git -C $generator status --porcelain --untracked-files=no)
@@ -119,7 +125,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $vendor 'backends/win32/imgui_impl_win32.odin') -Destination (Join-Path $stage 'backends/win32/imgui_impl_win32.odin') -Force
 
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-    $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+    $vsLines = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+    $vs = if ($vsLines.Count -gt 0) { [string]$vsLines[0] } else { '' }
     if (-not $vs) { throw 'MSVC Build Tools installation not found' }
     $msbuild = Join-Path $vs.Trim() 'MSBuild/Current/Bin/MSBuild.exe'
     if (-not (Test-Path $msbuild)) { throw "MSBuild not found at $msbuild" }

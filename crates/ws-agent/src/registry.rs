@@ -15,10 +15,11 @@ use crate::check::{CheckOptions, check_host_endpoints, check_hosts, normalize_en
 use crate::paths::AgentPaths;
 use crate::win32::egress::Win32NetEnvironment;
 use crate::win32::watch::SelfWriteSuppressor;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 use ws_core::HostId;
@@ -32,13 +33,16 @@ use ws_proto::error_code::ErrorCode;
 use ws_proto::local::{
     LocalChannelForceResult, LocalChannelSnapshot, LocalChannelState, LocalClipboardSettingsParams,
     LocalEndpointRole, LocalEndpointSpec, LocalEndpointSummary, LocalHostSummary,
-    LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutParams, LocalHostsPutResult,
-    LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLinkKind, LocalOs, LocalTrustClient,
-    LocalTrustListResult, LocalTrustRemoveResult, SnapshotChannels, SnapshotHosts,
+    LocalHostsCheckResult, LocalHostsListResult, LocalHostsPutEndpointsParams, LocalHostsPutParams,
+    LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLinkKind, LocalOs,
+    LocalTrustClient, LocalTrustListResult, LocalTrustRemoveResult, SnapshotChannels,
+    SnapshotHosts,
 };
 use ws_proto::wire::Capability;
 use ws_proto::wire::ids::{InstanceId, SessionId};
-use ws_proto::wire::rpc::ClipOffer;
+use ws_proto::wire::rpc::{
+    ClipOffer, Delivery, HostPrivacyStatusParams, HostPrivacyStatusResult, RpcCall, RpcResult,
+};
 
 /// 注册表网络环境抽象（同时支持 Windows 实机 [`Win32NetEnvironment`] 与跨平台测试 [`ManualEnvironment`]）。
 pub trait RegistryEnvironment: NetEnvironment {
@@ -242,6 +246,7 @@ impl ClipboardLease {
 struct HostActorEntry {
     config: HostConfig,
     handle: Option<ChannelHandle>,
+    status: Option<tokio::sync::watch::Receiver<ChannelStatus>>,
     relay_task: Option<tokio::task::JoinHandle<()>>,
     event_task: Option<tokio::task::JoinHandle<()>>,
     clipboard_lease: ClipboardLease,
@@ -251,6 +256,45 @@ struct RegistryState {
     file: HostsFile,
     last_good_toml: String,
     actors: HashMap<String, HostActorEntry>,
+    host_revisions: HashMap<String, u64>,
+    next_host_revision: u64,
+    actor_generations: HashMap<String, u64>,
+    next_actor_generation: u64,
+}
+
+/// 轻量信道状态快照；用于在装饰期间复核 Hosts/Channels 仍来自同一份状态。
+#[derive(Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ChannelStateSnapshot {
+    state: ChannelState,
+    active_endpoint_id: Option<String>,
+    standby_endpoint_id: Option<String>,
+    forced_endpoint_id: Option<String>,
+}
+
+impl ChannelStateSnapshot {
+    fn from_status(status: &ChannelStatus) -> Self {
+        Self {
+            state: status.state,
+            active_endpoint_id: status.active_endpoint_id().map(ToOwned::to_owned),
+            standby_endpoint_id: status.standby_endpoint_id().map(ToOwned::to_owned),
+            forced_endpoint_id: status.forced_endpoint.clone(),
+        }
+    }
+}
+
+/// `hosts.check` 探测前的轻量依赖代次快照；所有可达主机与直接依赖边各只保存一次。
+pub struct CheckHostsRevisionSnapshot {
+    target_ids: Vec<String>,
+    host_revisions: HashMap<String, u64>,
+    direct_via_hosts: HashMap<String, Vec<String>>,
+}
+
+/// 主机行发布代际门禁结果。
+pub enum PublishOutcome {
+    Published,
+    ActorChanged,
+    RevisionStale,
 }
 
 /// 主机注册表与每主机 Actor 协调器。
@@ -290,6 +334,10 @@ impl HostRegistry {
                 file: HostsFile { hosts: Vec::new() },
                 last_good_toml,
                 actors: HashMap::new(),
+                host_revisions: HashMap::new(),
+                next_host_revision: 1,
+                actor_generations: HashMap::new(),
+                next_actor_generation: 1,
             }),
         };
         {
@@ -340,6 +388,59 @@ impl HostRegistry {
     pub async fn channel_handle(&self, host_id: &str) -> Option<ChannelHandle> {
         let st = self.state.lock().await;
         st.actors.get(host_id).and_then(|e| e.handle.clone())
+    }
+
+    /// 经当前已认证 Active 信道读取主机隐私状态；身份、启用状态或 Active 状态变化时返回未知。
+    pub async fn fetch_privacy_status(&self, host_id: &str) -> Option<HostPrivacyStatusResult> {
+        let (pin, handle, observed_status, session_id) = {
+            let st = self.state.lock().await;
+            let entry = st.actors.get(host_id)?;
+            if !entry.config.enabled {
+                return None;
+            }
+            let handle = entry.handle.as_ref()?;
+            let status = handle.status();
+            let session_id = {
+                let observed = status.borrow();
+                if observed.state != ChannelState::Active {
+                    return None;
+                }
+                observed.session_id?
+            };
+            (
+                entry.config.pinned_spki_sha256,
+                handle.clone(),
+                status,
+                session_id,
+            )
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            handle.call(
+                RpcCall::HostPrivacyStatus(HostPrivacyStatusParams {}),
+                Delivery::AtLeastOnce,
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let RpcResult::HostPrivacyStatus(privacy) = result else {
+            return None;
+        };
+        let st = self.state.lock().await;
+        let entry = st.actors.get(host_id)?;
+        if !entry.config.enabled || entry.config.pinned_spki_sha256 != pin {
+            return None;
+        }
+        let current_status = entry.handle.as_ref()?.status();
+        let current = current_status.borrow();
+        if !current_status.same_channel(&observed_status)
+            || current.state != ChannelState::Active
+            || current.session_id != Some(session_id)
+        {
+            return None;
+        }
+        Some(privacy)
     }
 
     /// 获取指定主机当前处于 [`ChannelState::Active`] 的 [`ChannelHandle`]（供业务 RPC 调用）；
@@ -497,6 +598,180 @@ impl HostRegistry {
         }
     }
 
+    /// 在注册表锁内复核主机提交代次后同步发布；用于丢弃删除或更新提交之后的过期结果。
+    pub async fn publish_if_host_revision(
+        &self,
+        host_id: &str,
+        expected_revision: u64,
+        publish: impl FnOnce(),
+    ) -> bool {
+        let st = self.state.lock().await;
+        if !st.file.hosts.iter().any(|host| host.id == host_id)
+            || st.host_revisions.get(host_id).copied().unwrap_or(0) != expected_revision
+        {
+            return false;
+        }
+        publish();
+        true
+    }
+
+    /// 在注册表状态锁内复核一组主机代次后同步发布；任一主机删除或代次变化即整体丢弃。
+    pub async fn publish_if_host_revisions(
+        &self,
+        expected_revisions: &HashMap<String, u64>,
+        publish: impl FnOnce(),
+    ) -> bool {
+        let st = self.state.lock().await;
+        for (host_id, expected_revision) in expected_revisions {
+            if !st.file.hosts.iter().any(|host| &host.id == host_id)
+                || st.host_revisions.get(host_id).copied().unwrap_or(0) != *expected_revision
+            {
+                return false;
+            }
+        }
+        publish();
+        true
+    }
+
+    /// 在单次注册表锁内同时采样主机行、信道行、结构代次与 Actor 代次。
+    /// `watch` 状态只读一次，Hosts 与 Channels 必须共享同一份 `ChannelStatus`。
+    pub async fn host_and_channel_snapshot(
+        &self,
+        host_id: &str,
+    ) -> Option<(
+        u64,
+        u64,
+        Option<ChannelStateSnapshot>,
+        LocalHostSummary,
+        LocalChannelSnapshot,
+    )> {
+        let st = self.state.lock().await;
+        let host = st.file.hosts.iter().find(|host| host.id == host_id)?;
+        let actor = st.actors.get(host_id);
+        let status = actor
+            .and_then(|actor| actor.status.as_ref())
+            .map(|status| status.borrow().clone());
+        let state_snapshot = status.as_ref().map(ChannelStateSnapshot::from_status);
+        Some((
+            st.host_revisions.get(host_id).copied().unwrap_or(0),
+            st.actor_generations.get(host_id).copied().unwrap_or(0),
+            state_snapshot,
+            build_host_summary_from_status(host, status.as_ref(), self.cfg.env.as_ref()),
+            build_channel_snapshot_from_status(host, status.as_ref()),
+        ))
+    }
+
+    /// 在注册表锁内同时复核主机结构代次、Actor 代次与装饰前信道状态后同步发布。
+    pub async fn publish_if_host_and_actor_match(
+        &self,
+        host_id: &str,
+        expected_rev: u64,
+        expected_actor_gen: u64,
+        expected_status: Option<&ChannelStateSnapshot>,
+        publish: impl FnOnce(),
+    ) -> PublishOutcome {
+        let st = self.state.lock().await;
+        if !st.file.hosts.iter().any(|host| host.id == host_id)
+            || st.host_revisions.get(host_id).copied().unwrap_or(0) != expected_rev
+        {
+            return PublishOutcome::RevisionStale;
+        }
+        if st.actor_generations.get(host_id).copied().unwrap_or(0) != expected_actor_gen {
+            return PublishOutcome::ActorChanged;
+        }
+        let current_status_guard = st
+            .actors
+            .get(host_id)
+            .and_then(|actor| actor.status.as_ref())
+            .map(|status| status.borrow());
+        let current_snapshot = current_status_guard
+            .as_deref()
+            .map(ChannelStateSnapshot::from_status);
+        if expected_status != current_snapshot.as_ref() {
+            return PublishOutcome::ActorChanged;
+        }
+        publish();
+        // 复核与发布期间持有 watch 读守卫，阻塞同一 Actor 的 status_tx.send，避免旧 Active 覆盖新离线态。
+        drop(current_status_guard);
+        PublishOutcome::Published
+    }
+
+    /// 在注册表状态锁内逐主机复核自身及全部 `via_host` 依赖代次，只把仍匹配的主机交给发布闭包。
+    pub async fn publish_for_matching_host_revisions(
+        &self,
+        expected: &CheckHostsRevisionSnapshot,
+        publish: impl FnOnce(&HashSet<String>),
+    ) {
+        let st = self.state.lock().await;
+        let current_ids: HashSet<&str> =
+            st.file.hosts.iter().map(|host| host.id.as_str()).collect();
+        let mut stale = HashSet::new();
+        let mut pending = VecDeque::new();
+        for (host_id, expected_revision) in &expected.host_revisions {
+            let host_id = host_id.as_str();
+            if !current_ids.contains(host_id)
+                || st.host_revisions.get(host_id).copied().unwrap_or(0) != *expected_revision
+            {
+                stale.insert(host_id);
+                pending.push_back(host_id);
+            }
+        }
+
+        let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (dependent, via_hosts) in &expected.direct_via_hosts {
+            for via_host in via_hosts {
+                dependents
+                    .entry(via_host.as_str())
+                    .or_default()
+                    .push(dependent.as_str());
+            }
+        }
+        while let Some(host_id) = pending.pop_front() {
+            if let Some(direct_dependents) = dependents.get(host_id) {
+                for dependent in direct_dependents {
+                    if stale.insert(dependent) {
+                        pending.push_back(dependent);
+                    }
+                }
+            }
+        }
+
+        let matching: HashSet<String> = expected
+            .target_ids
+            .iter()
+            .filter(|host_id| {
+                current_ids.contains(host_id.as_str()) && !stale.contains(host_id.as_str())
+            })
+            .cloned()
+            .collect();
+        publish(&matching);
+    }
+
+    /// 剪贴板行发布的代际守卫：同时比对主机提交代次与 actor 租约。
+    pub async fn publish_clipboard_if_host_revision(
+        &self,
+        host_id: &str,
+        expected_revision: u64,
+        observed: Option<&ClipboardLease>,
+        publish: impl FnOnce(),
+    ) {
+        let st = self.state.lock().await;
+        if !st.file.hosts.iter().any(|host| host.id == host_id)
+            || st.host_revisions.get(host_id).copied().unwrap_or(0) != expected_revision
+        {
+            return;
+        }
+        let current = st.actors.get(host_id).map(|e| &e.clipboard_lease);
+        let matches = match (current, observed) {
+            (Some(c), Some(o)) => c.same(o),
+            (None, None) => true,
+            _ => false,
+        };
+        if matches {
+            publish();
+        }
+    }
+
     /// 更新已存在受信任主机的端点、标签或启停状态（`hosts.put`，04 § 二）。
     ///
     /// 严禁通过本接口凭空新增未信任主机或修改 `pinned_spki_sha256`。
@@ -504,6 +779,16 @@ impl HostRegistry {
         &self,
         params: LocalHostsPutParams,
     ) -> Result<LocalHostsPutResult, RegistryError> {
+        self.put_host_with_revision(params)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// `put_host` 的内部变体：返回本次提交的主机代次，供发布层丢弃过期结果。
+    pub async fn put_host_with_revision(
+        &self,
+        params: LocalHostsPutParams,
+    ) -> Result<(LocalHostsPutResult, u64), RegistryError> {
         let new_endpoints = parse_local_endpoints(&params.endpoints)?;
 
         // 先在锁内构造候选配置并完成全量 Schema 校验（不提前持锁做网络探测）。
@@ -579,10 +864,169 @@ impl HostRegistry {
             st.actors.get(&host_id),
             self.cfg.env.as_ref(),
         );
-        Ok(LocalHostsPutResult {
-            host: summary,
-            checks: check_res.endpoints,
-        })
+        let revision = st.host_revisions.get(&host_id).copied().unwrap_or(0);
+        Ok((
+            LocalHostsPutResult {
+                host: summary,
+                checks: check_res.endpoints,
+            },
+            revision,
+        ))
+    }
+
+    /// 按打开表单时的 SPKI / 端点基线更新已启用主机的端点表。
+    ///
+    /// `expected_*` 只用于检测并发修改，绝不替换信任锚。探测在锁外进行，且只使用
+    /// 候选端点各自的显式绑定；提交前再次核对基线，避免把旧身份或旧端点表的
+    /// 探测结果写回最新配置。
+    pub async fn put_host_endpoints(
+        &self,
+        params: LocalHostsPutEndpointsParams,
+    ) -> Result<LocalHostsPutResult, RegistryError> {
+        self.put_host_endpoints_with_revision(params)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// `put_host_endpoints` 的内部变体：返回本次提交的主机代次。
+    pub async fn put_host_endpoints_with_revision(
+        &self,
+        params: LocalHostsPutEndpointsParams,
+    ) -> Result<(LocalHostsPutResult, u64), RegistryError> {
+        if params.expected_spki_sha256.len() != 64
+            || !params
+                .expected_spki_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(RegistryError::InvalidParams(
+                "expected_spki_sha256 must be 64 lowercase hex characters".into(),
+            ));
+        }
+        if params.expected_endpoints.len() > 32 {
+            return Err(RegistryError::InvalidParams(
+                "expected_endpoints supports at most 32 entries".into(),
+            ));
+        }
+        if !(1..=32).contains(&params.endpoints.len()) {
+            return Err(RegistryError::InvalidParams(
+                "endpoints requires 1 to 32 entries".into(),
+            ));
+        }
+
+        let expected_endpoints = parse_local_endpoints(&params.expected_endpoints)?;
+        let new_endpoints = parse_local_endpoints(&params.endpoints)?;
+        let expected_spki = params.expected_spki_sha256;
+
+        // 首次取锁：验证目标与打开表单时的基线，并构造仅替换端点的候选配置。
+        let (host_id, pinned_spki, original_os) = {
+            let st = self.state.lock().await;
+            let current = st
+                .file
+                .hosts
+                .iter()
+                .find(|h| h.id == params.id)
+                .ok_or_else(|| RegistryError::InvalidParams("target host does not exist".into()))?;
+            if !current.enabled {
+                return Err(RegistryError::InvalidParams(
+                    "target host must be enabled".into(),
+                ));
+            }
+            if current.pinned_spki_sha256.to_string() != expected_spki {
+                return Err(RegistryError::InvalidParams(
+                    "host SPKI does not match the opened baseline".into(),
+                ));
+            }
+            if !endpoint_tables_equal(&current.endpoints, &expected_endpoints) {
+                return Err(RegistryError::InvalidParams(
+                    "host endpoints do not match the opened baseline".into(),
+                ));
+            }
+
+            let mut candidate = st.file.clone();
+            let target = candidate
+                .hosts
+                .iter_mut()
+                .find(|h| h.id == params.id)
+                .expect("target host checked above");
+            target.endpoints.clone_from(&new_endpoints);
+            let host_id = target.id.clone();
+            let pinned_spki = HostId::from_bytes(*target.pinned_spki_sha256.as_bytes());
+            let original_os = target.os;
+            let _ = validate_and_serialize(&candidate)?;
+            (host_id, pinned_spki, original_os)
+        };
+
+        // 探测不登记临时绑定：check_host_endpoints 直接使用每个端点的 bind_local_ip。
+        // 不可达只影响随响应返回的诊断，不阻断保存，也不作为成功证据。
+        let check_res = check_host_endpoints(
+            &host_id,
+            pinned_spki,
+            &new_endpoints,
+            &self.cfg.identity,
+            self.cfg.env.clone(),
+            &self.cfg.check_options,
+        )
+        .await;
+
+        // 提交前二次取锁：只把端点应用到仍与打开时基线一致的最新配置上。
+        let mut st = self.state.lock().await;
+        let current = st
+            .file
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .ok_or_else(|| RegistryError::InvalidParams("target host no longer exists".into()))?;
+        if !current.enabled {
+            return Err(RegistryError::InvalidParams(
+                "target host was disabled during probe".into(),
+            ));
+        }
+        if current.os != original_os {
+            return Err(RegistryError::InvalidParams(
+                "host OS changed during probe".into(),
+            ));
+        }
+        if current.pinned_spki_sha256.to_string() != expected_spki {
+            return Err(RegistryError::InvalidParams(
+                "host SPKI changed during probe".into(),
+            ));
+        }
+        if !endpoint_tables_equal(&current.endpoints, &expected_endpoints) {
+            return Err(RegistryError::InvalidParams(
+                "host endpoints changed during probe".into(),
+            ));
+        }
+
+        let mut final_file = st.file.clone();
+        let target = final_file
+            .hosts
+            .iter_mut()
+            .find(|h| h.id == host_id)
+            .expect("target host checked above");
+        target.endpoints.clone_from(&new_endpoints);
+        let serialized = validate_and_serialize(&final_file)?;
+        self.write_hosts_toml(&serialized).await?;
+        st.last_good_toml = serialized;
+        self.reconcile_locked(&mut st, final_file).await;
+
+        let summary = build_host_summary(
+            st.file
+                .hosts
+                .iter()
+                .find(|h| h.id == host_id)
+                .expect("updated host"),
+            st.actors.get(&host_id),
+            self.cfg.env.as_ref(),
+        );
+        let revision = st.host_revisions.get(&host_id).copied().unwrap_or(0);
+        Ok((
+            LocalHostsPutResult {
+                host: summary,
+                checks: check_res.endpoints,
+            },
+            revision,
+        ))
     }
 
     /// 移除已注册主机（`hosts.remove`）。
@@ -609,22 +1053,60 @@ impl HostRegistry {
         Ok(LocalHostsRemoveResult { removed: true })
     }
 
-    /// 并发诊断全部或指定主机端点（`hosts.check`）。
-    pub async fn check_hosts(
+    /// 并发诊断全部或指定主机端点（`hosts.check`），同时返回探测前每台主机自身及全部传递 `via_host` 依赖的代次。
+    pub async fn check_hosts_with_revisions(
         &self,
         host_id: Option<&str>,
-    ) -> Result<LocalHostsCheckResult, RegistryError> {
-        let targets: Vec<HostConfig> = {
+    ) -> Result<(LocalHostsCheckResult, CheckHostsRevisionSnapshot), RegistryError> {
+        let (targets, revisions) = {
             let st = self.state.lock().await;
-            match host_id {
+            let targets: Vec<HostConfig> = match host_id {
                 Some(id) => {
-                    let Some(h) = st.file.hosts.iter().find(|h| h.id == id) else {
+                    let Some(host) = st.file.hosts.iter().find(|host| host.id == id) else {
                         return Err(RegistryError::HostNotFound(id.to_owned()));
                     };
-                    vec![h.clone()]
+                    vec![host.clone()]
                 }
                 None => st.file.hosts.clone(),
+            };
+            let by_id: HashMap<&str, &HostConfig> = st
+                .file
+                .hosts
+                .iter()
+                .map(|host| (host.id.as_str(), host))
+                .collect();
+            let mut host_revisions = HashMap::new();
+            let mut direct_via_hosts = HashMap::new();
+            let mut visited = HashSet::new();
+            let mut pending: Vec<&str> = targets.iter().map(|host| host.id.as_str()).collect();
+            while let Some(required_id) = pending.pop() {
+                if !visited.insert(required_id) {
+                    continue;
+                }
+                host_revisions.insert(
+                    required_id.to_owned(),
+                    st.host_revisions.get(required_id).copied().unwrap_or(0),
+                );
+                let mut direct = Vec::new();
+                let mut direct_seen = HashSet::new();
+                if let Some(required_host) = by_id.get(required_id) {
+                    for endpoint in &required_host.endpoints {
+                        if let Some(via_host) = endpoint.via_host.as_deref()
+                            && direct_seen.insert(via_host)
+                        {
+                            direct.push(via_host.to_owned());
+                            pending.push(via_host);
+                        }
+                    }
+                }
+                direct_via_hosts.insert(required_id.to_owned(), direct);
             }
+            let snapshot = CheckHostsRevisionSnapshot {
+                target_ids: targets.iter().map(|host| host.id.clone()).collect(),
+                host_revisions,
+                direct_via_hosts,
+            };
+            (targets, snapshot)
         };
         let results = check_hosts(
             &targets,
@@ -633,7 +1115,76 @@ impl HostRegistry {
             &self.cfg.check_options,
         )
         .await;
-        Ok(LocalHostsCheckResult { results })
+        Ok((
+            LocalHostsCheckResult {
+                results,
+                candidate_checked: None,
+            },
+            revisions,
+        ))
+    }
+
+    /// 并发诊断全部或指定主机端点（`hosts.check`）。
+    pub async fn check_hosts(
+        &self,
+        host_id: Option<&str>,
+    ) -> Result<LocalHostsCheckResult, RegistryError> {
+        Ok(self.check_hosts_with_revisions(host_id).await?.0)
+    }
+
+    /// Authenticated, read-only probe of an unsaved endpoint list.
+    pub async fn check_candidate_endpoints(
+        &self,
+        host_id: &str,
+        specs: &[LocalEndpointSpec],
+    ) -> Result<LocalHostsCheckResult, RegistryError> {
+        if !(1..=32).contains(&specs.len()) {
+            return Err(RegistryError::InvalidParams(
+                "candidate_endpoints requires 1 to 32 entries".into(),
+            ));
+        }
+        let endpoints = parse_local_endpoints(specs)?;
+        let (pin, os) = {
+            let st = self.state.lock().await;
+            let mut proposed = st.file.clone();
+            let target = proposed
+                .hosts
+                .iter_mut()
+                .find(|h| h.id == host_id && h.enabled)
+                .ok_or_else(|| {
+                    RegistryError::InvalidParams(
+                        "candidate probe requires an enabled configured host".into(),
+                    )
+                })?;
+            target.endpoints.clone_from(&endpoints);
+            let identity = (target.pinned_spki_sha256, target.os);
+            validate_and_serialize(&proposed)?;
+            identity
+        };
+        let result = check_host_endpoints(
+            host_id,
+            HostId::from_bytes(*pin.as_bytes()),
+            &endpoints,
+            &self.cfg.identity,
+            self.cfg.env.clone(),
+            &self.cfg.check_options,
+        )
+        .await;
+        let st = self.state.lock().await;
+        if !st
+            .file
+            .hosts
+            .iter()
+            .any(|h| h.id == host_id && h.enabled && h.pinned_spki_sha256 == pin && h.os == os)
+        {
+            return Err(RegistryError::InvalidParams(
+                "candidate probe host changed; retry".into(),
+            ));
+        }
+        Ok(LocalHostsCheckResult {
+            results: vec![result],
+            candidate_checked: Some(true),
+        })
     }
 
     /// 全部主机配置、活跃信道句柄与剪贴板租约快照（同一状态锁内克隆，供剪贴板协调器）。
@@ -826,6 +1377,13 @@ impl HostRegistry {
 
     async fn reconcile_locked(&self, st: &mut RegistryState, new_file: HostsFile) -> ReloadOutcome {
         let new_ids: HashSet<String> = new_file.hosts.iter().map(|h| h.id.clone()).collect();
+        let old_hosts: HashMap<String, HostConfig> = st
+            .file
+            .hosts
+            .iter()
+            .cloned()
+            .map(|host| (host.id.clone(), host))
+            .collect();
         let old_ids: Vec<String> = st.actors.keys().cloned().collect();
 
         let mut added = Vec::new();
@@ -845,6 +1403,8 @@ impl HostRegistry {
                 entry.clipboard_lease.invalidate();
                 stop_actor_entry(entry).await;
                 self.cfg.env.set_host_up(&id, false);
+                bump_actor_generation(st, &id);
+                st.actor_generations.remove(&id);
                 removed.push(id);
             }
         }
@@ -915,14 +1475,28 @@ impl HostRegistry {
                 }
                 let new_entry = self.spawn_actor_entry(host.clone());
                 st.actors.insert(host.id.clone(), new_entry);
+                bump_actor_generation(st, &host.id);
                 updated.push(host.id.clone());
             } else {
                 let entry = self.spawn_actor_entry(host.clone());
                 st.actors.insert(host.id.clone(), entry);
+                bump_actor_generation(st, &host.id);
                 added.push(host.id.clone());
             }
         }
 
+        for host in &new_file.hosts {
+            if old_hosts
+                .get(&host.id)
+                .is_none_or(|old| !same_host_structure(old, host))
+            {
+                bump_host_revision(st, &host.id);
+            }
+        }
+        st.host_revisions
+            .retain(|host_id, _| new_ids.contains(host_id));
+        st.actor_generations
+            .retain(|host_id, _| new_ids.contains(host_id));
         st.file = new_file;
         ReloadOutcome::Applied {
             added,
@@ -946,6 +1520,7 @@ impl HostRegistry {
             return HostActorEntry {
                 config: host,
                 handle: None,
+                status: None,
                 relay_task: None,
                 event_task: None,
                 clipboard_lease: ClipboardLease::new(),
@@ -1051,12 +1626,35 @@ impl HostRegistry {
 
         HostActorEntry {
             config: host,
+            status: Some(handle.status()),
             handle: Some(handle),
             relay_task: Some(relay_task),
             event_task: Some(event_task),
             clipboard_lease: ClipboardLease::new(),
         }
     }
+}
+
+fn same_host_structure(left: &HostConfig, right: &HostConfig) -> bool {
+    left.id == right.id
+        && left.label == right.label
+        && left.os == right.os
+        && left.enabled == right.enabled
+        && left.pinned_spki_sha256 == right.pinned_spki_sha256
+        && left.ssh_bootstrap_target == right.ssh_bootstrap_target
+        && left.endpoints == right.endpoints
+}
+
+fn bump_host_revision(st: &mut RegistryState, host_id: &str) {
+    let revision = st.next_host_revision;
+    st.next_host_revision = st.next_host_revision.saturating_add(1);
+    st.host_revisions.insert(host_id.to_owned(), revision);
+}
+
+fn bump_actor_generation(st: &mut RegistryState, host_id: &str) {
+    let generation = st.next_actor_generation;
+    st.next_actor_generation = st.next_actor_generation.saturating_add(1);
+    st.actor_generations.insert(host_id.to_owned(), generation);
 }
 
 async fn stop_actor_entry(entry: HostActorEntry) {
@@ -1109,6 +1707,17 @@ fn parse_local_endpoints(
     Ok(out)
 }
 
+fn endpoint_tables_equal(current: &[EndpointConfig], expected: &[EndpointConfig]) -> bool {
+    if current.len() != expected.len() {
+        return false;
+    }
+    let mut current = current.to_vec();
+    let mut expected = expected.to_vec();
+    current.sort_by_key(|ep| ep.priority);
+    expected.sort_by_key(|ep| ep.priority);
+    current == expected
+}
+
 fn validate_and_serialize(file: &HostsFile) -> Result<String, RegistryError> {
     let serialized = file
         .to_toml_string()
@@ -1135,16 +1744,22 @@ fn build_host_summary(
     env: &dyn NetEnvironment,
 ) -> LocalHostSummary {
     let status = actor
-        .and_then(|a| a.handle.as_ref())
-        .map(|h| h.status().borrow().clone());
-    let state = map_channel_state(host.enabled, status.as_ref());
-    let active_endpoint_id = status
-        .as_ref()
-        .and_then(|s| s.active_endpoint_id().map(ToOwned::to_owned));
-    let standby_endpoint_id = status
-        .as_ref()
-        .and_then(|s| s.standby_endpoint_id().map(ToOwned::to_owned));
+        .and_then(|actor| actor.status.as_ref())
+        .map(|status| status.borrow().clone());
+    build_host_summary_from_status(host, status.as_ref(), env)
+}
 
+fn build_host_summary_from_status(
+    host: &HostConfig,
+    status: Option<&ChannelStatus>,
+    env: &dyn NetEnvironment,
+) -> LocalHostSummary {
+    let state = map_channel_state(host.enabled, status);
+
+    let active_endpoint_id =
+        status.and_then(|status| status.active_endpoint_id().map(ToOwned::to_owned));
+    let standby_endpoint_id =
+        status.and_then(|status| status.standby_endpoint_id().map(ToOwned::to_owned));
     let endpoints = host
         .endpoints
         .iter()
@@ -1200,30 +1815,36 @@ fn build_channel_snapshot(
     actor: Option<&HostActorEntry>,
 ) -> LocalChannelSnapshot {
     let status = actor
-        .and_then(|a| a.handle.as_ref())
-        .map(|h| h.status().borrow().clone());
-    let state = map_channel_state(host.enabled, status.as_ref());
-    let active_kind = status.as_ref().and_then(|s| {
-        s.active
-            .and_then(|i| s.endpoints.get(i))
-            .map(|e| LocalLinkKind::from(e.kind))
+        .and_then(|actor| actor.status.as_ref())
+        .map(|status| status.borrow().clone());
+    build_channel_snapshot_from_status(host, status.as_ref())
+}
+
+fn build_channel_snapshot_from_status(
+    host: &HostConfig,
+    status: Option<&ChannelStatus>,
+) -> LocalChannelSnapshot {
+    let state = map_channel_state(host.enabled, status);
+    let active_kind = status.and_then(|status| {
+        status
+            .active
+            .and_then(|index| status.endpoints.get(index))
+            .map(|endpoint| LocalLinkKind::from(endpoint.kind))
     });
     LocalChannelSnapshot {
         host_id: host.id.clone(),
         state,
         active_endpoint_id: status
-            .as_ref()
-            .and_then(|s| s.active_endpoint_id().map(ToOwned::to_owned)),
+            .and_then(|status| status.active_endpoint_id().map(ToOwned::to_owned)),
         standby_endpoint_id: status
-            .as_ref()
-            .and_then(|s| s.standby_endpoint_id().map(ToOwned::to_owned)),
-        forced_endpoint_id: status.as_ref().and_then(|s| s.forced_endpoint.clone()),
+            .and_then(|status| status.standby_endpoint_id().map(ToOwned::to_owned)),
+        forced_endpoint_id: status.and_then(|status| status.forced_endpoint.clone()),
         active_kind,
         rtt_ms: None,
     }
 }
 
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(windows)]
     {
         crate::win32::atomic::atomic_write_with_backup(path, bytes).map_err(|e| e.to_string())
@@ -1260,7 +1881,8 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
-    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex as StdMutex};
     use std::time::{Duration, Instant};
     use ws_core::server::{PeerInfo, ServerConfig, ServiceHandler, serve};
     use ws_core::tls::TrustStore;
@@ -1270,6 +1892,89 @@ mod tests {
 
     struct LeaseTrackerHandler {
         lease_ttls: StdMutex<Vec<Duration>>,
+    }
+
+    struct BlockingProbeEnvironment {
+        inner: ManualEnvironment,
+        armed: AtomicBool,
+        gate: StdMutex<(bool, bool)>,
+        gate_cv: Condvar,
+        register_calls: AtomicUsize,
+    }
+
+    impl BlockingProbeEnvironment {
+        fn new() -> Self {
+            Self {
+                inner: ManualEnvironment::new(),
+                armed: AtomicBool::new(false),
+                gate: StdMutex::new((false, false)),
+                gate_cv: Condvar::new(),
+                register_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn arm(&self) {
+            *self.gate.lock().unwrap() = (false, false);
+            self.armed.store(true, Ordering::SeqCst);
+        }
+
+        fn entered(&self) -> bool {
+            self.gate.lock().unwrap().0
+        }
+
+        fn release(&self) {
+            self.armed.store(false, Ordering::SeqCst);
+            self.gate.lock().unwrap().1 = true;
+            self.gate_cv.notify_all();
+        }
+    }
+
+    impl NetEnvironment for BlockingProbeEnvironment {
+        fn egress(&self, remote: SocketAddr) -> ws_core::channel::Egress {
+            self.inner.egress(remote)
+        }
+
+        fn egress_with_bind(
+            &self,
+            remote: SocketAddr,
+            bind: Option<IpAddr>,
+        ) -> ws_core::channel::Egress {
+            if self.armed.load(Ordering::SeqCst) && remote.port() == 17443 {
+                let mut gate = self.gate.lock().unwrap();
+                gate.0 = true;
+                self.gate_cv.notify_all();
+                while !gate.1 {
+                    gate = self.gate_cv.wait(gate).unwrap();
+                }
+            }
+            self.inner.egress_with_bind(remote, bind)
+        }
+
+        fn host_up(&self, host: &str) -> bool {
+            self.inner.host_up(host)
+        }
+
+        fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+            self.inner.changes()
+        }
+    }
+
+    impl RegistryEnvironment for BlockingProbeEnvironment {
+        fn register_bind_ip(&self, remote: SocketAddr, bind_local_ip: Option<IpAddr>) {
+            self.register_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.register_bind_ip(remote, bind_local_ip);
+        }
+
+        fn set_host_up(&self, host_id: &str, up: bool) {
+            self.inner.set_host_up(host_id, up);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ProbeRaceMutation {
+        Endpoints,
+        Spki,
+        Os,
     }
 
     impl Default for LeaseTrackerHandler {
@@ -1346,6 +2051,207 @@ mod tests {
         .await
         .unwrap();
         (srv_id, handler, srv)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_holds_watch_read_guard_until_sync_closure_returns() {
+        // 并发烟测：发布 closure 执行期间，另一线程的 watch 写入不应完成；
+        // 发布返回后该写入应解除阻塞并生效。这里不证明与 OS 调度无关的写锁竞争顺序。
+        let (root, paths) = temp_paths("publish-watch-guard");
+        let mut host = upsert_host([7; 32], Os::Linux);
+        host.enabled = true;
+        std::fs::write(
+            paths.hosts_toml(),
+            HostsFile { hosts: vec![host] }.to_toml_string().unwrap(),
+        )
+        .unwrap();
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths,
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+        let initial_status = reg
+            .state
+            .lock()
+            .await
+            .actors
+            .get("mac")
+            .and_then(|actor| actor.handle.as_ref())
+            .map(|handle| handle.status().borrow().clone())
+            .expect("enabled host actor status");
+        let (status_tx, status_rx) = tokio::sync::watch::channel(initial_status);
+        {
+            let mut st = reg.state.lock().await;
+            st.actors.get_mut("mac").expect("enabled host actor").status = Some(status_rx.clone());
+        }
+        let (revision, actor_generation, expected_status, _, _) =
+            reg.host_and_channel_snapshot("mac").await.unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<()>();
+        let mut disconnected = status_rx.borrow().clone();
+        disconnected.state = ChannelState::Disconnected;
+        let mut sender = None;
+        let outcome = reg
+            .publish_if_host_and_actor_match(
+                "mac",
+                revision,
+                actor_generation,
+                expected_status.as_ref(),
+                || {
+                    sender = Some(std::thread::spawn({
+                        let started_tx = started_tx.clone();
+                        let sent_tx = sent_tx.clone();
+                        move || {
+                            started_tx.send(()).unwrap();
+                            let _ = status_tx.send(disconnected);
+                            sent_tx.send(()).unwrap();
+                        }
+                    }));
+                    started_rx.recv().expect("sender thread must start");
+                    assert!(
+                        sent_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+                        "concurrent smoke test: status write must not complete while publish closure is running"
+                    );
+                },
+            )
+            .await;
+        assert!(matches!(outcome, PublishOutcome::Published));
+        sent_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("concurrent smoke test: status write must unblock after publish returns");
+        sender
+            .expect("status sender thread")
+            .join()
+            .expect("status sender thread must finish");
+        assert_eq!(
+            status_rx.borrow().state,
+            ChannelState::Disconnected,
+            "concurrent smoke test: status write must take effect after publish returns"
+        );
+
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn check_hosts_revision_snapshot_propagates_transitive_staleness() {
+        let (root, paths) = temp_paths("transitive-check-revisions");
+        let mut hosts = Vec::new();
+        for (index, id) in ["arch", "mac", "linux", "workstation"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut host = upsert_host([index as u8 + 1; 32], Os::Linux);
+            host.id = id.into();
+            host.endpoints[0].via_host = match id {
+                "arch" => Some("mac".into()),
+                "mac" => Some("linux".into()),
+                _ => None,
+            };
+            hosts.push(host);
+        }
+        std::fs::write(
+            paths.hosts_toml(),
+            HostsFile { hosts }.to_toml_string().unwrap(),
+        )
+        .unwrap();
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths,
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+
+        let (_, snapshot) = reg.check_hosts_with_revisions(None).await.unwrap();
+        let mut target_ids = snapshot.target_ids.clone();
+        target_ids.sort();
+        assert_eq!(target_ids, ["arch", "linux", "mac", "workstation"]);
+        assert_eq!(snapshot.host_revisions.len(), 4);
+        assert_eq!(snapshot.direct_via_hosts.len(), 4);
+        assert_eq!(snapshot.direct_via_hosts["arch"], ["mac"]);
+        assert_eq!(snapshot.direct_via_hosts["mac"], ["linux"]);
+        assert!(snapshot.direct_via_hosts["linux"].is_empty());
+        assert!(snapshot.direct_via_hosts["workstation"].is_empty());
+
+        let mut linux = reg.get_host_config("linux").await.unwrap();
+        linux.label = "Linux changed".into();
+        reg.upsert_trusted_host(linux).await.unwrap();
+        let mut matching = None;
+        reg.publish_for_matching_host_revisions(&snapshot, |matching_ids| {
+            matching = Some(matching_ids.clone());
+        })
+        .await;
+        assert_eq!(
+            matching.expect("publish callback"),
+            HashSet::from(["workstation".to_owned()]),
+            "changing linux must invalidate linux, mac, and transitive dependent arch only"
+        );
+
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn check_hosts_revision_snapshot_is_linear_for_long_dependency_chain() {
+        const HOST_COUNT: usize = 64;
+        let (root, paths) = temp_paths("linear-check-revisions");
+        let mut hosts = Vec::with_capacity(HOST_COUNT);
+        for index in 0..HOST_COUNT {
+            let mut host = upsert_host([index as u8 + 1; 32], Os::Linux);
+            host.id = format!("host-{index:02}");
+            host.ssh_bootstrap_target = host.id.clone();
+            if index > 0 {
+                host.endpoints[0].via_host = Some(format!("host-{:02}", index - 1));
+            }
+            hosts.push(host);
+        }
+        std::fs::write(
+            paths.hosts_toml(),
+            HostsFile { hosts }.to_toml_string().unwrap(),
+        )
+        .unwrap();
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths,
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+
+        let (_, snapshot) = reg.check_hosts_with_revisions(None).await.unwrap();
+        assert_eq!(snapshot.target_ids.len(), HOST_COUNT);
+        assert_eq!(snapshot.host_revisions.len(), HOST_COUNT);
+        assert_eq!(snapshot.direct_via_hosts.len(), HOST_COUNT);
+        assert_eq!(
+            snapshot
+                .direct_via_hosts
+                .values()
+                .map(Vec::len)
+                .sum::<usize>(),
+            HOST_COUNT - 1,
+            "the snapshot must store each dependency edge once, not every transitive closure"
+        );
+
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -1467,6 +2373,302 @@ mod tests {
         srv_a.shutdown().await;
         srv_b.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hosts_put_endpoints_hot_updates_only_target_and_atomically_persists() {
+        let (root, paths) = temp_paths("put-endpoints-hot");
+        let client_id = Identity::generate().unwrap();
+        let (srv_id, _handler, srv) = start_test_server(&client_id, 2).await;
+
+        let mut host = upsert_host(*srv_id.host_id().as_bytes(), Os::Macos);
+        host.enabled = true;
+        host.endpoints = vec![EndpointConfig {
+            id: "lan".into(),
+            priority: 0,
+            addr: srv.local_addrs()[0],
+            kind_hint: LinkKind::Wired,
+            via_host: None,
+            bind_local_ip: None,
+        }];
+        let mut other = upsert_host([9; 32], Os::Linux);
+        other.id = "other".into();
+        other.label = "Other".into();
+        let initial = HostsFile {
+            hosts: vec![host.clone(), other.clone()],
+        };
+        std::fs::write(paths.hosts_toml(), initial.to_toml_string().unwrap()).unwrap();
+
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths: paths.clone(),
+            identity: client_id,
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+        let handle = reg.channel_handle("mac").await.unwrap();
+        wait_for(|| handle.status().borrow().state == ChannelState::Active).await;
+
+        let new_endpoints = vec![
+            EndpointConfig {
+                id: "lan".into(),
+                priority: 0,
+                addr: srv.local_addrs()[0],
+                kind_hint: LinkKind::Wired,
+                via_host: None,
+                bind_local_ip: None,
+            },
+            EndpointConfig {
+                id: "tb".into(),
+                priority: 1,
+                addr: srv.local_addrs()[1],
+                kind_hint: LinkKind::Usb4Tb,
+                via_host: None,
+                bind_local_ip: None,
+            },
+        ];
+        let result = reg
+            .put_host_endpoints(put_endpoints_params(&host, &new_endpoints))
+            .await
+            .expect("put endpoints");
+        assert_eq!(result.host.id, "mac");
+        assert_eq!(result.host.endpoints.len(), 2);
+        assert_eq!(result.checks.len(), 2);
+        wait_for(|| handle.status().borrow().standby_endpoint_id() == Some("tb")).await;
+
+        let stored =
+            HostsFile::from_toml_str(&std::fs::read_to_string(paths.hosts_toml()).unwrap())
+                .unwrap();
+        let stored_host = stored.hosts.iter().find(|h| h.id == "mac").unwrap();
+        assert_eq!(stored_host.label, host.label);
+        assert_eq!(stored_host.os, host.os);
+        assert_eq!(stored_host.enabled, host.enabled);
+        assert_eq!(stored_host.pinned_spki_sha256, host.pinned_spki_sha256);
+        assert_eq!(stored_host.endpoints, new_endpoints);
+        assert_eq!(
+            stored.hosts.iter().find(|h| h.id == "other").unwrap(),
+            &other
+        );
+        assert!(crate::win32::atomic::backup_path_for(&paths.hosts_toml()).exists());
+
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hosts_put_endpoints_rejects_invalid_baselines_identity_and_limits_without_writes() {
+        let (root, paths) = temp_paths("put-endpoints-validation");
+        let client_id = Identity::generate().unwrap();
+        let (srv_id, _handler, srv) = start_test_server(&client_id, 1).await;
+        let mut host = upsert_host(*srv_id.host_id().as_bytes(), Os::Macos);
+        host.enabled = true;
+        host.endpoints[0].addr = srv.local_addrs()[0];
+        let mut disabled = upsert_host([8; 32], Os::Linux);
+        disabled.id = "disabled".into();
+        let file = HostsFile {
+            hosts: vec![host.clone(), disabled.clone()],
+        };
+        std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths: paths.clone(),
+            identity: client_id,
+            env: Arc::new(ManualEnvironment::new()),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+
+        let disk_before = std::fs::read(paths.hosts_toml()).unwrap();
+        let config_before = reg.get_host_config("mac").await.unwrap();
+        let base = put_endpoints_params(&host, &host.endpoints);
+        let mut cases = Vec::new();
+
+        let mut uppercase = base.clone();
+        uppercase.expected_spki_sha256 = "AB".repeat(32);
+        cases.push(uppercase);
+        let mut short = base.clone();
+        short.expected_spki_sha256 = "ab".repeat(31);
+        cases.push(short);
+        let mut wrong_pin = base.clone();
+        wrong_pin.expected_spki_sha256 = "00".repeat(32);
+        cases.push(wrong_pin);
+
+        let mut added = base.clone();
+        let mut extra = host.endpoints[0].clone();
+        extra.id = "extra".into();
+        extra.priority = 1;
+        added.expected_endpoints.push(local_endpoint_spec(&extra));
+        cases.push(added);
+        let mut removed = base.clone();
+        removed.expected_endpoints.clear();
+        cases.push(removed);
+        let mut changed_addr = base.clone();
+        changed_addr.expected_endpoints[0].addr = "192.0.2.10:7443".into();
+        cases.push(changed_addr);
+        let mut changed_priority = base.clone();
+        changed_priority.expected_endpoints[0].priority = 7;
+        cases.push(changed_priority);
+        let mut changed_via = base.clone();
+        changed_via.expected_endpoints[0].via_host = Some("other".into());
+        cases.push(changed_via);
+        let mut changed_bind = base.clone();
+        changed_bind.expected_endpoints[0].bind_local_ip = Some("192.0.2.2".into());
+        cases.push(changed_bind);
+
+        let mut too_many_expected = base.clone();
+        for i in 0..33 {
+            too_many_expected
+                .expected_endpoints
+                .push(LocalEndpointSpec {
+                    id: format!("extra-{i}"),
+                    priority: i + 1,
+                    addr: "192.0.2.10:7443".into(),
+                    kind_hint: LocalLinkKind::Wired,
+                    via_host: None,
+                    bind_local_ip: None,
+                });
+        }
+        cases.push(too_many_expected);
+        let mut empty_new = base.clone();
+        empty_new.endpoints.clear();
+        cases.push(empty_new);
+        let mut too_many_new = base.clone();
+        for i in 0..33 {
+            too_many_new.endpoints.push(LocalEndpointSpec {
+                id: format!("new-{i}"),
+                priority: i + 1,
+                addr: "192.0.2.10:7443".into(),
+                kind_hint: LocalLinkKind::Wired,
+                via_host: None,
+                bind_local_ip: None,
+            });
+        }
+        cases.push(too_many_new);
+        let mut duplicate_new = base.clone();
+        duplicate_new
+            .endpoints
+            .push(duplicate_new.endpoints[0].clone());
+        cases.push(duplicate_new);
+        cases.push(put_endpoints_params(&disabled, &disabled.endpoints));
+        let mut missing = base.clone();
+        missing.id = "missing".into();
+        cases.push(missing);
+
+        for params in cases {
+            assert!(matches!(
+                reg.put_host_endpoints(params).await,
+                Err(RegistryError::InvalidParams(_))
+            ));
+            assert_eq!(std::fs::read(paths.hosts_toml()).unwrap(), disk_before);
+            assert_eq!(reg.get_host_config("mac").await.unwrap(), config_before);
+        }
+
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    async fn assert_put_endpoints_probe_race_rejected(mutation: ProbeRaceMutation) {
+        let (root, paths) = temp_paths("put-endpoints-race");
+        let client_id = Identity::generate().unwrap();
+        let (srv_id, _handler, srv) = start_test_server(&client_id, 1).await;
+        let mut host = upsert_host(*srv_id.host_id().as_bytes(), Os::Macos);
+        host.enabled = true;
+        host.endpoints[0].addr = srv.local_addrs()[0];
+        let file = HostsFile {
+            hosts: vec![host.clone()],
+        };
+        std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+
+        let env = Arc::new(BlockingProbeEnvironment::new());
+        let candidate_addr: SocketAddr = "192.0.2.10:17443".parse().unwrap();
+        env.inner.set_egress(
+            candidate_addr,
+            ws_core::channel::Egress::NotReachableFromHere,
+        );
+        let reg = Arc::new(
+            HostRegistry::load_and_start(RegistryConfig {
+                paths: paths.clone(),
+                identity: client_id,
+                env: env.clone(),
+                channel_params: ChannelParams::default(),
+                capabilities: vec![],
+                check_options: CheckOptions::default(),
+                self_write_suppressor: None,
+                notifications: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let handle = reg.channel_handle("mac").await.unwrap();
+        wait_for(|| handle.status().borrow().state == ChannelState::Active).await;
+
+        let disk_before = std::fs::read(paths.hosts_toml()).unwrap();
+        let registers_before = env.register_calls.load(Ordering::SeqCst);
+        let mut replacement = host.endpoints[0].clone();
+        replacement.id = "candidate".into();
+        replacement.priority = 0;
+        replacement.addr = candidate_addr;
+        let params = put_endpoints_params(&host, std::slice::from_ref(&replacement));
+
+        env.arm();
+        let task_reg = reg.clone();
+        let task = tokio::spawn(async move { task_reg.put_host_endpoints(params).await });
+        wait_for(|| env.entered()).await;
+        assert_eq!(
+            env.register_calls.load(Ordering::SeqCst),
+            registers_before,
+            "probe must not register temporary bindings"
+        );
+        {
+            let mut st = reg.state.lock().await;
+            let target = st.file.hosts.iter_mut().find(|h| h.id == "mac").unwrap();
+            match mutation {
+                ProbeRaceMutation::Endpoints => {
+                    target.endpoints[0].addr = "127.0.0.1:1".parse().unwrap();
+                }
+                ProbeRaceMutation::Spki => {
+                    target.pinned_spki_sha256 = SpkiSha256::from_bytes([7; 32]);
+                }
+                ProbeRaceMutation::Os => target.os = Os::Linux,
+            }
+        }
+        env.release();
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(RegistryError::InvalidParams(_))
+        ));
+        assert_eq!(std::fs::read(paths.hosts_toml()).unwrap(), disk_before);
+        assert_eq!(
+            env.register_calls.load(Ordering::SeqCst),
+            registers_before,
+            "rejected save must not reconcile or register bindings"
+        );
+
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosts_put_endpoints_rejects_endpoint_change_during_probe() {
+        assert_put_endpoints_probe_race_rejected(ProbeRaceMutation::Endpoints).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosts_put_endpoints_rejects_identity_change_during_probe() {
+        assert_put_endpoints_probe_race_rejected(ProbeRaceMutation::Spki).await;
+        assert_put_endpoints_probe_race_rejected(ProbeRaceMutation::Os).await;
     }
 
     #[tokio::test]
@@ -1824,6 +3026,29 @@ mod tests {
         }
     }
 
+    fn local_endpoint_spec(ep: &EndpointConfig) -> LocalEndpointSpec {
+        LocalEndpointSpec {
+            id: ep.id.clone(),
+            priority: ep.priority,
+            addr: ep.addr.to_string(),
+            kind_hint: LocalLinkKind::from(ep.kind_hint),
+            via_host: ep.via_host.clone(),
+            bind_local_ip: ep.bind_local_ip.map(|ip| ip.to_string()),
+        }
+    }
+
+    fn put_endpoints_params(
+        host: &HostConfig,
+        endpoints: &[EndpointConfig],
+    ) -> LocalHostsPutEndpointsParams {
+        LocalHostsPutEndpointsParams {
+            id: host.id.clone(),
+            expected_spki_sha256: host.pinned_spki_sha256.to_string(),
+            expected_endpoints: host.endpoints.iter().map(local_endpoint_spec).collect(),
+            endpoints: endpoints.iter().map(local_endpoint_spec).collect(),
+        }
+    }
+
     #[tokio::test]
     async fn upsert_preserves_clipboard_only_for_same_mac_spki() {
         let (root, paths) = temp_paths("clipboard-preserve");
@@ -1909,6 +3134,82 @@ mod tests {
         (root, paths, reg)
     }
 
+    #[tokio::test]
+    async fn candidate_probe_is_read_only_and_identity_bound() {
+        let (root, paths) = temp_paths("candidate-probe");
+        let mut host = clipboard_test_host();
+        host.enabled = true;
+        let file = HostsFile { hosts: vec![host] };
+        std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+        let env = ManualEnvironment::new();
+        env.set_egress(
+            "192.0.2.3:17443".parse().unwrap(),
+            ws_core::channel::Egress::NotReachableFromHere,
+        );
+        env.set_egress(
+            "127.0.0.1:19991".parse().unwrap(),
+            ws_core::channel::Egress::NotReachableFromHere,
+        );
+        let reg = HostRegistry::load_and_start(RegistryConfig {
+            paths: paths.clone(),
+            identity: Identity::generate().unwrap(),
+            env: Arc::new(env),
+            channel_params: ChannelParams::default(),
+            capabilities: vec![],
+            check_options: CheckOptions::default(),
+            self_write_suppressor: None,
+            notifications: None,
+        })
+        .await
+        .unwrap();
+        let disk_before = std::fs::read(paths.hosts_toml()).unwrap();
+        let config_before = reg.get_host_config("mac").await.unwrap();
+        let spec = LocalEndpointSpec {
+            id: "candidate".into(),
+            priority: 1,
+            addr: "192.0.2.3:17443".into(),
+            kind_hint: LocalLinkKind::Wired,
+            via_host: None,
+            bind_local_ip: Some("192.0.2.2".into()),
+        };
+
+        let res = reg
+            .check_candidate_endpoints("mac", std::slice::from_ref(&spec))
+            .await
+            .unwrap();
+        assert_eq!(res.candidate_checked, Some(true));
+        assert_eq!(res.results.len(), 1);
+        assert_eq!(res.results[0].host_id, "mac");
+        assert_eq!(res.results[0].endpoints.len(), 1);
+        assert_eq!(res.results[0].endpoints[0].endpoint_id, "candidate");
+        assert_eq!(
+            res.results[0].endpoints[0].status,
+            ws_proto::local::LocalCheckStatus::NotReachableFromHere
+        );
+        assert_eq!(std::fs::read(paths.hosts_toml()).unwrap(), disk_before);
+        assert_eq!(reg.get_host_config("mac").await.unwrap(), config_before);
+
+        assert!(matches!(
+            reg.check_candidate_endpoints("mac", &[]).await,
+            Err(RegistryError::InvalidParams(_))
+        ));
+        let cycle = LocalEndpointSpec {
+            via_host: Some("mac".into()),
+            ..spec.clone()
+        };
+        assert!(matches!(
+            reg.check_candidate_endpoints("mac", &[cycle]).await,
+            Err(RegistryError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            reg.check_candidate_endpoints("missing", &[spec]).await,
+            Err(RegistryError::InvalidParams(_))
+        ));
+        assert_eq!(std::fs::read(paths.hosts_toml()).unwrap(), disk_before);
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     async fn lease_of(reg: &HostRegistry, host_id: &str) -> ClipboardLease {
         reg.clipboard_hosts()
             .await
@@ -1916,6 +3217,81 @@ mod tests {
             .find(|(h, _, _)| h.id == host_id)
             .map(|(_, _, l)| l)
             .expect("lease present")
+    }
+
+    #[tokio::test]
+    async fn host_revisions_ignore_clipboard_and_track_only_current_hosts() {
+        let (root, paths, reg) = clipboard_test_registry("revision-bounded").await;
+        let initial_revision = reg
+            .state
+            .lock()
+            .await
+            .host_revisions
+            .get("mac")
+            .copied()
+            .unwrap();
+
+        reg.set_clipboard(LocalClipboardSettingsParams {
+            host_id: "mac".into(),
+            enabled: None,
+            text: None,
+            image: Some(false),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reg.state
+                .lock()
+                .await
+                .host_revisions
+                .get("mac")
+                .copied()
+                .unwrap(),
+            initial_revision,
+            "pure clipboard settings must not invalidate Hosts/Channels commits"
+        );
+
+        for index in 0..16u8 {
+            let mut host = upsert_host([index; 32], Os::Linux);
+            host.id = format!("host-{index}");
+            let file = HostsFile { hosts: vec![host] };
+            std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+            assert!(matches!(
+                reg.reload_from_disk().await,
+                ReloadOutcome::Applied { .. }
+            ));
+            let st = reg.state.lock().await;
+            assert_eq!(st.host_revisions.len(), st.file.hosts.len());
+            assert!(!st.host_revisions.contains_key("mac"));
+        }
+        std::fs::write(
+            paths.hosts_toml(),
+            HostsFile { hosts: vec![] }.to_toml_string().unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            reg.reload_from_disk().await,
+            ReloadOutcome::Applied { .. }
+        ));
+        assert!(reg.state.lock().await.host_revisions.is_empty());
+
+        let file = HostsFile {
+            hosts: vec![clipboard_test_host()],
+        };
+        std::fs::write(paths.hosts_toml(), file.to_toml_string().unwrap()).unwrap();
+        assert!(matches!(
+            reg.reload_from_disk().await,
+            ReloadOutcome::Applied { .. }
+        ));
+        let st = reg.state.lock().await;
+        assert_eq!(st.host_revisions.len(), st.file.hosts.len());
+        assert!(
+            st.host_revisions.get("mac").copied().unwrap() > initial_revision,
+            "recreated host id must receive a fresh monotonic revision"
+        );
+        drop(st);
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

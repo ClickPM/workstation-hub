@@ -3,6 +3,7 @@ package ws_ui
 
 import "core:fmt"
 import "core:os"
+import "core:strconv"
 import win32 "core:sys/windows"
 import im "wsui_deps:imgui"
 import ui "./ui"
@@ -36,6 +37,11 @@ Probe_State :: struct {
     wait_timer: win32.HANDLE,
     mock_nav_set: bool,
     mock_nav: ui.Nav,
+    mock_overlay_set: bool,
+    mock_overlay: ui.Overlay_Page,
+    mock_endpoint_add: bool,
+    capture_width: int,
+    capture_height: int,
 }
 probe: Probe_State
 
@@ -137,6 +143,14 @@ diagnostics_parse :: proc() -> bool {
                 probe.capture_path = args[i]
             case "--wait-snapshot":
                 probe.wait_snapshot = true
+            case "--capture-size":
+                if i + 2 >= len(args) { return false }
+                w,wok := strconv.parse_int(args[i+1])
+                h,hok := strconv.parse_int(args[i+2])
+                if !wok || !hok { return false }
+                probe.capture_width = w
+                probe.capture_height = h
+                i += 2
             case "--mock-nav":
                 if i + 1 >= len(args) {
                     return false
@@ -154,6 +168,20 @@ diagnostics_parse :: proc() -> bool {
                     probe.mock_nav_set = true
                 case:
                     return false
+                }
+            case "--mock-overlay":
+                if i + 1 >= len(args) { return false }
+                i += 1
+                probe.mock_overlay_set = true
+                switch args[i] {
+                case "switcher": probe.mock_overlay = .Switcher
+                case "settings": probe.mock_overlay = .Settings
+                case "ssh": probe.mock_overlay = .Ssh
+                case "endpoints": probe.mock_overlay = .Endpoints
+                case "endpoint-add":
+                    probe.mock_overlay = .Endpoints
+                    probe.mock_endpoint_add = true
+                case: return false
                 }
             case "--probe-dir":
                 if i + 1 >= len(args) {

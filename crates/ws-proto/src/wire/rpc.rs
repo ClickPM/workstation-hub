@@ -208,6 +208,8 @@ wire_struct! {
             mac: Option<MacPrivacyStatus> = "mac",
             /// Linux 专项检查。
             linux: Option<LinuxPrivacyStatus> = "linux",
+            /// daemon 当前加载的 `[power].allow_remote_display_sleep`；缺失或超时不得视为已授权。
+            allow_remote_display_sleep: Option<bool> = "allow_remote_display_sleep",
         }
     }
 }

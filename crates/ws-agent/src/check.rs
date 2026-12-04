@@ -163,7 +163,7 @@ async fn probe_single_endpoint(
     env: &dyn NetEnvironment,
     opts: &CheckOptions,
 ) -> LocalEndpointCheck {
-    let (runtime_kind, egress_interface) = match env.egress(ep.addr) {
+    let (runtime_kind, egress_interface) = match env.egress_with_bind(ep.addr, ep.bind_local_ip) {
         Egress::NotReachableFromHere => {
             return LocalEndpointCheck {
                 endpoint_id: ep.id.clone(),
@@ -298,6 +298,8 @@ fn classify_connect_error(err: &ConnectError) -> (LocalCheckStatus, String) {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::watch;
     use ws_core::channel::ManualEnvironment;
     use ws_core::server::{PeerInfo, ServerConfig, ServiceHandler, serve};
     use ws_core::tls::TrustStore;
@@ -319,6 +321,62 @@ mod tests {
         async fn state_snapshot(&self, _peer: &PeerInfo) -> RawCbor {
             RawCbor::from_bytes(vec![0xf6]).unwrap()
         }
+    }
+
+    struct BindCaptureEnv {
+        seen: StdMutex<Option<IpAddr>>,
+        changes: watch::Sender<u64>,
+    }
+
+    impl NetEnvironment for BindCaptureEnv {
+        fn egress(&self, _remote: SocketAddr) -> Egress {
+            Egress::Interface {
+                name: "unused".into(),
+                kind: LinkKind::Wired,
+            }
+        }
+
+        fn egress_with_bind(&self, _remote: SocketAddr, bind: Option<IpAddr>) -> Egress {
+            *self.seen.lock().unwrap() = bind;
+            Egress::NotReachableFromHere
+        }
+
+        fn host_up(&self, _host: &str) -> bool {
+            true
+        }
+
+        fn changes(&self) -> watch::Receiver<u64> {
+            self.changes.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_single_endpoint_passes_explicit_bind_to_egress() {
+        let bind = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8));
+        let (tx, _) = watch::channel(0u64);
+        let env = BindCaptureEnv {
+            seen: StdMutex::new(None),
+            changes: tx,
+        };
+        let ep = EndpointConfig {
+            id: "ep-bind".into(),
+            priority: 1,
+            addr: "192.0.2.10:7443".parse().unwrap(),
+            kind_hint: LinkKind::Wired,
+            via_host: None,
+            bind_local_ip: Some(bind),
+        };
+        let identity = Identity::generate().unwrap();
+        let res = probe_single_endpoint(
+            &ep,
+            HostId::from_bytes([7u8; 32]),
+            &identity,
+            &env,
+            &CheckOptions::default(),
+        )
+        .await;
+        assert_eq!(res.status, LocalCheckStatus::NotReachableFromHere);
+        assert_eq!(*env.seen.lock().unwrap(), Some(bind));
     }
 
     #[test]

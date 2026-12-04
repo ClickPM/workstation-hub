@@ -65,6 +65,9 @@ Topic :: enum {
 	Displays,
 	Transfers,
 	Health,
+	Clipboard,
+	Policies,
+	Events,
 	Unknown,
 }
 
@@ -78,6 +81,8 @@ Endpoint_Summary :: struct {
 	id:               string,
 	priority:         u32,
 	addr:             string,
+	via_host:         string,
+	bind_local_ip:    string,
 	kind_hint:        Link_Kind,
 	has_runtime_kind: bool,
 	runtime_kind:     Link_Kind,
@@ -111,6 +116,7 @@ Stream_Summary :: struct {
 Host_Summary :: struct {
 	id:                  string,
 	label:               string,
+	pinned_spki_sha256:  string,
 	os:                  Local_Os,
 	enabled:             bool,
 	state:               Channel_State,
@@ -278,6 +284,9 @@ parse_topic :: proc(s: string) -> Topic {
 	case "displays":  return .Displays
 	case "transfers": return .Transfers
 	case "health":    return .Health
+	case "clipboard": return .Clipboard
+	case "policies":  return .Policies
+	case "events":    return .Events
 	}
 	return .Unknown
 }
@@ -295,6 +304,8 @@ parse_delta_op_kind :: proc(s: string) -> Delta_Op_Kind {
 endpoint_summary_destroy :: proc(e: ^Endpoint_Summary) {
 	delete(e.id)
 	delete(e.addr)
+	delete(e.via_host)
+	delete(e.bind_local_ip)
 	e^ = {}
 }
 
@@ -317,6 +328,7 @@ stream_summary_destroy :: proc(s: ^Stream_Summary) {
 host_summary_destroy :: proc(h: ^Host_Summary) {
 	delete(h.id)
 	delete(h.label)
+	delete(h.pinned_spki_sha256)
 	for &e in h.endpoints {
 		endpoint_summary_destroy(&e)
 	}
@@ -410,17 +422,22 @@ encode_local_request_frame :: proc(
 	return frame_encode(w.buf[:], allocator)
 }
 
-encode_subscribe_frame :: proc(req_id: [16]u8, allocator := context.temp_allocator) -> ([]u8, bool) {
+encode_subscribe_frame :: proc(req_id: [16]u8, allocator := context.temp_allocator, legacy: bool = false) -> ([]u8, bool) {
 	p := cbor_writer_init(context.temp_allocator)
 	defer cbor_writer_destroy(&p)
 	cbor_write_map(&p, 1)
 	cbor_write_text(&p, "topics")
-	cbor_write_array(&p, 5)
+	cbor_write_array(&p, 5 if legacy else 8)
 	cbor_write_text(&p, "hosts")
 	cbor_write_text(&p, "channels")
 	cbor_write_text(&p, "displays")
 	cbor_write_text(&p, "transfers")
 	cbor_write_text(&p, "health")
+	if !legacy {
+		cbor_write_text(&p, "clipboard")
+		cbor_write_text(&p, "policies")
+		cbor_write_text(&p, "events")
+	}
 	return encode_local_request_frame(req_id, "at_least_once", "state.subscribe", p.buf[:], allocator)
 }
 
@@ -480,6 +497,15 @@ encode_display_set_vcp_frame :: proc(
 		cbor_write_bool(&p, true)
 	}
 	return encode_local_request_frame(req_id, "at_least_once", "display.set_vcp", p.buf[:], allocator)
+}
+
+encode_host_privacy_status_frame :: proc(req_id: [16]u8, host_id: string, allocator := context.temp_allocator) -> ([]u8, bool) {
+	p := cbor_writer_init(context.temp_allocator)
+	defer cbor_writer_destroy(&p)
+	cbor_write_map(&p,1)
+	cbor_write_text(&p,"host_id")
+	cbor_write_text(&p,host_id)
+	return encode_local_request_frame(req_id,"at_least_once","host.privacy_status",p.buf[:],allocator)
 }
 
 encode_stream_pair_frame :: proc(req_id: [16]u8, host_id: string, timeout_s: u32 = 0, allocator := context.temp_allocator) -> ([]u8, bool) {
@@ -551,6 +577,12 @@ decode_endpoint_summary :: proc(r: ^Cbor_Reader) -> (out: Endpoint_Summary, ok: 
 		case "addr":
 			v, vok := cbor_read_text(r); if !vok do return {}, false
 			delete(out.addr); out.addr = clone_str(v)
+		case "via_host":
+			v, vok := cbor_read_text(r); if !vok do return {}, false
+			delete(out.via_host); out.via_host = clone_str(v)
+		case "bind_local_ip":
+			v, vok := cbor_read_text(r); if !vok do return {}, false
+			delete(out.bind_local_ip); out.bind_local_ip = clone_str(v)
 		case "kind_hint":
 			v, vok := cbor_read_text(r); if !vok do return {}, false
 			out.kind_hint = parse_link_kind(v)
@@ -651,6 +683,7 @@ decode_host_summary :: proc(r: ^Cbor_Reader) -> (out: Host_Summary, ok: bool) {
 	n, map_ok := cbor_read_map_len(r)
 	if !map_ok do return {}, false
 	defer if !ok do host_summary_destroy(&out)
+	pin: string
 	for _ in 0 ..< n {
 		key, kok := cbor_read_text(r)
 		if !kok do return {}, false
@@ -661,6 +694,9 @@ decode_host_summary :: proc(r: ^Cbor_Reader) -> (out: Host_Summary, ok: bool) {
 		case "label":
 			v, vok := cbor_read_text(r); if !vok do return {}, false
 			delete(out.label); out.label = clone_str(v)
+		case "pinned_spki_sha256":
+			v, vok := cbor_read_text(r); if !vok do return {}, false
+			pin = v
 		case "os":
 			v, vok := cbor_read_text(r); if !vok do return {}, false
 			out.os = parse_local_os(v)
@@ -704,6 +740,7 @@ decode_host_summary :: proc(r: ^Cbor_Reader) -> (out: Host_Summary, ok: bool) {
 			if !cbor_skip_item(r) do return {}, false
 		}
 	}
+	if len(pin) > 0 do out.pinned_spki_sha256 = clone_str(pin)
 	ok = true
 	return out, true
 }

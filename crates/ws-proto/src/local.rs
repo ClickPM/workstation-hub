@@ -4,7 +4,9 @@ use crate::codec::{RawCbor, decode_single};
 use crate::wire::event::HealthStatus;
 use crate::wire::ids::{EdidHash, RequestId};
 use crate::wire::message::{EnvelopePayload, encode_envelope, scan_type};
-use crate::wire::rpc::{CaptureBackend, CaptureTarget, ClipboardKind, Delivery, WireError};
+use crate::wire::rpc::{
+    CaptureBackend, CaptureTarget, ClipboardKind, Delivery, HostPrivacyStatusResult, WireError,
+};
 use minicbor::{Decode, Decoder, Encode, Encoder, decode, encode};
 
 /// 将任意 `ws-local` 载荷类型编码为 `RawCbor`。
@@ -42,10 +44,14 @@ wire_enum! {
         HostsList = "hosts.list",
         /// 写入或更新主机。
         HostsPut = "hosts.put",
+        /// 按打开表单时的基线更新已启用主机的端点表。
+        HostsPutEndpoints = "hosts.put_endpoints",
         /// 删除主机。
         HostsRemove = "hosts.remove",
         /// 检查主机连通性。
         HostsCheck = "hosts.check",
+        /// 查询主机隐私与权限状态。
+        HostPrivacyStatus = "host.privacy_status",
         /// SSH 引导主机。
         HostsBootstrap = "hosts.bootstrap",
         /// 取消 SSH 引导。
@@ -78,6 +84,10 @@ wire_enum! {
         PolicyList = "policy.list",
         /// 重载策略。
         PolicyReload = "policy.reload",
+        /// 启用或禁用策略规则。
+        PolicySetEnabled = "policy.set_enabled",
+        /// 只读预检策略启用授权。
+        PolicyCheckEnable = "policy.check_enable",
         /// 列出信任库。
         TrustList = "trust.list",
         /// 添加受信客户端。
@@ -106,6 +116,10 @@ wire_enum! {
         Clipboard = "clipboard",
         /// 健康状态。
         Health = "health",
+        /// 策略规则状态。
+        Policies = "policies",
+        /// 脱敏事件流。
+        Events = "events",
     }
 }
 
@@ -155,6 +169,10 @@ wire_struct! {
         opt {
             /// clipboard 可选节；旧快照可省略。
             clipboard: Option<RawCbor> = "clipboard",
+            /// policies 可选节；旧快照可省略。
+            policies: Option<RawCbor> = "policies",
+            /// events 可选节；旧快照可省略。
+            events: Option<RawCbor> = "events",
         }
     }
 }
@@ -444,6 +462,7 @@ impl_local_envelope!(LocalResponse, "response");
 impl_local_envelope!(StateSnapshot, "state_snapshot");
 impl_local_envelope!(StateDelta, "state_delta");
 impl_local_envelope!(ResyncRequired, "resync_required");
+impl_local_envelope!(LocalBootstrapProgress, "bootstrap_progress");
 
 /// ws-local 顶层消息。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -460,6 +479,8 @@ pub enum LocalMessage {
     StateDelta(StateDelta),
     /// 需要重新同步。
     ResyncRequired(ResyncRequired),
+    /// SSH bootstrap opt-in 进度。
+    BootstrapProgress(LocalBootstrapProgress),
     /// 未识别的 `type`。
     Unknown,
 }
@@ -477,6 +498,7 @@ impl<C> Encode<C> for LocalMessage {
             Self::StateSnapshot(v) => encode_envelope(v, e, ctx),
             Self::StateDelta(v) => encode_envelope(v, e, ctx),
             Self::ResyncRequired(v) => encode_envelope(v, e, ctx),
+            Self::BootstrapProgress(v) => encode_envelope(v, e, ctx),
             Self::Unknown => Err(encode::Error::message(
                 "cannot encode unknown local message",
             )),
@@ -494,6 +516,9 @@ impl<'b, C> Decode<'b, C> for LocalMessage {
             "state_snapshot" => Self::StateSnapshot(StateSnapshot::decode(d, ctx)?),
             "state_delta" => Self::StateDelta(StateDelta::decode(d, ctx)?),
             "resync_required" => Self::ResyncRequired(ResyncRequired::decode(d, ctx)?),
+            "bootstrap_progress" => {
+                Self::BootstrapProgress(LocalBootstrapProgress::decode(d, ctx)?)
+            }
             _ => {
                 d.skip()?;
                 Self::Unknown
@@ -890,6 +915,23 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// `hosts.put_endpoints` 参数；`expected_*` 仅用于并发基线校验，不是新的信任锚。
+    pub struct LocalHostsPutEndpointsParams {
+        req {
+            /// 目标主机 id。
+            id: String = "id",
+            /// 打开表单时观察到的 SPKI SHA-256，必须为 64 位小写十六进制。
+            expected_spki_sha256: String = "expected_spki_sha256",
+            /// 打开表单时观察到的完整端点表，允许为空。
+            expected_endpoints: Vec<LocalEndpointSpec> = "expected_endpoints",
+            /// 新的完整端点表，至少一条。
+            endpoints: Vec<LocalEndpointSpec> = "endpoints",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
     /// `hosts.put` 结果。
     pub struct LocalHostsPutResult {
         req {
@@ -934,6 +976,8 @@ wire_struct! {
         opt {
             /// 指定主机 id；省略则检查全部主机。
             host_id: Option<String> = "host_id",
+            /// 未保存候选端点；存在时执行只读候选探测。
+            candidate_endpoints: Option<Vec<LocalEndpointSpec>> = "candidate_endpoints",
         }
     }
 }
@@ -945,7 +989,10 @@ wire_struct! {
             /// 各主机诊断结果。
             results: Vec<LocalHostCheckResult> = "results",
         }
-        opt {}
+        opt {
+            /// 本次结果是否对应未保存候选端点探测。
+            candidate_checked: Option<bool> = "candidate_checked",
+        }
     }
 }
 
@@ -988,6 +1035,8 @@ wire_struct! {
             artifact_path: Option<String> = "artifact_path",
             /// 第二段调用时携带的人工核对主机密钥确认。
             confirm_host_key: Option<LocalHostKeyConfirmation> = "confirm_host_key",
+            /// 是否在同一连接上接收 `bootstrap_progress` 进度帧（缺省 false）。
+            progress: Option<bool> = "progress",
         }
     }
 }
@@ -1032,6 +1081,21 @@ wire_struct! {
             /// 已执行步骤摘要。
             steps: Option<Vec<String>> = "steps",
         }
+    }
+}
+
+wire_struct! {
+    /// `hosts.bootstrap` opt-in 进度帧；仅发往发起请求的同一条连接。
+    pub struct LocalBootstrapProgress {
+        req {
+            /// 与原始 `hosts.bootstrap` 请求完全相同的 request id。
+            request_id: RequestId = "request_id",
+            /// agent 分配的 bootstrap id。
+            bootstrap_id: String = "bootstrap_id",
+            /// 进入的真实阶段（0–7）。
+            step: u8 = "step",
+        }
+        opt {}
     }
 }
 
@@ -1231,10 +1295,51 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// `host.privacy_status` 参数。
+    pub struct LocalHostPrivacyStatusParams {
+        req {
+            /// 目标主机 id。
+            host_id: String = "host_id",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `host.privacy_status` 本地查询结果；`privacy=None` 表示未知而非已授权。
+    pub struct LocalHostPrivacyStatusResult {
+        req {
+            /// 目标主机 id。
+            host_id: String = "host_id",
+            /// 按当前检测结果生成的现场待处理项。
+            onsite_checklist: Vec<String> = "onsite_checklist",
+        }
+        opt {
+            /// 远端经已认证 Active 信道报告的隐私状态。
+            privacy: Option<HostPrivacyStatusResult> = "privacy",
+        }
+    }
+}
+
+wire_struct! {
     /// `policy.list` 空参数。
     pub struct LocalPolicyListParams {
         req {}
         opt {}
+    }
+}
+
+wire_enum! {
+    /// 策略动作类别摘要（不泄露 hook 名或命令细节）。
+    pub enum LocalPolicyActionKind {
+        /// DDC 输入切换。
+        DdcSwitch = "ddc_switch",
+        /// 远端熄屏。
+        DisplaySleep = "display_sleep",
+        /// 远端唤醒。
+        DisplayWake = "display_wake",
+        /// 自定义 hook。
+        CustomHook = "custom_hook",
     }
 }
 
@@ -1256,6 +1361,10 @@ wire_struct! {
             coalesce_ms: Option<u64> = "coalesce_ms",
             /// 最近触发时间（RFC 3339）。
             last_triggered_at: Option<String> = "last_triggered_at",
+            /// 当前有效启用状态。
+            enabled: Option<bool> = "enabled",
+            /// 动作类别列表。
+            actions: Option<Vec<LocalPolicyActionKind>> = "actions",
         }
     }
 }
@@ -1266,6 +1375,113 @@ wire_struct! {
         req {
             /// 规则列表。
             rules: Vec<LocalPolicyRuleSummary> = "rules",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// 状态快照的 policies 节。
+    pub struct SnapshotPolicies {
+        req {
+            /// 策略规则列表。
+            items: Vec<LocalPolicyRuleSummary> = "items",
+        }
+        opt {}
+    }
+}
+
+wire_enum! {
+    /// 脱敏事件类别。
+    pub enum LocalEventKind {
+        /// 主机信道上线。
+        ChannelOnline = "channel_online",
+        /// 主机信道离线。
+        ChannelOffline = "channel_offline",
+        /// 主机 Active 端点切换。
+        ChannelSwitched = "channel_switched",
+        /// 显示器状态变化。
+        DisplayChanged = "display_changed",
+        /// 完成接收剪贴板内容。
+        ClipboardReceived = "clipboard_received",
+        /// 完成发送剪贴板内容。
+        ClipboardSent = "clipboard_sent",
+        /// 策略规则被触发。
+        PolicyTriggered = "policy_triggered",
+        /// 主机被添加。
+        HostAdded = "host_added",
+        /// 配置被拒绝或回滚。
+        ConfigRejected = "config_rejected",
+    }
+}
+
+wire_struct! {
+    /// 一条有界、脱敏的本地事件；绝不包含正文、错误文本、票据或哈希。
+    pub struct LocalEventEntry {
+        req {
+            /// agent 分配的递增非零事件 id。
+            id: u64 = "id",
+            /// Unix 毫秒时间戳。
+            timestamp_ms: u64 = "timestamp_ms",
+            /// 事件类别。
+            kind: LocalEventKind = "kind",
+        }
+        opt {
+            /// 相关已配置主机 id（经安全字符校验）。
+            host_id: Option<String> = "host_id",
+            /// 相关已配置策略规则 id（经安全字符校验）。
+            rule_id: Option<String> = "rule_id",
+            /// 已完成剪贴板传输的内容类别。
+            clipboard_kind: Option<ClipboardKind> = "clipboard_kind",
+            /// 已完成剪贴板传输字节数。
+            total_bytes: Option<u64> = "total_bytes",
+        }
+    }
+}
+
+wire_struct! {
+    /// 状态快照的 events 节；按新到旧排序，最多 64 条。
+    pub struct SnapshotEvents {
+        req {
+            /// 脱敏事件列表。
+            items: Vec<LocalEventEntry> = "items",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `policy.set_enabled` 参数。
+    pub struct LocalPolicySetEnabledParams {
+        req {
+            /// 规则 id。
+            id: String = "id",
+            /// 目标启用状态。
+            enabled: bool = "enabled",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `policy.check_enable` 参数。
+    pub struct LocalPolicyCheckEnableParams {
+        req {
+            /// 规则 id。
+            id: String = "id",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `policy.check_enable` 结果。
+    pub struct LocalPolicyCheckEnableResult {
+        req {
+            /// 规则 id。
+            id: String = "id",
+            /// 当前是否允许从禁用切换为启用。
+            allowed: bool = "allowed",
         }
         opt {}
     }

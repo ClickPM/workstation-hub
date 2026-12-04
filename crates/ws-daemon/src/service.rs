@@ -888,7 +888,8 @@ impl<H: SunshineHost> DaemonService<H> {
                 Ok(RpcResult::HostInfo(out))
             }
             RpcCall::HostPrivacyStatus(_) => {
-                let out = crate::rpc::host::privacy_status(&self.sunshine).await;
+                let mut out = crate::rpc::host::privacy_status(&self.sunshine).await;
+                out.allow_remote_display_sleep = Some(self.cfg.power.allow_remote_display_sleep);
                 Ok(RpcResult::HostPrivacyStatus(out))
             }
             RpcCall::HostNetworkInterfaces(_) => {

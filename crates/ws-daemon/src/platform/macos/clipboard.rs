@@ -100,7 +100,7 @@ fn read_bounded(item: &NSPasteboardItem, ty: &NSString, cap: usize) -> Option<Ve
 struct CfOwned(*mut c_void);
 impl CfOwned {
     fn new(ptr: *mut c_void) -> Option<Self> {
-        (!ptr.is_null()).then_some(Self(ptr))
+        (!ptr.is_null()).then(|| Self(ptr))
     }
     fn as_const(&self) -> *const c_void {
         self.0.cast_const()
@@ -533,6 +533,11 @@ mod tests {
         let oversized = vec![0u8; MAX_TIFF_INPUT_BYTES + 1];
         let big = NSData::with_bytes(&oversized);
         assert!(tiff_to_png(&big, 2_097_152).is_none());
+    }
+
+    #[test]
+    fn cf_owned_rejects_null_without_release() {
+        assert!(CfOwned::new(std::ptr::null_mut()).is_none());
     }
 
     #[test]

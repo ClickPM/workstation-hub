@@ -24,11 +24,25 @@ Live_Client :: struct {
 	channels:             [dynamic]Channel_Snapshot,
 	displays:             [dynamic]Display_State,
 	health:               [dynamic]Health_Entry,
+	clipboard:            [dynamic]Clipboard_Host_State,
+	policies:             [dynamic]Policy_State,
+	events:               [dynamic]R5_Event,
+	has_clipboard_topic:  bool,
+	has_policies_topic:   bool,
+	has_events_topic:     bool,
+	clipboard_privacy_host: string,
+	clipboard_privacy: ui.Clipboard_Permission_View,
+	clipboard_privacy_pending: bool,
+	clipboard_privacy_request: [16]u8,
+	legacy_subscription_tried: bool,
 	selected_host_id:     string,
 	selected_nav:         ui.Nav,
 	selected_stream_mode: ui.Stream_Mode,
 	stream_mode_user_set: bool,
 	pending_pair:         Pending_Pair,
+	bootstrap:            Bootstrap_State,
+	endpoint_view:        Endpoint_View_Session,
+	policy_preflight_visible: bool,
 	dirty:                bool,
 	test_send_fn:         proc(ctx: rawptr, frame: []u8) -> bool,
 	test_send_ctx:        rawptr,
@@ -41,6 +55,7 @@ live_linux_no_display_entries := [?]ui.Nav{.Overview, .Stream}
 
 live_client_init :: proc(c: ^Live_Client, pipe_suffix: string = "", agent_exe: string = "") -> bool {
 	c^ = {}
+	c.bootstrap.step = -1
 	c.local_name = local_hostname()
 	c.selected_nav = .Display
 	c.selected_stream_mode = .Windowed
@@ -63,9 +78,21 @@ live_client_destroy :: proc(c: ^Live_Client) {
 	delete(c.channels)
 	delete(c.displays)
 	delete(c.health)
+	delete(c.clipboard)
+	delete(c.policies)
+	delete(c.events)
+	delete(c.clipboard_privacy_host)
 	delete(c.selected_host_id)
 	delete(c.local_name)
 	c^ = {}
+}
+
+live_clear_clipboard_privacy :: proc(c: ^Live_Client) {
+	delete(c.clipboard_privacy_host)
+	c.clipboard_privacy_host = ""
+	c.clipboard_privacy = .Unknown
+	c.clipboard_privacy_pending = false
+	c.clipboard_privacy_request = {}
 }
 
 live_client_clear_state :: proc(c: ^Live_Client) {
@@ -81,6 +108,10 @@ live_client_clear_state :: proc(c: ^Live_Client) {
 	clear(&c.health)
 	delete(c.pending_pair.host_id)
 	c.pending_pair = {}
+	live_clear_r5(c)
+	live_clear_clipboard_privacy(c)
+	clear_bootstrap(&c.bootstrap)
+	live_close_endpoints(c)
 	c.dirty = true
 }
 
@@ -90,6 +121,7 @@ live_client_set_hidden :: proc(c: ^Live_Client, hidden: bool) {
 	}
 	c.tray_hidden = hidden
 	if hidden {
+		live_update_policy_preflight(c, false)
 		// Zero polling while hidden in tray: cancel reconnect timer if disconnected.
 		pipe_client_cancel_timer(&c.pipe)
 	} else if !c.connected && !c.pipe.timer_armed {
@@ -124,6 +156,7 @@ live_client_try_connect :: proc(c: ^Live_Client) -> bool {
 live_client_handle_disconnect :: proc(c: ^Live_Client) {
 	pipe_client_disconnect(&c.pipe)
 	live_client_clear_state(c)
+	c.legacy_subscription_tried = false
 	if !c.tray_hidden {
 		delay := c.pipe.backoff_ms
 		c.pipe.backoff_ms = min(c.pipe.backoff_ms * 2, 5000)
@@ -154,7 +187,9 @@ live_client_on_read_ready :: proc(c: ^Live_Client) {
 	}
 	if !pipe_client_poll_read(&c.pipe, live_on_frame_cb, c) {
 		live_client_handle_disconnect(c)
+		return
 	}
+	live_pump_bootstrap_pair(c)
 }
 
 live_client_on_timer_ready :: proc(c: ^Live_Client) {
@@ -198,7 +233,13 @@ live_client_handle_frame :: proc(c: ^Live_Client, payload: []u8) -> bool {
 		clear(&c.displays)
 		for &he in c.health do health_entry_destroy(&he)
 		clear(&c.health)
+		live_clear_r5(c)
+		live_clear_clipboard_privacy(c)
+		live_invalidate_endpoint_evidence(c)
 		c.seq = 0
+		c.dirty = true
+	case "bootstrap_progress":
+		if !live_bootstrap_progress(c,payload) do return false
 		c.dirty = true
 	case "response":
 		resp, rok := decode_response_envelope(payload)
@@ -214,14 +255,111 @@ live_client_handle_frame :: proc(c: ^Live_Client, payload: []u8) -> bool {
 }
 
 @(private)
+valid_spki_pin :: proc(s: string) -> bool {
+	if len(s) != 64 do return false
+	for ch in s {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') do return false
+	}
+	return true
+}
+
+@(private)
+decode_clipboard_privacy_result :: proc(raw: []u8) -> (host_id, policy: string, has_policy, ok: bool) {
+	r := cbor_reader_init(raw)
+	n,mok := cbor_read_map_len(&r)
+	if !mok do return {}, {}, false, false
+	have_host, have_onsite := false, false
+	for _ in 0..<n {
+		key,kok := cbor_read_text(&r); if !kok do return {}, {}, false, false
+		switch key {
+		case "host_id":
+			v,vok := cbor_read_text(&r); if !vok do return {}, {}, false, false
+			host_id = v; have_host = true
+		case "onsite_checklist":
+			alen,aok := cbor_read_array_len(&r); if !aok do return {}, {}, false, false
+			have_onsite = true
+			for _ in 0..<alen {
+				_,iok := cbor_read_text(&r); if !iok do return {}, {}, false, false
+			}
+		case "privacy":
+			if r.pos < len(r.data) && r.data[r.pos] == 0xf6 {
+				r.pos += 1
+			} else {
+				pn,pok := cbor_read_map_len(&r); if !pok do return {}, {}, false, false
+				for _ in 0..<pn {
+					pk,pkok := cbor_read_text(&r); if !pkok do return {}, {}, false, false
+					if pk == "mac" {
+						if r.pos < len(r.data) && r.data[r.pos] == 0xf6 {
+							r.pos += 1
+						} else {
+							mn,mmok := cbor_read_map_len(&r); if !mmok do return {}, {}, false, false
+							for _ in 0..<mn {
+								mk,mkok := cbor_read_text(&r); if !mkok do return {}, {}, false, false
+								if mk == "clipboard_access_policy" {
+									if r.pos < len(r.data) && r.data[r.pos] == 0xf6 {
+										r.pos += 1
+									} else {
+										v,vok := cbor_read_text(&r); if !vok do return {}, {}, false, false
+										policy = v; has_policy = true
+									}
+								} else if !cbor_skip_item(&r) do return {}, {}, false, false
+							}
+						}
+					} else if !cbor_skip_item(&r) do return {}, {}, false, false
+				}
+			}
+		case:
+			if !cbor_skip_item(&r) do return {}, {}, false, false
+		}
+	}
+	return host_id, policy, has_policy, have_host && have_onsite
+}
+
+@(private)
+live_handle_clipboard_privacy_response :: proc(c: ^Live_Client, resp: Response_Envelope) {
+	if !c.clipboard_privacy_pending || resp.request_id != c.clipboard_privacy_request do return
+	c.clipboard_privacy_pending = false
+	c.clipboard_privacy = .Unknown
+	if !resp.ok do return
+	host_id,policy,has_policy,ok := decode_clipboard_privacy_result(resp.result_raw)
+	host := find_host_summary(c,host_id)
+	if !ok || host_id != c.clipboard_privacy_host || host == nil || host.os != .Macos || !host.enabled || !valid_spki_pin(host.pinned_spki_sha256) do return
+	if has_policy {
+		if policy == "always_allow" {
+			c.clipboard_privacy = .Granted
+		} else if policy == "always_deny" {
+			c.clipboard_privacy = .Denied
+		}
+	}
+}
+
+@(private)
 live_handle_response :: proc(c: ^Live_Client, resp: Response_Envelope) {
+	if live_endpoint_save_response(c,resp) do return
+	if live_endpoint_check_response(c,resp) do return
+	if live_endpoint_onsite_response(c,resp) do return
+	if live_handle_policy_preflight_response(c,resp) do return
+	if !resp.ok && resp.method == "state.subscribe" && resp.err_code == "invalid_params" && !c.legacy_subscription_tried {
+		c.legacy_subscription_tried = true
+		frame, ok := encode_subscribe_frame(gen_request_id(), context.temp_allocator, true)
+		live_send_frame(c, frame, ok)
+		return
+	}
+	if resp.method == "hosts.bootstrap" {
+		live_handle_bootstrap_response(c,resp)
+		return
+	}
+	if resp.method == "host.privacy_status" {
+		live_handle_clipboard_privacy_response(c,resp)
+		return
+	}
 	if c.pending_pair.active && resp.request_id == c.pending_pair.req_id {
 		host_id := strings.clone(c.pending_pair.host_id, context.temp_allocator)
 		mode := c.pending_pair.mode
 		delete(c.pending_pair.host_id)
 		c.pending_pair = {}
 
-		if resp.ok {
+		if resp.ok && !live_bootstrap_in_flight(c) {
 			pr, pok := decode_stream_pair_result(resp.result_raw)
 			if pok && pr.paired {
 				live_send_stream_start(c, host_id, mode)
@@ -237,7 +375,7 @@ live_apply_snapshot :: proc(c: ^Live_Client, payload: []u8) -> bool {
 	if !mok do return false
 
 	new_seq: u64
-	hosts_raw, channels_raw, displays_raw, health_raw: []u8
+	hosts_raw, channels_raw, displays_raw, health_raw, clipboard_raw, policies_raw, events_raw: []u8
 	for _ in 0 ..< n {
 		key, kok := cbor_read_text(&r)
 		if !kok do return false
@@ -259,6 +397,15 @@ live_apply_snapshot :: proc(c: ^Live_Client, payload: []u8) -> bool {
 		case "health":
 			v, vok := cbor_read_raw_slice(&r); if !vok do return false
 			health_raw = v
+		case "clipboard":
+			v, vok := cbor_read_raw_slice(&r); if !vok do return false
+			clipboard_raw = v
+		case "policies":
+			v, vok := cbor_read_raw_slice(&r); if !vok do return false
+			policies_raw = v
+		case "events":
+			v, vok := cbor_read_raw_slice(&r); if !vok do return false
+			events_raw = v
 		case:
 			if !cbor_skip_item(&r) do return false
 		}
@@ -272,14 +419,29 @@ live_apply_snapshot :: proc(c: ^Live_Client, payload: []u8) -> bool {
 	clear(&c.displays)
 	for &he in c.health do health_entry_destroy(&he)
 	clear(&c.health)
+	live_clear_r5(c)
+	live_clear_clipboard_privacy(c)
 
 	if len(hosts_raw) > 0 && !decode_snapshot_hosts(hosts_raw, &c.hosts) do return false
 	if len(channels_raw) > 0 && !decode_snapshot_channels(channels_raw, &c.channels) do return false
 	if len(displays_raw) > 0 && !decode_snapshot_displays(displays_raw, &c.displays) do return false
 	if len(health_raw) > 0 && !decode_snapshot_health(health_raw, &c.health) do return false
+	if len(clipboard_raw) > 0 {
+		c.has_clipboard_topic = true
+		if !decode_r5_section(c,.Clipboard,clipboard_raw) do return false
+	}
+	if len(policies_raw) > 0 {
+		c.has_policies_topic = true
+		if !decode_r5_section(c,.Policies,policies_raw) do return false
+	}
+	if len(events_raw) > 0 {
+		c.has_events_topic = true
+		if !decode_r5_section(c,.Events,events_raw) do return false
+	}
 
 	c.seq = new_seq
 	live_ensure_valid_selection(c)
+	live_reconcile_endpoint_view(c)
 	return true
 }
 
@@ -392,6 +554,7 @@ live_apply_delta :: proc(c: ^Live_Client, payload: []u8) -> bool {
 	}
 	c.seq = new_seq
 	live_ensure_valid_selection(c)
+	live_reconcile_endpoint_view(c)
 	return true
 }
 
@@ -425,6 +588,7 @@ live_apply_delta_op :: proc(c: ^Live_Client, r: ^Cbor_Reader) -> bool {
 	switch topic {
 	case .Hosts:
 		if op == .Remove {
+			if c.clipboard_privacy_host == op_key do live_clear_clipboard_privacy(c)
 			for i := 0; i < len(c.hosts); i += 1 {
 				if c.hosts[i].id == op_key {
 					host_summary_destroy(&c.hosts[i])
@@ -435,6 +599,14 @@ live_apply_delta_op :: proc(c: ^Live_Client, r: ^Cbor_Reader) -> bool {
 		} else if op == .Upsert && len(val_raw) > 0 {
 			vr := cbor_reader_init(val_raw)
 			h, hok := decode_host_summary(&vr); if !hok do return false
+			invalidate_privacy := false
+			if c.clipboard_privacy_host == h.id {
+				pin_differs := false
+				if prior := find_host_summary(c,h.id); prior != nil {
+					pin_differs = prior.pinned_spki_sha256 != h.pinned_spki_sha256
+				}
+				invalidate_privacy = !h.enabled || h.os != .Macos || pin_differs
+			}
 			replaced := false
 			for i := 0; i < len(c.hosts); i += 1 {
 				if c.hosts[i].id == h.id {
@@ -445,6 +617,7 @@ live_apply_delta_op :: proc(c: ^Live_Client, r: ^Cbor_Reader) -> bool {
 				}
 			}
 			if !replaced do append(&c.hosts, h)
+			if invalidate_privacy do live_clear_clipboard_privacy(c)
 		}
 	case .Channels:
 		if op == .Remove {
@@ -519,6 +692,8 @@ live_apply_delta_op :: proc(c: ^Live_Client, r: ^Cbor_Reader) -> bool {
 			}
 			if !replaced do append(&c.health, he)
 		}
+	case .Clipboard, .Policies, .Events:
+		if !live_apply_r5_op(c,topic,op,op_key,val_raw) do return false
 	case .Transfers, .Unknown:
 	}
 	return true
@@ -610,11 +785,47 @@ find_selected_remote_host :: proc(c: ^Live_Client) -> ^Host_Summary {
 	return nil
 }
 
+live_request_clipboard_privacy :: proc(c: ^Live_Client) {
+	if !c.initialized do return
+	live_clear_clipboard_privacy(c)
+	target: string
+	selected_host := find_host_summary(c,c.selected_host_id)
+	if selected_host != nil && selected_host.os == .Macos {
+		if selected_host.enabled do target = c.selected_host_id
+	} else {
+		count := 0
+		host_id: string
+		for host in c.hosts {
+			if host.os == .Macos && host.enabled {
+				count += 1
+				host_id = host.id
+			}
+		}
+		if count == 1 do target = host_id
+	}
+	if len(target) == 0 || !c.connected || live_bootstrap_in_flight(c) do return
+	target_host := find_host_summary(c,target)
+	if target_host == nil || !valid_spki_pin(target_host.pinned_spki_sha256) do return
+	req_id := gen_request_id()
+	c.clipboard_privacy_host = clone_str(target)
+	c.clipboard_privacy = .Unknown
+	c.clipboard_privacy_request = req_id
+	c.clipboard_privacy_pending = true
+	frame,ok := encode_host_privacy_status_frame(req_id,target,context.temp_allocator)
+	live_send_frame(c,frame,ok)
+}
+
 live_client_handle_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 	if !c.initialized {
 		return
 	}
+	if live_bootstrap_in_flight(c) {
+		if intent.kind == .Bootstrap_Cancel do live_handle_bootstrap_intent(c,intent)
+		return
+	}
 	#partial switch intent.kind {
+	case .Bootstrap_Open, .Bootstrap_Start, .Bootstrap_Confirm, .Bootstrap_Reject, .Bootstrap_Cancel:
+		live_handle_bootstrap_intent(c,intent)
 	case .Start_Agent:
 		if !c.connected {
 			_ = launch_agent_exe(c.pipe.agent_exe)
@@ -659,6 +870,18 @@ live_client_handle_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 		if !c.connected do return
 		frame, ok := encode_hosts_check_frame(gen_request_id(), "", context.temp_allocator)
 		live_send_frame(c, frame, ok)
+	case .Endpoints_Test:
+		live_endpoint_test(c,intent)
+	case .Endpoints_Move:
+		live_endpoint_move(c,intent)
+	case .Endpoints_Add:
+		live_endpoint_add(c,intent)
+	case .Endpoints_Save:
+		live_endpoint_save(c)
+	case .Endpoints_Draft_Reset:
+		live_endpoint_draft_reset(c)
+	case .Onsite_Recheck:
+		live_request_onsite(c)
 	case .Select_Input:
 		if !c.connected do return
 		disp := find_configured_display(c)
@@ -710,6 +933,35 @@ live_client_handle_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 				live_send_frame(c, frame, ok)
 			}
 		}
+	case .Quick_Action:
+		a := intent.quick_action
+		#partial switch a.kind {
+		case .Input:
+			disp := find_configured_display(c)
+			if disp == nil || !disp.ddc_capable do return
+			if a.input_index < 0 || a.input_index >= len(disp.inputs) do return
+			expected := "master-windows"
+			if a.host_index != 0 {
+				idx := a.host_index-1
+				if idx < 0 || idx >= len(c.hosts) || !c.hosts[idx].enabled do return
+				expected = c.hosts[idx].id
+			}
+			if disp.inputs[a.input_index].host_id != expected do return
+			live_client_handle_intent(c,{kind=.Select_Input,input_index=a.input_index})
+		case .Stream:
+			idx := a.host_index-1
+			if idx < 0 || idx >= len(c.hosts) do return
+			h := &c.hosts[idx]
+			if !h.enabled do return
+			st := h.stream.state if h.has_stream else Stream_State.Idle
+			live_client_handle_intent(c,{kind=.Select_Nav,host_index=a.host_index,nav=.Stream})
+			if st != .Starting && st != .Streaming && st != .Failover {
+				live_client_handle_intent(c,{kind=.Play})
+			}
+		case .Checklist:
+		}
+	case .Clipboard_Master, .Clipboard_Text, .Clipboard_Image, .Set_Policy:
+		live_handle_r5_intent(c,intent)
 	case:
 	}
 }
@@ -821,9 +1073,62 @@ host_label_by_id :: proc(c: ^Live_Client, id: string) -> string {
 	return id
 }
 
+@(private)
+live_project_quick_actions :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
+	if !c.connected do return
+	max_actions := len(c.hosts)*2
+	disp := find_configured_display(c)
+	input_count := 0
+	if disp != nil && disp.ddc_capable do input_count = len(disp.inputs)
+	max_actions += input_count
+	if max_actions == 0 do return
+	actions := make([]ui.Quick_Action_View,max_actions,context.temp_allocator)
+	count := 0
+	if disp != nil && disp.ddc_capable {
+		for inp,input_index in disp.inputs {
+			host_index := -1
+			if inp.host_id == "master-windows" {
+				host_index = 0
+			} else {
+				for h,i in c.hosts {
+					if h.enabled && h.id == inp.host_id { host_index = i+1; break }
+				}
+			}
+			if host_index < 0 do continue
+			actions[count] = {
+				kind = .Input,
+				host_index = host_index,
+				input_index = input_index,
+				title = temp_cstr(fmt.tprintf("显示器切到 %s",host_label_by_id(c,inp.host_id))),
+				current = inp.selected,
+			}
+			count += 1
+		}
+	}
+	for h,i in c.hosts {
+		if !h.enabled do continue
+		actions[count] = {
+			kind = .Stream,
+			host_index = i+1,
+			title = temp_cstr(fmt.tprintf("串流 %s",h.label if len(h.label)>0 else h.id)),
+		}
+		count += 1
+		if valid_spki_pin(h.pinned_spki_sha256) {
+			actions[count] = {
+				kind = .Checklist,
+				host_index = i+1,
+				title = temp_cstr(fmt.tprintf("%s · 现场清单",h.label if len(h.label)>0 else h.id)),
+			}
+			count += 1
+		}
+	}
+	s.quick_actions = actions[:count]
+}
+
 live_client_snapshot :: proc(c: ^Live_Client) -> ui.Ui_State {
 	s: ui.Ui_State
 	s.agent_connected = c.connected
+	s.onboarding_available = false
 
 	agent_health := find_agent_health(c)
 	local_name := c.local_name
@@ -1016,5 +1321,9 @@ live_client_snapshot :: proc(c: ^Live_Client) -> ui.Ui_State {
 		}
 	}
 
+	live_project_quick_actions(c,&s)
+	live_project_r5(c,&s)
+	live_project_bootstrap(c,&s)
+	live_project_endpoint_view(c,&s)
 	return s
 }

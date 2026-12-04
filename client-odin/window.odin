@@ -314,8 +314,14 @@ window_create :: proc(test_mode: bool) -> bool {
     if test_mode {
         exstyle = win32.DWORD(win32.WS_EX_NOACTIVATE | win32.WS_EX_TOOLWINDOW)
     }
-    client_w := win32.LONG(f32(ui.Design_Width) * app.scale)
-    client_h := win32.LONG(f32(ui.Design_Height) * app.scale)
+    design_w := f32(ui.Design_Width)
+    design_h := f32(ui.Design_Height)
+    when DIAGNOSTICS {
+        if probe.capture_width > 0 do design_w = f32(probe.capture_width)
+        if probe.capture_height > 0 do design_h = f32(probe.capture_height)
+    }
+    client_w := win32.LONG(design_w * app.scale)
+    client_h := win32.LONG(design_h * app.scale)
     title := win32.utf8_to_wstring("Workstation Hub")
     app.hwnd = win32.CreateWindowExW(
         exstyle,
@@ -338,7 +344,7 @@ window_create :: proc(test_mode: bool) -> bool {
     if actual_dpi != 0 && actual_dpi != dpi {
         scale := f32(actual_dpi) / f32(ui.Dpi_Base)
         win32.SetWindowPos(app.hwnd, nil, 0, 0,
-            win32.LONG(f32(ui.Design_Width) * scale), win32.LONG(f32(ui.Design_Height) * scale),
+            win32.LONG(design_w * scale), win32.LONG(design_h * scale),
             win32.SWP_NOMOVE | win32.SWP_NOZORDER | win32.SWP_NOACTIVATE)
     }
     win32.SetWindowPos(app.hwnd, nil, 0, 0, 0, 0, win32.SWP_FRAMECHANGED | win32.SWP_NOMOVE | win32.SWP_NOZORDER | win32.SWP_NOACTIVATE | win32.SWP_NOSIZE)
