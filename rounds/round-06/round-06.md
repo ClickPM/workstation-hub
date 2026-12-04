@@ -127,7 +127,39 @@
 
 ## 代码审查
 
-（待批次 6 独立只读审查后逐轮回填）
+- **审查器与模型**：独立只读 T3 审查任务，`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`，非 CLIProxy），跨模型独立于主控（`Gemini 4 Neon`）与开发者（`Step 5`）。前两轮使用全量 `--scope branch`（`main...HEAD`），第 3 轮起使用 `--scope since --base <上一轮已审提交>`。
+
+### 第 1 轮（全量 `main...HEAD`，基线 `b41b4a5`，2026-12-04）
+
+- **执行器与只读核验**：`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`），任务书 `.review/runs/20261204-144241-983-review.prompt.md`；审查前后核验 `HEAD = b41b4a57d6ce5cff6e508e530df64d39e01c0a15`、`git status --porcelain` 均为空。
+- **结论**：`findings: 27（high 24 / P2 3 / P3 0）` — 经主控逐条校准，全部 27 条均采纳整改（#1 / #6 采纳正面最小合规修法并同步契约，#26 补齐 Arch Linux 130 与 Mac `IP_RECVIF` 目标机实测，需真人在桌面前操作的项诚实保留在「待现场批次」）：
+  1. `[high]` TLS 常态校验锚定 SPKI → **采纳** → 常态（配对窗口关闭）在 `ClientCertVerifier::verify_client_cert` 直接严格比对 `TrustStore`；仅本机 UDS 打开配对窗口短时段内允许有效自签证书进入握手，且 `wsh/1` / `wsh-data/1` 在读取任何流前复核 `TrustStore` 并以 `pinned_key_mismatch` 关闭，同步回写 `02` § 1.2 并补负向测试。
+  2. `[high]` 配对连接无限等待与共享名额 → **采纳** → 独立 4 条并发配额 + 2 s（无窗口）/ 15 s（受窗口剩余 TTL 裁剪）硬截止。
+  3. `[high]` 配对服务端两处 `accept_bi()` 争抢首条流 → **采纳** → 主处理器先独占 `accept_bi()`，再启动额外流监视并在所有退出路径 `abort()`。
+  4. `[high]` 另一配对连接退出 `close_all()` 误杀已验证连接或新窗口 → **采纳** → 引入 `(window_id, conn_id)` 注册表，提交时仅关闭同窗口其它连接。
+  5. `[high]` 一次配对码提交对多地址重放耗尽 3 次尝试 → **采纳** → 收到结构化 `pair_reject` / `pinned_key_mismatch` 立即返回，仅连接层故障尝试下一地址。
+  6. `[high]` mDNS 以源子网代替接口白名单 → **采纳** → 在 `crates/ws-daemon/src/platform/mdns.rs` 用非阻塞 `AsyncFd` + macOS `IP_RECVIF` / Linux `IP_PKTINFO` 按内核真实 `if_index` 收发，并补 `MSG_CTRUNC` / `cmsg_len` 边界校验与 `// SAFETY:`，彻底拒绝跨网卡同子网包。
+  7. `[high]` 发现扫描串行耗尽首个接口超时 → **采纳** → 在同一全局 timeout 内并发查询全部允许接口。
+  8. `[high]` Mac 出站文件 offer 兑换首票后即消费无法续传 → **采纳** → 文件票据仍一次性兑换，源 offer 保留至确认成功/剪贴板变化/过期。
+  9. `[high]` Windows 出站文件失败后未以原 `offer_id` 续传 → **采纳** → 来源序号与元数据未变时保留原 `offer_id` 并按 Mac 返回的 `offset` 续传。
+  10. `[high]` 锁屏清理后仍可新建缓存或阻塞写晚落盘 → **采纳** → 持久化 `session_locked` 门禁 + 串行化缓存写入与清空，解锁恢复。
+  11. `[high]` 文件 offer 未限制文件名长度与待拉取元数据总字节 → **采纳** → 单文件名限制 ≤ 255 字节，每主机 `pending_files` 元数据总字节限制 ≤ 64 KiB。
+  12. `[high]` 失败 `.part` 不受总量清理且持续运行缺 6 小时过期清理 → **采纳** → 失败前缀同样纳入 LRU 总量约束，增加低频 15 分钟 / 6 小时过期清理并跳过活跃 `.part`。
+  13. `[high]` Mac 在写入 quarantine 之前 rename 生成最终文件 → **采纳** → 先在 `.part` 上完成 `0600` 权限与 `com.apple.quarantine`，全部成功后再原子 rename。
+  14. `[high]` 同批 `report` 与 `report.part` 暂存名碰撞 → **采纳** → 批量冲突检查把全部最终名与 `<name>.part` 纳入同一大小写不敏感 + NFC 归一化集合。
+  15. `[high]` Windows 手动拉取可绕过文件 offer 序号防重放 → **采纳** → 通过严格单调序号防重放检查后才发布到 `pending_files`。
+  16. `[high]` 失效文件 offer 返回 `pulling` 后静默丢弃 → **采纳** → 返回 `pulling` 前复核会话与有效期，失效即置 `Expired` 并回 `ticket_expired`；会话更替主动发布 `Expired`。
+  17. `[high]` `client-odin/main.odin` 进入发现页/策略页初始化分支恒假 → **采纳** → 在 `ui.draw()` 前捕获 `old_page`，绘制后比较触发进入回调并补单测。
+  18. `[high]` `client-odin/ipc/r6_policies.odin` 加载策略规则双重释放 `e.message` → **采纳** → 移除重复 `delete` 并释放后置空，补回归单测。
+  19. `[high]` `client-odin/ipc/r6_clipboard_files.odin` 拉取响应 `host_id` UAF 且晚到 `pulling` 覆盖终态 → **采纳** → 查表后再释放 `host_id`，禁止将 `completed`/`failed`/`expired` 回退为 `pulling`。
+  20. `[high]` `client-odin/ipc/r6_policies.odin` 删除未选中策略按 `selected_id` 误删 → **采纳** → 请求记录目标 `deleted_id` 并按目标 ID 移除。
+  21. `[high]` `client-odin/ipc/r6_policies.odin` DDC 下拉显示与提交索引空间错位 → **采纳** → 统一采用过滤后的有效 `monitor_id` 列表顺序。
+  22. `[high]` `client-odin/ipc/r6_discover.odin` / `ui/r6_discover.odin` 重新扫描后配对卡片指向错设备 → **采纳** → 卡片绑定完整 `pair_spki_prefix`，刷新后唯一重定位，消失/绑定/重复即关闭并清空缓冲。
+  23. `[high]` `crates/ws-agent/src/policy.rs` 合盖与熄屏防抖共用表互相误取消 → **采纳** → 按挂起规则的 `Trigger` 独立取消。
+  24. `[high]` `crates/ws-agent/src/policy.rs` 原地保存策略删后追加改顺序 → **采纳** → 更新既有规则（含改名）原地替换，仅新建才追加。
+  25. `[P2]` 任务卡缺 `subtle` / `zeroize` 登记 → **采纳** → 已补记入任务卡依赖清单。
+  26. `[P2]` 目标机实测缺 Linux 平台与部分项 → **采纳/拆分** → 已补齐 Arch Linux 130（`clippy -D warnings` + 588 passed）与 Mac mini `IP_RECVIF` + `SIGTERM` 0 秒优雅停机真机实测；需真人桌面前操作的原生文件复制粘贴与 UI 点击继续诚实保留在「待现场批次」。
+  27. `[P2]` `match_vid_pid` 未按契约去空白转大写归一化 → **采纳** → 先 `trim().to_ascii_uppercase()` 再校验并写入规则。
 
 ## 失败处理
 
@@ -161,6 +193,10 @@
   - Mac UDS `ws pair open --ttl 120` 格式校验通过（8 字符 `XXXX-XXXX`，不打印原文）、重复打开返回 `pair_busy`、`ws pair close` 返回 `closed true`；ROG `ws policy list` / `reload` 正常。
   - 空闲资源实测（规则 12）：ROG `ws-agent` `WorkingSet64` = `20.9–22.3 MB`（≤ 30 MB）；Mac `ws-daemon` `ps -o rss` = `68,528–68,736 KiB`（≈ `67.1 MB` ≤ 80 MB）。
   - 隔离与清理核验：测试进程均按精确 PID 终止，临时目录清理完毕，测后 `lsof -nP -iUDP:17447` 无监听，生产 `7443` 全程保持 PID `1257` 未受影响。
+- **第 1 轮审查整改后三平台全量复测（2026-12-04，提交 `c9ed016` / `5881fc8` / `6820258`）**：
+  - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**460 passed / 0 failed**）；`odin test client-odin/ipc` **55/55 通过（0 泄漏）**；`odin test client-odin/ui` **15/15 通过（0 泄漏）**；`client-odin/build.ps1` 普通与 `-Diagnostics` 均 **0 warnings / 0 errors**；`--mock --smoke-recovery` **10/10 通过**；`client-odin/ui/theme.odin` 相对 4A 收口 SHA `173df51` 为 **0 行 diff**。
+  - **Mac mini (macOS)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**624 passed / 0 failed**（`ws-daemon` 218 + dispatch 16）；真机隔离复测（端口 `17447`，`mdns_interfaces = ["bridge0"]`）：`mDNS responder bound by kernel if_index interface=17 bound=true`，ROG `ws.exe discover` 精准发现 `b659f44068fda816` 双端点（`10.0.0.2:17447` / `192.168.100.169:17447`），`SIGTERM` 优雅停机 `GRACEFUL_EXIT_RC=0 ELAPSED_S=0`，生产 `7443` 全程保持 PID `1257`。
+  - **Arch Linux 130 (Linux x86_64)**：`ssh 130` 隔离目录 `/tmp/ws-r6-linux-verify`（`CARGO_TARGET_DIR=/tmp/ws-r6-linux-target`，测后清理源码目录，未触碰生产 `7443`）：`rustc 1.98.1`，`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**588 passed / 0 failed**（`ws-daemon` 183 + dispatch 15，含 Linux `IP_PKTINFO` mDNS、CPace、UDS 配对窗口与 `AsyncFd` 停机测试）。
 - **待现场批次（需真人在双机桌面前完成，不把未做当通过）**：
   - Win ↔ Mac 桌面资源管理器 / Finder 原生 `CF_HDROP` / `public.file-url` 真实文件复制粘贴、大文件断点续传中断恢复、`Zone.Identifier` / `com.apple.quarantine` 实机右键/属性检查及真机锁屏清空验证；
   - 真实桌面 `ws-ui.exe` 画板 07/08 交互点击与跨机 CPace 完整 UI 联调体验确认。
