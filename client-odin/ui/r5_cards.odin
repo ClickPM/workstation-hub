@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package ui
 
+import "core:fmt"
+import "core:strings"
 import im "wsui_deps:imgui"
 
 centered_row_text :: proc(l: Board_Layout, r: Rect, c: u32, text: cstring, size: f32 = Body_Font_Size, font: ^im.Font = nil) {
@@ -57,10 +59,22 @@ clipboard_file_state_color :: proc(l: Board_Layout, state: Clipboard_File_State)
     return l.colors.muted
 }
 
-clipboard_file_action :: proc(l: Board_Layout, id: cstring, r: Rect, state: Clipboard_File_State, enabled: bool) -> bool {
+clipboard_file_control_id :: proc(row: int, offer_id: cstring) -> string {
+    if offer_id == nil do return ""
+    id := string(offer_id)
+    if len(id) == 0 do return ""
+    return fmt.tprintf("clip-file-pull:%d:%s", row, id)
+}
+
+clipboard_file_action_available :: proc(state: Clipboard_File_State, enabled, has_offer: bool) -> bool {
+    return enabled && has_offer && (state == .Pending || state == .Failed)
+}
+
+clipboard_file_action :: proc(l: Board_Layout, id: cstring, r: Rect, state: Clipboard_File_State, enabled, has_offer: bool) -> bool {
     d := im.GetWindowDrawList()
-    clickable := enabled && (state == .Pending || state == .Failed)
-    st := press(l,id,r,"拉取文件" if clickable else ("正在拉取" if state == .Pulling else "文件已拉取"),clickable)
+    clickable := clipboard_file_action_available(state, enabled, has_offer)
+    st: Button_State
+    if has_offer do st = press(l,id,r,"拉取文件" if clickable else ("正在拉取" if state == .Pulling else "文件已拉取"),clickable)
     fill(d,r,l.colors.card,sc(l,Overlay_Field_Radius))
     stroke(d,r,l.colors.line,sc(l,Overlay_Field_Radius),sc(l,Hairline))
     if st.focused do stroke(d,r,l.colors.accent,sc(l,Overlay_Field_Radius),sc(l,Button_Focus_Stroke))
@@ -125,11 +139,16 @@ clipboard_card :: proc(l: Board_Layout, r: Rect) {
             arrow := Icon.Arrow_Left if entry.direction == .Received else Icon.Arrow_Right
             draw_icon(l,im.GetWindowDrawList(),{rr.max.x-time_w-direction_w+sc(l,Icon_Small_Size*0.5),center_y(rr)},sc(l,Icon_Small_Size),l.colors.muted,arrow)
             action := rect(rr.max.x-time_w-action_w,rr.min.y+sc(l,R5_Action_Inset),action_w,row_h-sc(l,R5_Action_Inset_Y))
-            im.PushIDInt(750)
-            if clipboard_file_action(l,"##clip-file-pull",action,entry.file_state,file_editable) {
+            control_id := clipboard_file_control_id(i, entry.id)
+            has_offer := len(control_id) > 0
+            if has_offer {
+                control_id_c, _ := strings.clone_to_cstring(control_id, context.temp_allocator)
+                im.PushID(control_id_c)
+            }
+            if clipboard_file_action(l,"##clip-file-pull",action,entry.file_state,file_editable,has_offer) {
                 l.emit({kind=.Clipboard_Pull_File,file_id=entry.id,file_index=i})
             }
-            im.PopID()
+            if has_offer do im.PopID()
             time_r := Rect{{rr.max.x-time_w,rr.min.y},rr.max}
             text_right(l,time_r,l.colors.muted,entry.age,Small_Font_Size)
             continue

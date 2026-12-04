@@ -5,14 +5,14 @@ import "core:strings"
 import "core:testing"
 import ui "../ui"
 
-r6_policy_summary_fixture :: proc(id, trigger: string, enabled: bool) -> []u8 {
+r6_policy_summary_fixture_with_coalesce :: proc(id, trigger: string, enabled: bool, coalesce: u64) -> []u8 {
 	w := cbor_writer_init(context.temp_allocator)
 	cbor_write_map(&w, 8)
 	cbor_write_text(&w, "id"); cbor_write_text(&w, id)
 	cbor_write_text(&w, "trigger"); cbor_write_text(&w, trigger)
 	cbor_write_text(&w, "actions_count"); cbor_write_uint(&w, 1)
 	cbor_write_text(&w, "enabled"); cbor_write_bool(&w, enabled)
-	cbor_write_text(&w, "coalesce_ms"); cbor_write_uint(&w, 250)
+	cbor_write_text(&w, "coalesce_ms"); cbor_write_uint(&w, coalesce)
 	cbor_write_text(&w, "last_triggered_at"); cbor_write_text(&w, "2026-12-04T10:30:00Z")
 	cbor_write_text(&w, "actions"); cbor_write_array(&w, 1); cbor_write_text(&w, "ddc_switch")
 	cbor_write_text(&w, "action_specs"); cbor_write_array(&w, 1)
@@ -20,6 +20,30 @@ r6_policy_summary_fixture :: proc(id, trigger: string, enabled: bool) -> []u8 {
 	cbor_write_text(&w, "type"); cbor_write_text(&w, "ddc_switch")
 	cbor_write_text(&w, "monitor_id"); cbor_write_text(&w, "main-4k")
 	cbor_write_text(&w, "target_host"); cbor_write_text(&w, "mac-1")
+	return w.buf[:]
+}
+
+r6_policy_summary_fixture :: proc(id, trigger: string, enabled: bool) -> []u8 {
+	return r6_policy_summary_fixture_with_coalesce(id, trigger, enabled, 250)
+}
+
+r6_policy_snapshot_fixture :: proc(seq: u64, policies: [][]u8) -> []u8 {
+	w := cbor_writer_init(context.temp_allocator)
+	cbor_write_map(&w, 3)
+	cbor_write_text(&w, "type"); cbor_write_text(&w, "state_snapshot")
+	cbor_write_text(&w, "seq"); cbor_write_uint(&w, seq)
+	cbor_write_text(&w, "policies")
+	cbor_write_map(&w, 1)
+	cbor_write_text(&w, "items")
+	cbor_write_array(&w, len(policies))
+	for raw in policies do append(&w.buf, ..raw)
+	return w.buf[:]
+}
+
+r6_resync_fixture :: proc() -> []u8 {
+	w := cbor_writer_init(context.temp_allocator)
+	cbor_write_map(&w, 1)
+	cbor_write_text(&w, "type"); cbor_write_text(&w, "resync_required")
 	return w.buf[:]
 }
 
@@ -224,6 +248,137 @@ r6_policy_validate_codec_auth_hint_and_save_failure_preserves_draft :: proc(t: ^
 	testing.expect_value(t, c.policy_editor.draft.enabled, enabled_before)
 	testing.expect(t, c.policy_editor.dirty && !c.policy_editor.saving, "failed save preserves dirty draft")
 	testing.expect(t, strings.contains(c.policy_editor.message, "草稿已保留"), "safe save failure message")
+}
+
+@(test)
+r6_policy_new_intent_survives_same_frame_open :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	c.connected = true
+	first_raw := r6_policy_summary_fixture("first-rule", "master_usb_arrived", true)
+	first_reader := cbor_reader_init(first_raw)
+	first, first_ok := decode_policy_state(&first_reader)
+	second_raw := r6_policy_summary_fixture("second-rule", "master_lid_closed", true)
+	second_reader := cbor_reader_init(second_raw)
+	second, second_ok := decode_policy_state(&second_reader)
+	testing.expect(t, first_ok && second_ok, "policy fixtures decode")
+	append(&c.policies, first)
+	append(&c.policies, second)
+
+	live_handle_r6_policy_intent(&c, ui.Intent{kind = .Open_Settings_Policy_New})
+	live_policy_editor_open(&c)
+	testing.expect(t, c.policy_editor.is_new && c.policy_editor.dirty, "same-frame open preserves the explicit new draft")
+	testing.expect_value(t, c.policy_editor.selected_id, "")
+	testing.expect(t, c.policy_editor.draft.id != "first-rule" && c.policy_editor.draft.id != "second-rule", "new draft is not replaced by an existing rule")
+
+	ordinary := r6_policy_test_client()
+	defer r5_test_cleanup(&ordinary)
+	ordinary.connected = true
+	ordinary_first_raw := r6_policy_summary_fixture("first-rule", "master_usb_arrived", true)
+	ordinary_first_reader := cbor_reader_init(ordinary_first_raw)
+	ordinary_first, ordinary_first_ok := decode_policy_state(&ordinary_first_reader)
+	testing.expect(t, ordinary_first_ok, "ordinary-entry policy fixture decodes")
+	append(&ordinary.policies, ordinary_first)
+	live_policy_editor_open(&ordinary)
+	testing.expect(t, !ordinary.policy_editor.is_new && !ordinary.policy_editor.dirty, "ordinary entry loads an existing rule")
+	testing.expect_value(t, ordinary.policy_editor.selected_id, "first-rule")
+}
+
+@(test)
+r6_policy_resync_preserves_dirty_draft_and_refreshes_baseline :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	c.connected = true
+	c.policy_page_open = true
+	initial_raw := r6_policy_summary_fixture_with_coalesce("selected-rule", "master_usb_arrived", true, 250)
+	initial_reader := cbor_reader_init(initial_raw)
+	initial, initial_ok := decode_policy_state(&initial_reader)
+	testing.expect(t, initial_ok, "initial policy fixture decodes")
+	append(&c.policies, initial)
+	policy_editor_load_state(&c, &c.policies[0])
+
+	c.policy_editor.draft.enabled = false
+	delete(c.policy_editor.debounce_text)
+	c.policy_editor.debounce_text = clone_str("700")
+	c.policy_editor.dirty = true
+	c.policy_editor.validating = true
+	c.policy_editor.validate_request = {}
+	c.policy_editor.validate_request[0] = 9
+	c.policy_editor.saving = true
+	c.policy_editor.request = {}
+	c.policy_editor.request[0] = 8
+
+	testing.expect(t, live_client_handle_frame(&c, r6_resync_fixture()), "resync applies")
+	testing.expect_value(t, len(c.policies), 0)
+	testing.expect(t, c.policy_editor.dirty && !c.policy_editor.draft.enabled, "resync preserves unsaved edits")
+	testing.expect_value(t, c.policy_editor.debounce_text, "700")
+	testing.expect(t, !c.policy_editor.validating && !c.policy_editor.saving, "resync clears in-flight sync markers")
+	testing.expect(t, c.policy_editor.validate_request == [16]u8{} && c.policy_editor.request == [16]u8{}, "resync clears stale request ids")
+
+	updated_raw := r6_policy_summary_fixture_with_coalesce("selected-rule", "master_usb_arrived", true, 900)
+	updated_snapshot := r6_policy_snapshot_fixture(2, [][]u8{updated_raw})
+	testing.expect(t, live_client_handle_frame(&c, updated_snapshot), "updated snapshot applies")
+	testing.expect_value(t, c.policy_editor.selected_id, "selected-rule")
+	testing.expect(t, c.policy_editor.dirty && !c.policy_editor.draft.enabled, "snapshot keeps the dirty draft")
+	testing.expect_value(t, c.policy_editor.debounce_text, "700")
+	testing.expect_value(t, c.policies[0].coalesce_ms, u64(900))
+
+	live_policy_editor_reset(&c)
+	testing.expect(t, !c.policy_editor.dirty && c.policy_editor.draft.enabled, "reset uses the refreshed snapshot baseline")
+	testing.expect_value(t, c.policy_editor.debounce_text, "900")
+}
+
+@(test)
+r6_policy_resync_without_draft_reinitializes_open_editor :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	c.connected = true
+	c.policy_page_open = true
+	initial_raw := r6_policy_summary_fixture("old-rule", "master_usb_arrived", true)
+	initial_reader := cbor_reader_init(initial_raw)
+	initial, initial_ok := decode_policy_state(&initial_reader)
+	testing.expect(t, initial_ok, "initial policy fixture decodes")
+	append(&c.policies, initial)
+	policy_editor_load_state(&c, &c.policies[0])
+
+	testing.expect(t, live_client_handle_frame(&c, r6_resync_fixture()), "resync applies")
+	new_raw := r6_policy_summary_fixture("new-rule", "master_lid_closed", true)
+	new_snapshot := r6_policy_snapshot_fixture(2, [][]u8{new_raw})
+	testing.expect(t, live_client_handle_frame(&c, new_snapshot), "replacement snapshot applies")
+	testing.expect_value(t, c.policy_editor.selected_id, "new-rule")
+	testing.expect_value(t, c.policy_editor.draft.id, "new-rule")
+	testing.expect(t, c.policy_editor.editable && !c.policy_editor.dirty && !c.policy_editor.is_new, "open editor is reinitialized to a legal clean rule")
+	testing.expect_value(t, c.policy_editor.message, "")
+}
+
+@(test)
+r6_policy_resync_deleted_target_preserves_draft_as_new :: proc(t: ^testing.T) {
+	c := r6_policy_test_client()
+	defer r5_test_cleanup(&c)
+	c.connected = true
+	c.policy_page_open = true
+	deleted_raw := r6_policy_summary_fixture("deleted-rule", "master_usb_arrived", true)
+	deleted_reader := cbor_reader_init(deleted_raw)
+	deleted, deleted_ok := decode_policy_state(&deleted_reader)
+	testing.expect(t, deleted_ok, "deleted-target fixture decodes")
+	append(&c.policies, deleted)
+	policy_editor_load_state(&c, &c.policies[0])
+	c.policy_editor.draft.enabled = false
+	delete(c.policy_editor.debounce_text)
+	c.policy_editor.debounce_text = clone_str("800")
+	c.policy_editor.dirty = true
+
+	testing.expect(t, live_client_handle_frame(&c, r6_resync_fixture()), "resync applies")
+	other_raw := r6_policy_summary_fixture("other-rule", "master_lid_closed", true)
+	other_snapshot := r6_policy_snapshot_fixture(2, [][]u8{other_raw})
+	testing.expect(t, live_client_handle_frame(&c, other_snapshot), "snapshot without the edited target applies")
+	testing.expect(t, c.policy_editor.is_new && c.policy_editor.dirty && c.policy_editor.editable, "deleted target degrades to an editable new draft")
+	testing.expect_value(t, c.policy_editor.selected_id, "")
+	testing.expect_value(t, c.policy_editor.original_id, "")
+	testing.expect_value(t, c.policy_editor.draft.id, "deleted-rule")
+	testing.expect(t, !c.policy_editor.draft.enabled, "deleted-target fallback preserves user fields")
+	testing.expect_value(t, c.policy_editor.debounce_text, "800")
+	testing.expect(t, strings.contains(c.policy_editor.message, "远端删除") && strings.contains(c.policy_editor.message, "草稿已保留"), "deleted-target fallback explains the safe state")
 }
 
 @(test)

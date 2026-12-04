@@ -47,6 +47,7 @@ Live_Client :: struct {
 	discover_merge:       Discover_Merge_State,
 	clipboard_pull:       Clipboard_Pull_State,
 	policy_editor:        Policy_Editor_State,
+	policy_page_open:     bool,
 	policy_preflight_visible: bool,
 	dirty:                bool,
 	test_send_fn:         proc(ctx: rawptr, frame: []u8) -> bool,
@@ -245,7 +246,7 @@ live_client_handle_frame :: proc(c: ^Live_Client, payload: []u8) -> bool {
 		live_clear_r5(c)
 		live_clear_r6_discover(c)
 		live_clear_r6_clipboard(c)
-		live_clear_r6_policies(c)
+		live_reset_r6_policy_sync(c)
 		live_clear_clipboard_privacy(c)
 		live_invalidate_endpoint_evidence(c)
 		c.seq = 0
@@ -457,6 +458,7 @@ live_apply_snapshot :: proc(c: ^Live_Client, payload: []u8) -> bool {
 	c.seq = new_seq
 	live_ensure_valid_selection(c)
 	live_reconcile_endpoint_view(c)
+	live_policy_editor_reconcile_snapshot(c)
 	return true
 }
 

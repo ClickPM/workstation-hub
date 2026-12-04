@@ -109,6 +109,7 @@ draw_board :: proc() {
     }
     ui.draw(state, view, handle_ui_intent)
     sync_discover_timer()
+    if !app.use_mock do ipc.live_policy_editor_set_open(&app.live, app.overlay.page == .Policies)
     if !app.use_mock && ui.overlay_page_entered(old_page, app.overlay.page, .Discover) {
         ipc.live_discover_open(&app.live)
     }

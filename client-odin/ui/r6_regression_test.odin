@@ -12,6 +12,25 @@ test_overlay_page_entry_transitions :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_clipboard_file_controls_use_unique_ids_and_require_offer :: proc(t: ^testing.T) {
+    first := clipboard_file_control_id(0, "offer-a")
+    second := clipboard_file_control_id(1, "offer-b")
+    same_row_other_offer := clipboard_file_control_id(0, "offer-b")
+    same_offer_other_row := clipboard_file_control_id(1, "offer-a")
+    testing.expect(t, len(first) > 0 && len(second) > 0, "file offers receive control ids")
+    testing.expect(t, first != second, "different rows and offers use different control ids")
+    testing.expect(t, first != same_row_other_offer, "offer id participates in the control id")
+    testing.expect(t, first != same_offer_other_row, "row index participates in the control id")
+
+    empty := clipboard_file_control_id(0, "")
+    missing := clipboard_file_control_id(0, nil)
+    testing.expect_value(t, empty, "")
+    testing.expect_value(t, missing, "")
+    testing.expect(t, !clipboard_file_action_available(.Pending, true, len(empty) > 0), "history rows without an offer id cannot pull")
+    testing.expect(t, clipboard_file_action_available(.Pending, true, len(first) > 0), "pending offers remain pullable")
+}
+
+@(test)
 test_discover_pair_target_follows_spki_after_reorder :: proc(t: ^testing.T) {
     devices := []Discover_Device_View{
         {spki = "aaaaaaaa…", spki_prefix = "aaaaaaaaaaaaaaaa"},

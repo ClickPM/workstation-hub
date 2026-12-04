@@ -84,6 +84,25 @@ live_clear_r6_policies :: proc(c: ^Live_Client) {
 	c.policy_editor = {}
 }
 
+live_reset_r6_policy_sync :: proc(c: ^Live_Client) {
+	e := &c.policy_editor
+	e.validating = false
+	e.validate_again = false
+	e.validate_request = {}
+	e.saving = false
+	e.deleting = false
+	e.reloading = false
+	e.request = {}
+	delete(e.deleted_id)
+	e.deleted_id = ""
+	e.sync_requested = false
+	if e.validation == .Pending do e.validation = .Unknown
+}
+
+live_policy_editor_set_open :: proc(c: ^Live_Client, open: bool) {
+	c.policy_page_open = open
+}
+
 policy_trigger_wire_text :: proc(trigger: Policy_Trigger) -> string {
 	switch trigger {
 	case .Usb_Arrived: return "master_usb_arrived"
@@ -482,11 +501,36 @@ policy_editor_new :: proc(c: ^Live_Client) {
 	c.dirty = true
 }
 
+live_policy_editor_degrade_deleted :: proc(c: ^Live_Client) {
+	e := &c.policy_editor
+	live_reset_r6_policy_sync(c)
+	delete(e.selected_id)
+	e.selected_id = ""
+	delete(e.original_id)
+	e.original_id = ""
+	e.is_new = true
+	e.editable = true
+	e.dirty = true
+	e.validation = .Unknown
+	policy_editor_set_message(e, "原规则已被远端删除，草稿已保留；保存将创建新规则")
+	e.sync_requested = true
+	c.dirty = true
+}
+
+live_policy_editor_preserve_dirty :: proc(c: ^Live_Client) -> bool {
+	e := &c.policy_editor
+	if !e.dirty do return false
+	if e.is_new || find_policy(c, e.selected_id) != nil do return true
+	live_policy_editor_degrade_deleted(c)
+	return true
+}
+
 live_policy_editor_open :: proc(c: ^Live_Client) {
 	if !c.connected do return
+	if live_policy_editor_preserve_dirty(c) do return
 	if len(c.policy_editor.selected_id) > 0 {
 		if p := find_policy(c, c.policy_editor.selected_id); p != nil {
-			if !c.policy_editor.dirty do policy_editor_load_state(c, p)
+			policy_editor_load_state(c, p)
 			return
 		}
 	}
@@ -494,6 +538,27 @@ live_policy_editor_open :: proc(c: ^Live_Client) {
 		policy_editor_load_state(c, &c.policies[0])
 	} else {
 		policy_editor_new(c)
+	}
+}
+
+live_policy_editor_reconcile_snapshot :: proc(c: ^Live_Client) {
+	e := &c.policy_editor
+	if e.dirty {
+		live_policy_editor_preserve_dirty(c)
+		e.sync_requested = true
+		c.dirty = true
+		return
+	}
+	if c.policy_page_open {
+		live_policy_editor_open(c)
+		return
+	}
+	if len(e.selected_id) > 0 {
+		if p := find_policy(c, e.selected_id); p != nil {
+			policy_editor_load_state(c, p)
+		} else {
+			live_clear_r6_policies(c)
+		}
 	}
 }
 
