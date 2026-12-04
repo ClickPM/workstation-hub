@@ -166,6 +166,9 @@ diagnostics_parse :: proc() -> bool {
                 case "stream":
                     probe.mock_nav = .Stream
                     probe.mock_nav_set = true
+                case "clipboard":
+                    probe.mock_nav = .Clipboard
+                    probe.mock_nav_set = true
                 case:
                     return false
                 }
@@ -176,8 +179,10 @@ diagnostics_parse :: proc() -> bool {
                 switch args[i] {
                 case "switcher": probe.mock_overlay = .Switcher
                 case "settings": probe.mock_overlay = .Settings
+                case "policies": probe.mock_overlay = .Policies
                 case "ssh": probe.mock_overlay = .Ssh
                 case "endpoints": probe.mock_overlay = .Endpoints
+                case "discover": probe.mock_overlay = .Discover
                 case "endpoint-add":
                     probe.mock_overlay = .Endpoints
                     probe.mock_endpoint_add = true

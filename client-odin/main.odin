@@ -132,6 +132,8 @@ handle_ui_intent :: proc(intent: ui.Intent) {
         } else if ipc.bootstrap_copy_command(intent.text) {
             im.SetClipboardText(intent.text)
         }
+    case .Discover_Copy_Pair_Command:
+        if string(intent.text) == "ws pair open --ttl 120" do im.SetClipboardText(intent.text)
     case:
         if app.use_mock {
             ui.mock_apply(&app.mock, intent)
@@ -502,6 +504,18 @@ run_app :: proc() -> int {
                     sample := "192.168.100.135"
                     for i in 0..<len(sample) do app.overlay.endpoint_address[i] = sample[i]
                 }
+            }
+            if probe.mock_overlay == .Discover {
+                app.overlay.discover_pair_open = true
+                code := "K7M9-Q4P2"
+                for i in 0..<len(code) do app.overlay.discover_pair_code[i] = code[i]
+                alias := "工作站-2"
+                for i in 0..<len(alias) do app.overlay.discover_pair_alias[i] = alias[i]
+            }
+            if probe.mock_overlay == .Policies {
+                app.mock.policy_selected = 2
+                ui.mock_policy_reset_editor(&app.mock)
+                app.overlay.policy_synced = false
             }
         }
     }

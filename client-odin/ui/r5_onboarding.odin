@@ -45,9 +45,9 @@ onboard_left :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) -> Rect {
     x := side.min.x+sc(l,Overlay_Side_Pad); w := sw-sc(l,Overlay_Side_Pad*2); y := side.min.y+sc(l,Onboard_Tab_Top)
     for i in 0..<3 {
         rr := rect(x,y+f32(i)*sc(l,Onboard_Tab_H+Overlay_Tab_Gap),w,sc(l,Onboard_Tab_H))
-        selected := (i == 0 && o.page == .Ssh) || (i == 1 && o.page == .Endpoints)
+        selected := (i == 0 && o.page == .Ssh) || (i == 1 && o.page == .Endpoints) || (i == 2 && o.page == .Discover)
         if selected do fill(d,rr,l.colors.hover,sc(l,Overlay_Field_Radius))
-        enabled := i == 0 || (i == 1 && l.state.onboarding.has_spki && !ssh_busy)
+        enabled := i == 0 || (i == 1 && l.state.onboarding.has_spki && !ssh_busy) || i == 2
         col := l.colors.text if selected else (l.colors.muted if enabled else l.colors.faint)
         draw_icon(l,d,{rr.min.x+sc(l,Settings_Tab_Icon_X),center_y(rr)},sc(l,Icon_Normal_Size),col,icons[i])
         text_clip(l,rr,{rr.min.x+sc(l,Settings_Tab_Text_X),center_y(rr)-sc(l,Settings_Row_Text_Y)},col,names[i],Small_Font_Size)
@@ -57,13 +57,15 @@ onboard_left :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) -> Rect {
             l.emit({kind=.Bootstrap_Open})
         }
         if i == 1 && press(l,"##onboard-tab",rr,nil,enabled).pressed && !selected do open_overlay(o,.Endpoints)
+        if i == 2 && press(l,"##onboard-tab",rr,nil,true).pressed && !selected do open_overlay(o,.Discover)
         im.PopID()
         if i == 0 && l.state.onboarding.ssh.phase == .Complete do draw_icon(l,d,{rr.max.x-sc(l,Settings_Tab_Icon_X),center_y(rr)},sc(l,Icon_Small_Size),l.colors.ok,.Check)
         if i == 2 {
-            br := rect(rr.max.x-sc(l,Onboard_LAN_Badge_Right),center_y(rr)-sc(l,Switcher_Keycap_H*0.5),sc(l,Onboard_LAN_Badge_W),sc(l,Switcher_Keycap_H))
-            stroke(d,br,l.colors.line,sc(l,Switcher_Keycap_Radius),sc(l,Hairline))
-            text_clip(l,br,{center_x(br)-measure(nil,Small_Font_Size,"M3").x*0.5,center_y(br)-sc(l,Switcher_Keycap_Text_Y)},l.colors.faint,"M3",Small_Font_Size)
-            _ = press(l,"##lan-discover",rr,"R6 · 暂未开放",false)
+            label := l.state.discover.unbound_label if l.state.discover.unbound_label != nil else "0"
+            bw := max(sc(l,Onboard_LAN_Badge_W),measure(nil,Small_Font_Size,label).x+sc(l,R6_Badge_Pad_X*2))
+            br := rect(rr.max.x-sc(l,Onboard_LAN_Badge_Right)-bw+sc(l,Onboard_LAN_Badge_W),center_y(rr)-sc(l,R6_Badge_H*R6_Half),bw,sc(l,R6_Badge_H))
+            fill(d,br,l.colors.accent,sc(l,R6_Badge_H*R6_Half))
+            text_clip(l,br,{center_x(br)-measure(nil,Small_Font_Size,label).x*R6_Half,center_y(br)-sc(l,Switcher_Keycap_Text_Y)},l.colors.on_accent,label,Small_Font_Size,l.view.mono_font)
         }
     }
     return Rect{{side.max.x,r.min.y},r.max}

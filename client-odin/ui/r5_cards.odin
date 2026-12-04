@@ -36,6 +36,41 @@ clipboard_control :: proc(l: Board_Layout, id: cstring, r: Rect, icon: Icon, tip
     return enabled && st.pressed
 }
 
+clipboard_file_state_label :: proc(state: Clipboard_File_State) -> cstring {
+    switch state {
+    case .Pending: return "待拉取"
+    case .Pulling: return "拉取中"
+    case .Completed: return "已完成"
+    case .Failed: return "失败"
+    }
+    return ""
+}
+
+clipboard_file_state_color :: proc(l: Board_Layout, state: Clipboard_File_State) -> u32 {
+    switch state {
+    case .Completed: return l.colors.ok
+    case .Failed: return l.colors.err
+    case .Pulling: return l.colors.accent
+    case .Pending: return l.colors.muted
+    }
+    return l.colors.muted
+}
+
+clipboard_file_action :: proc(l: Board_Layout, id: cstring, r: Rect, state: Clipboard_File_State, enabled: bool) -> bool {
+    d := im.GetWindowDrawList()
+    clickable := enabled && (state == .Pending || state == .Failed)
+    st := press(l,id,r,"拉取文件" if clickable else ("正在拉取" if state == .Pulling else "文件已拉取"),clickable)
+    fill(d,r,l.colors.card,sc(l,Overlay_Field_Radius))
+    stroke(d,r,l.colors.line,sc(l,Overlay_Field_Radius),sc(l,Hairline))
+    if st.focused do stroke(d,r,l.colors.accent,sc(l,Overlay_Field_Radius),sc(l,Button_Focus_Stroke))
+    icon := Icon.Download
+    if state == .Pulling do icon = .Sync
+    if state == .Completed do icon = .Check
+    if state == .Failed do icon = .Warning
+    draw_icon(l,d,{center_x(r),center_y(r)},sc(l,Icon_Small_Size),clipboard_file_state_color(l,state),icon)
+    return st.pressed
+}
+
 clipboard_card :: proc(l: Board_Layout, r: Rect) {
     card_begin(l, r, "剪贴板", .Clipboard)
     x := r.max.x - sc(l, Card_Pad_X)
@@ -44,8 +79,11 @@ clipboard_card :: proc(l: Board_Layout, r: Rect) {
     pitch := sc(l, Clipboard_Icon_Pitch)
     text_editable := l.state.clipboard_master && l.state.clipboard_text_editable
     image_editable := l.state.clipboard_master && l.state.clipboard_image_editable
+    file_editable := l.state.clipboard_master && l.state.clipboard_file_editable
     file_r := rect(x - aw, y, aw, sc(l, Card_Action_Size))
-    _ = clipboard_control(l, "##clip-file", file_r, .File, "文件 · R6 暂未开放", false, false)
+    if clipboard_control(l, "##clip-file", file_r, .File, "小文件自动落盘 ≤ 8 MB", file_editable, l.state.clipboard_auto_fetch) {
+        l.emit({kind = .Clipboard_Toggle_Auto_Fetch, enabled = !l.state.clipboard_auto_fetch})
+    }
     x -= pitch
     image_r := rect(x - aw, y, aw, sc(l, Card_Action_Size))
     if clipboard_control(l, "##clip-image", image_r, .Picture, "图片同步", image_editable, l.state.clipboard_image) {
@@ -64,9 +102,37 @@ clipboard_card :: proc(l: Board_Layout, r: Rect) {
         entry := l.state.clipboard_entries[i]
         rr := rect(r.min.x + sc(l, Card_Pad_X), body_y + f32(i) * row_h, r.max.x - r.min.x - sc(l, Card_Pad_X * 2), row_h)
         cx := rr.min.x + sc(l, Clipboard_Row_Icon_X)
-        kind_icon := Icon.Text_Kind if entry.kind == .Text else Icon.Picture
+        kind_icon := Icon.Text_Kind if entry.kind == .Text else (Icon.Picture if entry.kind == .Image else Icon.File)
         draw_icon(l, im.GetWindowDrawList(), {cx, center_y(rr)}, sc(l, Icon_Small_Size), l.colors.muted, kind_icon)
         tx := rr.min.x + sc(l, Clipboard_Row_Text_X)
+        if entry.kind == .File {
+            action_w := sc(l,Clipboard_File_Button_W)
+            state_w := sc(l,Clipboard_File_State_W)
+            time_w := sc(l,Clipboard_Time_W)
+            direction_w := sc(l,Icon_Small_Size+Clipboard_Meta_Gap)
+            right := rr.max.x-time_w-direction_w-action_w-state_w-sc(l,Clipboard_Meta_Gap*2)
+            name_r := Rect{{tx,rr.min.y},{right,rr.max.y}}
+            name := entry.name if entry.name != nil else "文件"
+            name_w := measure(nil,Small_Font_Size,name).x
+            centered_row_text(l,name_r,l.colors.text,name,Small_Font_Size)
+            size_x := tx+name_w+sc(l,Clipboard_Meta_Gap)
+            if size_x < right {
+                centered_row_text(l,Rect{{size_x,rr.min.y},{right,rr.max.y}},l.colors.muted,entry.size,Small_Font_Size)
+            }
+            state_r := Rect{{right+sc(l,Clipboard_Meta_Gap),rr.min.y},{right+sc(l,Clipboard_Meta_Gap)+state_w,rr.max.y}}
+            centered_row_text(l,state_r,clipboard_file_state_color(l,entry.file_state),clipboard_file_state_label(entry.file_state),Small_Font_Size)
+            arrow := Icon.Arrow_Left if entry.direction == .Received else Icon.Arrow_Right
+            draw_icon(l,im.GetWindowDrawList(),{rr.max.x-time_w-direction_w+sc(l,Icon_Small_Size*0.5),center_y(rr)},sc(l,Icon_Small_Size),l.colors.muted,arrow)
+            action := rect(rr.max.x-time_w-action_w,rr.min.y+sc(l,R5_Action_Inset),action_w,row_h-sc(l,R5_Action_Inset_Y))
+            im.PushIDInt(750)
+            if clipboard_file_action(l,"##clip-file-pull",action,entry.file_state,file_editable) {
+                l.emit({kind=.Clipboard_Pull_File,file_id=entry.id,file_index=i})
+            }
+            im.PopID()
+            time_r := Rect{{rr.max.x-time_w,rr.min.y},rr.max}
+            text_right(l,time_r,l.colors.muted,entry.age,Small_Font_Size)
+            continue
+        }
         meta_r := Rect{{tx, rr.min.y}, {rr.max.x - sc(l, Clipboard_Time_W + Clipboard_Meta_Right_Inset), rr.max.y}}
         kind_text: cstring
         if entry.kind == .Text {
@@ -91,14 +157,6 @@ clipboard_card :: proc(l: Board_Layout, r: Rect) {
         time_r := Rect{{rr.max.x - sc(l, Clipboard_Time_W), rr.min.y}, rr.max}
         text_right(l, time_r, l.colors.muted, entry.age, Small_Font_Size)
     }
-    if count < Clipboard_Max_Rows {
-        rr := rect(r.min.x + sc(l, Card_Pad_X), body_y + f32(count) * row_h, r.max.x - r.min.x - sc(l, Card_Pad_X * 2), row_h)
-        draw_icon(l, im.GetWindowDrawList(), {rr.min.x + sc(l, Clipboard_Row_Icon_X), center_y(rr)}, sc(l, Icon_Small_Size), alpha(l.colors.muted, Muted_Disabled_Alpha), .File)
-        file_text_r := Rect{{rr.min.x + sc(l, Clipboard_Row_Text_X), rr.min.y}, rr.max}
-        centered_row_text(l, file_text_r, l.colors.faint, "文件 · R6", Small_Font_Size)
-        dr := rect(rr.max.x - sc(l, Clipboard_Action_W), rr.min.y + sc(l, R5_Action_Inset), sc(l, Clipboard_Action_W), row_h - sc(l, R5_Action_Inset_Y))
-        _ = clipboard_control(l, "##clip-file-row", dr, .Download, "文件 · R6 暂未开放", false, false)
-    }
 }
 
 policy_chip :: proc(l: Board_Layout, r: Rect, icon: Icon, text: cstring) {
@@ -111,7 +169,13 @@ policy_chip :: proc(l: Board_Layout, r: Rect, icon: Icon, text: cstring) {
 policy_card :: proc(l: Board_Layout, r: Rect) {
     card_begin(l, r, "环境策略", .Sliders)
     nr := rect(r.max.x - sc(l, Card_Pad_X + Card_Action_Size), r.min.y + sc(l, Card_Action_Y), sc(l, Card_Action_Size), sc(l, Card_Action_Size))
-    _ = icon_button(l, "##new-rule", nr, .Plus, "R6 · 暂未开放", false, false)
+    if icon_button(l, "##new-rule", nr, .Plus, "新建规则", true, false) {
+        if l.view.overlay != nil {
+            open_overlay(l.view.overlay, .Policies)
+            l.view.overlay.policy_synced = false
+        }
+        l.emit({kind = .Open_Settings_Policy_New})
+    }
     y := r.min.y + sc(l, R5_Card_Body_Y)
     row_h := sc(l, Policy_Row_H)
     for row, idx in l.state.policies {

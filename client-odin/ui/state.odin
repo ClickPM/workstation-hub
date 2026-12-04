@@ -60,17 +60,47 @@ Display_Input_View :: struct {
     selected: bool,
 }
 
-Clipboard_Kind :: enum { Text, Image }
+Clipboard_Kind :: enum { Text, Image, File }
 Clipboard_Direction :: enum { Received, Sent }
+Clipboard_File_State :: enum { Pending, Pulling, Completed, Failed }
 Clipboard_Entry_View :: struct {
     kind: Clipboard_Kind,
     direction: Clipboard_Direction,
     size, age, hash_prefix: cstring,
+    id, name: cstring,
+    file_state: Clipboard_File_State,
+}
+Policy_Trigger :: enum {
+    Usb_Arrived,
+    Display_Off,
+    Session_Unlocked,
+    Session_Locked,
+    Lid_Closed,
+}
+Policy_Action_Kind :: enum {
+    Ddc_Switch,
+    Display_Wake,
+    Display_Sleep,
+    Custom_Hook,
+}
+Policy_Validation :: enum { Valid, Invalid }
+Policy_Action_View :: struct {
+    kind: Policy_Action_Kind,
+    host, display, hook_name: cstring,
+    host_index, display_index: int,
+}
+Policy_Editor_View :: struct {
+    id, condition, validation_message, debounce_ms, vid, pid: cstring,
+    trigger: Policy_Trigger,
+    enabled, is_new: bool,
+    selected_index: int,
+    validation: Policy_Validation,
+    actions: []Policy_Action_View,
 }
 Policy_Row_View :: struct {
-    id, trigger, action: cstring,
+    id, trigger, action, last_triggered: cstring,
     trigger_icon, action_icon: Icon,
-    enabled, can_enable, display_sleep: bool,
+    enabled, can_enable, display_sleep, custom_hook: bool,
 }
 Event_Category :: enum { Channel, Display, Clipboard, Policy, Host, Warning }
 Event_Row_View :: struct {
@@ -78,7 +108,7 @@ Event_Row_View :: struct {
     time, summary: cstring,
 }
 
-Overlay_Page :: enum { None, Switcher, Settings, Ssh, Endpoints }
+Overlay_Page :: enum { None, Switcher, Settings, Policies, Ssh, Endpoints, Discover }
 Overlay_View :: struct {
     page: Overlay_Page,
     switch_filter, settings_filter: [256]u8,
@@ -90,12 +120,23 @@ Overlay_View :: struct {
     via_choice, bind_choice: int,
     install_daemon, pair_sunshine: bool,
     open_requested, focus_switch, focus_target, focus_endpoint: bool,
+    discover_pair_open: bool,
+    discover_pair_code: [10]u8,
+    discover_pair_alias: [64]u8,
+    settings_file_combo_open: bool,
+    policy_selected, policy_trigger: int,
+    policy_enabled, policy_new, policy_synced, policy_combo_open: bool,
+    policy_id: [96]u8,
+    policy_debounce: [16]u8,
+    policy_vid, policy_pid: [8]u8,
+    policy_actions: [4]Policy_Action_Edit,
+    policy_action_count: int,
 }
-Quick_Action_Kind :: enum { Input, Stream, Checklist }
+Quick_Action_Kind :: enum { Input, Stream, Checklist, Pull_File }
 Quick_Action_View :: struct {
     kind: Quick_Action_Kind,
     host_index, input_index: int,
-    title: cstring,
+    title, meta, file_id: cstring,
     current: bool,
     shortcut: cstring,
 }
@@ -113,6 +154,51 @@ Endpoint_Choice_View :: struct { id, label: cstring }
 Endpoint_Draft_View :: struct { rtt, checked_addr, checked_via, checked_bind: cstring, link: Link, reachable, has_link: bool }
 Onsite_Row_View :: struct { title, command: cstring, ready: bool }
 Onboarding_View :: struct { ssh: Ssh_View, host_name, endpoint_save_tip: cstring, has_spki, has_sunshine, endpoint_available, endpoint_editable, endpoint_checking, onsite_available, onsite_has_total: bool, endpoints: []Endpoint_Row_View, via_choices, bind_choices: []Endpoint_Choice_View, draft: Endpoint_Draft_View, onsite: []Onsite_Row_View }
+
+Discover_Address_View :: struct {
+    address: cstring,
+    link: Link,
+    is_new: bool,
+}
+Discover_Device_View :: struct {
+    spki, name: cstring,
+    bound: bool,
+    addresses: []Discover_Address_View,
+}
+Discover_View :: struct {
+    service, unbound_label, pair_message: cstring,
+    scanning, pair_open, pair_message_error: bool,
+    pair_attempts_remaining, pair_seconds_remaining: int,
+    thunderbolt, ethernet, wifi: bool,
+    devices: []Discover_Device_View,
+}
+
+Policy_Action_Edit :: struct {
+    kind: Policy_Action_Kind,
+    host_index, display_index: int,
+    hook_name: [64]u8,
+}
+Policy_Draft :: struct {
+    id: [96]u8,
+    enabled: bool,
+    trigger: Policy_Trigger,
+    debounce_ms: [16]u8,
+    vid, pid: [8]u8,
+    actions: [4]Policy_Action_Edit,
+    action_count: int,
+    is_new: bool,
+}
+Policy_Draft_Intent :: struct {
+    id: [96]u8,
+    enabled: bool,
+    trigger: Policy_Trigger,
+    debounce_ms: [16]u8,
+    vid, pid: [8]u8,
+    actions: [4]Policy_Action_Edit,
+    action_count: int,
+}
+Policy_Draft_Field :: enum { Id, Debounce, Vid, Pid, Enabled, Hook_Name }
+
 
 Ui_State :: struct {
     hosts: []Host_View,
@@ -135,7 +221,7 @@ Ui_State :: struct {
     stream_action_tip: cstring,
     has_stream: bool,
     has_clipboard, clipboard_master, clipboard_text, clipboard_image, clipboard_editable: bool,
-    clipboard_text_editable, clipboard_image_editable: bool,
+    clipboard_text_editable, clipboard_image_editable, clipboard_file_editable, clipboard_auto_fetch: bool,
     clipboard_entries: []Clipboard_Entry_View,
     has_policies, has_events: bool,
     policies: []Policy_Row_View,
@@ -147,6 +233,8 @@ Ui_State :: struct {
     clipboard_settings_text_editable, clipboard_settings_image_editable: bool,
     onboarding_available: bool,
     onboarding: Onboarding_View,
+    discover: Discover_View,
+    policy_editor: Policy_Editor_View,
 }
 
 Intent_Kind :: enum {
@@ -161,7 +249,27 @@ Intent_Kind :: enum {
     Clipboard_Master,
     Clipboard_Text,
     Clipboard_Image,
+    Clipboard_Toggle_Auto_Fetch,
+    Clipboard_Pull_File,
     Set_Policy,
+    Policy_Select,
+    Policy_Reload,
+    Policy_Validate,
+    Policy_Put,
+    Policy_Delete,
+    Policy_Draft_Reset,
+    Policy_Draft_Update,
+    Policy_Draft_Set_Trigger,
+    Policy_Draft_Add_Action,
+    Policy_Draft_Remove_Action,
+    Policy_Draft_Set_Action,
+    Policy_Draft_Set_Host,
+    Policy_Draft_Set_Display,
+    Open_Settings_Policy_New,
+    Discover_Scan,
+    Discover_Merge_Endpoints,
+    Discover_Pair_Cpace,
+    Discover_Copy_Pair_Command,
     Quick_Action,
     Bootstrap_Open,
     Bootstrap_Start,
@@ -197,7 +305,16 @@ Intent :: struct {
     from_index, to_index: int,
     install_daemon, pair_sunshine: bool,
     clipboard_settings: bool,
+    discover_index, file_index, policy_index, action_index: int,
+    file_id: cstring,
+    discover_alias: cstring,
+    policy_field: Policy_Draft_Field,
+    policy_trigger: Policy_Trigger,
+    policy_action: Policy_Action_Kind,
+    policy_draft: Policy_Draft_Intent,
 }
+
+Ui_Action :: Intent
 
 Emit_Intent :: #type proc(intent: Intent)
 

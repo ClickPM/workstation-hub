@@ -476,6 +476,115 @@ Endpoint_Text_Y :: 7
 Endpoint_Grip_X :: 15
 Endpoint_Ordinal_X :: 28
 
+// R6 shared discovery and policy geometry.
+R6_Gap :: 18
+R6_Small_Gap :: 8
+R6_Tiny_Gap :: 6
+R6_Header_H :: 32
+R6_Button_H :: 32
+R6_Button_Pad_X :: 14
+R6_Icon_Button_Size :: 32
+R6_Card_Pad_X :: 18
+R6_Card_Pad_Y :: 16
+R6_Card_Gap :: 16
+R6_Field_H :: 34
+R6_Field_H_Large :: 40
+R6_Field_Radius :: 6
+R6_Field_Pad_X :: 10
+R6_Field_Text_Y :: 8
+R6_Input_Text_X :: 12
+R6_Input_Right_Pad :: 74
+R6_Device_Row_H :: 64
+R6_Device_Row_Narrow_H :: 116
+R6_Device_Icon_Box :: 36
+R6_Device_Icon_Size :: 20
+R6_Device_Gap :: 12
+R6_Device_Pad_Left :: 17
+R6_Device_Pad_Right :: 14
+R6_Accent_Bar_W :: 3
+R6_Badge_H :: 18
+R6_Badge_Pad_X :: 7
+R6_Status_H :: 24
+R6_Status_Pad_X :: 10
+R6_Address_H :: 24
+R6_Address_Pad_X :: 9
+R6_Address_Gap :: 6
+R6_Pair_Pad_X :: 21
+R6_Pair_Pad_Y :: 16
+R6_Pair_Gap :: 14
+R6_Step_D :: 22
+R6_Step_Gap :: 12
+R6_Terminal_H :: 40
+R6_Terminal_Pad_Left :: 12
+R6_Terminal_Pad_Right :: 6
+R6_Copy_Button :: 30
+R6_Countdown_D :: 26
+R6_Countdown_Right :: 18
+R6_Code_Check_Right :: 52
+R6_Countdown_Stroke :: 2.5
+R6_Attempt_Dot :: 7
+R6_Attempt_Gap :: 4
+R6_Attempt_Pad_X :: 9
+R6_Attempts_W :: 88
+R6_Footer_H :: 32
+R6_Interface_H :: 28
+R6_Interface_Pad_X :: 10
+R6_Interface_Icon_Gap :: 8
+R6_Interface_Slash_Inset :: 3
+R6_Narrow_Threshold :: 560
+R6_Row_Narrow_Threshold :: 620
+R6_Pair_Fields_Narrow_Threshold :: 700
+R6_Pair_Code_Min :: 200
+R6_Alias_W :: 150
+R6_Confirm_W :: 104
+R6_Cancel_W :: 72
+R6_Pair_Card_H :: 232
+R6_Pair_Card_Narrow_H :: 320
+R6_Pair_Ttl :: 120
+R6_Full_Circle :: 6.283185307179586
+R6_Half :: 0.5
+R6_Quarter :: 0.25
+R6_Dash :: 4
+R6_Dash_Gap :: 3
+R6_Policy_Row_H :: 46
+R6_Policy_Chip_H :: 26
+R6_Policy_Chip_Pad_X :: 9
+R6_Policy_Chip_Gap :: 6
+R6_Policy_Time_W :: 44
+R6_Policy_Delete_W :: 28
+R6_Policy_Label_W :: 40
+R6_Policy_Grid_Gap_X :: 12
+R6_Policy_Grid_Gap_Y :: 10
+R6_Policy_Action_Gap :: 8
+R6_Policy_Action_H :: 34
+R6_Policy_Action_Delete_W :: 34
+R6_Policy_Combo_Min :: 220
+R6_Policy_Host_Min :: 180
+R6_Policy_ID_Min :: 280
+R6_Policy_VidPid_W :: 64
+R6_Policy_At_Most_Once_Pad_X :: 7
+R6_Policy_Warning_Min_H :: 34
+R6_Policy_Warning_Pad_X :: 10
+R6_Policy_Warning_Pad_Y :: 6
+R6_Policy_Add_Action_H :: 30
+R6_Policy_Footer_Pad_Top :: 12
+R6_Policy_Editor_Top_Gap :: 14
+R6_Policy_Editor_Base_H :: 250
+R6_Policy_Editor_Action_H :: 42
+R6_Policy_Editor_Action_Narrow_H :: 92
+R6_Policy_Editor_Narrow_Threshold :: 620
+R6_Policy_ID_Prefix_W :: 32
+R6_Policy_Validation_Max_W :: 220
+R6_Policy_Condition_W :: 120
+R6_Policy_Condition_Label_W :: 48
+R6_Policy_Debounce_Suffix_W :: 28
+R6_Policy_Hook_Badge_W :: 92
+R6_Policy_Action_Type_Ratio :: 0.45
+Clipboard_File_Button_W :: 28
+Clipboard_File_Button_H :: 26
+Clipboard_File_State_W :: 56
+Switcher_File_Meta_W :: 120
+
 // Diagnostics-only IME probe geometry (not part of theme documents).
 Ime_X :: 24
 Ime_Y :: 24
@@ -486,7 +595,7 @@ Palette :: struct {
     surface, hover, divider, text, muted, faint: u32,
     accent, on_accent, accent_soft: u32,
     bg, card, line, selected, mono: u32,
-    ok, ok_soft, warn, warn_soft, err: u32,
+    ok, ok_soft, warn, warn_soft, err, err_soft: u32,
     track, shadow, logo_accent: u32,
     preview_base, preview_bar: u32,
     preview_window_back, preview_window_front, preview_shadow: u32,
@@ -498,7 +607,7 @@ Light_Palette :: Palette{
     hover = 0xffdcd7d7,
     divider = 0x33000000,
     text = 0xff181311,
-    muted = 0xff524a46,
+    muted = 0xff524a52,
     faint = 0xff70665f,
     accent = 0xffda6909,
     on_accent = 0xffffffff,
@@ -513,6 +622,7 @@ Light_Palette :: Palette{
     warn = 0xff005ca0,
     warn_soft = 0x1f005ca0,
     err = 0xff2c20d1,
+    err_soft = 0x1a2c20d1,
     track = 0xffc2b9b9,
     shadow = 0x14000000,
     logo_accent = 0xff857b1c,
@@ -525,7 +635,7 @@ Light_Palette :: Palette{
     dialog_side = 0xffeeebeb,
     scrim = 0x8ce9e6e6,
     quick_scrim = 0x1a181311,
-    terminal_text = 0xffd4d4d4,
+    terminal_text = 0xfffafafa,
 }
 
 Dark_Palette :: Palette{
@@ -548,6 +658,7 @@ Dark_Palette :: Palette{
     warn = 0xff73c6f3,
     warn_soft = 0x2473c6f3,
     err = 0xff6467ca,
+    err_soft = 0x246467ca,
     track = 0xff5e5555,
     shadow = 0x00000000,
     logo_accent = 0xff857b1c,
@@ -560,7 +671,7 @@ Dark_Palette :: Palette{
     dialog_side = 0xff262626,
     scrim = 0x8c1e1714,
     quick_scrim = 0x73201814,
-    terminal_text = 0xffd4d4d4,
+    terminal_text = 0xfffafafa,
 }
 
 palette :: proc(a: Appearance) -> Palette {
@@ -602,7 +713,7 @@ Icon :: enum {
     Minimize, Maximize, Restore, Close, Network, Wifi, Theme, Sliders,
     Text_Kind, Picture, File, Arrow_Left, Arrow_Right, Lock, Terminal,
     External, Download, Moon, Sun, Usb,
-    Check, Chevron_Right, Chevron_Down, Shield, Eye_Off, Flag, Warning, Keyboard, Laptop, Adjustments, Sync_Arrows, Enter_Key, Host_Stack, Copy, Grip,
+    Check, Chevron_Right, Chevron_Down, Shield, Eye_Off, Flag, Warning, Keyboard, Laptop, Adjustments, Sync_Arrows, Enter_Key, Host_Stack, Copy, Grip, Key, Trash,
 }
 
 icon_rect_filled :: proc(d: ^im.DrawList, x0, y0, x1, y1: f32, c: u32, r: f32) {
@@ -852,6 +963,18 @@ paint_icon :: proc(d: ^im.DrawList, center: im.Vec2, size, scale: f32, c: u32, k
         icon_rect(d, x+4*s, y+8*s, x+16*s, y+20*s, c, 2*s, th)
     case .Grip:
         for yy in 0..<3 do for xx in 0..<2 do im.DrawList_AddCircleFilled(d, ip(x,y,f32(9+xx*6),f32(6+yy*6),s), 1.1*s, c, 0)
+    case .Key:
+        im.DrawList_AddCircle(d, ip(x,y,8,15,s), 4*s, c, 0, th)
+        im.DrawList_AddLine(d, ip(x,y,11,12,s), ip(x,y,20,3,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,17,6,s), ip(x,y,20,9,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,14,9,s), ip(x,y,17,12,s), c, th)
+    case .Trash:
+        icon_hline(d, x+4*s, x+20*s, y+7*s, c, th)
+        im.DrawList_AddLine(d, ip(x,y,9,7,s), ip(x,y,10,20,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,15,7,s), ip(x,y,14,20,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,10,20,s), ip(x,y,14,20,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,9,4,s), ip(x,y,15,4,s), c, th)
+        im.DrawList_AddLine(d, ip(x,y,12,4,s), ip(x,y,12,7,s), c, th)
     }
 }
 

@@ -10,6 +10,15 @@ open_overlay :: proc(o: ^Overlay_View, page: Overlay_Page) {
     old_page := o.page
     if page == .Switcher { o.switch_filter = {}; o.switch_selected = -1; o.focus_switch = true }
     if page == .Settings do o.settings_filter = {}
+    if page == .Policies {
+        o.settings_filter = {}
+        o.policy_synced = false
+        o.policy_combo_open = false
+    }
+    if page == .Discover {
+        o.discover_pair_open = true
+        o.discover_pair_code = {}
+    }
     if page == .Ssh && old_page != .Ssh {
         o.ssh_target = {}
         o.install_daemon = true
@@ -156,10 +165,14 @@ draw_switcher :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
                 im.PopID()
                 if st.hovered && (im.GetIO().MouseDelta.x != 0 || im.GetIO().MouseDelta.y != 0) do o.switch_selected = ordinal
                 if ordinal == o.switch_selected do fill(cd, rr, l.colors.hover, sc(l, Overlay_Field_Radius))
-                ic := Icon.Monitor if a.kind == .Input else (Icon.Play if a.kind == .Stream else Icon.Checklist)
+                ic := Icon.Monitor if a.kind == .Input else (Icon.Play if a.kind == .Stream else (Icon.File if a.kind == .Pull_File else Icon.Checklist))
                 col := l.colors.text if enabled else l.colors.faint
                 draw_icon(l, cd, {rr.min.x+sc(l, Switcher_Row_Icon_X), center_y(rr)}, sc(l, Icon_Normal_Size), l.colors.muted, ic)
                 text_clip(l, rr, {rr.min.x+sc(l, Switcher_Row_Text_X), center_y(rr)-sc(l, Switcher_Row_Text_Y)}, col, a.title, Small_Font_Size)
+                if a.meta != nil {
+                    meta_r := Rect{{rr.max.x-sc(l,Switcher_File_Meta_W),rr.min.y},{rr.max.x-sc(l,Switcher_Keycap_Right),rr.max.y}}
+                    text_right(l,meta_r,l.colors.faint,a.meta,Small_Font_Size)
+                }
                 if a.current do draw_icon(l, cd, {rr.max.x-sc(l, Switcher_Check_Right), center_y(rr)}, sc(l, Icon_Normal_Size), l.colors.text, .Check)
                 if a.shortcut != nil do keycap(l, rr, a.shortcut)
                 if a.kind == .Stream && ordinal == o.switch_selected do enter_keycap(l, rr)
@@ -209,6 +222,10 @@ draw_switcher :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
         if a.kind == .Checklist {
             open_overlay(o, .Endpoints)
             l.emit({kind=.Quick_Action, quick_action=a})
+        } else if a.kind == .Pull_File {
+            l.emit({kind=.Clipboard_Pull_File,file_id=a.file_id,file_index=2})
+            o.page = .None
+            im.CloseCurrentPopup()
         } else {
             l.emit({kind=.Quick_Action, quick_action=a})
             o.page = .None
@@ -260,13 +277,15 @@ draw_overlay :: proc(l: Board_Layout, screen: Rect) {
         wp := im.GetWindowPos(); ws := im.GetWindowSize()
         r := Rect{wp, {wp.x+ws.x, wp.y+ws.y}}
         stroke(im.GetWindowDrawList(), r, l.colors.line, sc(l, Card_Radius), sc(l, Hairline))
-        if im.IsKeyPressed(.Escape, false) && (o.page == .Switcher || (!im.IsAnyItemActive() && !o.endpoint_combo_open)) && im.IsWindowFocused(im.FOCUSED_FLAGS_ROOT_AND_CHILD_WINDOWS) {
-            if o.page == .Ssh || o.page == .Endpoints { onboarding_close(l, o) } else { o.page = .None; im.CloseCurrentPopup() }
+        if im.IsKeyPressed(.Escape, false) && (o.page == .Switcher || (!im.IsAnyItemActive() && !o.endpoint_combo_open && !o.settings_file_combo_open && !o.policy_combo_open)) && im.IsWindowFocused(im.FOCUSED_FLAGS_ROOT_AND_CHILD_WINDOWS) {
+            if o.page == .Ssh || o.page == .Endpoints || o.page == .Discover { onboarding_close(l, o) } else { o.page = .None; im.CloseCurrentPopup() }
         }
         #partial switch o.page {
         case .Switcher: draw_switcher(l, o, r)
         case .Settings: draw_clipboard_settings(l, o, r)
+        case .Policies: draw_policies(l, o, r)
         case .Ssh, .Endpoints: draw_onboarding(l, o, r)
+        case .Discover: draw_discover(l, o, r)
         case:
         }
     } else if o.page != .None {

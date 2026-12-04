@@ -7,7 +7,7 @@ Settings_Category :: struct { name: cstring, icon: Icon, enabled: bool }
 settings_categories := [?]Settings_Category{
     {"通用", .Adjustments, false}, {"外观", .Theme, false}, {"主机", .Host_Stack, false},
     {"信道", .Bolt, false}, {"显示器", .Monitor, false}, {"剪贴板", .Clipboard, true},
-    {"串流", .Play, false}, {"环境策略", .Shield, false}, {"快捷键", .Keyboard, false}, {"诊断", .Terminal, false},
+    {"串流", .Play, false}, {"环境策略", .Shield, true}, {"快捷键", .Keyboard, false}, {"诊断", .Terminal, false},
 }
 
 settings_nav_height :: proc(l: Board_Layout) -> f32 {
@@ -30,7 +30,7 @@ settings_row_base :: proc(l: Board_Layout, r: Rect, icon: Icon, label: cstring, 
     text_clip(l, r, {r.min.x+sc(l, Settings_Row_Label_X), center_y(r)-sc(l, Settings_Row_Text_Y)}, l.colors.text if enabled else l.colors.faint, label, Small_Font_Size)
 }
 
-draw_clipboard_settings :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
+draw_settings_nav :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) -> Rect {
     d := im.GetWindowDrawList()
     sw := sc(l, Overlay_Side_W)
     side := Rect{r.min,{r.min.x+sw,r.max.y}}
@@ -55,23 +55,77 @@ draw_clipboard_settings :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
         for cat, idx in settings_categories {
             if !filter_matches(query, string(cat.name)) do continue
             rr := rect(x, yy, sr.max.x-x, sc(l, Overlay_Tab_H))
-            active := cat.enabled
+            active := (cat.name == "剪贴板" && o.page == .Settings) || (cat.name == "环境策略" && o.page == .Policies)
             im.PushIDInt(900+i32(idx))
-            _ = press(l, "##settings-tab", rr, nil if active else "暂未开放", active)
+            st := press(l, "##settings-tab", rr, nil if cat.enabled else "暂未开放", cat.enabled)
             im.PopID()
             if active do fill(nd, rr, l.colors.hover, sc(l, Overlay_Field_Radius))
-            col := l.colors.text if active else l.colors.faint
+            if st.focused do stroke(nd, rr, l.colors.accent, sc(l, Overlay_Field_Radius), sc(l, Button_Focus_Stroke))
+            col := l.colors.text if cat.enabled else l.colors.faint
             draw_icon(l, nd, {rr.min.x+sc(l, Settings_Tab_Icon_X), center_y(rr)}, sc(l, Icon_Normal_Size), col, cat.icon)
             text_clip(l, rr, {rr.min.x+sc(l, Settings_Tab_Text_X), center_y(rr)-sc(l, Settings_Row_Text_Y)}, col, cat.name, Small_Font_Size)
+            if st.pressed {
+                if cat.name == "剪贴板" {
+                    open_overlay(o, .Settings)
+                } else if cat.name == "环境策略" {
+                    open_overlay(o, .Policies)
+                    o.policy_synced = false
+                }
+            }
             yy += sc(l, Overlay_Tab_H+Overlay_Tab_Gap)
         }
         im.SetCursorScreenPos(origin)
         im.Dummy({sw, settings_nav_height(l)})
     }
     im.EndChild()
+    return Rect{{side.max.x,r.min.y},r.max}
+}
 
-    im.SetCursorScreenPos({side.max.x, r.min.y})
-    content_w := r.max.x-side.max.x
+draw_settings_close :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
+    crx := rect(r.max.x-sc(l, Overlay_Close_Right+Overlay_Close_W), r.min.y+sc(l, Overlay_Close_Top), sc(l, Overlay_Close_W), sc(l, Overlay_Close_W))
+    im.SetCursorScreenPos(crx.min)
+    if im.BeginChild("##settings-close-layer", {crx.max.x-crx.min.x,crx.max.y-crx.min.y},{},{.NoBackground,.NoScrollbar,.NoScrollWithMouse}) {
+        if press(l, "##settings-close", crx, "关闭", true).pressed {
+            o.page = .None
+            im.CloseCurrentPopup()
+        }
+        draw_icon(l, im.GetWindowDrawList(), {center_x(crx),center_y(crx)}, sc(l, Icon_Small_Size), l.colors.text, .Close)
+    }
+    im.EndChild()
+}
+
+draw_file_transfer_choice :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
+    label := cstring("按需拉取") if !l.state.clipboard_auto_fetch else "≤ 8 MB 自动落盘"
+    im.SetCursorScreenPos(r.min)
+    im.SetNextItemWidth(r.max.x-r.min.x)
+    im.PushStyleColor(.FrameBg,l.colors.card)
+    im.PushStyleColor(.FrameBgHovered,l.colors.hover)
+    im.PushStyleColor(.Text,l.colors.text)
+    im.PushStyleColor(.Border,l.colors.line)
+    im.PushStyleVarVec2(.FramePadding,im.Vec2{sc(l,Settings_File_Text_X),sc(l,R6_Field_Text_Y)})
+    im.PushStyleVar(.FrameRounding,sc(l,Overlay_Field_Radius))
+    im.PushStyleVar(.FrameBorderSize,sc(l,Overlay_Input_Stroke))
+    if im.BeginCombo("##file-transfer",label,{}) {
+        o.settings_file_combo_open = true
+        if im.Selectable("按需拉取",!l.state.clipboard_auto_fetch) {
+            l.emit({kind=.Clipboard_Toggle_Auto_Fetch,enabled=false,clipboard_settings=true})
+        }
+        if im.Selectable("≤ 8 MB 自动落盘",l.state.clipboard_auto_fetch) {
+            l.emit({kind=.Clipboard_Toggle_Auto_Fetch,enabled=true,clipboard_settings=true})
+        }
+        im.EndCombo()
+    }
+    im.PopStyleVar(3)
+    im.PopStyleColor(4)
+}
+
+draw_clipboard_settings :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
+    o.settings_file_combo_open = false
+    right := draw_settings_nav(l,o,r)
+    d := im.GetWindowDrawList()
+
+    im.SetCursorScreenPos({right.min.x, r.min.y})
+    content_w := right.max.x-right.min.x
     if im.BeginChild("##settings-content", {content_w, r.max.y-r.min.y}, {}, {.NoBackground}) {
         cd := im.GetWindowDrawList()
         origin := im.GetCursorScreenPos()
@@ -125,11 +179,7 @@ draw_clipboard_settings :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
                 im.PopID()
             } else if i == 2 {
                 fr := rect(rr.max.x-sc(l, Settings_Control_Right+Settings_Choice_W), center_y(rr)-sc(l, Settings_File_H*0.5), sc(l, Settings_Choice_W), sc(l, Settings_File_H))
-                fill(cd, fr, l.colors.card, sc(l, Overlay_Field_Radius))
-                stroke(cd, fr, l.colors.line, sc(l, Overlay_Field_Radius), sc(l, Hairline))
-                _ = press(l, "##file-select", fr, "文件 · R6 暂未开放", false)
-                text_clip(l, fr, {fr.min.x+sc(l, Settings_File_Text_X), center_y(fr)-sc(l, Switcher_Keycap_Text_Y)}, l.colors.faint, "按需拉取", Small_Font_Size)
-                draw_icon(l, cd, {fr.max.x-sc(l, Settings_File_Chevron_Right), center_y(fr)}, sc(l, Icon_Small_Size), l.colors.faint, .Chevron_Down)
+                draw_file_transfer_choice(l,o,fr)
             } else {
                 draw_icon(l, cd, {rr.max.x-sc(l, Settings_Lock_Right), center_y(rr)}, sc(l, Icon_Small_Size), l.colors.faint, .Lock)
             }
@@ -174,15 +224,5 @@ draw_clipboard_settings :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
         im.Dummy({content_w, settings_content_height(l)})
     }
     im.EndChild()
-
-    crx := rect(r.max.x-sc(l, Overlay_Close_Right+Overlay_Close_W), r.min.y+sc(l, Overlay_Close_Top), sc(l, Overlay_Close_W), sc(l, Overlay_Close_W))
-    im.SetCursorScreenPos(crx.min)
-    if im.BeginChild("##settings-close-layer", {crx.max.x-crx.min.x, crx.max.y-crx.min.y}, {}, {.NoBackground,.NoScrollbar,.NoScrollWithMouse}) {
-        if press(l, "##settings-close", crx, "关闭", true).pressed {
-            o.page = .None
-            im.CloseCurrentPopup()
-        }
-        draw_icon(l, im.GetWindowDrawList(), {center_x(crx),center_y(crx)}, sc(l, Icon_Small_Size), l.colors.text, .Close)
-    }
-    im.EndChild()
+    draw_settings_close(l,o,r)
 }
