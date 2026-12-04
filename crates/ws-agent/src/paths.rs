@@ -2,7 +2,8 @@
 //!
 //! Windows 默认布局：
 //! - 配置与状态目录：`%APPDATA%\workstation-hub\`（`hosts.toml`、`policies.toml`、`displays.toml`、`agent.identity.dpapi`）
-//! - 缓存与诊断目录：`%LOCALAPPDATA%\workstation-hub\cache\`（`clipboard/`、`crashes/`、`logs/`）
+//! - 缓存与诊断目录：`%LOCALAPPDATA%\workstation-hub\cache\`（`crashes/`、`logs/`）
+//! - 文件剪贴板缓存：`%LOCALAPPDATA%\workstation-hub\clip-cache\`（锁屏时清空）
 //!
 //! 测试可通过 [`AgentPaths::from_root`] 注入隔离临时根目录，避免触碰宿主机用户配置。
 
@@ -23,6 +24,7 @@ pub enum PathError {
 pub struct AgentPaths {
     config_dir: PathBuf,
     cache_dir: PathBuf,
+    clip_cache_dir: PathBuf,
 }
 
 impl AgentPaths {
@@ -38,9 +40,12 @@ impl AgentPaths {
                 .unwrap_or_else(|| appdata.clone());
             Ok(Self {
                 config_dir: PathBuf::from(appdata).join("workstation-hub"),
-                cache_dir: PathBuf::from(local_appdata)
+                cache_dir: PathBuf::from(local_appdata.clone())
                     .join("workstation-hub")
                     .join("cache"),
+                clip_cache_dir: PathBuf::from(local_appdata)
+                    .join("workstation-hub")
+                    .join("clip-cache"),
             })
         }
         #[cfg(not(windows))]
@@ -66,15 +71,20 @@ impl AgentPaths {
             Ok(Self {
                 config_dir: config_base.join("workstation-hub"),
                 cache_dir: cache_base.join("workstation-hub"),
+                clip_cache_dir: cache_base.join("workstation-hub").join("clip-cache"),
             })
         }
     }
 
     /// 使用显式配置目录与缓存目录构造路径集合。
     pub fn new(config_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
+        let config_dir = config_dir.into();
+        let cache_dir = cache_dir.into();
+        let clip_cache_dir = cache_dir.parent().unwrap_or(&cache_dir).join("clip-cache");
         Self {
-            config_dir: config_dir.into(),
-            cache_dir: cache_dir.into(),
+            config_dir,
+            cache_dir,
+            clip_cache_dir,
         }
     }
 
@@ -84,6 +94,7 @@ impl AgentPaths {
         Self {
             config_dir: root.join("config"),
             cache_dir: root.join("cache"),
+            clip_cache_dir: root.join("clip-cache"),
         }
     }
 
@@ -127,9 +138,9 @@ impl AgentPaths {
         self.cache_dir.join("crashes")
     }
 
-    /// 剪贴板临时缓存目录（锁屏时清空）。
+    /// 文件剪贴板缓存目录（锁屏时清空）。
     pub fn clipboard_cache_dir(&self) -> PathBuf {
-        self.cache_dir.join("clipboard")
+        self.clip_cache_dir.clone()
     }
 
     /// 运行日志目录。
@@ -143,6 +154,9 @@ impl AgentPaths {
         std::fs::create_dir_all(&self.cache_dir)?;
         std::fs::create_dir_all(self.crash_dumps_dir())?;
         std::fs::create_dir_all(self.clipboard_cache_dir())?;
+        #[cfg(windows)]
+        crate::win32::atomic::restrict_directory_to_current_user(&self.clipboard_cache_dir())
+            .map_err(|error| io::Error::other(error.to_string()))?;
         std::fs::create_dir_all(self.logs_dir())?;
         Ok(())
     }
@@ -173,10 +187,7 @@ mod tests {
             paths.identity_dpapi(),
             root.join("config").join("agent.identity.dpapi")
         );
-        assert_eq!(
-            paths.clipboard_cache_dir(),
-            root.join("cache").join("clipboard")
-        );
+        assert_eq!(paths.clipboard_cache_dir(), root.join("clip-cache"));
         assert_eq!(paths.crash_dumps_dir(), root.join("cache").join("crashes"));
         paths.ensure_dirs().expect("ensure_dirs");
         assert!(paths.config_dir().is_dir());

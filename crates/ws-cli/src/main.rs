@@ -32,11 +32,17 @@ commands:
   ws hosts cancel-bootstrap <bootstrap_id>
   ws trust list
   ws trust remove <spki>
-  ws pair open --ttl <sec>
+  ws pair open [--ttl <sec>]
+  ws pair close
+  ws discover [--timeout <250..5000>]
   ws clipboard status [host_id]
   ws clipboard recent [host_id]
-  ws clipboard settings <host_id> [--enabled true|false] [--text true|false] [--image true|false]
+  ws clipboard settings <host_id> [--enabled true|false] [--text true|false] [--image true|false] [--auto-fetch-files true|false]
+  ws clipboard pull <host_id> <offer_id>
   ws clipboard cancel <host_id>
+  ws policy list
+  ws policy reload
+  ws policy delete <id>
   ws stream pair <host_id> [--timeout <1..30>]
   ws stream start <host_id> [--mode windowed|borderless] [--resolution <WxH>] [--fps <N>] [--bitrate <kbps>] [--absolute-mouse] [--monitor <id>]
   ws stream stop <host_id> [--end-remote]
@@ -84,12 +90,22 @@ enum Command {
     PairOpen {
         ttl_s: u32,
     },
+    PairClose,
+    Discover {
+        timeout_ms: Option<u32>,
+    },
     ClipboardStatus {
         host_id: Option<String>,
         recent_only: bool,
     },
     ClipboardSettings(ws_proto::local::LocalClipboardSettingsParams),
     ClipboardCancel(ws_proto::local::LocalClipboardCancelParams),
+    ClipboardPull(ws_proto::local::LocalClipboardPullParams),
+    PolicyList,
+    PolicyReload,
+    PolicyDelete {
+        id: String,
+    },
     StreamPair {
         host_id: String,
         timeout_s: Option<u32>,
@@ -154,6 +170,8 @@ fn parse_cli(args: &[String]) -> Result<(GlobalOpts, Command), String> {
         "trust" => parse_trust(&rest[1..])?,
         "pair" => parse_pair(&rest[1..])?,
         "clipboard" => parse_clipboard(&rest[1..])?,
+        "discover" => parse_discover(&rest[1..])?,
+        "policy" => parse_policy(&rest[1..])?,
         "stream" => parse_stream(&rest[1..])?,
         "-h" | "--help" => Command::Help,
         other => return Err(format!("unknown command '{other}'\n{USAGE}")),
@@ -165,6 +183,23 @@ fn valid_host_id(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('-')
 }
 
+fn decode_offer_id(value: &str) -> Result<[u8; 16], String> {
+    if value.len() != 32 {
+        return Err("offer_id must be 32 hex characters".into());
+    }
+    let mut out = [0u8; 16];
+    for (index, byte) in out.iter_mut().enumerate() {
+        if !value.as_bytes()[index * 2].is_ascii_hexdigit()
+            || !value.as_bytes()[index * 2 + 1].is_ascii_hexdigit()
+        {
+            return Err("offer_id must be 32 hex characters".into());
+        }
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|_| "invalid offer_id".to_owned())?;
+    }
+    Ok(out)
+}
+
 fn parse_bool_flag(flag: &str, val: &str) -> Result<bool, String> {
     match val {
         "true" => Ok(true),
@@ -172,6 +207,35 @@ fn parse_bool_flag(flag: &str, val: &str) -> Result<bool, String> {
         other => Err(format!(
             "invalid {flag} value '{other}' (expected true|false)"
         )),
+    }
+}
+
+fn parse_discover(args: &[String]) -> Result<Command, String> {
+    match args {
+        [] => Ok(Command::Discover { timeout_ms: None }),
+        [flag, value] if flag == "--timeout" => {
+            let timeout_ms = value
+                .parse::<u32>()
+                .map_err(|_| "--timeout requires an integer in 250..=5000".to_owned())?;
+            if !(250..=5000).contains(&timeout_ms) {
+                return Err("--timeout must be in 250..=5000".into());
+            }
+            Ok(Command::Discover {
+                timeout_ms: Some(timeout_ms),
+            })
+        }
+        _ => Err("usage: ws discover [--timeout <250..5000>]".into()),
+    }
+}
+
+fn parse_policy(args: &[String]) -> Result<Command, String> {
+    match args {
+        [sub] if sub == "list" => Ok(Command::PolicyList),
+        [sub] if sub == "reload" => Ok(Command::PolicyReload),
+        [sub, id] if sub == "delete" && valid_host_id(id) => {
+            Ok(Command::PolicyDelete { id: id.clone() })
+        }
+        _ => Err("usage: ws policy list|reload|delete <id>".into()),
     }
 }
 
@@ -201,6 +265,7 @@ fn parse_clipboard(args: &[String]) -> Result<Command, String> {
             let mut enabled = None;
             let mut text = None;
             let mut image = None;
+            let mut auto_fetch_files = None;
             let mut i = 1usize;
             while i < rest.len() {
                 let flag = rest[i].as_str();
@@ -208,6 +273,7 @@ fn parse_clipboard(args: &[String]) -> Result<Command, String> {
                     "--enabled" => (&mut enabled, "--enabled"),
                     "--text" => (&mut text, "--text"),
                     "--image" => (&mut image, "--image"),
+                    "--auto-fetch-files" => (&mut auto_fetch_files, "--auto-fetch-files"),
                     other => {
                         return Err(format!(
                             "unknown flag for clipboard settings: {other}\n{USAGE}"
@@ -223,9 +289,10 @@ fn parse_clipboard(args: &[String]) -> Result<Command, String> {
                 *slot = Some(parse_bool_flag(name, val)?);
                 i += 2;
             }
-            if enabled.is_none() && text.is_none() && image.is_none() {
+            if enabled.is_none() && text.is_none() && image.is_none() && auto_fetch_files.is_none()
+            {
                 return Err(format!(
-                    "clipboard settings requires at least one of --enabled/--text/--image\n{USAGE}"
+                    "clipboard settings requires at least one setting flag\n{USAGE}"
                 ));
             }
             Ok(Command::ClipboardSettings(
@@ -234,9 +301,22 @@ fn parse_clipboard(args: &[String]) -> Result<Command, String> {
                     enabled,
                     text,
                     image,
+                    auto_fetch_files,
                 },
             ))
         }
+        "pull" => match rest {
+            [host_id, offer_id] if valid_host_id(host_id) && valid_host_id(offer_id) => {
+                let offer_id = ws_proto::wire::ids::OfferId::from(decode_offer_id(offer_id)?);
+                Ok(Command::ClipboardPull(
+                    ws_proto::local::LocalClipboardPullParams {
+                        host_id: host_id.clone(),
+                        offer_id,
+                    },
+                ))
+            }
+            _ => Err("usage: ws clipboard pull <host_id> <offer_id>".into()),
+        },
         "cancel" => match rest {
             [id] if valid_host_id(id) => Ok(Command::ClipboardCancel(
                 ws_proto::local::LocalClipboardCancelParams {
@@ -575,16 +655,20 @@ fn parse_trust(args: &[String]) -> Result<Command, String> {
 
 fn parse_pair(args: &[String]) -> Result<Command, String> {
     match args {
+        [sub] if sub == "open" => Ok(Command::PairOpen { ttl_s: 120 }),
         [sub, flag, ttl] if sub == "open" && flag == "--ttl" => {
             let ttl_s: u32 = ttl
                 .parse()
                 .map_err(|_| format!("invalid --ttl value '{ttl}'"))?;
-            if ttl_s == 0 {
-                return Err("--ttl must be > 0".into());
+            if !(10..=300).contains(&ttl_s) {
+                return Err("--ttl must be in 10..=300".into());
             }
             Ok(Command::PairOpen { ttl_s })
         }
-        _ => Err(format!("usage: ws pair open --ttl <sec>\n{USAGE}")),
+        [sub] if sub == "close" => Ok(Command::PairClose),
+        _ => Err(format!(
+            "usage: ws pair open [--ttl <sec>] | ws pair close\n{USAGE}"
+        )),
     }
 }
 
@@ -928,7 +1012,7 @@ fn format_clipboard_status(
     res: &ws_proto::local::LocalClipboardStatusResult,
     recent_only: bool,
 ) -> String {
-    use ws_proto::wire::rpc::ClipboardKind;
+    use ws_proto::local::LocalClipboardEntryKind;
     let mut out = String::new();
     for item in &res.items {
         if !recent_only {
@@ -939,9 +1023,10 @@ fn format_clipboard_status(
         }
         for entry in &item.recent {
             let kind = match entry.kind {
-                ClipboardKind::Text => "text",
-                ClipboardKind::Image => "image",
-                _ => "other",
+                LocalClipboardEntryKind::Text => "text",
+                LocalClipboardEntryKind::Image => "image",
+                LocalClipboardEntryKind::File => "file",
+                LocalClipboardEntryKind::Unknown => "other",
             };
             let direction = match entry.direction {
                 ws_proto::local::ClipboardDirection::Incoming => "incoming",
@@ -991,6 +1076,196 @@ fn format_stream_stop(res: &LocalStreamStopResult) -> String {
     )
 }
 
+#[cfg(unix)]
+mod unix_client {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+    use ws_proto::frame::{
+        MAX_CONTROL_FRAME_LEN, decode_payload, encode_frame, parse_frame_header,
+    };
+    use ws_proto::local::{
+        ClientKind, LocalHello, LocalMessage, LocalMethod, LocalRequest, LocalResponse,
+        LocalTrustPairCloseParams, LocalTrustPairCloseResult, LocalTrustPairOpenParams,
+        LocalTrustPairOpenResult, decode_raw, encode_raw,
+    };
+    use ws_proto::version::API_REVISION;
+    use ws_proto::wire::ids::RequestId;
+    use ws_proto::wire::rpc::Delivery;
+
+    fn daemon_uds_path() -> Result<PathBuf, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| "HOME is missing or not absolute".to_owned())?;
+            Ok(home.join("Library/Application Support/WorkstationHub/ws.sock"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or_else(|| "XDG_RUNTIME_DIR is missing or not absolute".to_owned())?;
+            Ok(runtime.join("workstation-hub/ws.sock"))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            Err("unsupported Unix platform".to_owned())
+        }
+    }
+
+    fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
+        let mut header = [0u8; 4];
+        stream
+            .read_exact(&mut header)
+            .map_err(|error| format!("read ws-local frame header: {error}"))?;
+        let len = parse_frame_header(header, MAX_CONTROL_FRAME_LEN)
+            .map_err(|error| format!("invalid ws-local frame header: {error}"))?;
+        let mut payload = vec![0u8; len];
+        stream
+            .read_exact(&mut payload)
+            .map_err(|error| format!("read ws-local frame body: {error}"))?;
+        Ok(payload)
+    }
+
+    fn write_frame(stream: &mut UnixStream, value: &LocalMessage) -> Result<(), String> {
+        let frame =
+            encode_frame(value).map_err(|error| format!("encode ws-local frame: {error}"))?;
+        stream
+            .write_all(&frame)
+            .map_err(|error| format!("write ws-local frame: {error}"))
+    }
+
+    fn call_once(
+        method: LocalMethod,
+        params: Option<ws_proto::RawCbor>,
+    ) -> Result<ws_proto::RawCbor, String> {
+        let path = daemon_uds_path()?;
+        let mut stream = UnixStream::connect(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "ws-daemon is not running (ws.sock not found: {}). Start ws-daemon on this machine.",
+                    path.display()
+                )
+            } else {
+                format!("connect {}: {error}", path.display())
+            }
+        })?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(|error| format!("set ws-local read timeout: {error}"))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .map_err(|error| format!("set ws-local write timeout: {error}"))?;
+        write_frame(
+            &mut stream,
+            &LocalMessage::LocalHello(LocalHello {
+                api_revision: API_REVISION,
+                client_kind: ClientKind::Cli,
+                pid: std::process::id(),
+            }),
+        )?;
+        write_frame(
+            &mut stream,
+            &LocalMessage::Request(LocalRequest {
+                request_id: RequestId::from(rand::random::<[u8; 16]>()),
+                delivery: Delivery::AtLeastOnce,
+                method,
+                params,
+            }),
+        )?;
+        let payload = read_frame(&mut stream)?;
+        match decode_payload::<LocalMessage>(&payload)
+            .map_err(|error| format!("decode ws-local response: {error}"))?
+        {
+            LocalMessage::Response(LocalResponse { outcome, .. }) => match outcome {
+                Ok(raw) => Ok(raw),
+                Err(error) => Err(format!("{}: {}", error.code.as_str(), error.message)),
+            },
+            _ => Err("unexpected ws-local response type".to_owned()),
+        }
+    }
+
+    fn format_pair_code(code: &str) -> String {
+        if code.len() == 9 && code.as_bytes()[4] == b'-' {
+            return code.to_owned();
+        }
+        let normalized = code.replace('-', "");
+        if normalized.len() == 8 && normalized.is_ascii() {
+            format!("{}-{}", &normalized[..4], &normalized[4..])
+        } else {
+            "(invalid)".to_owned()
+        }
+    }
+
+    pub fn execute(globals: &GlobalOpts, cmd: Command) -> i32 {
+        let _ = globals;
+        match cmd {
+            Command::PairOpen { ttl_s } => {
+                let params = encode_raw(&LocalTrustPairOpenParams { ttl_s: Some(ttl_s) })
+                    .expect("encode pair open params");
+                match call_once(LocalMethod::TrustPairOpen, Some(params)).and_then(|raw| {
+                    decode_raw::<LocalTrustPairOpenResult>(&raw)
+                        .map_err(|error| format!("invalid pair_open response: {error}"))
+                }) {
+                    Ok(result) => {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                            .min(u128::from(u64::MAX)) as u64;
+                        let remaining = result.expires_at_ms.saturating_sub(now_ms) / 1000 + 1;
+                        println!("pair code {}", format_pair_code(&result.code));
+                        println!("expires in {remaining}s");
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("ws: pair open failed: {error}");
+                        1
+                    }
+                }
+            }
+            Command::PairClose => {
+                let params =
+                    encode_raw(&LocalTrustPairCloseParams {}).expect("encode pair close params");
+                match call_once(LocalMethod::TrustPairClose, Some(params)).and_then(|raw| {
+                    decode_raw::<LocalTrustPairCloseResult>(&raw)
+                        .map_err(|error| format!("invalid pair_close response: {error}"))
+                }) {
+                    Ok(result) => {
+                        println!("closed {}", result.closed);
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("ws: pair close failed: {error}");
+                        1
+                    }
+                }
+            }
+            _ => {
+                eprintln!(
+                    "ws: on macOS/Linux only 'ws pair open' and 'ws pair close' use the daemon UDS; use ws-daemon CLI for other commands"
+                );
+                2
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::format_pair_code;
+
+        #[test]
+        fn pair_code_display_is_grouped() {
+            assert_eq!(format_pair_code("ABCDEFGH"), "ABCD-EFGH");
+            assert_eq!(format_pair_code("ABCD-EFGH"), "ABCD-EFGH");
+        }
+    }
+}
+
 #[cfg(windows)]
 mod win_client {
     use super::*;
@@ -1000,7 +1275,6 @@ mod win_client {
         test_pipe_name_for_sid,
     };
     use ws_proto::RawCbor;
-    use ws_proto::error_code::ErrorCode;
     use ws_proto::local::{
         ClientKind, LocalCancelBootstrapParams, LocalCancelBootstrapResult,
         LocalClipboardStatusParams, LocalClipboardStatusResult, LocalHello,
@@ -1104,6 +1378,12 @@ mod win_client {
     }
 
     pub fn execute(globals: &GlobalOpts, cmd: Command) -> i32 {
+        if matches!(&cmd, Command::PairOpen { .. } | Command::PairClose) {
+            eprintln!(
+                "ws: pair open/close is local-only; run it on the macOS/Linux server with ws-daemon or ws pair"
+            );
+            return 1;
+        }
         let mut client = match connect_client(globals) {
             Ok(c) => c,
             Err(msg) => {
@@ -1454,9 +1734,34 @@ mod win_client {
                 match res {
                     Ok(state) => {
                         println!(
-                            "{} enabled={} text={} image={} supported={}",
-                            state.host_id, state.enabled, state.text, state.image, state.supported
+                            "{} enabled={} text={} image={} auto_fetch_files={} supported={}",
+                            state.host_id,
+                            state.enabled,
+                            state.text,
+                            state.image,
+                            state.auto_fetch_files.unwrap_or(false),
+                            state.supported
                         );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::ClipboardPull(params) => {
+                let res = encode_params!(&params).and_then(|raw| {
+                    call_decode!(
+                        &mut client,
+                        LocalMethod::ClipboardPull,
+                        Some(raw),
+                        ws_proto::local::LocalClipboardPullResult
+                    )
+                });
+                match res {
+                    Ok(result) => {
+                        println!("offer={:?} status={:?}", result.offer_id, result.status);
                         0
                     }
                     Err(e) => {
@@ -1485,32 +1790,103 @@ mod win_client {
                     }
                 }
             }
-            Command::PairOpen { ttl_s } => {
-                let _ = ttl_s;
-                match call_once(&mut client, LocalMethod::TrustPairOpen, None) {
-                    Ok(resp) => match resp.outcome {
-                        Ok(_) => {
-                            println!("pair window opened");
-                            0
+            Command::Discover { timeout_ms } => {
+                let res = encode_params!(&ws_proto::local::LocalDiscoverScanParams { timeout_ms })
+                    .and_then(|raw| {
+                        call_decode!(
+                            &mut client,
+                            LocalMethod::DiscoverScan,
+                            Some(raw),
+                            ws_proto::local::LocalDiscoverResult
+                        )
+                    });
+                match res {
+                    Ok(result) => {
+                        for item in result.items {
+                            let bound = item.bound_host_id.as_deref().unwrap_or("unbound");
+                            println!("{} bound={bound}", item.spki_prefix);
+                            for addr in item.addrs {
+                                println!(
+                                    "  {} {:?} {}",
+                                    addr.addr,
+                                    addr.runtime_kind,
+                                    addr.egress_interface.unwrap_or_default()
+                                );
+                            }
                         }
-                        Err(err) if err.code == ErrorCode::NotSupported => {
-                            eprintln!(
-                                "ws: pair open is not_supported in R3/M1 (CPace pairing window lands in R6/M3): {}",
-                                err.message
-                            );
-                            1
-                        }
-                        Err(err) => {
-                            eprintln!("ws: {}: {}", err.code.as_str(), err.message);
-                            1
-                        }
-                    },
+                        0
+                    }
                     Err(e) => {
                         eprintln!("ws: {e}");
                         1
                     }
                 }
             }
+            Command::PolicyList => {
+                match call_decode!(
+                    &mut client,
+                    LocalMethod::PolicyList,
+                    None,
+                    ws_proto::local::LocalPolicyListResult
+                ) {
+                    Ok(result) => {
+                        for rule in result.rules {
+                            println!(
+                                "{} trigger={} enabled={} actions={}",
+                                rule.id,
+                                rule.trigger,
+                                rule.enabled.unwrap_or(false),
+                                rule.actions_count
+                            );
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::PolicyReload => {
+                match call_decode!(
+                    &mut client,
+                    LocalMethod::PolicyReload,
+                    None,
+                    ws_proto::local::LocalPolicyReloadResult
+                ) {
+                    Ok(result) => {
+                        println!("rules_loaded={}", result.rules_loaded);
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::PolicyDelete { id } => {
+                let res =
+                    encode_params!(&ws_proto::local::LocalPolicyDeleteParams { id: id.clone() })
+                        .and_then(|raw| {
+                            call_decode!(
+                                &mut client,
+                                LocalMethod::PolicyDelete,
+                                Some(raw),
+                                ws_proto::local::LocalPolicyDeleteResult
+                            )
+                        });
+                match res {
+                    Ok(result) => {
+                        println!("deleted={} id={id}", result.deleted);
+                        if result.deleted { 0 } else { 1 }
+                    }
+                    Err(e) => {
+                        eprintln!("ws: {e}");
+                        1
+                    }
+                }
+            }
+            Command::PairOpen { .. } | Command::PairClose => 1,
             Command::StreamPair { host_id, timeout_s } => {
                 let res =
                     encode_params!(&LocalStreamPairParams { host_id, timeout_s }).and_then(|raw| {
@@ -1620,11 +1996,7 @@ fn main() {
     }
     #[cfg(not(windows))]
     {
-        let _ = (globals, cmd);
-        eprintln!(
-            "ws: Windows named pipe IPC client requires Windows; on macOS/Linux use ws-daemon CLI"
-        );
-        std::process::exit(2);
+        std::process::exit(unix_client::execute(&globals, cmd));
     }
 }
 
@@ -1740,10 +2112,64 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_cli(&args(&["pair", "open"])).unwrap().1,
+            Command::PairOpen { ttl_s: 120 }
+        );
+        assert_eq!(
             parse_cli(&args(&["pair", "open", "--ttl", "120"]))
                 .unwrap()
                 .1,
             Command::PairOpen { ttl_s: 120 }
+        );
+        assert_eq!(
+            parse_cli(&args(&["pair", "close"])).unwrap().1,
+            Command::PairClose
+        );
+    }
+
+    #[test]
+    fn parse_cli_r6_discover_clipboard_and_policy_commands() {
+        assert_eq!(
+            parse_cli(&args(&["discover"])).unwrap().1,
+            Command::Discover { timeout_ms: None }
+        );
+        assert_eq!(
+            parse_cli(&args(&["discover", "--timeout", "250"]))
+                .unwrap()
+                .1,
+            Command::Discover {
+                timeout_ms: Some(250)
+            }
+        );
+        assert!(parse_cli(&args(&["discover", "--timeout", "249"])).is_err());
+        assert!(parse_cli(&args(&["discover", "--timeout", "5001"])).is_err());
+        let offer = "0123456789abcdef0123456789abcdef";
+        assert!(matches!(
+            parse_cli(&args(&["clipboard", "pull", "mac", offer]))
+                .unwrap()
+                .1,
+            Command::ClipboardPull(_)
+        ));
+        assert!(parse_cli(&args(&["clipboard", "pull", "mac", "bad"])).is_err());
+        assert!(matches!(
+            parse_cli(&args(&["clipboard", "settings", "mac", "--auto-fetch-files", "true"])).unwrap().1,
+            Command::ClipboardSettings(params) if params.auto_fetch_files == Some(true)
+        ));
+        assert_eq!(
+            parse_cli(&args(&["policy", "list"])).unwrap().1,
+            Command::PolicyList
+        );
+        assert_eq!(
+            parse_cli(&args(&["policy", "reload"])).unwrap().1,
+            Command::PolicyReload
+        );
+        assert_eq!(
+            parse_cli(&args(&["policy", "delete", "lid-rule"]))
+                .unwrap()
+                .1,
+            Command::PolicyDelete {
+                id: "lid-rule".into()
+            }
         );
     }
 
@@ -1772,6 +2198,8 @@ mod tests {
             .is_err()
         );
         assert!(parse_cli(&args(&["pair", "open", "--ttl", "0"])).is_err());
+        assert!(parse_cli(&args(&["pair", "open", "--ttl", "9"])).is_err());
+        assert!(parse_cli(&args(&["pair", "open", "--ttl", "301"])).is_err());
     }
 
     #[test]
@@ -1907,6 +2335,7 @@ mod tests {
                 enabled: Some(true),
                 text: Some(false),
                 image: None,
+                auto_fetch_files: None,
             })
         );
     }
@@ -1951,12 +2380,14 @@ mod tests {
                 image: false,
                 supported: true,
                 recent: vec![ws_proto::local::LocalClipboardEntry {
-                    kind: ws_proto::wire::rpc::ClipboardKind::Text,
+                    kind: ws_proto::local::LocalClipboardEntryKind::Text,
                     direction: ws_proto::local::ClipboardDirection::Outgoing,
                     timestamp_ms: 1_700_000_000_000,
                     total_bytes: 42,
                     hash_prefix: Some("deadbeef".into()),
                 }],
+                auto_fetch_files: None,
+                pending_files: None,
             }],
         };
         let status_out = format_clipboard_status(&res, false);

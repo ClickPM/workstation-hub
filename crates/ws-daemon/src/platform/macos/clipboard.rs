@@ -2,30 +2,41 @@
 //! clipboard contents are read only when pasteboard access is AlwaysAllow.
 
 use std::ffi::{CString, c_void};
-use std::sync::{Mutex, OnceLock};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardItem, NSPasteboardTypePNG, NSPasteboardTypeString,
-    NSPasteboardTypeTIFF, NSPasteboardWriting,
+    NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+    NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting,
 };
 use objc2_core_graphics::{
     CGDisplayIsAsleep, CGEventSource, CGEventSourceStateID, CGEventType, CGMainDisplayID,
 };
-use objc2_foundation::{NSArray, NSData, NSString};
-use ws_core::clipboard::{ClipPayload, RecentWrites};
+use objc2_foundation::{NSArray, NSData, NSNumber, NSString, NSURL, NSURLIsExcludedFromBackupKey};
+use ws_core::clipboard::{ClipFingerprint, ClipPayload, RecentWrites};
 use ws_proto::clipboard::{MAX_MAC_PNG_BYTES, MAX_TEXT_BYTES, ORIGIN_MARKER};
 use ws_proto::wire::rpc::ClipboardKind;
+
+use crate::clipboard_files::FileClip;
 
 use crate::platform::macos::mainloop::on_main;
 use crate::platform::macos::privacy::{PasteboardAccess, pasteboard_access_behavior};
 
+pub(crate) enum SampledContent {
+    Body(ClipPayload),
+    Files(FileClip),
+}
+
 pub(crate) struct PasteboardSample {
     pub seq: i64,
     pub delay: Duration,
-    pub payload: Option<ClipPayload>,
+    pub payload: Option<SampledContent>,
 }
 
 #[derive(Default)]
@@ -86,6 +97,11 @@ fn tiff_type() -> &'static NSString {
 fn text_type() -> &'static NSString {
     // SAFETY: this is an immutable AppKit-provided static NSString.
     unsafe { NSPasteboardTypeString }
+}
+
+fn file_url_type() -> &'static NSString {
+    // SAFETY: this is an immutable AppKit-provided static NSString.
+    unsafe { NSPasteboardTypeFileURL }
 }
 
 /// 从单个 pasteboard item 读取有界正文；空 / 超上限即拒绝。
@@ -298,6 +314,35 @@ fn png_or_tiff_payload(
     None
 }
 
+fn file_path(item: &NSPasteboardItem) -> Option<PathBuf> {
+    let text = item.stringForType(file_url_type())?;
+    let url = NSURL::URLWithString(&text)?;
+    if !url.isFileURL() {
+        return None;
+    }
+    url.path().map(|path| PathBuf::from(path.to_string()))
+}
+
+/// 采样 `public.file-url` 列表；只接受 1..=64 个普通、非符号链接、非硬链接文件。
+fn sample_files(
+    pb: &NSPasteboard,
+    items: &[(Retained<NSPasteboardItem>, Vec<String>)],
+    seq: i64,
+) -> Option<FileClip> {
+    let mut paths = Vec::new();
+    for (item, names) in items {
+        if !names.iter().any(|name| name == "public.file-url") {
+            return None;
+        }
+        paths.push(file_path(item)?);
+    }
+    let clip = FileClip::from_paths(paths).ok()?;
+    if pb.changeCount() as i64 != seq {
+        return None;
+    }
+    Some(clip)
+}
+
 /// Sample the general pasteboard. The returned sequence always reflects the current changeCount;
 /// payload is absent for baselines, denied access, sensitive/file-only content and invalid content.
 pub(crate) async fn sample(
@@ -335,6 +380,7 @@ pub(crate) async fn sample(
             }
             let mut item_types: Vec<(Retained<NSPasteboardItem>, Vec<String>)> = Vec::new();
             let mut denied = false;
+            let mut has_files = false;
             for item in items.iter() {
                 let types = item.types();
                 let names: Vec<String> = types.iter().map(|ty| ty.to_string()).collect();
@@ -345,11 +391,11 @@ pub(crate) async fn sample(
                     || names
                         .iter()
                         .any(|n| n.eq_ignore_ascii_case("org.nspasteboard.source"))
-                    || names.iter().any(|n| file_type_name(n))
                 {
                     denied = true;
                     break;
                 }
+                has_files |= names.iter().any(|name| file_type_name(name));
                 item_types.push((item, names));
             }
             if denied {
@@ -357,6 +403,22 @@ pub(crate) async fn sample(
             }
             if pb.changeCount() as i64 != seq {
                 return Some(empty(seq, delay));
+            }
+            if has_files {
+                let Some(clip) = sample_files(&pb, &item_types, seq) else {
+                    return Some(empty(seq, delay));
+                };
+                let now = Instant::now();
+                let mut state = write_state().lock().ok()?;
+                if state.recent.contains(clip.metadata_fingerprint(), now) {
+                    return Some(empty(seq, delay));
+                }
+                drop(state);
+                return Some(PasteboardSample {
+                    seq,
+                    delay,
+                    payload: Some(SampledContent::Files(clip)),
+                });
             }
             // 图像优先：按 item 自身类型选 PNG/TIFF；无图像 item 再按自身类型选 UTF-8。
             let mut payload = None;
@@ -399,7 +461,7 @@ pub(crate) async fn sample(
             Some(PasteboardSample {
                 seq,
                 delay,
-                payload: Some(payload),
+                payload: Some(SampledContent::Body(payload)),
             })
         })
     })
@@ -477,9 +539,183 @@ pub(crate) async fn apply(
     .unwrap_or(false)
 }
 
+/// 设置 macOS quarantine 来源标记；只允许平台层调用 libc。
+pub(crate) fn quarantine_file(path: &Path) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid cache path"))?;
+    let name = CString::new("com.apple.quarantine")
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid xattr name"))?;
+    let value = b"0081;00000000;Workstation Hub;";
+    // SAFETY: path/name are valid NUL-terminated strings, value points to a live byte slice,
+    // and setxattr only reads them for the duration of the call.
+    let rc = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// 通过 Foundation 资源 API 排除 Time Machine；失败即拒绝文件缓存功能。
+pub(crate) fn exclude_from_backup(path: &Path) -> io::Result<()> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cache path is not UTF-8"))?;
+    let path = NSString::from_str(path);
+    let url = NSURL::fileURLWithPath(&path);
+    let value = NSNumber::numberWithBool(true);
+    // SAFETY: NSURLIsExcludedFromBackupKey is an immutable Foundation resource key and
+    // `value` is an NSNumber, the documented value type for this boolean resource key.
+    let result =
+        unsafe { url.setResourceValue_forKey_error(Some(&*value), NSURLIsExcludedFromBackupKey) };
+    result.map_err(|_| io::Error::last_os_error())
+}
+
+#[cfg(test)]
+fn read_xattr(path: &Path, name: &str) -> io::Result<Vec<u8>> {
+    let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let name = CString::new(name).unwrap();
+    // SAFETY: path/name are valid NUL-terminated strings; the first call only queries length.
+    let len =
+        unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+    if len < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut out = vec![0u8; len as usize];
+    // SAFETY: out is a live writable buffer of exactly the queried length.
+    let read = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            out.as_mut_ptr().cast(),
+            out.len(),
+            0,
+            0,
+        )
+    };
+    if read < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    out.truncate(read as usize);
+    Ok(out)
+}
+
+/// 在 AppKit 主线程提交文件发布；`changeCount()` 返回后必须再次检查同一截止时间，
+/// 避免同步查询跨越截止后仍执行破坏性的 `clearContents()`。
+fn commit_file_publish<N, C, W, R>(
+    expected: i64,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    now: N,
+    change_count: C,
+    clear_contents: W,
+    write_objects: R,
+) -> bool
+where
+    N: Fn() -> Instant,
+    C: FnOnce() -> i64,
+    W: FnOnce(),
+    R: FnOnce() -> bool,
+{
+    if now() >= deadline || cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    if change_count() != expected {
+        return false;
+    }
+    if now() >= deadline || cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    clear_contents();
+    write_objects()
+}
+
+/// 全部文件落盘并打来源标记后，在 AppKit 主线程发布 `public.file-url` 与私有 origin 标记。
+/// 临写前由服务层撤销守卫包裹最后一次 changeCount 复核。
+pub(crate) async fn publish_files(
+    expected: i64,
+    paths: Vec<PathBuf>,
+    fingerprint: ClipFingerprint,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    commit: impl FnOnce(&mut dyn FnMut() -> bool) -> bool + Send + 'static,
+) -> bool {
+    if paths.is_empty()
+        || paths.len() > 64
+        || Instant::now() >= deadline
+        || cancel.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    on_main(move |_| {
+        autoreleasepool(|_| {
+            let pb = NSPasteboard::generalPasteboard();
+            let marker_type = NSString::from_str(ORIGIN_MARKER);
+            let marker = NSData::with_bytes(b"wsh");
+            let mut items = Vec::with_capacity(paths.len());
+            for path in paths {
+                let Some(path) = path.to_str() else {
+                    return false;
+                };
+                let path = NSString::from_str(path);
+                let url = NSURL::fileURLWithPath(&path);
+                let Some(url) = url.absoluteString() else {
+                    return false;
+                };
+                let item = NSPasteboardItem::new();
+                if !item.setData_forType(&marker, &marker_type)
+                    || !item.setString_forType(&url, file_url_type())
+                {
+                    return false;
+                }
+                items.push(item);
+            }
+            let refs = items
+                .iter()
+                .map(|item| ProtocolObject::<dyn NSPasteboardWriting>::from_ref(&**item))
+                .collect::<Vec<_>>();
+            let objects = NSArray::<ProtocolObject<dyn NSPasteboardWriting>>::from_slice(&refs);
+            let mut write = || {
+                commit_file_publish(
+                    expected,
+                    deadline,
+                    &cancel,
+                    Instant::now,
+                    || pb.changeCount() as i64,
+                    || {
+                        pb.clearContents();
+                    },
+                    || pb.writeObjects(&objects),
+                )
+            };
+            if !commit(&mut write) {
+                return false;
+            }
+            let seq = pb.changeCount() as i64;
+            if let Ok(mut state) = write_state().lock() {
+                state.own_seq = Some(seq);
+                state.recent.record(fingerprint, Instant::now());
+            }
+            true
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard_files::files_metadata_fingerprint;
 
     fn tiny_rgb_tiff(width: u32, height: u32) -> Vec<u8> {
         let entries = 10u16;
@@ -516,6 +752,36 @@ mod tests {
     }
 
     #[test]
+    fn recent_file_metadata_suppresses_rebuilt_urls_but_not_different_files() {
+        let entry = |name: &str, size: u64| ws_proto::wire::rpc::ClipEntry {
+            name: name.to_owned(),
+            size,
+            mtime: 0,
+        };
+        let identities = [[1u64, 2u64], [3u64, 4u64]];
+        let first = files_metadata_fingerprint(
+            &[entry("recent-a.bin", 10), entry("recent-b.bin", 20)],
+            &identities,
+        );
+        let same = files_metadata_fingerprint(
+            &[entry("recent-a.bin", 10), entry("recent-b.bin", 20)],
+            &identities,
+        );
+        let different = files_metadata_fingerprint(
+            &[entry("recent-a.bin", 10), entry("recent-b.bin", 20)],
+            &[[9u64, 9u64], [3u64, 4u64]],
+        );
+        let now = Instant::now();
+        {
+            let mut state = write_state().lock().unwrap();
+            state.recent.record(first, now);
+            assert!(state.recent.contains(first, now));
+            assert!(state.recent.contains(same, now));
+            assert!(!state.recent.contains(different, now));
+        }
+    }
+
+    #[test]
     fn clipboard_tiff_conversion_is_bounded_and_produces_valid_png() {
         // 独立夹具：先构造 NSData，转换路径全程以 NSData 零拷贝读取。
         let tiff = tiny_rgb_tiff(2, 1);
@@ -538,6 +804,93 @@ mod tests {
     #[test]
     fn cf_owned_rejects_null_without_release() {
         assert!(CfOwned::new(std::ptr::null_mut()).is_none());
+    }
+
+    #[test]
+    fn quarantine_marker_is_readable_and_backup_exclusion_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("clipboard.bin");
+        std::fs::write(&file, b"data").unwrap();
+        quarantine_file(&file).unwrap();
+        let value = read_xattr(&file, "com.apple.quarantine").unwrap();
+        assert!(value.starts_with(b"0081;"));
+        exclude_from_backup(temp.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_file_publish_deadline_never_commits() {
+        let called = Arc::new(AtomicBool::new(false));
+        let commit_called = called.clone();
+        let applied = publish_files(
+            0,
+            vec![PathBuf::from("/not-written")],
+            files_metadata_fingerprint(&[], &[]),
+            Instant::now() - Duration::from_millis(1),
+            Arc::new(AtomicBool::new(false)),
+            move |_| {
+                commit_called.store(true, Ordering::Release);
+                true
+            },
+        )
+        .await;
+        assert!(!applied);
+        assert!(!called.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn file_publish_rechecks_deadline_after_change_count() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let now = std::cell::Cell::new(Instant::now());
+        let cleared = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicBool::new(false));
+        let clear_flag = cleared.clone();
+        let write_flag = written.clone();
+        let applied = commit_file_publish(
+            7,
+            deadline,
+            &AtomicBool::new(false),
+            || now.get(),
+            || {
+                now.set(deadline);
+                7
+            },
+            || clear_flag.store(true, Ordering::Release),
+            || {
+                write_flag.store(true, Ordering::Release);
+                true
+            },
+        );
+        assert!(!applied);
+        assert!(!cleared.load(Ordering::Acquire));
+        assert!(!written.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn file_publish_rechecks_cancel_after_change_count() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cleared = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicBool::new(false));
+        let clear_flag = cleared.clone();
+        let write_flag = written.clone();
+        let query_cancel = cancel.clone();
+        let applied = commit_file_publish(
+            9,
+            Instant::now() + Duration::from_secs(1),
+            &cancel,
+            Instant::now,
+            || {
+                query_cancel.store(true, Ordering::Release);
+                9
+            },
+            || clear_flag.store(true, Ordering::Release),
+            || {
+                write_flag.store(true, Ordering::Release);
+                true
+            },
+        );
+        assert!(!applied);
+        assert!(!cleared.load(Ordering::Acquire));
+        assert!(!written.load(Ordering::Acquire));
     }
 
     #[test]

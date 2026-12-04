@@ -435,6 +435,7 @@ fn request_cases() -> Vec<Request> {
             delivery: Delivery::AtLeastOnce,
             call: RpcCall::ClipboardPull(ClipboardPullParams {
                 offer_id: OfferId::from([9; 16]),
+                offset: None,
             }),
         },
     ]);
@@ -997,6 +998,7 @@ fn clipboard_offer_empty_result_remains_compatible() {
     let empty = ClipboardOfferResult {
         ticket: None,
         expires_in_s: None,
+        offset: None,
     };
     assert_eq!(cbor(&empty), vec![0xa0]);
     assert_eq!(decode_cbor::<ClipboardOfferResult>(&[0xa0]), empty);
@@ -1760,6 +1762,7 @@ fn local_r3_payloads_and_snapshots_roundtrip() {
                 LocalPolicyActionKind::DisplaySleep,
                 LocalPolicyActionKind::DisplayWake,
             ]),
+            action_specs: None,
         }],
     });
     rt(&LocalPolicyReloadParams {});
@@ -1977,7 +1980,7 @@ fn clipboard_host_and_daemon_config_validation() {
     let base = daemon_with_listen("\"127.0.0.1:7443\"");
     assert!(
         DaemonConfig::from_toml_str(&(base.clone() + "[clipboard]\nauto_fetch_files = true\n"))
-            .is_err()
+            .is_ok()
     );
     assert!(
         DaemonConfig::from_toml_str(&(base.clone() + "[clipboard]\nmax_image_pixels = 0\n"))
@@ -2053,6 +2056,7 @@ fn optional_policy_and_privacy_fields_preserve_absent_true_false() {
         last_triggered_at: None,
         enabled: None,
         actions: None,
+        action_specs: None,
     };
     let bytes = cbor(&summary_absent);
     assert!(!cbor_has_key(&bytes, "enabled"));
@@ -2104,7 +2108,7 @@ fn local_events_snapshot_and_delta_roundtrip_absent_compatible() {
         kind: LocalEventKind::ClipboardReceived,
         host_id: Some("mac-mini-m4".into()),
         rule_id: None,
-        clipboard_kind: Some(ClipboardKind::Text),
+        clipboard_kind: Some(ClipboardKind::Text.into()),
         total_bytes: Some(42),
     };
     let events_raw = encode_raw(&SnapshotEvents {
@@ -2180,7 +2184,7 @@ fn local_bootstrap_progress_roundtrip() {
 #[test]
 fn local_clipboard_types_roundtrip() {
     let entry = LocalClipboardEntry {
-        kind: ClipboardKind::Image,
+        kind: ClipboardKind::Image.into(),
         direction: ClipboardDirection::Incoming,
         timestamp_ms: 123,
         total_bytes: 456,
@@ -2193,6 +2197,8 @@ fn local_clipboard_types_roundtrip() {
         image: true,
         supported: true,
         recent: vec![entry],
+        auto_fetch_files: None,
+        pending_files: None,
     };
     let snap = SnapshotClipboard { items: vec![state] };
     assert_eq!(decode_cbor::<SnapshotClipboard>(&cbor(&snap)), snap);
@@ -2206,6 +2212,7 @@ fn local_clipboard_types_roundtrip() {
         enabled: Some(true),
         text: None,
         image: None,
+        auto_fetch_files: None,
     };
     assert_eq!(
         decode_cbor::<LocalClipboardSettingsParams>(&cbor(&settings)),

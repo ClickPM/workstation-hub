@@ -42,6 +42,12 @@ Live_Client :: struct {
 	pending_pair:         Pending_Pair,
 	bootstrap:            Bootstrap_State,
 	endpoint_view:        Endpoint_View_Session,
+	discover:             Discover_State,
+	discover_pair:        Discover_Pair_State,
+	discover_merge:       Discover_Merge_State,
+	clipboard_pull:       Clipboard_Pull_State,
+	policy_editor:        Policy_Editor_State,
+	policy_page_open:     bool,
 	policy_preflight_visible: bool,
 	dirty:                bool,
 	test_send_fn:         proc(ctx: rawptr, frame: []u8) -> bool,
@@ -59,6 +65,7 @@ live_client_init :: proc(c: ^Live_Client, pipe_suffix: string = "", agent_exe: s
 	c.local_name = local_hostname()
 	c.selected_nav = .Display
 	c.selected_stream_mode = .Windowed
+	c.discover_pair.remaining = 3
 	if !pipe_client_init(&c.pipe, pipe_suffix, agent_exe) {
 		delete(c.local_name)
 		c.local_name = ""
@@ -109,6 +116,9 @@ live_client_clear_state :: proc(c: ^Live_Client) {
 	delete(c.pending_pair.host_id)
 	c.pending_pair = {}
 	live_clear_r5(c)
+	live_clear_r6_discover(c)
+	live_clear_r6_clipboard(c)
+	live_clear_r6_policies(c)
 	live_clear_clipboard_privacy(c)
 	clear_bootstrap(&c.bootstrap)
 	live_close_endpoints(c)
@@ -234,6 +244,11 @@ live_client_handle_frame :: proc(c: ^Live_Client, payload: []u8) -> bool {
 		for &he in c.health do health_entry_destroy(&he)
 		clear(&c.health)
 		live_clear_r5(c)
+		live_clear_r6_discover(c)
+		live_clear_r6_clipboard(c)
+		// A resync is subscription-cache invalidation on the same live pipe, not a
+		// disconnect: keep policy mutation/validation request associations alive so
+		// their responses can still settle. True disconnects clear them below.
 		live_clear_clipboard_privacy(c)
 		live_invalidate_endpoint_evidence(c)
 		c.seq = 0
@@ -339,6 +354,9 @@ live_handle_response :: proc(c: ^Live_Client, resp: Response_Envelope) {
 	if live_endpoint_check_response(c,resp) do return
 	if live_endpoint_onsite_response(c,resp) do return
 	if live_handle_policy_preflight_response(c,resp) do return
+	if live_handle_r6_discover_response(c,resp) do return
+	if live_handle_r6_clipboard_response(c,resp) do return
+	if live_handle_r6_policy_response(c,resp) do return
 	if !resp.ok && resp.method == "state.subscribe" && resp.err_code == "invalid_params" && !c.legacy_subscription_tried {
 		c.legacy_subscription_tried = true
 		frame, ok := encode_subscribe_frame(gen_request_id(), context.temp_allocator, true)
@@ -442,6 +460,7 @@ live_apply_snapshot :: proc(c: ^Live_Client, payload: []u8) -> bool {
 	c.seq = new_seq
 	live_ensure_valid_selection(c)
 	live_reconcile_endpoint_view(c)
+	live_policy_editor_reconcile_snapshot(c)
 	return true
 }
 
@@ -960,8 +979,16 @@ live_client_handle_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 			}
 		case .Checklist:
 		}
-	case .Clipboard_Master, .Clipboard_Text, .Clipboard_Image, .Set_Policy:
+	case .Clipboard_Master, .Clipboard_Text, .Clipboard_Image, .Clipboard_Toggle_Auto_Fetch, .Clipboard_Pull_File, .Set_Policy:
 		live_handle_r5_intent(c,intent)
+	case .Discover_Scan:
+		live_discover_scan(c)
+	case .Discover_Merge_Endpoints:
+		live_discover_merge(c,intent.discover_index)
+	case .Discover_Pair_Cpace:
+		live_discover_pair_cpace(c,intent)
+	case .Policy_Select, .Policy_Reload, .Policy_Validate, .Policy_Put, .Policy_Delete, .Policy_Draft_Reset, .Policy_Draft_Update, .Policy_Draft_Set_Trigger, .Policy_Draft_Add_Action, .Policy_Draft_Remove_Action, .Policy_Draft_Set_Action, .Policy_Draft_Set_Host, .Policy_Draft_Set_Display, .Open_Settings_Policy_New:
+		live_handle_r6_policy_intent(c,intent)
 	case:
 	}
 }
@@ -1076,7 +1103,7 @@ host_label_by_id :: proc(c: ^Live_Client, id: string) -> string {
 @(private)
 live_project_quick_actions :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 	if !c.connected do return
-	max_actions := len(c.hosts)*2
+	max_actions := len(c.hosts)*3
 	disp := find_configured_display(c)
 	input_count := 0
 	if disp != nil && disp.ddc_capable do input_count = len(disp.inputs)
@@ -1113,6 +1140,19 @@ live_project_quick_actions :: proc(c: ^Live_Client, s: ^ui.Ui_State) {
 			title = temp_cstr(fmt.tprintf("串流 %s",h.label if len(h.label)>0 else h.id)),
 		}
 		count += 1
+		if row := find_clipboard_row(c,h.id); row != nil && row.supported && row.enabled {
+			if offer := clipboard_pending_file_for_host(row); offer != nil {
+				state_text := "待拉取" if offer.state == .Pending else "拉取中"
+				actions[count] = {
+					kind = .Pull_File,
+					host_index = i+1,
+					title = temp_cstr(fmt.tprintf("拉取 %s",offer.display_name)),
+					meta = temp_cstr(fmt.tprintf("%s · %s",clipboard_file_size_text(offer^),state_text)),
+					file_id = temp_cstr(clipboard_offer_id_hex(offer.offer_id)),
+				}
+				count += 1
+			}
+		}
 		if valid_spki_pin(h.pinned_spki_sha256) {
 			actions[count] = {
 				kind = .Checklist,
@@ -1323,6 +1363,7 @@ live_client_snapshot :: proc(c: ^Live_Client) -> ui.Ui_State {
 
 	live_project_quick_actions(c,&s)
 	live_project_r5(c,&s)
+	live_project_discover(c,&s)
 	live_project_bootstrap(c,&s)
 	live_project_endpoint_view(c,&s)
 	return s

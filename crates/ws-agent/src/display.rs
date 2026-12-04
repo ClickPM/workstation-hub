@@ -451,6 +451,25 @@ impl DisplayCoordinator {
         }
     }
 
+    /// 返回策略编辑器使用的已配置显示器与输入主机表。
+    pub async fn configured_monitor_inputs(&self) -> Vec<(String, Vec<String>)> {
+        let st = self.state.lock().await;
+        st.displays
+            .monitors
+            .iter()
+            .map(|monitor| {
+                (
+                    monitor.id.clone(),
+                    monitor
+                        .inputs
+                        .iter()
+                        .map(|input| input.host_id.clone())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
     /// 返回按 `monitor_id` 解析出的本机 Windows GDI 显示器设备名（供 E6 一次性 `SetWindowPos` 定位）。
     pub async fn local_device_name_for_monitor(&self, monitor_id: &str) -> Option<String> {
         let edid = {

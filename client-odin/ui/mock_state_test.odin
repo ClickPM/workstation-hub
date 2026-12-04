@@ -154,3 +154,116 @@ test_endpoint_draft_submission_preserves_rejected_input :: proc(t: ^testing.T) {
     testing.expect(t, overlay.endpoint_address == {}, "accepted draft must clear the input buffer")
     testing.expect(t, !overlay.endpoint_open, "accepted draft must close the endpoint editor")
 }
+
+@(test)
+test_pair_code_format_and_attempt_budget :: proc(t: ^testing.T) {
+    testing.expect(t,valid_pair_code("K7M9-Q4P2"),"hyphenated base32 sample must validate")
+    testing.expect(t,valid_pair_code("K7M9Q4P2"),"unhyphenated base32 sample must validate")
+    testing.expect(t,valid_pair_code("k7m9-q4p2"),"normalization must ignore case")
+    testing.expect(t,valid_pair_code("--k7m9-q4p2--"),"normalization must ignore hyphens")
+    testing.expect(t,valid_pair_code("K7M9-Q4PU"),"U is part of the CPace alphabet")
+    for invalid in ([]string{"K7M9-Q4P0","K7M9-Q4P1","K7M9-Q4PI","K7M9-Q4PL","K7M9-Q4PO"}) {
+        testing.expect(t,!valid_pair_code(invalid),"CPace alphabet must reject 0/1/I/L/O")
+    }
+    testing.expect(t,!valid_pair_code("K7M9_Q4P2"),"normalization must reject non-hyphen separators")
+    testing.expect(t,!valid_pair_code("K7M9Q4P"),"base32 must require eight symbols")
+    testing.expect(t,!valid_pair_code("K7M9Q4P22"),"base32 must reject more than eight symbols")
+
+    m := mock_new(false)
+    code := "K7M9-Q4P2"
+    buf: [10]u8
+    for i in 0..<len(code) do buf[i] = code[i]
+    for expected in ([3]int{2,1,0}) {
+        mock_apply(&m,{kind=.Discover_Pair_Cpace,text=cstring(&buf[0])})
+        testing.expect_value(t,m.pair_attempts_remaining,expected)
+    }
+    mock_apply(&m,{kind=.Discover_Pair_Cpace,text=cstring(&buf[0])})
+    testing.expect_value(t,m.pair_attempts_remaining,0)
+    testing.expect(t,m.pair_message != nil && m.pair_message_error,"locked pairing must expose only a non-sensitive message")
+    s := mock_snapshot(&m,"",0,0)
+    testing.expect_value(t,s.discover.pair_attempts_remaining,0)
+}
+
+@(test)
+test_policy_editor_actions_conditions_validation_and_sleep_warning :: proc(t: ^testing.T) {
+    m := mock_new(false)
+    testing.expect_value(t,m.policy_editor.action_count,1)
+    testing.expect(t,policy_draft_has_display_sleep(&m.policy_editor),"sample editor should contain display_sleep")
+    testing.expect(t,string(policy_draft_display_sleep_host(&m.policy_editor)) == "Mac mini M4","warning should name the selected target host")
+
+    mock_apply(&m,{kind=.Policy_Draft_Add_Action})
+    testing.expect_value(t,m.policy_editor.action_count,2)
+    mock_apply(&m,{kind=.Policy_Draft_Remove_Action,action_index=1})
+    testing.expect_value(t,m.policy_editor.action_count,1)
+
+    mock_apply(&m,{kind=.Policy_Draft_Set_Trigger,policy_trigger=.Usb_Arrived})
+    mock_apply(&m,{kind=.Policy_Draft_Update,policy_field=.Vid,text="ZZZZ"})
+    validation,message := policy_validate_draft(&m.policy_editor)
+    testing.expect_value(t,validation,.Invalid)
+    mock_apply(&m,{kind=.Policy_Draft_Update,policy_field=.Vid,text="0DDA"})
+    mock_apply(&m,{kind=.Policy_Draft_Update,policy_field=.Pid,text="0001"})
+    testing.expect(t,string(cstring(&m.policy_editor.vid[0])) == "0DDA",string(cstring(&m.policy_editor.vid[0])))
+    testing.expect(t,string(cstring(&m.policy_editor.pid[0])) == "0001",string(cstring(&m.policy_editor.pid[0])))
+    validation,message = policy_validate_draft(&m.policy_editor)
+    testing.expect(t,validation == .Valid,string(message))
+
+    mock_apply(&m,{kind=.Policy_Draft_Set_Action,action_index=0,policy_action=.Custom_Hook})
+    validation,message = policy_validate_draft(&m.policy_editor)
+    testing.expect_value(t,validation,.Invalid)
+    mock_apply(&m,{kind=.Policy_Draft_Update,policy_field=.Hook_Name,action_index=0,text="pause-jobs"})
+    validation,message = policy_validate_draft(&m.policy_editor)
+    testing.expect(t,validation == .Valid,string(message))
+
+    mock_apply(&m,{kind=.Policy_Draft_Set_Action,action_index=0,policy_action=.Display_Sleep})
+    mock_apply(&m,{kind=.Policy_Draft_Set_Host,action_index=0,host_index=1})
+    testing.expect(t,string(policy_draft_display_sleep_host(&m.policy_editor)) == "Arch Linux 130","sleep warning should follow target-host changes")
+}
+
+@(test)
+test_clipboard_auto_fetch_and_file_pull_states :: proc(t: ^testing.T) {
+    m := mock_new(false)
+    s := mock_snapshot(&m,"",0,0)
+    testing.expect(t,!s.clipboard_auto_fetch,"file auto-fetch must default off")
+    mock_apply(&m,{kind=.Clipboard_Toggle_Auto_Fetch,enabled=true})
+    s = mock_snapshot(&m,"",0,0)
+    testing.expect(t,s.clipboard_auto_fetch,"auto-fetch intent should update settings state")
+
+    mock_apply(&m,{kind=.Clipboard_Pull_File,file_id="design-review",file_index=2})
+    testing.expect_value(t,m.file_state,.Pulling)
+    mock_apply(&m,{kind=.Clipboard_Pull_File,file_id="design-review",file_index=2})
+    testing.expect_value(t,m.file_state,.Completed)
+    m.file_state = .Failed
+    s = mock_snapshot(&m,"",0,0)
+    testing.expect_value(t,s.clipboard_entries[2].file_state,.Failed)
+    mock_apply(&m,{kind=.Clipboard_Pull_File,file_id="design-review",file_index=2})
+    testing.expect_value(t,m.file_state,.Pulling)
+}
+
+policy_intent_from_test_draft :: proc(d: ^Policy_Draft) -> Policy_Draft_Intent {
+    return Policy_Draft_Intent{
+        id = d.id,
+        enabled = d.enabled,
+        trigger = d.trigger,
+        debounce_ms = d.debounce_ms,
+        vid = d.vid,
+        pid = d.pid,
+        actions = d.actions,
+        action_count = d.action_count,
+    }
+}
+
+@(test)
+test_policy_new_put_delete_round_trip :: proc(t: ^testing.T) {
+    m := mock_new(false)
+    before := m.policy_row_count
+    mock_apply(&m,{kind=.Open_Settings_Policy_New})
+    testing.expect(t,m.policy_editor.is_new,"new-rule intent should open an unsaved editor")
+    validation,message := policy_validate_draft(&m.policy_editor)
+    testing.expect(t,validation == .Valid,string(message))
+    testing.expect_value(t,m.policy_row_count,before)
+    mock_apply(&m,{kind=.Policy_Put,policy_draft=policy_intent_from_test_draft(&m.policy_editor)})
+    testing.expect_value(t,m.policy_row_count,before+1)
+    testing.expect(t,!m.policy_editor.is_new,"successful put should leave new-rule mode")
+    mock_apply(&m,{kind=.Policy_Delete,policy_index=before})
+    testing.expect_value(t,m.policy_row_count,before)
+}

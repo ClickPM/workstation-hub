@@ -7,11 +7,16 @@ use crate::sunshine::{Sunshine, SunshineHost};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::IpAddr;
+use std::pin::Pin as PinType;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as TokioMutex;
 use tracing::{info, warn};
 use ws_core::HostId;
+use ws_core::cpace::{OpenedPairWindow, PairWindowError, PairWindowManager};
+use ws_core::pair::{
+    PairError as CpacePairError, PairFinishInfo, PairTrustPersistence, handle_pair_connection,
+};
 use ws_core::server::{PeerInfo, ServerHandle, ServiceHandler};
 use ws_proto::RawCbor;
 use ws_proto::error_code::ErrorCode;
@@ -218,6 +223,95 @@ fn health_event(status: HealthStatus, message: &str) -> EventBody {
     })
 }
 
+type PairConnectionMap = HashMap<u64, (u64, quinn::Connection)>;
+
+/// 跟踪在途 `wsh-pair/1` 连接，供本机 `trust.pair_close` 立即断开。
+#[derive(Default)]
+pub(crate) struct PairConnectionRegistry {
+    inner: StdMutex<(u64, PairConnectionMap)>,
+}
+
+impl PairConnectionRegistry {
+    pub(crate) fn register(
+        &self,
+        conn: quinn::Connection,
+        window_id: u64,
+    ) -> PairConnectionGuard<'_> {
+        let mut state = self.inner.lock().expect("pair connection registry");
+        state.0 = state.0.wrapping_add(1);
+        let id = state.0;
+        state.1.insert(id, (window_id, conn));
+        PairConnectionGuard { registry: self, id }
+    }
+
+    pub(crate) fn set_window(&self, conn_id: u64, window_id: u64) {
+        if let Some((window, _)) = self
+            .inner
+            .lock()
+            .expect("pair connection registry")
+            .1
+            .get_mut(&conn_id)
+        {
+            *window = window_id;
+        }
+    }
+
+    pub(crate) fn id(&self, guard: &PairConnectionGuard<'_>) -> u64 {
+        guard.id
+    }
+
+    fn unregister(&self, id: u64) {
+        self.inner
+            .lock()
+            .expect("pair connection registry")
+            .1
+            .remove(&id);
+    }
+
+    /// 只关闭指定窗口的其它连接；旧连接 late drop 只按唯一 conn_id 注销。
+    pub(crate) fn close_window(&self, window_id: u64, exclude: Option<u64>) {
+        let connections = {
+            let state = self.inner.lock().expect("pair connection registry");
+            state
+                .1
+                .iter()
+                .filter(|(conn_id, (window, _))| {
+                    *window == window_id && Some(*conn_id) != exclude.as_ref()
+                })
+                .map(|(_, (_, conn))| conn.clone())
+                .collect::<Vec<_>>()
+        };
+        for conn in connections {
+            conn.close(0u32.into(), b"pair window committed");
+        }
+    }
+
+    pub(crate) fn close_all(&self) {
+        let connections = {
+            let mut state = self.inner.lock().expect("pair connection registry");
+            std::mem::take(&mut state.1)
+                .into_values()
+                .map(|(_, conn)| conn)
+                .collect::<Vec<_>>()
+        };
+        for conn in connections {
+            conn.close(0u32.into(), b"pair window closed");
+        }
+    }
+}
+
+/// 在途配对连接的生命周期守卫。
+pub(crate) struct PairConnectionGuard<'a> {
+    registry: &'a PairConnectionRegistry,
+    id: u64,
+}
+
+impl Drop for PairConnectionGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.unregister(self.id);
+    }
+}
+
 /// trust.toml 管理：文件 + TLS TrustStore + 断连；所有写经一把 tokio Mutex 串行。
 pub struct TrustManager {
     store: Arc<TokioMutex<crate::trust::TrustStore>>,
@@ -225,6 +319,8 @@ pub struct TrustManager {
     handle: Arc<HandleSlot>,
     peer_states: Arc<PeerStates>,
     pairing: StdMutex<Option<Arc<PairingCoordinator>>>,
+    pair_windows: Arc<PairWindowManager>,
+    pair_connections: Arc<PairConnectionRegistry>,
     #[cfg(target_os = "macos")]
     clipboard: StdMutex<Option<std::sync::Weak<crate::clipboard::ClipboardService>>>,
 }
@@ -241,6 +337,8 @@ impl TrustManager {
             handle,
             peer_states: PeerStates::new(),
             pairing: StdMutex::new(None),
+            pair_windows: Arc::new(PairWindowManager::default()),
+            pair_connections: Arc::new(PairConnectionRegistry::default()),
             #[cfg(target_os = "macos")]
             clipboard: StdMutex::new(None),
         }
@@ -264,6 +362,33 @@ impl TrustManager {
 
     pub fn peer_states(&self) -> Arc<PeerStates> {
         self.peer_states.clone()
+    }
+
+    /// CPace 单窗口状态机。
+    pub fn pair_windows(&self) -> Arc<PairWindowManager> {
+        self.pair_windows.clone()
+    }
+
+    /// 在途配对连接注册表。
+    pub(crate) fn pair_connections(&self) -> Arc<PairConnectionRegistry> {
+        self.pair_connections.clone()
+    }
+
+    /// 仅由本机 UDS 调用：打开配对窗口。
+    pub fn open_pair_window(&self, ttl_s: u32) -> Result<OpenedPairWindow, PairWindowError> {
+        self.pair_windows.open(ttl_s, Instant::now())
+    }
+
+    /// 仅由本机 UDS 调用：关闭窗口并断开全部在途配对连接。
+    pub fn close_pair_window(&self) -> bool {
+        let window_id = self.pair_windows.current_window_id();
+        let closed = self.pair_windows.close();
+        if let Some(window_id) = window_id {
+            self.pair_connections.close_window(window_id, None);
+        } else {
+            self.pair_connections.close_all();
+        }
+        closed
     }
 
     pub fn is_trusted(&self, host: &HostId) -> bool {
@@ -371,6 +496,21 @@ impl TrustManager {
             info!(spki = %short, "trust remove");
         }
         outcome
+    }
+}
+
+impl PairTrustPersistence for TrustManager {
+    fn persist<'a>(
+        &'a self,
+        client_spki_sha256: HostId,
+        client_label: &'a str,
+    ) -> PinType<Box<dyn Future<Output = Result<(), CpacePairError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.add_client(&client_spki_sha256.to_string(), client_label)
+                .await
+                .map(|_| ())
+                .map_err(|_| CpacePairError::PersistenceFailed)
+        })
     }
 }
 
@@ -1042,7 +1182,7 @@ impl<H: SunshineHost> DaemonService<H> {
                 #[cfg(target_os = "macos")]
                 if let Some(clipboard) = self.clipboard() {
                     return clipboard
-                        .pull(peer, params.offer_id)
+                        .pull(peer, params)
                         .await
                         .map(RpcResult::ClipboardPull);
                 }
@@ -1128,6 +1268,55 @@ impl<H: SunshineHost> ServiceHandler for DaemonService<H> {
             conn.close(0u32.into(), b"unsupported");
         }
     }
+
+    async fn on_pair_connection(&self, conn: quinn::Connection) {
+        let registry = self.trust.pair_connections();
+        let window_id = self.trust.pair_windows().current_window_id().unwrap_or(0);
+        let guard = registry.register(conn.clone(), window_id);
+        let conn_id = registry.id(&guard);
+        let commit_registry = registry.clone();
+        let on_commit: ws_core::pair::PairCommitHook = Arc::new(move |window_id| {
+            commit_registry.set_window(conn_id, window_id);
+            commit_registry.close_window(window_id, Some(conn_id));
+        });
+        let hostname = crate::platform::unix_hostname()
+            .filter(|name| {
+                !name.is_empty() && name.len() <= 255 && !name.chars().any(char::is_control)
+            })
+            .unwrap_or_else(|| "WorkstationHub".to_owned());
+        let finish = PairFinishInfo {
+            os: if cfg!(target_os = "macos") {
+                ws_proto::wire::pair::PairOs::Macos
+            } else {
+                ws_proto::wire::pair::PairOs::Linux
+            },
+            hostname,
+            listen_addrs: self
+                .cfg
+                .network
+                .listen
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        };
+        match handle_pair_connection(
+            conn,
+            self.trust.pair_windows(),
+            self.trust.clone(),
+            finish,
+            self.own_host,
+            Some(on_commit),
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(error) => {
+                // 窗口提交 / 关闭由核心按 window_id 精确处理；这里绝不 close_all，
+                // 否则旧连接晚退可能误关随后打开的新窗口。
+                warn!(error = %error, "pair connection rejected");
+            }
+        }
+    }
 }
 
 fn hex8(bytes: &[u8]) -> String {
@@ -1143,6 +1332,94 @@ mod tests {
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             .parse()
             .unwrap()
+    }
+
+    struct HoldPairHandler;
+
+    impl ws_core::server::ServiceHandler for HoldPairHandler {
+        async fn handle(
+            &self,
+            _peer: &PeerInfo,
+            _call: ws_proto::wire::rpc::RpcCall,
+        ) -> Result<ws_proto::wire::rpc::RpcResult, ws_proto::wire::rpc::WireError> {
+            Err(ws_proto::wire::rpc::WireError {
+                code: ws_proto::error_code::ErrorCode::NotSupported,
+                message: "unused".into(),
+            })
+        }
+
+        async fn state_snapshot(&self, _peer: &PeerInfo) -> ws_proto::RawCbor {
+            ws_proto::RawCbor::from_bytes(vec![0xf6]).unwrap()
+        }
+
+        async fn on_pair_connection(&self, conn: quinn::Connection) {
+            let _ = conn.closed().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pair_registry_closes_only_same_window_and_excludes_committing_connection() {
+        let server_id = ws_core::identity::Identity::generate().unwrap();
+        let clients = (0..3)
+            .map(|_| ws_core::identity::Identity::generate().unwrap())
+            .collect::<Vec<_>>();
+        let trust = ws_core::tls::TrustStore::new(
+            clients
+                .iter()
+                .map(|identity| identity.host_id())
+                .collect::<Vec<_>>(),
+        );
+        let server = ws_core::server::serve(
+            ws_core::server::ServerConfig {
+                listen: vec![std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::LOCALHOST,
+                    0,
+                ))],
+                identity: server_id.clone(),
+                trust,
+                capabilities: vec![],
+                session: Default::default(),
+                limits: Default::default(),
+            },
+            Arc::new(HoldPairHandler),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addrs()[0];
+        let mut quic_connections = Vec::new();
+        for client in &clients {
+            let opts =
+                ws_core::client::ConnectOptions::new(addr, client.clone(), server_id.host_id());
+            quic_connections.push(
+                ws_core::client::connect_quic(&opts, ws_core::ALPN_PAIR)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let connections = quic_connections
+            .iter()
+            .map(|connection| connection.connection().clone())
+            .collect::<Vec<_>>();
+        let registry = PairConnectionRegistry::default();
+        let first = registry.register(connections[0].clone(), 10);
+        let first_id = registry.id(&first);
+        let second = registry.register(connections[1].clone(), 10);
+        let _other_window = registry.register(connections[2].clone(), 11);
+        registry.close_window(10, Some(first_id));
+        tokio::time::timeout(Duration::from_secs(1), connections[1].closed())
+            .await
+            .unwrap();
+        assert!(connections[0].close_reason().is_none());
+        assert!(connections[2].close_reason().is_none());
+        drop(first);
+        drop(second);
+        let _new_window = registry.register(connections[0].clone(), 12);
+        registry.close_window(10, None);
+        assert!(connections[0].close_reason().is_none());
+        for conn in connections {
+            conn.close(0u32.into(), b"test done");
+        }
+        server.shutdown().await;
     }
 
     #[test]

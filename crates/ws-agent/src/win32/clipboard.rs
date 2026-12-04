@@ -3,19 +3,78 @@
 //! 关键不变量：
 //! 1. 绝不记录或持久化剪贴板正文、票据或完整 hash；`Debug` 不含正文。
 //! 2. 读取路径在任何正文访问之前先检查 owner / own seq / 敏感格式 / 来源标记；
-//!    文件剪贴板（`CF_HDROP`）整体跳过，R5 不支持。
+//!    文件剪贴板走独立 `CF_HDROP` 缝，隐私标志先于路径读取。
 //! 3. 所有 GMEM 句柄 RAII 管理：`SetClipboardData` 成功后所有权移交 OS，绝不 double-free；
 //!    借来的 `GetClipboardData` 句柄绝不 free。
 //! 4. 纯转换函数（DIB ↔ PNG、UTF-16 文本、敏感名分类）不触碰 OS 剪贴板，可单测。
 //! 5. 同表示回环抑制统一走 [`is_recent`] 助手；测试必须走同一调用缝。
 
+use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use tokio::sync::watch;
 use ws_core::clipboard::{ClipFingerprint, ClipPayload, RecentWrites};
 use ws_proto::clipboard::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, ORIGIN_MARKER};
-use ws_proto::wire::rpc::ClipboardKind;
+use ws_proto::wire::rpc::{ClipEntry, ClipboardKind};
+
+/// 文件剪贴板本地提交相位；`Preparing -> Committing -> Applied` 为唯一成功路径。
+/// 外层取消只能把 `Preparing` 原子地改为 `Aborted`，从而证明 OS 写入尚未开始。
+pub(crate) mod file_apply_phase {
+    pub const PREPARING: u8 = 0;
+    pub const COMMITTING: u8 = 1;
+    pub const APPLIED: u8 = 2;
+    pub const ABORTED: u8 = 3;
+}
+
+/// 平台阻塞提交与异步外层共享的取消 / 截止 / 相位控制。
+pub(crate) struct FileApplyControl<'a> {
+    pub(crate) phase: &'a AtomicU8,
+    pub(crate) cancel: &'a AtomicBool,
+    pub(crate) deadline: Instant,
+}
+
+impl FileApplyControl<'_> {
+    pub(crate) fn preparing(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == file_apply_phase::PREPARING
+            && !self.cancel.load(Ordering::Acquire)
+            && Instant::now() < self.deadline
+    }
+
+    pub(crate) fn abort(&self) {
+        self.phase
+            .store(file_apply_phase::ABORTED, Ordering::Release);
+    }
+
+    /// 与异步外层的取消竞争同一 CAS：成功者决定是否进入不可逆 OS 提交。
+    pub(crate) fn begin_commit(&self) -> bool {
+        if self.cancel.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+            let _ = self.phase.compare_exchange(
+                file_apply_phase::PREPARING,
+                file_apply_phase::ABORTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return false;
+        }
+        self.phase
+            .compare_exchange(
+                file_apply_phase::PREPARING,
+                file_apply_phase::COMMITTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn applied(&self) {
+        self.phase
+            .store(file_apply_phase::APPLIED, Ordering::Release);
+    }
+}
 
 /// 解码后 DIB 像素内存预算（32 MiB）。
 pub const MAX_DIB_BYTES: usize = 32 * 1024 * 1024;
@@ -42,6 +101,21 @@ pub struct WinWriteState {
     pub recent: RecentWrites,
 }
 
+/// Windows `CF_HDROP` 普通文件捕获结果；绝对路径只留在 agent 内存中，绝不入日志或线协议。
+#[derive(Clone, Debug)]
+pub struct CapturedFiles {
+    /// 本地绝对路径。
+    pub paths: Vec<PathBuf>,
+    /// 与路径同序的净化元数据。
+    pub entries: Vec<ClipEntry>,
+    /// 文件总字节数。
+    pub total_bytes: u64,
+    /// 捕获时的稳定文件身份，供发送前逐片复核。
+    pub identities: Vec<[u64; 2]>,
+    /// 捕获完成时的系统剪贴板序号。
+    pub sequence: u32,
+}
+
 /// 隐藏窗口剪贴板端口：序号 watch + 捕获 / 应用入口。
 /// `hwnd_raw` 为 isize 以便跨线程传递；绝不 `Debug` 输出正文（本结构不含正文）。
 #[derive(Clone)]
@@ -53,6 +127,26 @@ pub struct ClipboardPort {
     pub state: Arc<StdMutex<WinWriteState>>,
     #[cfg(test)]
     test_seq: Option<Arc<std::sync::atomic::AtomicU32>>,
+    #[cfg(test)]
+    test_apply_gate: Option<Arc<TestApplyGate>>,
+    #[cfg(test)]
+    test_prepare_gate: Option<Arc<TestPrepareGate>>,
+    #[cfg(test)]
+    pub(crate) test_apply_count: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestApplyGate {
+    pub(crate) started: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
+    pub(crate) release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestPrepareGate {
+    pub(crate) started: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
+    pub(crate) release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl ClipboardPort {
@@ -67,6 +161,12 @@ impl ClipboardPort {
             state,
             #[cfg(test)]
             test_seq: None,
+            #[cfg(test)]
+            test_apply_gate: None,
+            #[cfg(test)]
+            test_prepare_gate: None,
+            #[cfg(test)]
+            test_apply_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -78,6 +178,43 @@ impl ClipboardPort {
             changes,
             state: Default::default(),
             test_seq: Some(seq),
+            test_apply_gate: None,
+            test_prepare_gate: None,
+            test_apply_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_mock_with_apply_gate(
+        seq: Arc<std::sync::atomic::AtomicU32>,
+        gate: Arc<TestApplyGate>,
+    ) -> Self {
+        let (_tx, changes) = watch::channel(seq.load(std::sync::atomic::Ordering::Relaxed));
+        Self {
+            hwnd_raw: 0,
+            changes,
+            state: Default::default(),
+            test_seq: Some(seq),
+            test_apply_gate: Some(gate),
+            test_prepare_gate: None,
+            test_apply_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_mock_with_prepare_gate(
+        seq: Arc<std::sync::atomic::AtomicU32>,
+        gate: Arc<TestPrepareGate>,
+    ) -> Self {
+        let (_tx, changes) = watch::channel(seq.load(std::sync::atomic::Ordering::Relaxed));
+        Self {
+            hwnd_raw: 0,
+            changes,
+            state: Default::default(),
+            test_seq: Some(seq),
+            test_apply_gate: None,
+            test_prepare_gate: Some(gate),
+            test_apply_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -108,6 +245,31 @@ impl ClipboardPort {
         allowed: impl Fn(ClipboardKind) -> bool,
     ) -> Option<(ClipPayload, u32)> {
         imp::capture(self, seq, allow_text, allow_image, allowed)
+    }
+
+    /// 阻塞式捕获 `CF_HDROP` 普通文件；敏感标记先于任何文件路径读取检查。
+    pub fn capture_files(
+        &self,
+        seq: u32,
+        allowed: impl Fn(ClipboardKind) -> bool,
+    ) -> Option<CapturedFiles> {
+        imp::capture_files(self, seq, allowed)
+    }
+
+    /// 阻塞式发布已完成落盘的 `CF_HDROP` 文件列表。
+    ///
+    /// `control` 把可取消的元数据准备与不可逆 OS 提交严格分开；外层在准备阶段
+    /// 超时 / 取消时可原子赢得 CAS 并立即返回，无需等待卡住的阻塞任务。
+    pub(crate) fn apply_files<G>(
+        &self,
+        expected: u32,
+        paths: &[PathBuf],
+        control: FileApplyControl<'_>,
+        applied: &AtomicBool,
+        on_applied: impl FnOnce(),
+        allowed: impl FnOnce() -> Option<G>,
+    ) -> bool {
+        imp::apply_files(self, expected, paths, control, applied, on_applied, allowed)
     }
 
     /// 阻塞式原子应用远端载荷；调用方必须在 `spawn_blocking` 中使用。
@@ -820,6 +982,405 @@ pub(crate) mod imp {
             }
             _ => false,
         }
+    }
+
+    /// 文件元数据指纹只含净化名、大小与 mtime，绝不预计算正文哈希。
+    pub(crate) fn files_fingerprint(entries: &[ClipEntry]) -> ClipFingerprint {
+        let mut metadata = Vec::new();
+        for entry in entries {
+            metadata.extend_from_slice(entry.name.as_bytes());
+            metadata.push(0);
+            metadata.extend_from_slice(&entry.size.to_le_bytes());
+            metadata.extend_from_slice(&entry.mtime.to_le_bytes());
+        }
+        ClipFingerprint::of(ClipboardKind::File, &metadata)
+    }
+
+    /// 解析 `CF_HDROP` 的 `DROPFILES`；仅接受有界、完整、UTF-16/ANSI 双 NUL 结尾列表。
+    pub(crate) fn parse_hdrop_paths(bytes: &[u8]) -> Option<Vec<PathBuf>> {
+        if bytes.len() < 20 {
+            return None;
+        }
+        let offset = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+        let wide = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        if offset < 20 || offset >= bytes.len() || wide > 1 {
+            return None;
+        }
+        let body = &bytes[offset..];
+        let mut paths = Vec::new();
+        let mut terminated = false;
+        if wide == 1 {
+            if !body.len().is_multiple_of(2) || !offset.is_multiple_of(2) {
+                return None;
+            }
+            let units: Vec<u16> = body
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            let mut start = 0usize;
+            for index in 0..units.len() {
+                if units[index] != 0 {
+                    continue;
+                }
+                if index == start {
+                    if paths.is_empty() {
+                        return None;
+                    }
+                    terminated = true;
+                    break;
+                }
+                let text = String::from_utf16(&units[start..index]).ok()?;
+                if text.is_empty() {
+                    return None;
+                }
+                paths.push(PathBuf::from(text));
+                if paths.len() > ws_proto::clipboard::MAX_FILE_ENTRIES {
+                    return None;
+                }
+                start = index + 1;
+            }
+        } else {
+            let mut start = 0usize;
+            for index in 0..body.len() {
+                if body[index] != 0 {
+                    continue;
+                }
+                if index == start {
+                    if paths.is_empty() {
+                        return None;
+                    }
+                    terminated = true;
+                    break;
+                }
+                let text = std::str::from_utf8(&body[start..index]).ok()?;
+                if text.is_empty() {
+                    return None;
+                }
+                paths.push(PathBuf::from(text));
+                if paths.len() > ws_proto::clipboard::MAX_FILE_ENTRIES {
+                    return None;
+                }
+                start = index + 1;
+            }
+        }
+        if !terminated || paths.is_empty() || paths.len() > ws_proto::clipboard::MAX_FILE_ENTRIES {
+            return None;
+        }
+        Some(paths)
+    }
+
+    fn scan_privacy_formats(
+        formats: &[(u32, Option<String>)],
+        seq: u32,
+        read: impl Fn(u32, usize) -> Option<Vec<u8>>,
+        sequence: impl Fn() -> u32,
+    ) -> Option<()> {
+        let mut marker_present = false;
+        let mut exclude_present = false;
+        let mut history_format = None;
+        let mut cloud_format = None;
+        for (format, name) in formats {
+            let Some(name) = name.as_deref() else {
+                continue;
+            };
+            if sensitive_format_name(name) {
+                return None;
+            }
+            if name.eq_ignore_ascii_case(ORIGIN_MARKER) {
+                marker_present = true;
+            } else if name.eq_ignore_ascii_case(FMT_EXCLUDE_MONITOR) {
+                exclude_present = true;
+            } else if name.eq_ignore_ascii_case(FMT_CAN_HISTORY) {
+                history_format = Some(*format);
+            } else if name.eq_ignore_ascii_case(FMT_CAN_CLOUD) {
+                cloud_format = Some(*format);
+            }
+        }
+        if marker_present || exclude_present || sequence() != seq {
+            return None;
+        }
+        for flag in [history_format, cloud_format].into_iter().flatten() {
+            if !dword_flag_allows(read(flag, 16).as_deref()) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn capture_files_locked(
+        port: &ClipboardPort,
+        seq: u32,
+        formats: &[(u32, Option<String>)],
+        allowed: impl Fn(ClipboardKind) -> bool,
+        read: impl Fn(u32, usize) -> Option<Vec<u8>>,
+        sequence: impl Fn() -> u32,
+    ) -> Option<CapturedFiles> {
+        if !formats.iter().any(|(format, _)| *format == CF_HDROP) {
+            return None;
+        }
+        scan_privacy_formats(formats, seq, &read, &sequence)?;
+        if !allowed(ClipboardKind::File) {
+            return None;
+        }
+        // 只有隐私标志全部通过后，才第一次读取 CF_HDROP 路径。
+        let bytes = read(CF_HDROP, 1024 * 1024)?;
+        let paths = parse_hdrop_paths(&bytes)?;
+        let mut entries = Vec::with_capacity(paths.len());
+        let mut identities = Vec::with_capacity(paths.len());
+        let mut total = 0u64;
+        for path in &paths {
+            if !path.is_absolute() {
+                return None;
+            }
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            ws_core::clipboard_files::sanitize_file_name(&name).ok()?;
+            let (identity, size, modified) =
+                ws_core::clipboard_files::regular_file_identity(path).ok()?;
+            identities.push(identity);
+            total = total.checked_add(size)?;
+            if total > ws_proto::clipboard::MAX_FILE_TOTAL_BYTES {
+                return None;
+            }
+            let mtime = modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis();
+            entries.push(ClipEntry {
+                name,
+                size,
+                mtime: i64::try_from(mtime).ok()?,
+            });
+        }
+        ws_core::clipboard_files::validate_batch_names(
+            entries.iter().map(|entry| entry.name.as_str()),
+        )
+        .ok()?;
+        if is_recent(port, files_fingerprint(&entries))? {
+            return None;
+        }
+        let sequence = sequence();
+        if sequence == 0 || !allowed(ClipboardKind::File) {
+            return None;
+        }
+        Some(CapturedFiles {
+            paths,
+            entries,
+            identities,
+            total_bytes: total,
+            sequence,
+        })
+    }
+
+    pub fn capture_files(
+        port: &ClipboardPort,
+        seq: u32,
+        allowed: impl Fn(ClipboardKind) -> bool,
+    ) -> Option<CapturedFiles> {
+        if seq == 0 || sequence_number() != seq {
+            return None;
+        }
+        {
+            let state = port.state.lock().ok()?;
+            if state.own_seq == Some(seq) {
+                return None;
+            }
+        }
+        let hwnd = HWND(port.hwnd_raw as *mut std::ffi::c_void);
+        let _guard = open_clipboard_bounded(hwnd)?;
+        if sequence_number() != seq {
+            return None;
+        }
+        // SAFETY: 剪贴板已打开；仅查询 owner 句柄。
+        if let Ok(owner) = unsafe { GetClipboardOwner() }
+            && owner.0 == hwnd.0
+        {
+            return None;
+        }
+        let formats = enumerate_formats()?;
+        capture_files_locked(
+            port,
+            seq,
+            &formats,
+            allowed,
+            read_format_bytes,
+            sequence_number,
+        )
+    }
+
+    fn encode_hdrop(paths: &[PathBuf]) -> Option<Vec<u8>> {
+        if paths.is_empty() || paths.len() > ws_proto::clipboard::MAX_FILE_ENTRIES {
+            return None;
+        }
+        let mut wide = Vec::new();
+        let mut names = Vec::with_capacity(paths.len());
+        for path in paths {
+            if !path.is_absolute() {
+                return None;
+            }
+            let name = path.file_name()?.to_string_lossy();
+            names.push(name);
+            ws_core::clipboard_files::validate_regular_file(path).ok()?;
+            for unit in path.as_os_str().encode_wide() {
+                wide.extend_from_slice(&unit.to_le_bytes());
+            }
+            wide.extend_from_slice(&0u16.to_le_bytes());
+        }
+        ws_core::clipboard_files::validate_batch_names(names.iter().map(|name| name.as_ref()))
+            .ok()?;
+        wide.extend_from_slice(&0u16.to_le_bytes());
+        let total = 20usize.checked_add(wide.len())?;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&20u32.to_le_bytes());
+        out.extend_from_slice(&[0; 12]);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&wide);
+        Some(out)
+    }
+
+    pub fn apply_files<G>(
+        port: &ClipboardPort,
+        expected: u32,
+        paths: &[PathBuf],
+        control: FileApplyControl<'_>,
+        applied: &AtomicBool,
+        on_applied: impl FnOnce(),
+        allowed: impl FnOnce() -> Option<G>,
+    ) -> bool {
+        #[cfg(test)]
+        if port.test_seq.is_some() {
+            if !control.preparing() {
+                control.abort();
+                return false;
+            }
+            if let Some(gate) = &port.test_prepare_gate {
+                if let Some(tx) = gate.started.lock().ok().and_then(|mut tx| tx.take()) {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = gate.release.lock().ok().and_then(|mut rx| rx.take()) {
+                    let _ = rx.recv();
+                }
+            }
+            if !control.preparing() {
+                control.abort();
+                return false;
+            }
+            let Some(permit) = allowed() else {
+                control.abort();
+                return false;
+            };
+            if !control.begin_commit() {
+                return false;
+            }
+            port.test_apply_count.fetch_add(1, Ordering::Relaxed);
+            applied.store(true, Ordering::Release);
+            control.applied();
+            on_applied();
+            // 租约守卫只覆盖不可逆提交与状态落定；测试收尾门禁不得继续持锁。
+            drop(permit);
+            if let Some(gate) = &port.test_apply_gate {
+                if let Some(tx) = gate.started.lock().ok().and_then(|mut tx| tx.take()) {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = gate.release.lock().ok().and_then(|mut rx| rx.take()) {
+                    let _ = rx.recv();
+                }
+            }
+            return true;
+        }
+
+        if !control.preparing() {
+            control.abort();
+            return false;
+        }
+        let Some(body) = encode_hdrop(paths) else {
+            control.abort();
+            return false;
+        };
+        if !control.preparing() {
+            control.abort();
+            return false;
+        }
+        let Some(marker_format) = register_format(ORIGIN_MARKER) else {
+            control.abort();
+            return false;
+        };
+        let Some(cloud_format) = register_format(FMT_CAN_CLOUD) else {
+            control.abort();
+            return false;
+        };
+        let Some(marker) = OwnedGlobal::alloc_copy(b"wsh") else {
+            control.abort();
+            return false;
+        };
+        let Some(cloud_zero) = OwnedGlobal::alloc_copy(&0u32.to_le_bytes()) else {
+            control.abort();
+            return false;
+        };
+        let Some(drop_data) = OwnedGlobal::alloc_copy(&body) else {
+            control.abort();
+            return false;
+        };
+        let hwnd = HWND(port.hwnd_raw as *mut std::ffi::c_void);
+        let Some(_guard) = open_clipboard_bounded(hwnd) else {
+            control.abort();
+            return false;
+        };
+        let Some(permit) = allowed() else {
+            control.abort();
+            return false;
+        };
+        if sequence_number() != expected {
+            control.abort();
+            return false;
+        }
+        if !control.begin_commit() {
+            return false;
+        }
+        // SAFETY: 剪贴板已打开且为本进程排他持有；提交相位已原子进入 Committing。
+        if unsafe { EmptyClipboard() }.is_err() {
+            control.abort();
+            return false;
+        }
+        if set_data(marker_format, marker).is_err()
+            || set_data(cloud_format, cloud_zero).is_err()
+            || set_data(CF_HDROP, drop_data).is_err()
+        {
+            control.abort();
+            return false;
+        }
+        // OS 已实际接收 CF_HDROP；后续元数据 / 防回环收尾不得撤销这一提交事实。
+        applied.store(true, Ordering::Release);
+        control.applied();
+        on_applied();
+        // 两个租约守卫的职责到状态落定为止；绝不允许跨越后续 metadata 收尾。
+        drop(permit);
+        let seq = sequence_number();
+        drop(_guard);
+        let entries: Vec<ClipEntry> = paths
+            .iter()
+            .filter_map(|path| {
+                let metadata = std::fs::metadata(path).ok()?;
+                let modified = metadata
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?;
+                Some(ClipEntry {
+                    name: path.file_name()?.to_string_lossy().into_owned(),
+                    size: metadata.len(),
+                    mtime: i64::try_from(modified.as_millis()).ok()?,
+                })
+            })
+            .collect();
+        if let Ok(mut state) = port.state.lock() {
+            state.own_seq = Some(seq);
+            state
+                .recent
+                .record(files_fingerprint(&entries), Instant::now());
+        }
+        true
     }
 
     fn finish_capture(

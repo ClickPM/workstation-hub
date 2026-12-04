@@ -29,15 +29,15 @@
 
 | 编号 | 名称（`canvas.json` 标题） | 页面 | 设计版本 | .dc.html | PNG | 状态 |
 |---|---|---|---|---|---|---|
-| 01 | 主窗口 · 主机概览（浅色） | 主窗口 | ws-ui-v2.1 | [`Main.dc.html`](ws-ui-v2.1/Main.dc.html) | [`Main.png`](ws-ui-v2.1/Main.png) | 已实现（R4 / R5；文件剪贴板待 R6） |
-| 02 | 主窗口 · 主机概览（深色） | 主窗口 | ws-ui-v2.1 | [`MainDark.dc.html`](ws-ui-v2.1/MainDark.dc.html) | [`MainDark.png`](ws-ui-v2.1/MainDark.png) | 已实现（R4 / R5；文件剪贴板待 R6） |
-| 03 | 快速切换浮层 Ctrl+K | 主窗口浮层 | ws-ui-v2.1 | [`Switcher.dc.html`](ws-ui-v2.1/Switcher.dc.html) | [`Switcher.png`](ws-ui-v2.1/Switcher.png) | 已实现（R5；文件拉取待 R6） |
-| 04 | 添加主机 · SSH 引导（确认主机密钥） | 添加主机（模态） | ws-ui-v2.1 | [`AddHost.dc.html`](ws-ui-v2.1/AddHost.dc.html) | [`AddHost.png`](ws-ui-v2.1/AddHost.png) | 已实现（R5；局域网发现入口待 R6） |
-| 05 | 添加主机 · 现场清单与端点建议 | 添加主机（模态） | ws-ui-v2.1 | [`AddHostDone.dc.html`](ws-ui-v2.1/AddHostDone.dc.html) | [`AddHostDone.png`](ws-ui-v2.1/AddHostDone.png) | 已实现（R5；局域网发现入口待 R6） |
-| 06 | 设置 · 剪贴板 | 设置（模态） | ws-ui-v2.1 | [`Settings.dc.html`](ws-ui-v2.1/Settings.dc.html) | [`Settings.png`](ws-ui-v2.1/Settings.png) | 已实现（R5；文件传输下拉待 R6） |
-| 07 | 添加主机 · 局域网发现与 CPace 配对 | 添加主机（模态） | ws-ui-v2.1 | [`AddHostDiscover.dc.html`](ws-ui-v2.1/AddHostDiscover.dc.html) | [`AddHostDiscover.png`](ws-ui-v2.1/AddHostDiscover.png) | 未实现 |
-| 08 | 设置 · 环境策略编辑器 | 设置（模态） | ws-ui-v2.1 | [`SettingsPolicies.dc.html`](ws-ui-v2.1/SettingsPolicies.dc.html) | [`SettingsPolicies.png`](ws-ui-v2.1/SettingsPolicies.png) | 未实现 |
-| 09 | 添加主机 · 添加端点（展开态） | 添加主机（模态） | ws-ui-v2.1 | [`AddHostEndpoint.dc.html`](ws-ui-v2.1/AddHostEndpoint.dc.html) | [`AddHostEndpoint.png`](ws-ui-v2.1/AddHostEndpoint.png) | 已实现（R5；局域网发现入口待 R6） |
+| 01 | 主窗口 · 主机概览（浅色） | 主窗口 | ws-ui-v2.1 | [`Main.dc.html`](ws-ui-v2.1/Main.dc.html) | [`Main.png`](ws-ui-v2.1/Main.png) | 已实现（R4 / R5 / R6） |
+| 02 | 主窗口 · 主机概览（深色） | 主窗口 | ws-ui-v2.1 | [`MainDark.dc.html`](ws-ui-v2.1/MainDark.dc.html) | [`MainDark.png`](ws-ui-v2.1/MainDark.png) | 已实现（R4 / R5 / R6） |
+| 03 | 快速切换浮层 Ctrl+K | 主窗口浮层 | ws-ui-v2.1 | [`Switcher.dc.html`](ws-ui-v2.1/Switcher.dc.html) | [`Switcher.png`](ws-ui-v2.1/Switcher.png) | 已实现（R5 / R6） |
+| 04 | 添加主机 · SSH 引导（确认主机密钥） | 添加主机（模态） | ws-ui-v2.1 | [`AddHost.dc.html`](ws-ui-v2.1/AddHost.dc.html) | [`AddHost.png`](ws-ui-v2.1/AddHost.png) | 已实现（R5 / R6） |
+| 05 | 添加主机 · 现场清单与端点建议 | 添加主机（模态） | ws-ui-v2.1 | [`AddHostDone.dc.html`](ws-ui-v2.1/AddHostDone.dc.html) | [`AddHostDone.png`](ws-ui-v2.1/AddHostDone.png) | 已实现（R5 / R6） |
+| 06 | 设置 · 剪贴板 | 设置（模态） | ws-ui-v2.1 | [`Settings.dc.html`](ws-ui-v2.1/Settings.dc.html) | [`Settings.png`](ws-ui-v2.1/Settings.png) | 已实现（R5 / R6） |
+| 07 | 添加主机 · 局域网发现与 CPace 配对 | 添加主机（模态） | ws-ui-v2.1 | [`AddHostDiscover.dc.html`](ws-ui-v2.1/AddHostDiscover.dc.html) | [`AddHostDiscover.png`](ws-ui-v2.1/AddHostDiscover.png) | 已实现（R6） |
+| 08 | 设置 · 环境策略编辑器 | 设置（模态） | ws-ui-v2.1 | [`SettingsPolicies.dc.html`](ws-ui-v2.1/SettingsPolicies.dc.html) | [`SettingsPolicies.png`](ws-ui-v2.1/SettingsPolicies.png) | 已实现（R6） |
+| 09 | 添加主机 · 添加端点（展开态） | 添加主机（模态） | ws-ui-v2.1 | [`AddHostEndpoint.dc.html`](ws-ui-v2.1/AddHostEndpoint.dc.html) | [`AddHostEndpoint.png`](ws-ui-v2.1/AddHostEndpoint.png) | 已实现（R5 / R6） |
 
 画布：Claude Design 项目「Workstation Hub · ws-ui 设计稿 v2.1」（导出包 `Workstation Hub · ws-ui 设计稿 v2.1-project.zip`，画布 URL 未随导出包提供，拿到后补在此处）。
 
@@ -64,3 +64,4 @@
 | 2026-12-01 | 画板修订（同一导出包新版，原地替换 `ws-ui-v2.1/`）：01 / 03 / 04 / 05 / 06 的 `.dc.html` 更新——整体精简为图标化布局，信道卡改拓扑图、显示器卡改输入源单选、串流卡改预览缩略图（「开始串流」并入播放按钮）、剪贴板改同步类型开关、页头去掉 host_id / PresenceLease 行，新增「更多操作」「新建规则」「添加端点」入口；06 的小文件自动落盘并入文件传输方式下拉、E7 提示改为主机行警示；02 源未变、随 01 重渲。`canvas.json` / `_runtime/` / `EXPORT.md` 未变；六张 PNG 全部重渲（headless Edge，1440 × 900） |
 | 2026-12-03 | 补齐 R6（M3）画板 07 / 08：`AddHostDiscover.dc.html`（局域网发现与 CPace 配对）与 `SettingsPolicies.dc.html`（设置 · 环境策略编辑器）入库；同步更新 `canvas.json`、`_runtime/support.js` 与 `EXPORT.md`，并用 `scripts/render-design.sh` 重渲全部 8 张 PNG（headless Edge，1440 × 900） |
 | 2026-12-03 | 归档所有者提供的画板 09 展开态；继续复用 Main 与现有运行时，新增同名 PNG，01–08 不变 |
+| 2026-12-04 | R6 批次 4B 完成画板 01–09 的 `ws-local` 接线：局域网发现 / CPace、文件剪贴板与快速拉取、环境策略编辑器；状态列更新为已实现，布局与主题 token 未改 |

@@ -147,6 +147,15 @@ pub trait ServiceHandler: Send + Sync + 'static {
             conn.close(0u32.into(), b"unsupported");
         }
     }
+    /// 配对连接回调；仅 `wsh-pair/1` 会到达这里。
+    ///
+    /// 默认实现立即拒绝；启用 CPace 的服务端必须覆盖此方法，并且只能
+    /// 在本机 UDS 已打开配对窗口后接受连接。
+    fn on_pair_connection(&self, conn: quinn::Connection) -> impl Future<Output = ()> + Send {
+        async move {
+            conn.close(0u32.into(), b"pair unsupported");
+        }
+    }
 }
 
 /// 服务端统计。
@@ -247,6 +256,12 @@ struct Shared {
     pending_hello: StdMutex<HashMap<u64, (HostId, quinn::Connection)>>,
     // 已认证的独立数据连接：conn_id → (host, conn)。
     pending_data: StdMutex<HashMap<u64, (HostId, quinn::Connection)>>,
+    /// `wsh/1` + `wsh-data/1` 共享的受信连接配额。
+    trusted_slots: Arc<Semaphore>,
+    /// `wsh-pair/1` 独立配额。
+    pair_slots: Arc<Semaphore>,
+    /// 启用配对时保留独立入站 headroom。
+    pair: Option<Arc<crate::cpace::PairWindowManager>>,
     stats: StatsInner,
     next_conn: AtomicU64,
     instance_id: InstanceId,
@@ -715,18 +730,43 @@ async fn handle_connection<H: ServiceHandler>(
         .stats
         .connections_accepted
         .fetch_add(1, Ordering::Relaxed);
+    if alpn(&conn).as_deref() == Some(crate::ALPN_PAIR) {
+        let Ok(_pair_slot) = shared.pair_slots.clone().try_acquire_owned() else {
+            conn.close(0u32.into(), b"too many pair connections");
+            return;
+        };
+        handler.on_pair_connection(conn).await;
+        return;
+    }
+    let trusted_alpn = matches!(
+        alpn(&conn).as_deref(),
+        Some(crate::ALPN_CONTROL) | Some(crate::ALPN_DATA)
+    );
+    let _trusted_slot = if trusted_alpn {
+        match shared.trusted_slots.clone().try_acquire_owned() {
+            Ok(slot) => Some(slot),
+            Err(_) => {
+                conn.close(0u32.into(), b"too many trusted connections");
+                return;
+            }
+        }
+    } else {
+        None
+    };
     if alpn(&conn).as_deref() == Some(crate::ALPN_DATA) {
         let Some(host) = peer_cert_host(&conn) else {
             conn.close(0u32.into(), b"missing peer certificate");
             return;
         };
         let conn_id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
+        if !shared.cfg.trust.contains(&host) {
+            conn.close(0u32.into(), b"pinned_key_mismatch");
+            return;
+        }
         {
             let mut pending = shared.pending_data.lock().expect("pending_data");
-            if pending.len() >= shared.cfg.limits.max_connections
-                || !shared.cfg.trust.contains(&host)
-            {
-                conn.close(0u32.into(), b"untrusted");
+            if pending.len() >= shared.cfg.limits.max_connections {
+                conn.close(0u32.into(), b"too many data connections");
                 return;
             }
             pending.insert(conn_id, (host, conn.clone()));
@@ -743,6 +783,10 @@ async fn handle_connection<H: ServiceHandler>(
             .await;
         return;
     }
+    if alpn(&conn).as_deref() != Some(crate::ALPN_CONTROL) {
+        conn.close(0u32.into(), b"unsupported alpn");
+        return;
+    }
     let Some(host) = peer_cert_host(&conn) else {
         shared
             .stats
@@ -753,6 +797,14 @@ async fn handle_connection<H: ServiceHandler>(
     };
     // TLS 完成即登记：覆盖 Hello 到达前信任被撤销 / disconnect_peer 的窗口。
     let conn_id = shared.next_conn.fetch_add(1, Ordering::Relaxed);
+    if !shared.cfg.trust.contains(&host) {
+        shared
+            .stats
+            .handshakes_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        conn.close(0u32.into(), b"pinned_key_mismatch");
+        return;
+    }
     shared
         .pending_hello
         .lock()
@@ -768,7 +820,7 @@ async fn handle_connection<H: ServiceHandler>(
             .stats
             .handshakes_rejected
             .fetch_add(1, Ordering::Relaxed);
-        conn.close(0u32.into(), b"untrusted");
+        conn.close(0u32.into(), b"pinned_key_mismatch");
         return;
     }
     let accepted = tokio::time::timeout(shared.cfg.session.hello_timeout, conn.accept_bi()).await;
@@ -847,7 +899,7 @@ async fn handle_connection<H: ServiceHandler>(
                 .stats
                 .handshakes_rejected
                 .fetch_add(1, Ordering::Relaxed);
-            conn.close(0u32.into(), b"untrusted");
+            conn.close(0u32.into(), b"pinned_key_mismatch");
             return;
         }
         let resume = hello.resume.clone();
@@ -1379,10 +1431,34 @@ async fn expire_sessions(shared: Arc<Shared>) {
     }
 }
 
-/// 启动服务端。
+/// 启动服务端；未显式提供配对窗口管理器时使用独立关闭窗口。
 pub async fn serve<H: ServiceHandler>(
     cfg: ServerConfig,
     handler: Arc<H>,
+) -> Result<ServerHandle, ServeError> {
+    serve_impl(
+        cfg,
+        handler,
+        Arc::new(crate::cpace::PairWindowManager::default()),
+        false,
+    )
+    .await
+}
+
+/// 启动服务端，并让 TLS 握手阶段的配对窗口门禁与本机 UDS 使用同一管理器。
+pub async fn serve_with_pair_windows<H: ServiceHandler>(
+    cfg: ServerConfig,
+    handler: Arc<H>,
+    pair_windows: Arc<crate::cpace::PairWindowManager>,
+) -> Result<ServerHandle, ServeError> {
+    serve_impl(cfg, handler, pair_windows, true).await
+}
+
+async fn serve_impl<H: ServiceHandler>(
+    cfg: ServerConfig,
+    handler: Arc<H>,
+    pair_windows: Arc<crate::cpace::PairWindowManager>,
+    pair_enabled: bool,
 ) -> Result<ServerHandle, ServeError> {
     if cfg.listen.is_empty() {
         return Err(ServeError::Config("listen must not be empty".into()));
@@ -1414,8 +1490,12 @@ pub async fn serve<H: ServiceHandler>(
             )));
         }
     }
-    let tls = crate::tls::server_tls_config(&cfg.identity, cfg.trust.clone())
-        .map_err(|e| ServeError::Tls(e.to_string()))?;
+    let tls = crate::tls::server_tls_config_with_pair_windows(
+        &cfg.identity,
+        cfg.trust.clone(),
+        pair_windows.clone(),
+    )
+    .map_err(|e| ServeError::Tls(e.to_string()))?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| ServeError::Tls(e.to_string()))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -1433,11 +1513,15 @@ pub async fn serve<H: ServiceHandler>(
     server_cfg.transport_config(Arc::new(transport));
 
     let listen = cfg.listen.clone();
+    let trusted_slots = Arc::new(Semaphore::new(cfg.limits.max_connections));
     let shared = Arc::new(Shared {
         cfg,
         sessions: StdMutex::new(HashMap::new()),
         pending_hello: StdMutex::new(HashMap::new()),
         pending_data: StdMutex::new(HashMap::new()),
+        trusted_slots,
+        pair_slots: Arc::new(Semaphore::new(crate::cpace::PAIR_MAX_CONCURRENT_CONNS)),
+        pair: pair_enabled.then_some(pair_windows),
         stats: StatsInner::default(),
         next_conn: AtomicU64::new(1),
         instance_id: InstanceId::from(rand::random::<[u8; 16]>()),
@@ -1485,8 +1569,13 @@ pub async fn serve<H: ServiceHandler>(
                 let connecting = {
                     let eps = registry.lock().expect("endpoints");
                     // 计数含正在关闭的监听器：其上的连接在排空前仍占上限。
+                    let pair_headroom = if shared2.pair.is_some() {
+                        crate::cpace::PAIR_MAX_CONCURRENT_CONNS * 2
+                    } else {
+                        0
+                    };
                     let open: usize = eps.iter().map(|l| l.ep.open_connections()).sum();
-                    if open >= shared2.cfg.limits.max_connections {
+                    if open >= shared2.cfg.limits.max_connections + pair_headroom {
                         incoming.refuse();
                         continue;
                     }
@@ -1497,12 +1586,17 @@ pub async fn serve<H: ServiceHandler>(
                         let shared3 = shared2.clone();
                         let handler3 = handler2.clone();
                         tokio::spawn(async move {
-                            match connecting.await {
-                                Ok(conn) => {
+                            match tokio::time::timeout(
+                                shared3.cfg.session.hello_timeout,
+                                connecting,
+                            )
+                            .await
+                            {
+                                Ok(Ok(conn)) => {
                                     let live = LiveConnGuard::new(shared3.clone());
                                     handle_connection(conn, shared3, handler3, live).await;
                                 }
-                                Err(_) => {
+                                _ => {
                                     shared3
                                         .stats
                                         .handshakes_rejected
@@ -1554,6 +1648,357 @@ mod tests {
         assert_eq!(got, Some(response));
     }
 
+    #[derive(Default)]
+    struct CountingHandler {
+        rpc_calls: AtomicU64,
+        data_connections: AtomicU64,
+    }
+
+    impl ServiceHandler for CountingHandler {
+        async fn handle(&self, _peer: &PeerInfo, _call: RpcCall) -> Result<RpcResult, WireError> {
+            self.rpc_calls.fetch_add(1, Ordering::Relaxed);
+            Err(wire_error(ErrorCode::NotSupported, "not supported"))
+        }
+
+        async fn state_snapshot(&self, _peer: &PeerInfo) -> RawCbor {
+            RawCbor::from_bytes(vec![0xf6]).expect("null")
+        }
+
+        async fn on_data_connection(
+            &self,
+            _host_id: HostId,
+            _remote_addr: SocketAddr,
+            conn: quinn::Connection,
+        ) {
+            self.data_connections.fetch_add(1, Ordering::Relaxed);
+            conn.close(0u32.into(), b"unsupported");
+        }
+    }
+
+    struct HoldPairHandler;
+
+    impl ServiceHandler for HoldPairHandler {
+        async fn handle(&self, _peer: &PeerInfo, _call: RpcCall) -> Result<RpcResult, WireError> {
+            Err(wire_error(ErrorCode::NotSupported, "not supported"))
+        }
+
+        async fn state_snapshot(&self, _peer: &PeerInfo) -> RawCbor {
+            RawCbor::from_bytes(vec![0xf6]).expect("null")
+        }
+
+        async fn on_pair_connection(&self, conn: quinn::Connection) {
+            let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                return;
+            };
+            let mut header = [0u8; 4];
+            if recv.read_exact(&mut header).await.is_err() {
+                return;
+            }
+            let Ok(len) = parse_frame_header(header, MAX_CONTROL_FRAME_LEN) else {
+                return;
+            };
+            let mut payload = vec![0u8; len];
+            if recv.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            if !matches!(
+                decode_payload::<ws_proto::wire::pair::PairMessage>(&payload),
+                Ok(ws_proto::wire::pair::PairMessage::Start(_))
+            ) {
+                return;
+            }
+            let challenge =
+                ws_proto::wire::pair::PairMessage::Challenge(ws_proto::wire::pair::PairChallenge {
+                    server_nonce: [7; 16],
+                    server_msg: [8; 32],
+                    remaining_attempts: 3,
+                    expires_in_s: 10,
+                });
+            if send
+                .write_all(&encode_frame(&challenge).expect("challenge frame"))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = conn.closed().await;
+        }
+    }
+
+    async fn pair_connection(
+        addr: SocketAddr,
+        identity: &crate::identity::Identity,
+        server_id: &HostId,
+    ) -> (quinn::Connection, quinn::Endpoint) {
+        use crate::tls::{PairServerCertVerifier, pair_client_tls_config, ring_provider};
+        let prefix: [u8; 8] = server_id.as_bytes()[..8].try_into().unwrap();
+        let verifier = Arc::new(PairServerCertVerifier::new(prefix, ring_provider()));
+        let tls = pair_client_tls_config(identity, verifier).unwrap();
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(quinn::VarInt::from_u32(15_000).into()));
+        config.transport_config(Arc::new(transport));
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(config);
+        let conn = endpoint
+            .connect(addr, "workstation-hub")
+            .unwrap()
+            .await
+            .unwrap();
+        (conn, endpoint)
+    }
+
+    async fn start_pair_connection(
+        addr: SocketAddr,
+        identity: &crate::identity::Identity,
+        server_id: &HostId,
+    ) -> (quinn::Connection, quinn::Endpoint) {
+        let (conn, endpoint) = pair_connection(addr, identity, server_id).await;
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let start = ws_proto::wire::pair::PairMessage::Start(ws_proto::wire::pair::PairStart {
+            client_nonce: [9; 16],
+        });
+        send.write_all(&encode_frame(&start).unwrap())
+            .await
+            .unwrap();
+        let mut header = [0u8; 4];
+        recv.read_exact(&mut header).await.unwrap();
+        let len = parse_frame_header(header, MAX_CONTROL_FRAME_LEN).unwrap();
+        let mut payload = vec![0u8; len];
+        recv.read_exact(&mut payload).await.unwrap();
+        assert!(matches!(
+            decode_payload::<ws_proto::wire::pair::PairMessage>(&payload).unwrap(),
+            ws_proto::wire::pair::PairMessage::Challenge(_)
+        ));
+        (conn, endpoint)
+    }
+
+    #[tokio::test]
+    async fn pair_connections_do_not_consume_trusted_slots() {
+        let server_id = crate::identity::Identity::generate().unwrap();
+        let client_id = crate::identity::Identity::generate().unwrap();
+        let pair_windows = Arc::new(crate::cpace::PairWindowManager::default());
+        pair_windows.open(10, Instant::now()).unwrap();
+        let server = serve_with_pair_windows(
+            ServerConfig {
+                listen: vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))],
+                identity: server_id.clone(),
+                trust: crate::tls::TrustStore::new([client_id.host_id()]),
+                capabilities: vec![],
+                session: Default::default(),
+                limits: ServerLimits {
+                    max_connections: 1,
+                    ..Default::default()
+                },
+            },
+            Arc::new(HoldPairHandler),
+            pair_windows,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addrs()[0];
+        let mut pairs = Vec::new();
+        for _ in 0..2 {
+            pairs.push(start_pair_connection(addr, &client_id, &server_id.host_id()).await);
+        }
+        let mut opts = crate::client::ConnectOptions::new(addr, client_id, server_id.host_id());
+        opts.capabilities = vec![];
+        let _trusted =
+            tokio::time::timeout(Duration::from_secs(2), crate::client::connect_control(opts))
+                .await
+                .unwrap()
+                .unwrap();
+        _trusted.close();
+        for (conn, _) in pairs {
+            conn.close(0u32.into(), b"test done");
+        }
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn draining_pair_connection_does_not_steal_last_trusted_slot() {
+        let server_id = crate::identity::Identity::generate().unwrap();
+        let client_id = crate::identity::Identity::generate().unwrap();
+        let pair_windows = Arc::new(crate::cpace::PairWindowManager::default());
+        pair_windows.open(10, Instant::now()).unwrap();
+        let server = serve_with_pair_windows(
+            ServerConfig {
+                listen: vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))],
+                identity: server_id.clone(),
+                trust: crate::tls::TrustStore::new([client_id.host_id()]),
+                capabilities: vec![],
+                session: Default::default(),
+                limits: ServerLimits {
+                    max_connections: 1,
+                    ..Default::default()
+                },
+            },
+            Arc::new(HoldPairHandler),
+            pair_windows,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addrs()[0];
+        let mut pairs = Vec::new();
+        for _ in 0..crate::cpace::PAIR_MAX_CONCURRENT_CONNS {
+            pairs.push(start_pair_connection(addr, &client_id, &server_id.host_id()).await);
+        }
+        // 第 5 条配对连接在应用层立即关闭，但 QUIC draining 仍短暂计入外层资源上限。
+        let (draining, _draining_endpoint) =
+            pair_connection(addr, &client_id, &server_id.host_id()).await;
+        tokio::time::timeout(Duration::from_secs(2), draining.closed())
+            .await
+            .unwrap();
+        let mut opts =
+            crate::client::ConnectOptions::new(addr, client_id.clone(), server_id.host_id());
+        opts.capabilities = vec![];
+        let trusted =
+            tokio::time::timeout(Duration::from_secs(2), crate::client::connect_control(opts))
+                .await
+                .expect("draining pair headroom must not block the last trusted slot")
+                .expect("trusted control connection");
+        trusted.close();
+        for (conn, _) in pairs {
+            conn.close(0u32.into(), b"test done");
+        }
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn full_trusted_slots_reject_second_control_but_allow_pairing() {
+        let server_id = crate::identity::Identity::generate().unwrap();
+        let client_id = crate::identity::Identity::generate().unwrap();
+        let pair_windows = Arc::new(crate::cpace::PairWindowManager::default());
+        pair_windows.open(10, Instant::now()).unwrap();
+        let server = serve_with_pair_windows(
+            ServerConfig {
+                listen: vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))],
+                identity: server_id.clone(),
+                trust: crate::tls::TrustStore::new([client_id.host_id()]),
+                capabilities: vec![],
+                session: Default::default(),
+                limits: ServerLimits {
+                    max_connections: 1,
+                    ..Default::default()
+                },
+            },
+            Arc::new(HoldPairHandler),
+            pair_windows,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addrs()[0];
+        let mut opts =
+            crate::client::ConnectOptions::new(addr, client_id.clone(), server_id.host_id());
+        opts.capabilities = vec![];
+        let first = crate::client::connect_control(opts.clone()).await.unwrap();
+        assert!(crate::client::connect_control(opts).await.is_err());
+        let (pair, _endpoint) = tokio::time::timeout(
+            Duration::from_secs(2),
+            start_pair_connection(addr, &client_id, &server_id.host_id()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alpn(&pair).as_deref(), Some(crate::ALPN_PAIR));
+        first.close();
+        pair.close(0u32.into(), b"test done");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn untrusted_control_and_data_fail_handshake_when_closed_and_close_before_hello_when_pair_window_open()
+     {
+        let server_id = crate::identity::Identity::generate().unwrap();
+        let client_id = crate::identity::Identity::generate().unwrap();
+        // 配对窗口打开只影响 wsh-pair/1，绝不能放宽控制 / 数据连接的信任判定。
+        let pair_windows = Arc::new(crate::cpace::PairWindowManager::default());
+        pair_windows.open(10, Instant::now()).unwrap();
+        let handler = Arc::new(CountingHandler::default());
+        let server = serve_with_pair_windows(
+            ServerConfig {
+                listen: vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))],
+                identity: server_id.clone(),
+                trust: crate::tls::TrustStore::new([]),
+                capabilities: vec![],
+                session: Default::default(),
+                limits: Default::default(),
+            },
+            handler.clone(),
+            pair_windows.clone(),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addrs()[0];
+        for alpn in [crate::ALPN_CONTROL, crate::ALPN_DATA] {
+            let opts =
+                crate::client::ConnectOptions::new(addr, client_id.clone(), server_id.host_id());
+            match crate::client::connect_quic(&opts, alpn).await {
+                Ok(quic) => {
+                    let conn = quic.connection();
+                    assert!(
+                        tokio::time::timeout(Duration::from_secs(2), conn.closed())
+                            .await
+                            .is_ok(),
+                        "untrusted {alpn:?} connection must be closed immediately"
+                    );
+                    if let Ok(Ok((mut send, _recv))) =
+                        tokio::time::timeout(Duration::from_millis(100), conn.open_bi()).await
+                        && tokio::time::timeout(
+                            Duration::from_millis(100),
+                            send.write_all(b"not-a-rpc"),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        let _ = send.finish();
+                        assert!(
+                            !matches!(
+                                tokio::time::timeout(Duration::from_millis(100), send.stopped(),)
+                                    .await,
+                                Ok(Ok(None))
+                            ),
+                            "untrusted {alpn:?} stream must not be accepted by the server"
+                        );
+                    }
+                }
+                Err(_) => {
+                    // 立即拒绝同样安全；某些平台上服务端关闭可能先于客户端握手 Future 返回。
+                }
+            }
+        }
+        assert_eq!(handler.rpc_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(handler.data_connections.load(Ordering::Relaxed), 0);
+        assert!(pair_windows.begin_attempt(Instant::now()).is_ok());
+        pair_windows.close();
+        for alpn in [crate::ALPN_CONTROL, crate::ALPN_DATA] {
+            let opts =
+                crate::client::ConnectOptions::new(addr, client_id.clone(), server_id.host_id());
+            match crate::client::connect_quic(&opts, alpn).await {
+                Err(error) => assert_eq!(
+                    error.code(),
+                    ws_proto::error_code::ErrorCode::PinnedKeyMismatch
+                ),
+                Ok(quic) => {
+                    let closed =
+                        tokio::time::timeout(Duration::from_secs(2), quic.connection().closed())
+                            .await
+                            .expect("closed-window untrusted connection must close immediately");
+                    assert!(
+                        matches!(
+                            closed,
+                            quinn::ConnectionError::ConnectionClosed(ref close)
+                                if (0x100..=0x1ff).contains(&u64::from(close.error_code))
+                                    && close.reason.windows(b"PinnedKeyMismatch".len()).any(|window| window == b"PinnedKeyMismatch")
+                        ),
+                        "untrusted {alpn:?} must be rejected by TLS certificate verification: {closed:?}"
+                    );
+                }
+            }
+        }
+        server.shutdown().await;
+    }
+
     struct GateHandler {
         gate: Arc<Semaphore>,
         entered: AtomicU64,
@@ -1593,11 +2038,15 @@ mod tests {
             session: Default::default(),
             limits: Default::default(),
         };
+        let trusted_slots = Arc::new(Semaphore::new(cfg.limits.max_connections));
         let shared = Shared {
             cfg,
             sessions: StdMutex::new(HashMap::new()),
             pending_hello: StdMutex::new(HashMap::new()),
             pending_data: StdMutex::new(HashMap::new()),
+            trusted_slots,
+            pair_slots: Arc::new(Semaphore::new(crate::cpace::PAIR_MAX_CONCURRENT_CONNS)),
+            pair: None,
             stats: StatsInner::default(),
             next_conn: AtomicU64::new(1),
             instance_id: InstanceId::from(rand::random::<[u8; 16]>()),

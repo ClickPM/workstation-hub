@@ -14,6 +14,10 @@ pub const TICKET_TTL_S: u32 = 60;
 pub const TEXT_MIME: &str = "text/plain;charset=utf-8";
 pub const PNG_MIME: &str = "image/png";
 pub const ORIGIN_MARKER: &str = "dev.workstationhub.clipboard.origin";
+pub const FILES_MIME: &str = "application/x-wsh-files";
+pub const MAX_FILE_ENTRIES: usize = 64;
+pub const MAX_FILE_TOTAL_BYTES: u64 = 2_147_483_648;
+pub const MAX_AUTO_FETCH_FILES_BYTES: u64 = 8_388_608;
 
 /// 一次性剪贴板数据 ticket；`Debug` 永远打码。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,21 +107,48 @@ pub fn validate_offer(
     origin: ClipboardOrigin,
     max_pixels: u64,
 ) -> Result<(), InvalidClipboardMetadata> {
-    if offer.origin != origin || offer.seq == 0 || !offer.entries.is_empty() {
+    if offer.origin != origin || offer.seq == 0 {
         return Err(InvalidClipboardMetadata);
     }
-    let (mime, limit) = match (&offer.kind, &offer.image) {
-        (ClipboardKind::Text, None) => (TEXT_MIME, MAX_TEXT_BYTES),
-        (ClipboardKind::Image, Some(i)) if valid_image_size(i.w, i.h, max_pixels) => {
-            (PNG_MIME, MAX_IMAGE_BYTES)
+    match offer.kind {
+        ClipboardKind::Text | ClipboardKind::Image => {
+            if !offer.entries.is_empty() {
+                return Err(InvalidClipboardMetadata);
+            }
+            let (mime, limit) = match (&offer.kind, &offer.image) {
+                (ClipboardKind::Text, None) => (TEXT_MIME, MAX_TEXT_BYTES),
+                (ClipboardKind::Image, Some(i)) if valid_image_size(i.w, i.h, max_pixels) => {
+                    (PNG_MIME, MAX_IMAGE_BYTES)
+                }
+                _ => return Err(InvalidClipboardMetadata),
+            };
+            if offer.mimes.as_slice() != [mime]
+                || offer.total_bytes == 0
+                || offer.total_bytes > limit as u64
+            {
+                return Err(InvalidClipboardMetadata);
+            }
         }
-        _ => return Err(InvalidClipboardMetadata),
-    };
-    if offer.mimes.as_slice() != [mime]
-        || offer.total_bytes == 0
-        || offer.total_bytes > limit as u64
-    {
-        return Err(InvalidClipboardMetadata);
+        ClipboardKind::File => {
+            if offer.image.is_some()
+                || offer.mimes.as_slice() != [FILES_MIME]
+                || offer.entries.is_empty()
+                || offer.entries.len() > MAX_FILE_ENTRIES
+            {
+                return Err(InvalidClipboardMetadata);
+            }
+            let mut total = 0u64;
+            for entry in &offer.entries {
+                total = total
+                    .checked_add(entry.size)
+                    .filter(|value| *value <= MAX_FILE_TOTAL_BYTES)
+                    .ok_or(InvalidClipboardMetadata)?;
+            }
+            if total != offer.total_bytes || total > MAX_FILE_TOTAL_BYTES {
+                return Err(InvalidClipboardMetadata);
+            }
+        }
+        ClipboardKind::Unknown => return Err(InvalidClipboardMetadata),
     }
     Ok(())
 }

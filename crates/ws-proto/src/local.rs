@@ -1,8 +1,9 @@
 //! `ws-local` 本地 IPC 协议类型。
 
 use crate::codec::{RawCbor, decode_single};
+use crate::error_code::ErrorCode;
 use crate::wire::event::HealthStatus;
-use crate::wire::ids::{EdidHash, RequestId};
+use crate::wire::ids::{EdidHash, OfferId, RequestId};
 use crate::wire::message::{EnvelopePayload, encode_envelope, scan_type};
 use crate::wire::rpc::{
     CaptureBackend, CaptureTarget, ClipboardKind, Delivery, HostPrivacyStatusResult, WireError,
@@ -42,10 +43,16 @@ wire_enum! {
     pub enum LocalMethod {
         /// 列出主机。
         HostsList = "hosts.list",
+        /// 按需扫描局域网发现缓存。
+        DiscoverScan = "discover.scan",
+        /// 读取最近一次局域网发现缓存。
+        DiscoverList = "discover.list",
         /// 写入或更新主机。
         HostsPut = "hosts.put",
         /// 按打开表单时的基线更新已启用主机的端点表。
         HostsPutEndpoints = "hosts.put_endpoints",
+        /// 通过 CPace 配对并原子写入主机锚点。
+        HostsPairCpace = "hosts.pair_cpace",
         /// 删除主机。
         HostsRemove = "hosts.remove",
         /// 检查主机连通性。
@@ -88,6 +95,12 @@ wire_enum! {
         PolicySetEnabled = "policy.set_enabled",
         /// 只读预检策略启用授权。
         PolicyCheckEnable = "policy.check_enable",
+        /// 只读校验策略规则。
+        PolicyValidate = "policy.validate",
+        /// 新增或更新策略规则并热生效。
+        PolicyPut = "policy.put",
+        /// 删除策略规则并热生效。
+        PolicyDelete = "policy.delete",
         /// 列出信任库。
         TrustList = "trust.list",
         /// 添加受信客户端。
@@ -96,6 +109,8 @@ wire_enum! {
         TrustRemove = "trust.remove",
         /// 打开本地配对窗口。
         TrustPairOpen = "trust.pair_open",
+        /// 关闭本地配对窗口与全部在途尝试。
+        TrustPairClose = "trust.pair_close",
         /// 订阅状态。
         StateSubscribe = "state.subscribe",
     }
@@ -856,6 +871,118 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// 发现结果中的单个 socket 地址。
+    pub struct LocalDiscoveredAddr {
+        req {
+            /// 合法 `IP:port` 地址。
+            addr: String = "addr",
+            /// 运行时出口链路类型。
+            runtime_kind: LocalLinkKind = "runtime_kind",
+        }
+        opt {
+            /// 本机出口网卡名。
+            egress_interface: Option<String> = "egress_interface",
+        }
+    }
+}
+
+wire_struct! {
+    /// 按 SPKI 前缀聚合的局域网发现设备。
+    pub struct LocalDiscoveredDevice {
+        req {
+            /// 16 位小写十六进制 SPKI 前缀。
+            spki_prefix: String = "spki_prefix",
+            /// 去重后的地址列表。
+            addrs: Vec<LocalDiscoveredAddr> = "addrs",
+            /// 尚未存在于已绑定主机端点表的地址。
+            new_addrs: Vec<LocalDiscoveredAddr> = "new_addrs",
+        }
+        opt {
+            /// 前缀唯一匹配的已绑定主机 id。
+            bound_host_id: Option<String> = "bound_host_id",
+            /// 已绑定主机展示名。
+            bound_host_label: Option<String> = "bound_host_label",
+        }
+    }
+}
+
+wire_struct! {
+    /// `discover.scan` 参数。
+    pub struct LocalDiscoverScanParams {
+        req {}
+        opt {
+            /// 扫描超时毫秒数；缺省 1500，合法范围 250..=5000。
+            timeout_ms: Option<u32> = "timeout_ms",
+        }
+    }
+}
+
+wire_struct! {
+    /// `discover.scan` 与 `discover.list` 结果。
+    pub struct LocalDiscoverResult {
+        req {
+            /// 按 SPKI 前缀聚合的发现设备。
+            items: Vec<LocalDiscoveredDevice> = "items",
+            /// 允许的出口链路类型。
+            allowed_kinds: Vec<LocalLinkKind> = "allowed_kinds",
+            /// 最近扫描完成时间（Unix 毫秒）；从未扫描时为 0。
+            scanned_at_ms: u64 = "scanned_at_ms",
+        }
+        opt {}
+    }
+}
+
+wire_enum! {
+    /// CPace 配对结果状态。
+    pub enum LocalPairCpaceStatus {
+        /// 已完成认证并写入主机。
+        Paired = "paired",
+        /// 服务端业务拒绝。
+        Rejected = "rejected",
+    }
+}
+
+wire_struct! {
+    /// `hosts.pair_cpace` 参数。
+    pub struct LocalHostsPairCpaceParams {
+        req {
+            /// 发现得到的 16 位小写十六进制 SPKI 前缀。
+            spki_prefix: String = "spki_prefix",
+            /// 1..=32 个候选 socket 地址。
+            addrs: Vec<String> = "addrs",
+            /// 8 字符无歧义 base32 配对码。
+            code: String = "code",
+        }
+        opt {
+            /// 远端主机展示名。
+            label: Option<String> = "label",
+            /// 新主机 id；缺省由完整 SPKI 前缀生成。
+            host_id: Option<String> = "host_id",
+        }
+    }
+}
+
+wire_struct! {
+    /// `hosts.pair_cpace` 结果。
+    pub struct LocalHostsPairCpaceResult {
+        req {
+            /// 配对状态。
+            status: LocalPairCpaceStatus = "status",
+        }
+        opt {
+            /// 配对成功后的主机摘要。
+            host: Option<LocalHostSummary> = "host",
+            /// 服务端拒绝时剩余尝试次数。
+            remaining_attempts: Option<u8> = "remaining_attempts",
+            /// 服务端拒绝时的错误码。
+            code: Option<ErrorCode> = "code",
+            /// 不含配对码或密钥的拒绝说明。
+            message: Option<String> = "message",
+        }
+    }
+}
+
+wire_struct! {
     /// 单个端点的并发诊断结果。
     pub struct LocalEndpointCheck {
         req {
@@ -1343,6 +1470,66 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// 策略编辑器支持的 5 种触发器。
+    pub enum LocalPolicyTrigger {
+        /// 主控 USB Hub 到达。
+        MasterUsbArrived = "master_usb_arrived",
+        /// 主控显示器关闭。
+        MasterDisplayOff = "master_display_off",
+        /// 主控会话解锁。
+        MasterSessionUnlocked = "master_session_unlocked",
+        /// 主控会话锁定。
+        MasterSessionLocked = "master_session_locked",
+        /// 主控合盖。
+        MasterLidClosed = "master_lid_closed",
+    }
+}
+
+wire_struct! {
+    /// 策略编辑器中的完整动作规格。
+    pub struct LocalPolicyActionSpec {
+        req {
+            /// 动作类别。
+            r#type: LocalPolicyActionKind = "type",
+        }
+        opt {
+            /// DDC 切换的显示器 id。
+            monitor_id: Option<String> = "monitor_id",
+            /// DDC 切换的目标主机 id。
+            target_host: Option<String> = "target_host",
+            /// 电源或 hook 动作的目标主机 id。
+            host: Option<String> = "host",
+            /// 自定义 hook 名。
+            name: Option<String> = "name",
+            /// 自定义 hook 投递语义。
+            delivery: Option<Delivery> = "delivery",
+        }
+    }
+}
+
+wire_struct! {
+    /// 策略编辑器规则规格。
+    pub struct LocalPolicyRuleSpec {
+        req {
+            /// 1..=64 字节安全 ASCII 规则 id。
+            id: String = "id",
+            /// 触发器。
+            trigger: LocalPolicyTrigger = "trigger",
+            /// 1..=32 个动作。
+            actions: Vec<LocalPolicyActionSpec> = "actions",
+        }
+        opt {
+            /// 启用状态；省略沿用配置缺省规则。
+            enabled: Option<bool> = "enabled",
+            /// USB 触发器 VID/PID 匹配文本。
+            match_vid_pid: Option<String> = "match_vid_pid",
+            /// 防抖毫秒数；缺省 0，合法范围 0..=3600000。
+            coalesce_ms: Option<u64> = "coalesce_ms",
+        }
+    }
+}
+
 wire_struct! {
     /// 单条策略规则摘要。
     pub struct LocalPolicyRuleSummary {
@@ -1365,6 +1552,8 @@ wire_struct! {
             enabled: Option<bool> = "enabled",
             /// 动作类别列表。
             actions: Option<Vec<LocalPolicyActionKind>> = "actions",
+            /// R6 完整动作规格。
+            action_specs: Option<Vec<LocalPolicyActionSpec>> = "action_specs",
         }
     }
 }
@@ -1432,7 +1621,7 @@ wire_struct! {
             /// 相关已配置策略规则 id（经安全字符校验）。
             rule_id: Option<String> = "rule_id",
             /// 已完成剪贴板传输的内容类别。
-            clipboard_kind: Option<ClipboardKind> = "clipboard_kind",
+            clipboard_kind: Option<LocalClipboardEntryKind> = "clipboard_kind",
             /// 已完成剪贴板传输字节数。
             total_bytes: Option<u64> = "total_bytes",
         }
@@ -1482,6 +1671,74 @@ wire_struct! {
             id: String = "id",
             /// 当前是否允许从禁用切换为启用。
             allowed: bool = "allowed",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `policy.validate` 参数。
+    pub struct LocalPolicyValidateParams {
+        req {
+            /// 待校验规则。
+            rule: LocalPolicyRuleSpec = "rule",
+        }
+        opt {
+            /// 更新既有规则时的原 id；省略表示新建。
+            original_id: Option<String> = "original_id",
+        }
+    }
+}
+
+wire_struct! {
+    /// `policy.validate` 结果。
+    pub struct LocalPolicyValidateResult {
+        req {
+            /// 本地校验是否通过。
+            valid: bool = "valid",
+            /// 固定安全错误文本。
+            errors: Vec<String> = "errors",
+            /// 是否需要进行远端熄屏授权核验。
+            requires_remote_sleep_auth: bool = "requires_remote_sleep_auth",
+        }
+        opt {
+            /// 实时授权核验结果；无需授权或本地校验失败时省略。
+            remote_sleep_allowed: Option<bool> = "remote_sleep_allowed",
+        }
+    }
+}
+
+wire_struct! {
+    /// `policy.put` 参数。
+    pub struct LocalPolicyPutParams {
+        req {
+            /// 待新增或更新的规则。
+            rule: LocalPolicyRuleSpec = "rule",
+        }
+        opt {
+            /// 更新既有规则时的原 id；省略表示新建。
+            original_id: Option<String> = "original_id",
+        }
+    }
+}
+
+wire_struct! {
+    /// `policy.delete` 参数。
+    pub struct LocalPolicyDeleteParams {
+        req {
+            /// 要删除的规则 id。
+            id: String = "id",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `policy.delete` 结果。
+    pub struct LocalPolicyDeleteResult {
+        req {
+            /// 是否删除了既有规则。
+            deleted: bool = "deleted",
         }
         opt {}
     }
@@ -1581,6 +1838,53 @@ wire_struct! {
         req {
             /// 是否移除了对应条目。
             removed: bool = "removed",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `trust.pair_open` 参数。
+    pub struct LocalTrustPairOpenParams {
+        req {}
+        opt {
+            /// 配对窗口 TTL 秒数；缺省 120，合法范围 10..=300。
+            ttl_s: Option<u32> = "ttl_s",
+        }
+    }
+}
+
+wire_struct! {
+    /// `trust.pair_open` 结果；code 只供本机显示，严禁日志或诊断。
+    pub struct LocalTrustPairOpenResult {
+        req {
+            /// 8 字符规范配对码。
+            code: String = "code",
+            /// 窗口 TTL 秒数。
+            ttl_s: u32 = "ttl_s",
+            /// 过期时间（Unix 毫秒）。
+            expires_at_ms: u64 = "expires_at_ms",
+            /// 最大失败尝试次数。
+            max_attempts: u8 = "max_attempts",
+        }
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `trust.pair_close` 空参数。
+    pub struct LocalTrustPairCloseParams {
+        req {}
+        opt {}
+    }
+}
+
+wire_struct! {
+    /// `trust.pair_close` 结果。
+    pub struct LocalTrustPairCloseResult {
+        req {
+            /// 是否关闭了当前窗口。
+            closed: bool = "closed",
         }
         opt {}
     }
@@ -1763,6 +2067,8 @@ wire_struct! {
             text: Option<bool> = "text",
             /// 图片开关。
             image: Option<bool> = "image",
+            /// 小文件自动拉取开关；仅 macOS 主机可启用。
+            auto_fetch_files: Option<bool> = "auto_fetch_files",
         }
     }
 }
@@ -1789,12 +2095,92 @@ wire_struct! {
     }
 }
 
+wire_enum! {
+    /// 本地剪贴板条目类别。
+    pub enum LocalClipboardEntryKind {
+        /// 文本。
+        Text = "text",
+        /// 图片。
+        Image = "image",
+        /// 普通文件列表。
+        File = "file",
+    }
+}
+
+impl From<ClipboardKind> for LocalClipboardEntryKind {
+    fn from(value: ClipboardKind) -> Self {
+        match value {
+            ClipboardKind::Text => Self::Text,
+            ClipboardKind::Image => Self::Image,
+            ClipboardKind::File => Self::File,
+            ClipboardKind::Unknown => Self::Unknown,
+        }
+    }
+}
+
+wire_struct! {
+    /// 文件 offer 的净化展示元数据。
+    pub struct LocalClipboardFileEntry {
+        req {
+            /// 净化后的单文件名。
+            name: String = "name",
+            /// 文件大小。
+            size: u64 = "size",
+        }
+        opt {}
+    }
+}
+
+wire_enum! {
+    /// 文件 offer 本地状态。
+    pub enum LocalClipboardFileState {
+        /// 待拉取。
+        Pending = "pending",
+        /// 正在拉取。
+        Pulling = "pulling",
+        /// 已完成。
+        Completed = "completed",
+        /// 失败。
+        Failed = "failed",
+        /// 已过期。
+        Expired = "expired",
+    }
+}
+
+wire_struct! {
+    /// 待拉取或传输中的文件 offer 元数据。
+    pub struct LocalClipboardFileOffer {
+        req {
+            /// 16 字节 offer 标识。
+            offer_id: OfferId = "offer_id",
+            /// 传输方向。
+            direction: ClipboardDirection = "direction",
+            /// 公告时间（Unix 毫秒）。
+            timestamp_ms: u64 = "timestamp_ms",
+            /// 文件总字节数。
+            total_bytes: u64 = "total_bytes",
+            /// 文件数量，必须等于 entries.len()。
+            file_count: u32 = "file_count",
+            /// 净化后的展示名。
+            display_name: String = "display_name",
+            /// 净化后的文件元数据。
+            entries: Vec<LocalClipboardFileEntry> = "entries",
+            /// 当前状态。
+            state: LocalClipboardFileState = "state",
+        }
+        opt {
+            /// 已校验的连续前缀字节数。
+            bytes_done: Option<u64> = "bytes_done",
+        }
+    }
+}
+
 wire_struct! {
     /// 最近成功剪贴板传输元数据。
     pub struct LocalClipboardEntry {
         req {
             /// 内容类别。
-            kind: ClipboardKind = "kind",
+            kind: LocalClipboardEntryKind = "kind",
             /// 传输方向。
             direction: ClipboardDirection = "direction",
             /// 完成时间（Unix 毫秒）。
@@ -1826,7 +2212,12 @@ wire_struct! {
             /// 最近成功传输元数据，新到旧最多 8 条。
             recent: Vec<LocalClipboardEntry> = "recent",
         }
-        opt {}
+        opt {
+            /// R6 小文件自动拉取有效设置。
+            auto_fetch_files: Option<bool> = "auto_fetch_files",
+            /// R6 待拉取 / 在途文件 offer，新到旧最多 64 条。
+            pending_files: Option<Vec<LocalClipboardFileOffer>> = "pending_files",
+        }
     }
 }
 
@@ -1843,6 +2234,42 @@ wire_struct! {
 
 /// `clipboard.status` 结果与快照节同形。
 pub type LocalClipboardStatusResult = SnapshotClipboard;
+
+wire_struct! {
+    /// `clipboard.pull` 参数。
+    pub struct LocalClipboardPullParams {
+        req {
+            /// 目标 macOS 主机 id。
+            host_id: String = "host_id",
+            /// 待拉取文件 offer id。
+            offer_id: OfferId = "offer_id",
+        }
+        opt {}
+    }
+}
+
+wire_enum! {
+    /// 本地文件拉取状态。
+    pub enum LocalClipboardPullStatus {
+        /// 已开始拉取。
+        Pulling = "pulling",
+        /// 已完成拉取。
+        Completed = "completed",
+    }
+}
+
+wire_struct! {
+    /// `clipboard.pull` 结果。
+    pub struct LocalClipboardPullResult {
+        req {
+            /// 对应 offer id。
+            offer_id: OfferId = "offer_id",
+            /// 拉取状态。
+            status: LocalClipboardPullStatus = "status",
+        }
+        opt {}
+    }
+}
 
 // ---- state_snapshot 五节与 state_delta 载荷类型 ----
 

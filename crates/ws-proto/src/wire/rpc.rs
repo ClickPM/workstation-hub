@@ -607,8 +607,8 @@ wire_enum! {
         Text = "text",
         /// 图片。
         Image = "image",
-        /// 文件列表。
-        Files = "files",
+        /// 普通文件列表。
+        File = "file",
     }
 }
 
@@ -636,8 +636,8 @@ wire_struct! {
             name: String = "name",
             /// 文件大小（字节）。
             size: u64 = "size",
-            /// 修改时间（Unix 秒）。
-            mtime: u64 = "mtime",
+            /// 修改时间（Unix 毫秒）。
+            mtime: i64 = "mtime",
         }
         opt {}
     }
@@ -691,6 +691,8 @@ wire_struct! {
             ticket: Option<ClipboardTicket> = "ticket",
             /// ticket 存活秒数。
             expires_in_s: Option<u32> = "expires_in_s",
+            /// 已有已校验 `.part` 前缀时指示续传偏移；否则省略或为 0。
+            offset: Option<u64> = "offset",
         }
     }
 }
@@ -702,7 +704,26 @@ wire_struct! {
             /// 要拉取的 offer。
             offer_id: OfferId = "offer_id",
         }
-        opt {}
+        opt {
+            /// 文件全局字节流续传偏移；仅文件 offer 允许。
+            offset: Option<u64> = "offset",
+        }
+    }
+}
+
+impl ClipboardPullParams {
+    /// 校验拉取偏移；文本 / 图片不得携带 offset，文件偏移不得超过总长度。
+    pub fn validate_for_offer(&self, offer: &ClipOffer) -> Result<(), &'static str> {
+        match (offer.kind, self.offset) {
+            (ClipboardKind::File, Some(offset)) if offset <= offer.total_bytes => Ok(()),
+            (ClipboardKind::File, None) => Ok(()),
+            (ClipboardKind::File, Some(_)) => Err("offset exceeds total_bytes"),
+            (ClipboardKind::Text | ClipboardKind::Image, Some(_)) => {
+                Err("offset is only valid for file offers")
+            }
+            (ClipboardKind::Text | ClipboardKind::Image, None) => Ok(()),
+            (ClipboardKind::Unknown, _) => Err("unknown clipboard kind"),
+        }
     }
 }
 

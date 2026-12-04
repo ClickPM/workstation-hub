@@ -93,6 +93,7 @@ mod daemon {
     use ws_agent::bootstrap::{BootstrapManager, BootstrapOptions, build_onsite_checklist};
     use ws_agent::check::CheckOptions;
     use ws_agent::clipboard::ClipboardCoordinator;
+    use ws_agent::discover::DiscoveryService;
     use ws_agent::display::{
         DisplayCoordinator, DisplayCoordinatorConfig, DisplayError, DisplayRefresh,
         RegistryRemoteDisplay, Win32DdcBackend,
@@ -100,6 +101,7 @@ mod daemon {
     use ws_agent::local_ipc::{
         BoxFuture, LocalIpcConfig, LocalIpcServer, LocalService, SnapshotProvider, StateBroadcaster,
     };
+    use ws_agent::pair;
     use ws_agent::paths::AgentPaths;
     use ws_agent::policy::{LivePolicyExecutor, PolicyEngine};
     use ws_agent::registry::{
@@ -123,33 +125,36 @@ mod daemon {
     use ws_proto::local::{
         DeltaOp, DeltaOpKind, LocalBootstrapStatus, LocalCancelBootstrapParams,
         LocalCancelBootstrapResult, LocalChannelForceParams, LocalChannelForceResult,
-        LocalChannelSnapshot, LocalChannelState, LocalCheckStatus,
-        LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams, LocalDisplayListResult,
-        LocalDisplayReadVcpParams, LocalDisplaySetVcpParams, LocalDisplaySetVcpResult,
-        LocalDisplayState, LocalEndpointCheck, LocalEndpointSummary, LocalEventEntry,
-        LocalEventKind, LocalHealthEntry, LocalHostPrivacyStatusParams,
+        LocalChannelSnapshot, LocalChannelState, LocalCheckStatus, LocalDiscoverResult,
+        LocalDiscoverScanParams, LocalDisplayEnsureCaptureTargetParams, LocalDisplayListParams,
+        LocalDisplayListResult, LocalDisplayReadVcpParams, LocalDisplaySetVcpParams,
+        LocalDisplaySetVcpResult, LocalDisplayState, LocalEndpointCheck, LocalEndpointSummary,
+        LocalEventEntry, LocalEventKind, LocalHealthEntry, LocalHostPrivacyStatusParams,
         LocalHostPrivacyStatusResult, LocalHostSummary, LocalHostsBootstrapParams,
         LocalHostsBootstrapResult, LocalHostsCheckParams, LocalHostsCheckResult,
-        LocalHostsListResult, LocalHostsPutEndpointsParams, LocalHostsPutParams,
-        LocalHostsPutResult, LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLeaseState,
-        LocalOs, LocalOutlets, LocalPolicyCheckEnableParams, LocalPolicyCheckEnableResult,
-        LocalPolicyListResult, LocalPolicyReloadResult, LocalPolicyRuleSummary,
-        LocalPolicySetEnabledParams, LocalStreamPairParams, LocalStreamPairResult,
-        LocalStreamStartParams, LocalStreamStartResult, LocalStreamStopParams,
-        LocalStreamStopResult, LocalSunshineSummary, LocalTrustListResult, LocalTrustRemoveParams,
-        LocalTrustRemoveResult, SnapshotChannels, SnapshotDisplays, SnapshotEvents, SnapshotHealth,
-        SnapshotHosts, SnapshotPolicies, SnapshotTransfers, StateDelta, StateSnapshot, Topic,
-        encode_raw,
+        LocalHostsListResult, LocalHostsPairCpaceParams, LocalHostsPairCpaceResult,
+        LocalHostsPutEndpointsParams, LocalHostsPutParams, LocalHostsPutResult,
+        LocalHostsRemoveParams, LocalHostsRemoveResult, LocalLeaseState, LocalOs, LocalOutlets,
+        LocalPolicyCheckEnableParams, LocalPolicyCheckEnableResult, LocalPolicyDeleteParams,
+        LocalPolicyDeleteResult, LocalPolicyListResult, LocalPolicyPutParams,
+        LocalPolicyReloadResult, LocalPolicyRuleSummary, LocalPolicySetEnabledParams,
+        LocalPolicyValidateParams, LocalPolicyValidateResult, LocalStreamPairParams,
+        LocalStreamPairResult, LocalStreamStartParams, LocalStreamStartResult,
+        LocalStreamStopParams, LocalStreamStopResult, LocalSunshineSummary, LocalTrustListResult,
+        LocalTrustRemoveParams, LocalTrustRemoveResult, SnapshotChannels, SnapshotDisplays,
+        SnapshotEvents, SnapshotHealth, SnapshotHosts, SnapshotPolicies, SnapshotTransfers,
+        StateDelta, StateSnapshot, Topic, encode_raw,
     };
     use ws_proto::local::{
-        LocalClipboardCancelParams, LocalClipboardCancelResult, LocalClipboardSettingsParams,
+        LocalClipboardCancelParams, LocalClipboardCancelResult, LocalClipboardEntryKind,
+        LocalClipboardPullParams, LocalClipboardPullResult, LocalClipboardSettingsParams,
         LocalClipboardStatusParams, LocalClipboardStatusResult,
     };
     use ws_proto::wire::Capability;
     use ws_proto::wire::event::{EventBody, HealthStatus};
     use ws_proto::wire::rpc::{
-        ClipboardKind, Delivery, EnsureCaptureTargetResult, HostInfoParams, RpcCall, RpcResult,
-        SunshineStatus, SunshineStatusParams, VcpValue, WireError,
+        Delivery, EnsureCaptureTargetResult, HostInfoParams, RpcCall, RpcResult, SunshineStatus,
+        SunshineStatusParams, VcpValue, WireError,
     };
 
     fn wire_err(code: ErrorCode, msg: impl Into<String>) -> WireError {
@@ -157,6 +162,32 @@ mod daemon {
             code,
             message: msg.into(),
         }
+    }
+
+    fn policy_put_delta_ops(
+        original_id: Option<&str>,
+        summary: &LocalPolicyRuleSummary,
+    ) -> Vec<DeltaOp> {
+        let mut ops = Vec::new();
+        if let Some(original_id) = original_id
+            && original_id != summary.id
+        {
+            ops.push(DeltaOp {
+                topic: Topic::Policies,
+                op: DeltaOpKind::Remove,
+                key: original_id.to_owned(),
+                value: None,
+            });
+        }
+        if let Ok(raw) = encode_raw(summary) {
+            ops.push(DeltaOp {
+                topic: Topic::Policies,
+                op: DeltaOpKind::Upsert,
+                key: summary.id.clone(),
+                value: Some(raw),
+            });
+        }
+        ops
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,7 +412,7 @@ mod daemon {
             kind: LocalEventKind,
             host_id: Option<&str>,
             rule_id: Option<&str>,
-            clip: Option<(ClipboardKind, u64)>,
+            clip: Option<(LocalClipboardEntryKind, u64)>,
         ) {
             let mut state = self.inner.lock().expect("local state feed");
             let id = state.seq + 1;
@@ -458,6 +489,7 @@ mod daemon {
         feed: Arc<LocalStateFeed>,
         health: Arc<StdMutex<HealthTracker>>,
         clipboard: Arc<ClipboardCoordinator>,
+        discover: Arc<DiscoveryService>,
         host_meta: Arc<StdMutex<HashMap<String, CachedHostMeta>>>,
         display_keys: tokio::sync::Mutex<HashMap<String, HashSet<String>>>,
         policy_keys: tokio::sync::Mutex<HashSet<String>>,
@@ -1320,6 +1352,9 @@ mod daemon {
                         .host_active
                         .insert(host_id.clone(), active);
                     if !active {
+                        // 文件终态同步更新；下面复用 emit_clipboard_upsert 广播，
+                        // 不再向剪贴板通知队列重复发送并承担其背压。
+                        self.clipboard.on_control_disconnected(&host_id);
                         let mut meta_guard = self.host_meta.lock().expect("host_meta");
                         if let Some(entry) = meta_guard.get_mut(&host_id)
                             && let Some(ref mut ss) = entry.sunshine
@@ -1373,6 +1408,7 @@ mod daemon {
                     // 信道状态翻转影响 negotiated clipboard 路由与 supported。
                     self.emit_clipboard_upsert(&host_id).await;
                     if active {
+                        self.clipboard.retry_outbound_files_for(&host_id).await;
                         self.refresh_host_metadata(&host_id).await;
                     }
                 }
@@ -1430,8 +1466,14 @@ mod daemon {
                     offer,
                 } => {
                     // 仅元数据入队；绝不在这里 await 传输或读取正文。
-                    self.clipboard
-                        .offer(host_id, peer, session, instance, offer);
+                    let is_file = offer.kind == ws_proto::wire::rpc::ClipboardKind::File;
+                    let accepted = self
+                        .clipboard
+                        .offer_authenticated(host_id.clone(), peer, session, instance, offer)
+                        .await;
+                    if accepted && is_file {
+                        self.emit_clipboard_upsert(&host_id).await;
+                    }
                 }
                 RegistryNotification::RemoteEvent { host_id, event } => match event {
                     ChannelEvent::Event(ev) => match ev.body {
@@ -1587,6 +1629,58 @@ mod daemon {
             Box::pin(async move {
                 let snap = self.decorated_hosts_snapshot().await;
                 Ok(LocalHostsListResult { hosts: snap.items })
+            })
+        }
+
+        fn discover_scan(
+            &self,
+            params: LocalDiscoverScanParams,
+        ) -> BoxFuture<'_, Result<LocalDiscoverResult, WireError>> {
+            Box::pin(async move {
+                self.discover
+                    .scan(&params)
+                    .await
+                    .map_err(|message| wire_err(ErrorCode::InvalidParams, message))
+            })
+        }
+
+        fn discover_list(&self) -> BoxFuture<'_, Result<LocalDiscoverResult, WireError>> {
+            Box::pin(async move { Ok(self.discover.list().await) })
+        }
+
+        fn hosts_pair_cpace(
+            &self,
+            params: LocalHostsPairCpaceParams,
+        ) -> BoxFuture<'_, Result<LocalHostsPairCpaceResult, WireError>> {
+            Box::pin(async move {
+                let before: HashSet<String> = self
+                    .registry
+                    .list_hosts()
+                    .await
+                    .hosts
+                    .into_iter()
+                    .map(|host| host.id)
+                    .collect();
+                let mut result = pair::pair_cpace(self.registry.clone(), params).await?;
+                if result.status == ws_proto::local::LocalPairCpaceStatus::Paired
+                    && let Some(mut host) = result.host.take()
+                {
+                    let added = !before.contains(&host.id);
+                    host = self.decorate_host_summary(host).await;
+                    self.emit_host_upsert(&host.id).await;
+                    self.emit_channel_upsert(&host.id).await;
+                    self.emit_clipboard_upsert(&host.id).await;
+                    let health = self.health_entry_for(&host.id);
+                    if let Ok(raw) = encode_raw(&health) {
+                        self.emit_topic_upsert(Topic::Health, host.id.clone(), Some(raw));
+                    }
+                    if added {
+                        self.feed
+                            .record(LocalEventKind::HostAdded, Some(&host.id), None, None);
+                    }
+                    result.host = Some(host);
+                }
+                Ok(result)
             })
         }
 
@@ -2024,6 +2118,62 @@ mod daemon {
             })
         }
 
+        fn policy_validate(
+            &self,
+            params: LocalPolicyValidateParams,
+        ) -> BoxFuture<'_, Result<LocalPolicyValidateResult, WireError>> {
+            Box::pin(async move {
+                self.policy
+                    .validate_rule(params)
+                    .await
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))
+            })
+        }
+
+        fn policy_put(
+            &self,
+            params: LocalPolicyPutParams,
+        ) -> BoxFuture<'_, Result<LocalPolicyRuleSummary, WireError>> {
+            Box::pin(async move {
+                let original_id = params.original_id.clone();
+                let mut keys = self.policy_keys.lock().await;
+                let summary = self
+                    .policy
+                    .put_rule(params)
+                    .await
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
+                let ops = policy_put_delta_ops(original_id.as_deref(), &summary);
+                if let Some(original_id) = original_id
+                    && original_id != summary.id
+                {
+                    keys.remove(&original_id);
+                }
+                keys.insert(summary.id.clone());
+                self.emit_ops(ops);
+                Ok(summary)
+            })
+        }
+
+        fn policy_delete(
+            &self,
+            params: LocalPolicyDeleteParams,
+        ) -> BoxFuture<'_, Result<LocalPolicyDeleteResult, WireError>> {
+            Box::pin(async move {
+                let id = params.id.clone();
+                let mut keys = self.policy_keys.lock().await;
+                let result = self
+                    .policy
+                    .delete_rule(params)
+                    .await
+                    .map_err(|e| wire_err(e.error_code(), e.to_string()))?;
+                if result.deleted {
+                    keys.remove(&id);
+                    self.emit_topic_remove(Topic::Policies, id);
+                }
+                Ok(result)
+            })
+        }
+
         fn clipboard_status(
             &self,
             params: LocalClipboardStatusParams,
@@ -2043,7 +2193,11 @@ mod daemon {
             params: LocalClipboardSettingsParams,
         ) -> BoxFuture<'_, Result<ws_proto::local::LocalClipboardState, WireError>> {
             Box::pin(async move {
-                if params.enabled.is_none() && params.text.is_none() && params.image.is_none() {
+                if params.enabled.is_none()
+                    && params.text.is_none()
+                    && params.image.is_none()
+                    && params.auto_fetch_files.is_none()
+                {
                     return Err(wire_err(
                         ErrorCode::InvalidParams,
                         "at least one clipboard setting is required",
@@ -2088,6 +2242,18 @@ mod daemon {
                 }
                 let cancelled = self.clipboard.cancel(&params.host_id);
                 Ok(LocalClipboardCancelResult { cancelled })
+            })
+        }
+
+        fn clipboard_pull(
+            &self,
+            params: LocalClipboardPullParams,
+        ) -> BoxFuture<'_, Result<LocalClipboardPullResult, WireError>> {
+            Box::pin(async move {
+                self.clipboard
+                    .pull_file(&params.host_id, params.offer_id)
+                    .await
+                    .map_err(|error| wire_err(error.code, error.message))
             })
         }
 
@@ -2402,6 +2568,7 @@ mod daemon {
             feed: feed.clone(),
             health: health.clone(),
             clipboard: clipboard.clone(),
+            discover: DiscoveryService::new(registry.clone()),
             host_meta: Arc::new(StdMutex::new(HashMap::new())),
             display_keys: Default::default(),
             policy_keys: Default::default(),
@@ -2466,6 +2633,29 @@ mod daemon {
                         }
                     }
                     SensorEvent::NetworkChanged { initial: true, .. } => {}
+                    SensorEvent::SessionLocked => {
+                        sensor_service.clipboard.on_session_locked();
+                        let host_ids: Vec<String> = sensor_service
+                            .registry
+                            .list_hosts()
+                            .await
+                            .hosts
+                            .into_iter()
+                            .map(|host| host.id)
+                            .collect();
+                        for host_id in host_ids {
+                            sensor_service.emit_clipboard_upsert(&host_id).await;
+                        }
+                        sensor_policy
+                            .on_sensor_event(SensorEvent::SessionLocked)
+                            .await;
+                    }
+                    SensorEvent::SessionUnlocked => {
+                        sensor_service.clipboard.on_session_unlocked();
+                        sensor_policy
+                            .on_sensor_event(SensorEvent::SessionUnlocked)
+                            .await;
+                    }
                     other => {
                         sensor_policy.on_sensor_event(other).await;
                     }
@@ -2600,6 +2790,34 @@ mod daemon {
 
         const TEST_EDID: &str = "xmi27a1-66a124b6238499cd";
         const TEST_CONNECTOR_ONLY: &str = r"\\.\DISPLAY2";
+
+        #[test]
+        fn policy_rename_delta_is_remove_then_upsert() {
+            let summary = LocalPolicyRuleSummary {
+                id: "new-rule".into(),
+                trigger: "master_lid_closed".into(),
+                actions_count: 1,
+                match_vid_pid: None,
+                coalesce_ms: None,
+                last_triggered_at: None,
+                enabled: Some(true),
+                actions: Some(vec![ws_proto::local::LocalPolicyActionKind::DisplayWake]),
+                action_specs: Some(vec![ws_proto::local::LocalPolicyActionSpec {
+                    r#type: ws_proto::local::LocalPolicyActionKind::DisplayWake,
+                    monitor_id: None,
+                    target_host: None,
+                    host: Some("mac".into()),
+                    name: None,
+                    delivery: None,
+                }]),
+            };
+            let ops = policy_put_delta_ops(Some("old-rule"), &summary);
+            assert_eq!(ops.len(), 2);
+            assert_eq!(ops[0].op, DeltaOpKind::Remove);
+            assert_eq!(ops[0].key, "old-rule");
+            assert_eq!(ops[1].op, DeltaOpKind::Upsert);
+            assert_eq!(ops[1].key, "new-rule");
+        }
 
         struct CheckGateEnvironment {
             inner: ManualEnvironment,
@@ -2994,6 +3212,7 @@ hpd_on_switch_away = "kept"
             ));
             let service = Arc::new(AgentLocalService {
                 clipboard: ClipboardCoordinator::new(registry.clone(), None),
+                discover: DiscoveryService::new(registry.clone()),
                 registry,
                 display,
                 policy,
@@ -4173,6 +4392,7 @@ actions = [{ host = "mac", type = "display_wake" }]
                     enabled: Some(false),
                     text: None,
                     image: None,
+                    auto_fetch_files: None,
                 })
                 .await
                 .unwrap();
@@ -5885,6 +6105,7 @@ hpd_on_switch_away = "kept"
             ));
             let service = Arc::new(AgentLocalService {
                 clipboard: ClipboardCoordinator::new(registry.clone(), None),
+                discover: DiscoveryService::new(registry.clone()),
                 registry,
                 display,
                 policy,
@@ -6530,6 +6751,7 @@ hpd_on_switch_away = "kept"
             let broadcaster = StateBroadcaster::new();
             let service = Arc::new(AgentLocalService {
                 clipboard: ClipboardCoordinator::new(registry.clone(), None),
+                discover: DiscoveryService::new(registry.clone()),
                 registry,
                 display,
                 policy,

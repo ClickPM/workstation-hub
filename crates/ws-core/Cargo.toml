@@ -21,6 +21,15 @@ tracing.workspace = true
 rand.workspace = true
 blake3.workspace = true
 png.workspace = true
+socket2.workspace = true
+curve25519-dalek.workspace = true
+unicode-normalization.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# 安全封装 GetFileInformationByHandle，用于在不引入 unsafe 的情况下拒绝硬链接。
+winapi-util = "=0.1.11"
 
 [dev-dependencies]
 rustls = { workspace = true, features = ["tls12"] }

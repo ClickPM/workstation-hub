@@ -109,6 +109,11 @@ pub fn uds_path() -> Option<PathBuf> {
     )
 }
 
+/// 文件剪贴板缓存根目录。
+pub fn clipboard_cache_dir() -> Option<PathBuf> {
+    Some(ws_state_dir()?.join("clip-cache"))
+}
+
 /// UDS 套接字的父目录。
 pub fn uds_parent_dir() -> Option<PathBuf> {
     uds_path()?.parent().map(Path::to_path_buf)

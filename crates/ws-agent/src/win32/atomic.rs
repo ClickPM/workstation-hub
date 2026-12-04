@@ -194,6 +194,67 @@ mod imp {
     }
 }
 
+/// 将 Windows 目录 DACL 限制为当前用户，并阻止继承。
+#[cfg(windows)]
+pub fn restrict_directory_to_current_user(path: &Path) -> Result<(), AtomicError> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        SetFileSecurityW,
+    };
+    use windows::core::PCWSTR;
+
+    let sid = crate::win32::ipc::current_user_sid_string()
+        .map_err(|error| AtomicError::Io(std::io::Error::other(error.to_string())))?;
+    let sddl: Vec<u16> = OsStr::new(&format!("D:P(A;;FA;;;{sid})"))
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `sddl` 在调用期间为有效 NUL 结尾 UTF-16；Windows 分配描述符并返回其指针。
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR::from_raw(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+    }
+    .map_err(|error| AtomicError::Io(std::io::Error::from_raw_os_error(error.code().0)))?;
+    let result = {
+        // SAFETY: `descriptor` 是刚分配的有效安全描述符，`wide_path` 指向已存在目录。
+        let result = unsafe {
+            SetFileSecurityW(
+                PCWSTR::from_raw(wide_path.as_ptr()),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor,
+            )
+        };
+        // SAFETY: 描述符由上述 Convert API 通过 LocalAlloc 分配，只释放一次。
+        unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
+        result
+    };
+    result
+        .ok()
+        .map_err(|error| AtomicError::Io(std::io::Error::from_raw_os_error(error.code().0)))
+}
+
+/// 非 Windows 平台无需 DACL；Unix 权限由缓存模块设置为 `0700`。
+#[cfg(not(windows))]
+pub fn restrict_directory_to_current_user(_path: &Path) -> Result<(), AtomicError> {
+    Ok(())
+}
+
 /// 原子写入目标文件，写入前自动将既有版本备份到 `.bak`，遇共享冲突重试 5×100ms。
 pub fn atomic_write_with_backup(path: &Path, bytes: &[u8]) -> Result<(), AtomicError> {
     #[cfg(windows)]
