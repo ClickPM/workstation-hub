@@ -439,33 +439,90 @@ async fn lock_waits_for_cache_writer_and_rejects_new_offers_until_unlock() {
 }
 
 #[tokio::test]
-async fn offer_locked_before_inner_write_never_repopulates_metadata() {
+async fn offer_and_session_lock_are_strictly_ordered_and_locked_entry_is_rejected() {
     let (root, reg, coord, peer, session, instance) =
-        setup_file_test_coord("offer-lock-before-inner").await;
-    let weak = Arc::downgrade(&coord);
-    *coord.offer_before_inner_hook.lock().unwrap() = Some(Arc::new(move || {
-        weak.upgrade().expect("coordinator").on_session_locked();
+        setup_file_test_coord("offer-lock-ordering").await;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = StdMutex::new(release_rx);
+    *coord.offer_after_inner_hook.lock().unwrap() = Some(Arc::new(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv().unwrap();
     }));
 
-    coord.offer(
-        "mac".into(),
-        peer,
-        session,
-        instance,
-        file_offer(91, 1, "locked-offer.txt", 1),
+    let offer_coord = coord.clone();
+    let offer_task = tokio::task::spawn_blocking(move || {
+        offer_coord.offer(
+            "mac".into(),
+            peer,
+            session,
+            instance,
+            file_offer(91, 1, "ordered-offer.txt", 1),
+        );
+    });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || entered_rx.recv()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+
+    let (lock_started_tx, lock_started_rx) = std::sync::mpsc::channel();
+    let lock_coord = coord.clone();
+    let mut lock_task = tokio::task::spawn_blocking(move || {
+        lock_started_tx.send(()).unwrap();
+        lock_coord.on_session_locked();
+    });
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || lock_started_rx.recv()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let lock_waited = tokio::time::timeout(Duration::from_millis(25), &mut lock_task)
+        .await
+        .is_err();
+    release_tx.send(()).unwrap();
+    assert!(
+        lock_waited,
+        "session lock must wait for the offer Inner critical section"
     );
-    *coord.offer_before_inner_hook.lock().unwrap() = None;
+    tokio::time::timeout(Duration::from_secs(2), offer_task)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), lock_task)
+        .await
+        .unwrap()
+        .unwrap();
+    *coord.offer_after_inner_hook.lock().unwrap() = None;
 
     {
         let inner = coord.inner.lock().unwrap();
         assert!(inner.session_locked);
+        assert_eq!(inner.lock_epoch, 1);
         assert!(!inner.high_water.contains_key("mac"));
         assert!(!inner.files.contains_key("mac"));
     }
     let mut rx = coord.jobs_rx.lock().unwrap().take().unwrap();
     assert!(
+        rx.try_recv().is_ok(),
+        "the offer that acquired Inner first may enqueue before the lock clears it"
+    );
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(92, 2, "locked-offer.txt", 1),
+    );
+    assert!(
         rx.try_recv().is_err(),
-        "locked offer must not enqueue a job"
+        "an offer entering while locked must be rejected at entry"
     );
 
     coord.on_session_unlocked();
@@ -643,6 +700,104 @@ async fn full_snapshot_clears_metadata_when_lock_and_unlock_cross_host_routes() 
 
     reg.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn snapshot_clears_all_metadata_when_lock_crosses_lease_checks() {
+    for unlock in [false, true] {
+        let tag = if unlock {
+            "snapshot-lease-lock-unlock"
+        } else {
+            "snapshot-lease-lock"
+        };
+        let (root, reg, coord, peer, session, instance) = setup_file_test_coord(tag).await;
+        let peer_b = HostId::from_bytes([2u8; 32]);
+        let mut host_b = reg.get_host_config("mac").await.unwrap();
+        host_b.id = "mac-b".into();
+        host_b.label = "Mac B".into();
+        host_b.pinned_spki_sha256 = [2u8; 32].into();
+        host_b.ssh_bootstrap_target = "mac-b".into();
+        host_b.clipboard.text = false;
+        host_b.clipboard.image = true;
+        host_b.clipboard.auto_fetch_files = true;
+        reg.upsert_trusted_host(host_b).await.unwrap();
+
+        let hosts = reg.clipboard_hosts().await;
+        let lease_a = hosts
+            .iter()
+            .find(|(host, _, _)| host.id == "mac")
+            .unwrap()
+            .2
+            .clone();
+        let lease_b = hosts
+            .iter()
+            .find(|(host, _, _)| host.id == "mac-b")
+            .unwrap()
+            .2
+            .clone();
+        coord.record_entry("mac", &peer, &lease_a, test_entry(1));
+        coord.record_entry("mac-b", &peer_b, &lease_b, test_entry(2));
+        coord.offer(
+            "mac".into(),
+            peer,
+            session,
+            instance,
+            file_offer(83, 1, "lease-lock-a.txt", 1),
+        );
+        coord.offer(
+            "mac-b".into(),
+            peer_b,
+            session,
+            instance,
+            file_offer(84, 1, "lease-lock-b.txt", 1),
+        );
+        assert_eq!(coord.inner.lock().unwrap().recent.len(), 2);
+        assert_eq!(coord.inner.lock().unwrap().files.len(), 2);
+
+        // 所有主机元数据已在 Inner 中统一采样；在第一台主机的租约核验阶段锁屏，
+        // 并可选立即解锁，最终复核必须作废整批已采样元数据。
+        let weak = Arc::downgrade(&coord);
+        let lease_checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_lease_checks = lease_checks.clone();
+        *coord.snapshot_lease_hook.lock().unwrap() = Some(Arc::new(move || {
+            let item_index = hook_lease_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if item_index == 0 {
+                let coord = weak.upgrade().expect("coordinator");
+                coord.on_session_locked();
+                if unlock {
+                    coord.on_session_unlocked();
+                }
+            }
+        }));
+        let snapshot = coord.snapshot(None).await;
+        *coord.snapshot_lease_hook.lock().unwrap() = None;
+
+        assert_eq!(snapshot.items.len(), 2);
+        let a = &snapshot.items[0];
+        assert_eq!(a.host_id, "mac");
+        assert!(a.enabled);
+        assert!(a.text);
+        assert!(a.image);
+        assert_eq!(a.auto_fetch_files, Some(false));
+        let b = &snapshot.items[1];
+        assert_eq!(b.host_id, "mac-b");
+        assert!(b.enabled);
+        assert!(!b.text);
+        assert!(b.image);
+        assert_eq!(b.auto_fetch_files, Some(true));
+        for item in &snapshot.items {
+            assert!(item.recent.is_empty());
+            assert_eq!(item.pending_files, Some(Vec::new()));
+        }
+        {
+            let inner = coord.inner.lock().unwrap();
+            assert_eq!(inner.lock_epoch, 1);
+            assert_eq!(inner.session_locked, !unlock);
+        }
+
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[tokio::test]

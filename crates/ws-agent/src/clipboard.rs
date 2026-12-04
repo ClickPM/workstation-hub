@@ -247,6 +247,8 @@ struct Inner {
     outbound_files: HashMap<String, OutboundFileRecord>,
     /// 锁屏期间拒绝所有新缓存写入与拉取。
     session_locked: bool,
+    /// 每次锁屏单调递增；用于识别 snapshot 元数据采样后发生的锁屏 / 解锁。
+    lock_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,7 +340,10 @@ type CompletionNotifyHook = Arc<dyn Fn(&str) + Send + Sync>;
 type SnapshotHostHook = Arc<dyn Fn(usize) + Send + Sync>;
 
 #[cfg(test)]
-type OfferBeforeInnerHook = Arc<dyn Fn() + Send + Sync>;
+type OfferAfterInnerHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+type SnapshotLeaseHook = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
 struct FileConfirmGate {
@@ -433,7 +438,9 @@ pub struct ClipboardCoordinator {
     #[cfg(test)]
     snapshot_host_hook: StdMutex<Option<SnapshotHostHook>>,
     #[cfg(test)]
-    offer_before_inner_hook: StdMutex<Option<OfferBeforeInnerHook>>,
+    snapshot_lease_hook: StdMutex<Option<SnapshotLeaseHook>>,
+    #[cfg(test)]
+    offer_after_inner_hook: StdMutex<Option<OfferAfterInnerHook>>,
 }
 
 impl ClipboardCoordinator {
@@ -468,6 +475,7 @@ impl ClipboardCoordinator {
                 active_file_commits: HashSet::new(),
                 outbound_files: HashMap::new(),
                 session_locked: false,
+                lock_epoch: 0,
             })),
             active: StdMutex::new(None),
             cache_lock: Arc::new(TokioMutex::new(())),
@@ -490,7 +498,9 @@ impl ClipboardCoordinator {
             #[cfg(test)]
             snapshot_host_hook: StdMutex::new(None),
             #[cfg(test)]
-            offer_before_inner_hook: StdMutex::new(None),
+            snapshot_lease_hook: StdMutex::new(None),
+            #[cfg(test)]
+            offer_after_inner_hook: StdMutex::new(None),
         })
     }
 
@@ -524,6 +534,7 @@ impl ClipboardCoordinator {
         {
             let mut inner = self.inner.lock().expect("clipboard inner");
             inner.session_locked = true;
+            inner.lock_epoch = inner.lock_epoch.wrapping_add(1);
             inner.files.clear();
             inner.recent.clear();
             inner.high_water.clear();
@@ -568,6 +579,23 @@ impl ClipboardCoordinator {
         instance: InstanceId,
         offer: ClipOffer,
     ) {
+        // 锁屏检查、校验、序号采样与元数据写入共享同一 Inner 临界区；否则锁屏可能在
+        // 检查后、加锁前发生，让锁屏前进入的 offer 在解锁前被接纳。
+        let mut inner = self.inner.lock().expect("clipboard inner");
+        if inner.session_locked {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let hook = self
+                .offer_after_inner_hook
+                .lock()
+                .expect("clipboard offer after inner hook")
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if validate_offer(&offer, ClipboardOrigin::Macos, MAX_IMAGE_PIXELS).is_err()
             || exceeds_local_dib_budget(&offer)
         {
@@ -578,71 +606,54 @@ impl ClipboardCoordinator {
         }
         // 仅元数据入队；序号基线在入队时刻捕获，出队后不得重新采样：
         // 用户在 offer 排队期间重新复制时，本任务整体失效而不是应用到新内容之上。
+        // `ClipboardPort::sequence()` 只读取 Win32 sequence / mock atomic，不接触 Inner 或 lease。
         let Some(port) = &self.port else { return };
         let expected_os_seq = port.sequence();
         if expected_os_seq == 0 {
             return;
         }
-        #[cfg(test)]
-        {
-            let hook = self
-                .offer_before_inner_hook
-                .lock()
-                .expect("clipboard offer before inner hook")
-                .clone();
-            if let Some(hook) = hook {
-                hook();
+        // 所有 offer 先通过认证源 `(peer, instance, seq)` 严格单调防重放，再暴露元数据。
+        let stale = match inner.high_water.get(&host_id) {
+            Some((known_peer, known_instance, high)) => {
+                *known_peer == peer && *known_instance == instance && offer.seq <= *high
             }
+            None => false,
+        };
+        if stale {
+            return;
         }
-        // 锁屏检查、高水位更新与文件记录插入必须在同一 Inner 临界区内原子排序，
-        // 否则锁屏清空后，锁屏前完成的 offer 仍可能把元数据写回来。
-        {
-            let mut inner = self.inner.lock().expect("clipboard inner");
-            if inner.session_locked {
+        inner
+            .high_water
+            .insert(host_id.clone(), (peer, instance, offer.seq));
+        if offer.kind == ClipboardKind::File {
+            let records = inner.files.entry(host_id.clone()).or_default();
+            if records
+                .iter()
+                .any(|record| record.offer.offer_id == offer.offer_id)
+            {
                 return;
             }
-            // 所有 offer 先通过认证源 `(peer, instance, seq)` 严格单调防重放，再暴露元数据。
-            let stale = match inner.high_water.get(&host_id) {
-                Some((known_peer, known_instance, high)) => {
-                    *known_peer == peer && *known_instance == instance && offer.seq <= *high
-                }
-                None => false,
-            };
-            if stale {
-                return;
-            }
-            inner
-                .high_water
-                .insert(host_id.clone(), (peer, instance, offer.seq));
-            if offer.kind == ClipboardKind::File {
-                let records = inner.files.entry(host_id.clone()).or_default();
-                if records
+            records.push_front(FileRecord {
+                offer: offer.clone(),
+                peer,
+                session,
+                instance,
+                timestamp_ms: now_ms(),
+                expires: Instant::now() + Duration::from_secs(u64::from(TICKET_TTL_S)),
+                state: LocalClipboardFileState::Pending,
+                bytes_done: 0,
+            });
+            while records.len() > MAX_PENDING_FILES
+                || records
                     .iter()
-                    .any(|record| record.offer.offer_id == offer.offer_id)
-                {
-                    return;
-                }
-                records.push_front(FileRecord {
-                    offer: offer.clone(),
-                    peer,
-                    session,
-                    instance,
-                    timestamp_ms: now_ms(),
-                    expires: Instant::now() + Duration::from_secs(u64::from(TICKET_TTL_S)),
-                    state: LocalClipboardFileState::Pending,
-                    bytes_done: 0,
-                });
-                while records.len() > MAX_PENDING_FILES
-                    || records
-                        .iter()
-                        .map(|record| pending_file_metadata_bytes(&record.offer))
-                        .sum::<usize>()
-                        > MAX_PENDING_FILE_METADATA_BYTES
-                {
-                    records.pop_back();
-                }
+                    .map(|record| pending_file_metadata_bytes(&record.offer))
+                    .sum::<usize>()
+                    > MAX_PENDING_FILE_METADATA_BYTES
+            {
+                records.pop_back();
             }
         }
+        drop(inner);
         let job = Job::Inbound(Box::new(OfferJob {
             host_id,
             peer,
@@ -907,9 +918,10 @@ impl ClipboardCoordinator {
         // 所有跨主机路由查询完成后，全部 recent / pending_files 只在同一 Inner 原子时刻读取。
         // 路由遍历期间的锁屏 + 解锁因此不会让锁屏前元数据混入最终快照。
         let mut items = Vec::with_capacity(routed_hosts.len());
-        {
+        let captured_epoch = {
             let inner = self.inner.lock().expect("clipboard inner");
             let session_locked = inner.session_locked;
+            let captured_epoch = inner.lock_epoch;
             for (host, supported, pinned, _) in &routed_hosts {
                 let (recent, pending_files) = if session_locked {
                     (Vec::new(), Vec::new())
@@ -927,12 +939,35 @@ impl ClipboardCoordinator {
                     pending_files: Some(pending_files),
                 });
             }
-        }
+            captured_epoch
+        };
         // 租约检查放在 Inner 锁外，保持 registry lease -> Inner 的固定锁序。
         for (item, (_, _, _, lease)) in items.iter_mut().zip(&routed_hosts) {
+            #[cfg(test)]
+            {
+                let hook = self
+                    .snapshot_lease_hook
+                    .lock()
+                    .expect("clipboard snapshot lease hook")
+                    .clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             if !lease.live() {
                 item.recent.clear();
                 item.pending_files = Some(Vec::new());
+            }
+        }
+        // 元数据采样与租约核验之间可能发生锁屏，甚至锁屏后立即解锁；epoch 让后者
+        // 也能作废整批已采样元数据，同时保留主机与设置字段。
+        {
+            let inner = self.inner.lock().expect("clipboard inner");
+            if inner.session_locked || inner.lock_epoch != captured_epoch {
+                for item in &mut items {
+                    item.recent.clear();
+                    item.pending_files = Some(Vec::new());
+                }
             }
         }
         trim_snapshot_file_budget(&mut items);
