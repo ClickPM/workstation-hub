@@ -758,18 +758,25 @@ impl ClipboardCoordinator {
         })
     }
 
-    fn pending_file_offers(
+    fn recent_and_pending_file_offers(
         &self,
         host_id: &str,
         peer: HostId,
         lease: &ClipboardLease,
-    ) -> Vec<LocalClipboardFileOffer> {
+    ) -> (Vec<LocalClipboardEntry>, Vec<LocalClipboardFileOffer>) {
         if !lease.live() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        self.inner
-            .lock()
-            .expect("clipboard inner")
+        // recent 与文件终态必须从同一 Inner 快照读取：否则 on_applied 在两次读取之间
+        // 原子发布时，UI 可能看到 Completed 却缺少本次 recent。
+        let inner = self.inner.lock().expect("clipboard inner");
+        let recent = inner
+            .recent
+            .get(host_id)
+            .filter(|(known_peer, _)| *known_peer == peer)
+            .map(|(_, ring)| ring.iter().cloned().collect())
+            .unwrap_or_default();
+        let pending_files = inner
             .files
             .get(host_id)
             .map(|records| {
@@ -779,7 +786,8 @@ impl ClipboardCoordinator {
                     .map(local_file_offer)
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (recent, pending_files)
     }
 
     /// 单主机行快照 + 同期观察到的租约：调用方用 `publish_clipboard_if_current`
@@ -800,18 +808,7 @@ impl ClipboardCoordinator {
         };
         let supported = self.port.is_some() && is_mac && host.enabled && routed;
         let pinned = HostId::from_bytes(*host.pinned_spki_sha256.as_bytes());
-        let recent = if lease.live() {
-            self.inner
-                .lock()
-                .expect("clipboard inner")
-                .recent
-                .get(&host.id)
-                .filter(|(peer, _)| *peer == pinned)
-                .map(|(_, ring)| ring.iter().cloned().collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let (recent, pending_files) = self.recent_and_pending_file_offers(&host.id, pinned, &lease);
         (
             Some(LocalClipboardState {
                 host_id: host.id.clone(),
@@ -821,7 +818,7 @@ impl ClipboardCoordinator {
                 supported,
                 recent,
                 auto_fetch_files: Some(host.clipboard.auto_fetch_files),
-                pending_files: Some(self.pending_file_offers(&host.id, pinned, &lease)),
+                pending_files: Some(pending_files),
             }),
             Some(lease),
         )
@@ -845,20 +842,10 @@ impl ClipboardCoordinator {
                 None => false,
             };
             let supported = self.port.is_some() && is_mac && host.enabled && routed;
-            // 近项只在租约 live 且 peer 标记与当前 pinned SPKI 一致时暴露。
+            // 近项与文件状态从同一 Inner 快照读取，只在租约 live 且 peer 匹配时暴露。
             let pinned = HostId::from_bytes(*host.pinned_spki_sha256.as_bytes());
-            let recent = if _lease.live() {
-                self.inner
-                    .lock()
-                    .expect("clipboard inner")
-                    .recent
-                    .get(&host.id)
-                    .filter(|(peer, _)| *peer == pinned)
-                    .map(|(_, ring)| ring.iter().cloned().collect())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let (recent, pending_files) =
+                self.recent_and_pending_file_offers(&host.id, pinned, &_lease);
             items.push(LocalClipboardState {
                 host_id: host.id.clone(),
                 enabled: host.clipboard.enabled,
@@ -867,7 +854,7 @@ impl ClipboardCoordinator {
                 supported,
                 recent,
                 auto_fetch_files: Some(host.clipboard.auto_fetch_files),
-                pending_files: Some(self.pending_file_offers(&host.id, pinned, &_lease)),
+                pending_files: Some(pending_files),
             });
         }
         trim_snapshot_file_budget(&mut items);
@@ -889,6 +876,17 @@ impl ClipboardCoordinator {
             return;
         };
         let mut inner = self.inner.lock().expect("clipboard inner");
+        Self::record_entry_locked(&mut inner, host_id, peer, entry, self.on_transfer.as_ref());
+    }
+
+    /// 调用方必须已持有 registry 租约守卫；与文件终态一起在唯一 Inner 锁内发布。
+    fn record_entry_locked(
+        inner: &mut Inner,
+        host_id: &str,
+        peer: &HostId,
+        entry: LocalClipboardEntry,
+        observer: Option<&TransferObserver>,
+    ) {
         // peer 标记不一致（身份已并发变更）时替换为新 peer 的空环，绝不混入旧身份数据。
         let entry_slot = inner
             .recent
@@ -897,10 +895,10 @@ impl ClipboardCoordinator {
         if entry_slot.0 != *peer {
             *entry_slot = (*peer, VecDeque::new());
         }
-        if let Some(observer) = &self.on_transfer {
+        push_recent(&mut entry_slot.1, entry.clone());
+        if let Some(observer) = observer {
             observer(host_id, &entry);
         }
-        push_recent(&mut entry_slot.1, entry);
     }
 
     fn entry(
@@ -970,6 +968,9 @@ impl ClipboardCoordinator {
     }
 
     async fn maintain_cache(&self) {
+        // 与接收 / 提交共用同一门禁；必须先在门禁内采样最新活跃集合，再把 owned
+        // 守卫移入阻塞清理，覆盖扫描与淘汰全过程。
+        let cache_guard = self.cache_lock.clone().lock_owned().await;
         let root = self.registry.paths().clipboard_cache_dir();
         let active = self.active_file_ids();
         #[cfg(test)]
@@ -977,6 +978,7 @@ impl ClipboardCoordinator {
         #[cfg(not(test))]
         let max_bytes = clipboard_cache::MAX_CACHE_BYTES;
         let _ = tokio::task::spawn_blocking(move || {
+            let _cache_guard = cache_guard;
             clipboard_cache::cleanup_with_limits(
                 &root,
                 &active,
@@ -1525,6 +1527,7 @@ impl ClipboardCoordinator {
                     offset,
                 );
                 let _ = notify.send(host_id.to_owned()).await;
+                drop(cache_guard);
                 self.maintain_cache().await;
                 return false;
             }
@@ -1690,6 +1693,15 @@ impl ClipboardCoordinator {
                 let commit_inner = self.inner.clone();
                 let commit_host = host_id.to_owned();
                 let commit_offer = record.offer.offer_id;
+                let commit_peer = *peer;
+                let commit_observer = self.on_transfer.clone();
+                let commit_entry = LocalClipboardEntry {
+                    kind: ws_proto::local::LocalClipboardEntryKind::File,
+                    direction: ClipboardDirection::Incoming,
+                    timestamp_ms: now_ms(),
+                    total_bytes: record.offer.total_bytes,
+                    hash_prefix: None,
+                };
                 let on_applied = move || {
                     let mut inner = commit_inner.lock().expect("clipboard inner");
                     if let Some(record) = inner.files.get_mut(&commit_host).and_then(|records| {
@@ -1700,9 +1712,23 @@ impl ClipboardCoordinator {
                         record.state = LocalClipboardFileState::Completed;
                         record.bytes_done = bytes_done;
                     }
+                    // 平台线程此时持有有效 registry 租约守卫；recent 与 Completed 必须在
+                    // 同一 Inner 锁内发布，旧进度通知触发的快照才能原子看到两者。
+                    Self::record_entry_locked(
+                        &mut inner,
+                        &commit_host,
+                        &commit_peer,
+                        commit_entry,
+                        commit_observer.as_ref(),
+                    );
                 };
+                // 平台线程可能立刻取得两把 lock_live 守卫；必须在启动它之前同步建立
+                // 失效订阅，select! 此后只轮询接收端，绝不阻塞 Tokio worker。
+                let registry_invalidated = registry_lease.invalidated_receiver();
+                let job_invalidated = job_lease.invalidated_receiver();
                 // 准备阶段可被原子取消；一旦 CAS 进入 Committing，就必须等待 OS 提交收尾，
-                // 绝不能把仍在提交或已经写入 OS 的传输误判为 Failed。
+                // 绝不能把仍在提交或已经写入 OS 的传输误判为 Failed。cache_guard 始终
+                // 留在异步外层：准备超时赢得 CAS 后可立即释放，无需等待脱离的阻塞任务。
                 let mut apply_handle = tokio::task::spawn_blocking(move || {
                     let control = FileApplyControl {
                         phase: &apply_phase,
@@ -1721,26 +1747,25 @@ impl ClipboardCoordinator {
                         let job_guard = apply_job.lock_live()?;
                         Some((registry_guard, job_guard, write_route))
                     };
-                    let applied = apply_port.apply_files(
+                    apply_port.apply_files(
                         expected_seq,
                         &apply_paths,
                         control,
                         &apply_completed,
                         on_applied,
                         apply_check,
-                    );
-                    (applied, cache_guard)
+                    )
                 });
                 let wait_result = tokio::select! {
                     biased;
                     result = &mut apply_handle => Some(result),
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
-                    _ = registry_lease.invalidated() => None,
-                    _ = job_lease.invalidated() => None,
+                    _ = ClipboardLease::wait_invalidated(registry_invalidated) => None,
+                    _ = ClipboardLease::wait_invalidated(job_invalidated) => None,
                 };
-                let (apply_returned, cache_guard) = match wait_result {
-                    Some(Ok((applied, guard))) => (applied, Some(guard)),
-                    Some(Err(_)) => (false, None),
+                let apply_returned = match wait_result {
+                    Some(Ok(applied)) => applied,
+                    Some(Err(_)) => false,
                     None => {
                         cancel.store(true, Ordering::Release);
                         if phase
@@ -1753,13 +1778,10 @@ impl ClipboardCoordinator {
                             .is_ok()
                         {
                             // 已证明尚未且永不会进入 OS 写入；不等待卡住的准备任务。
-                            (false, None)
+                            false
                         } else {
                             // 已进入 Committing / Applied：只等待短小不可逆提交落定。
-                            match apply_handle.await {
-                                Ok((applied, guard)) => (applied, Some(guard)),
-                                Err(_) => (false, None),
-                            }
+                            apply_handle.await.unwrap_or_default()
                         }
                     }
                 };
@@ -1777,21 +1799,8 @@ impl ClipboardCoordinator {
                     return false;
                 }
 
-                // 先落 recent，再置 Completed 并通知：UI 收到完成通知时快照必含本次条目。
-                let entry = LocalClipboardEntry {
-                    kind: ws_proto::local::LocalClipboardEntryKind::File,
-                    direction: ClipboardDirection::Incoming,
-                    timestamp_ms: now_ms(),
-                    total_bytes: record.offer.total_bytes,
-                    hash_prefix: None,
-                };
-                self.record_entry(host_id, peer, registry_lease, entry);
-                self.set_file_state(
-                    host_id,
-                    record.offer.offer_id,
-                    LocalClipboardFileState::Completed,
-                    bytes_done,
-                );
+                // on_applied 已在平台线程的同一 Inner 锁内发布 recent + Completed；
+                // 此处只做缓存后处理与通知，不再延后补写 recent。
                 let active = self.active_file_ids();
                 let _ = clipboard_cache::cleanup(&root, &active, std::time::SystemTime::now());
                 // 本地提交与缓存后处理结束后立即释放门禁；QUIC 确认不得拖住锁屏清缓存。

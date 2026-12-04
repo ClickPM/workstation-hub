@@ -1266,7 +1266,7 @@ pub(crate) mod imp {
                 control.abort();
                 return false;
             }
-            let Some(_permit) = allowed() else {
+            let Some(permit) = allowed() else {
                 control.abort();
                 return false;
             };
@@ -1277,6 +1277,8 @@ pub(crate) mod imp {
             applied.store(true, Ordering::Release);
             control.applied();
             on_applied();
+            // 租约守卫只覆盖不可逆提交与状态落定；测试收尾门禁不得继续持锁。
+            drop(permit);
             if let Some(gate) = &port.test_apply_gate {
                 if let Some(tx) = gate.started.lock().ok().and_then(|mut tx| tx.take()) {
                     let _ = tx.send(());
@@ -1325,7 +1327,7 @@ pub(crate) mod imp {
             control.abort();
             return false;
         };
-        let Some(_permit) = allowed() else {
+        let Some(permit) = allowed() else {
             control.abort();
             return false;
         };
@@ -1352,6 +1354,8 @@ pub(crate) mod imp {
         applied.store(true, Ordering::Release);
         control.applied();
         on_applied();
+        // 两个租约守卫的职责到状态落定为止；绝不允许跨越后续 metadata 收尾。
+        drop(permit);
         let seq = sequence_number();
         drop(_guard);
         let entries: Vec<ClipEntry> = paths

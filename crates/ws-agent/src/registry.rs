@@ -235,11 +235,26 @@ impl ClipboardLease {
         if *guard.borrow() { Some(guard) } else { None }
     }
 
+    /// 在可能启动平台提交线程之前同步建立失效订阅。
+    ///
+    /// `invalidated()` 会在首次轮询时才取得 `StdMutex`；若平台线程已持有
+    /// `lock_live()` 守卫，这会阻塞 Tokio worker。提交等待路径必须先调用本方法，
+    /// 再只轮询返回的接收端。
+    #[cfg(windows)]
+    pub(crate) fn invalidated_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.0.lock().expect("clipboard lease").subscribe()
+    }
+
+    /// 只轮询已建立的接收端，绝不再次同步取得租约 `StdMutex`。
+    #[cfg(windows)]
+    pub(crate) async fn wait_invalidated(mut receiver: tokio::sync::watch::Receiver<bool>) {
+        let _ = receiver.wait_for(|live| !*live).await;
+    }
+
     /// 等待租约失效（订阅即快照，不持锁跨 await）。
     #[cfg(windows)]
     pub(crate) async fn invalidated(&self) {
-        let mut rx = self.0.lock().expect("clipboard lease").subscribe();
-        let _ = rx.wait_for(|live| !*live).await;
+        Self::wait_invalidated(self.invalidated_receiver()).await;
     }
 }
 

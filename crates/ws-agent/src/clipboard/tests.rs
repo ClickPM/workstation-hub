@@ -139,6 +139,28 @@ async fn clipboard_lease_invalidated_future_completes() {
         .expect("already dead");
 }
 
+#[tokio::test]
+async fn clipboard_lease_prepared_receiver_polls_without_mutex() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let lease = ClipboardLease::new();
+    // 先建立订阅，再模拟平台线程持有 lock_live 守卫。等待 future 的首次轮询
+    // 只能接触已有 watch receiver，绝不能同步争抢同一把 StdMutex。
+    let receiver = lease.invalidated_receiver();
+    let guard = lease.lock_live().expect("live lease");
+    let mut waiter = Box::pin(ClipboardLease::wait_invalidated(receiver));
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    assert!(waiter.as_mut().poll(&mut context).is_pending());
+
+    drop(guard);
+    lease.invalidate();
+    tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("prepared receiver must observe invalidation");
+}
+
 #[test]
 fn clipboard_recent_ring_newest_first_bounded_no_bodies() {
     let mut ring: VecDeque<LocalClipboardEntry> = VecDeque::new();
@@ -1547,6 +1569,13 @@ mod coord_dispatch_tests {
         let port = ClipboardPort::new_mock_with_apply_gate(seq, gate);
         let mut coord = ClipboardCoordinator::new(reg.clone(), Some(port));
         Arc::get_mut(&mut coord).unwrap().file_transfer_timeout = Duration::from_secs(1);
+        let registry_lease = reg
+            .clipboard_hosts()
+            .await
+            .into_iter()
+            .find(|(host, _, _)| host.id == "mac")
+            .unwrap()
+            .2;
         let offer = file_offer(33, 1, "a.bin", 4);
         let offer_id = offer.offer_id;
         coord.offer(
@@ -1578,7 +1607,32 @@ mod coord_dispatch_tests {
             coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
             LocalClipboardFileState::Completed
         );
+        // on_applied 已返回但平台收尾仍阻塞：快照必须原子同时包含 Completed 与 recent。
+        let snapshot = coord.snapshot(Some("mac")).await;
+        let item = &snapshot.items[0];
+        assert_eq!(item.recent.len(), 1);
+        assert_eq!(
+            item.recent[0].kind,
+            ws_proto::local::LocalClipboardEntryKind::File
+        );
+        assert_eq!(
+            item.pending_files.as_ref().unwrap()[0].state,
+            LocalClipboardFileState::Completed
+        );
+        // 平台慢收尾不得继续持有 registry 租约锁。
+        let lease_probe = registry_lease.clone();
+        let lease_available = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::task::spawn_blocking(move || lease_probe.live()),
+        )
+        .await;
         release_tx.send(()).unwrap();
+        assert!(
+            lease_available
+                .expect("lease probe")
+                .expect("lease probe join"),
+            "lease guards must be dropped before slow platform finish"
+        );
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .unwrap()
@@ -1634,7 +1688,6 @@ mod coord_dispatch_tests {
 
         // 准备阶段仍被阻塞：外层必须在截止时立即落 Failed，而不能等待阻塞任务。
         let finished = tokio::time::timeout(Duration::from_secs(2), task).await;
-        release_tx.send(()).unwrap();
         finished
             .expect("preparing apply must not pin the clipboard worker past deadline")
             .unwrap();
@@ -1644,18 +1697,24 @@ mod coord_dispatch_tests {
             LocalClipboardFileState::Failed
         );
 
-        // 放行后阻塞任务自然退出，但原子相位已 Aborted，绝不会补做 OS 提交。
-        let _cache_guard = tokio::time::timeout(
+        // 旧准备任务仍被 gate 阻塞：此时缓存门禁必须已经可用，锁屏清理才能立即完成。
+        let cache_guard = tokio::time::timeout(
             Duration::from_secs(2),
             coord.cache_lock.clone().lock_owned(),
         )
         .await
         .expect("cancelled prepare task must release its cache guard");
-        assert_eq!(port.test_apply_count.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
-            LocalClipboardFileState::Failed
+        drop(cache_guard);
+        let cache = reg.paths().clipboard_cache_dir();
+        coord.on_session_locked();
+        assert!(
+            std::fs::read_dir(&cache).unwrap().next().is_none(),
+            "lock screen must clear cache while the detached prepare task is still blocked"
         );
+
+        // 只有清理成功后才放行旧任务；原子相位已 Aborted，绝不会补做 OS 提交。
+        release_tx.send(()).unwrap();
+        assert_eq!(port.test_apply_count.load(Ordering::SeqCst), 0);
         reg.shutdown().await;
         srv.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
@@ -1691,10 +1750,22 @@ mod coord_dispatch_tests {
             std::fs::write(clipboard_cache::files_dir(dir).join("file.txt"), b"x").unwrap();
         }
         Arc::get_mut(&mut coord).unwrap().cache_max_bytes = 0;
+        // 清理任务先在门禁外发起；随后 offer 才进入 ActiveFileGuard。maintain_cache
+        // 必须等待门禁后在门禁内重新采样活跃集合，不能使用发起时的旧快照。
+        let cache_guard = coord.cache_lock.clone().lock_owned().await;
+        let cleanup_coord = coord.clone();
+        let cleanup = tokio::spawn(async move {
+            cleanup_coord.maintain_cache().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!cleanup.is_finished());
         let guard = ActiveFileGuard::new(&coord.inner, (peer, active_id));
         assert!(coord.active_file_ids().contains(&(peer, active_id)));
-
-        coord.maintain_cache().await;
+        drop(cache_guard);
+        tokio::time::timeout(Duration::from_secs(2), cleanup)
+            .await
+            .expect("cache cleanup must wait for the writer gate")
+            .expect("cache cleanup join");
         assert!(
             active_dir.exists(),
             "completed offer remains protected during finish"
