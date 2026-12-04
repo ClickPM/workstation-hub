@@ -5,6 +5,8 @@
 > **相对 v1 的变更**：编码定为 CBOR（审计 C4）；大流量改走独立数据连接（C3）；新增会话序号、重放缓冲与 RPC 幂等（C1）；身份只从握手推导（P0-5）；以“双连接热备”替代 Make-Before-Break，信道类型按本机出口网卡判定（P0-1、C2）；Sunshine 配对改用 `pairing_id`，去掉切流路径中的 `reset_stream`（P0-3）；删除 Odin↔Rust C-ABI，改为 `ws-local` 进程间协议（P0-6）。
 >
 > **v2.1**：剪贴板相关的 RPC 只在 Windows ↔ macOS 之间使用，Linux 版 `ws-daemon` 不声明 `clipboard` 能力（D4）；`capture_target` 原定为常驻虚拟屏（D1；2026-12-01 经 E2 改裁为默认物理屏，按显示器的 HPD 行为启用虚拟屏）；Sunshine 跟进官方预发布版（D2，2026-12-01 改裁；原为只接受正式发布版）。
+>
+> **R6 / M3（2026-12-04）**：新增 `wsh-pair/1` CPace 配对连接、按接口白名单的 mDNS 发现契约、Windows ↔ macOS 文件剪贴板与断点续传、`master_lid_closed` 触发器及策略编辑本地接口。新增字段均为可选扩展，新增方法 / 枚举值按能力协商使用；R1–R5 既有必填字段、帧格式与文本 / 图片语义保持不变。
 
 ---
 
@@ -16,7 +18,8 @@
 |---|---|---|---|
 | **控制连接（Active）** | `wsh/1` | 常驻，走当前最优端点 | Stream 0（双向）：`Hello` + RPC 请求/响应；Stream 1（服务端→客户端单向）：带序号的事件；Stream 2（客户端→服务端单向）：`PresenceLease` 续租与主控事件 |
 | **热备连接（Standby）** | `wsh/1` | 常驻，走次优端点 | 只做握手和保活（5s），不承载 RPC；切换时直接升为 Active |
-| **数据连接** | `wsh-data/1` | 按需建立，与当前 Active 使用相同目标地址 / 本机出口；R5 每次剪贴板传输独立建立、完成即关闭 | Windows 发起的双向流：`[TicketHeader][Chunk…]`；文件传输的连接复用与 `offset` 断点续传保留到 R6，详细规则见「R5 文本 / 图片剪贴板」 |
+| **数据连接** | `wsh-data/1` | 按需建立，与当前 Active 使用相同目标地址 / 本机出口；R5 每次文本 / 图片传输独立建立、完成即关闭；R6 文件传输沿用同一按需连接并支持票据绑定 `offset` 断点续传 | Windows 发起的双向流：`[TicketHeader][Chunk…]`；R6 文件规则见「R6 文件剪贴板」 |
+| **配对连接** | `wsh-pair/1` | 按需建立；仅当服务端已通过本地 UDS `trust.pair_open` 打开配对窗口时接受 | 单条双向流：RFC 9807 CPace-Ristretto255-SHA512 交换与双向密钥确认；不执行 `wsh/1` 的 `Hello`，详见「CPace 配对握手」 |
 
 - **把数据连接单独拆出来**，是为了让大文件使用自己的拥塞窗口，不挤压控制连接的心跳与 RPC 排队时延（审计 C3）。Wi‑Fi 档位可以配置限速。
 - **帧格式**：`[u32 长度，大端][CBOR map]`。控制连接单帧上限为 **1 MiB（1,048,576 字节）**；读到 4 字节头时若长度为 0 或超过上限，立即拒绝并关闭/丢弃该帧，**不读 body、不按声明长度分配**。CBOR 容器嵌套深度上限为 32；不支持 indefinite 长度 map / array / 字符串，截断或深度超限均在类型化解码前拒绝；发送方出帧前做同样的校验（顶层 map、定长、深度），不合法的出站数据在本端返回编码错误、不发出。使用 `minicbor`；未知 key 忽略，未知枚举值映射为 `Unknown`。**不使用 Postcard**，因为它不支持跳过未知字段。
@@ -37,6 +40,26 @@
    - macOS daemon 在剪贴板功能已启用且配置了唯一对端 SPKI 时宣告 `clipboard` 能力；启动时的信任库内容不参与能力宣告。mTLS 仍校验当前信任库；剪贴板 RPC、公告与数据传输还须校验已配置对端及实时会话授权。
 4. **任何自声明的 `host_id` 字段都不参与身份判定。** 版本协商规则：双方兼容当且仅当各自 `api_revision ≥ 对方 api_min_revision`；协商结果为双方 `api_revision` 的较小值。版本区间不兼容时，服务端发送 `hello_reject { code: "version_incompatible", api_revision, api_min_revision, message }` 代替 `server_hello`，在拒绝帧送达后（最长等 Hello 超时）主动关闭连接，不等对端关闭；`message` 必须写清双方区间并指出应升级哪一侧。
 
+#### CPace 配对握手（R6）
+
+- **通道与 TLS**：`wsh-pair/1` 仍是 TLS 1.3 双向 Ed25519 自签证书，但配对认证校验器不要求证书已在 `trust.toml` / `hosts.toml` 中。双方必须调用 rustls 的 `verify_tls13_signature` 验证 `CertificateVerify`，并校验证书 `not_before ≤ 当前时间 < not_after`；禁止直接返回 `HandshakeSignatureValid::assertion()`。通过校验后，只从已认证证书导出 `client_spki_sha256` / `server_spki_sha256`（各 32 字节），不得信任帧内自声明身份。
+- **期望 SPKI**：R6 客户端必须经本地 `hosts.pair_cpace` 必填携带发现得到的 `spki_prefix`（`server_spki_sha256` 前 8 字节的 16 位小写十六进制）。客户端在发出 `pair_start` 前比较完整 `server_spki_sha256` 的前缀；不符立即断开并返回 `pinned_key_mismatch`。`wsh-pair/1` 帧内不重复传递该前缀，避免把发现提示误当作认证身份。
+- **配对码**：服务端仅经本地 UDS `trust.pair_open` 用 CSPRNG 生成 8 字符无歧义 base32 子集码，字母表精确为 `23456789ABCDEFGHJKMNPQRSTUVWXYZ`（31 个符号）；规范化时仅忽略大小写与连字符 `-`，其他字符（含 `0` / `1` / `I` / `L` / `O`）一律拒绝，结果必须为 8 字符大写。UI 可按 `XXXX-XXXX` 展示，但 CPace 口令是规范化后的 8 字节 ASCII。配对码、ISK 与中间密钥严禁入日志、诊断或仓库（规则 8）。
+- **帧与顺序**：配对连接只允许一条客户端发起的双向流。每帧仍为 `[u32be][CBOR map]`，上限 1 MiB，顶层必须含文本 `type`，定长容器、深度 ≤ 32；不执行 `client_hello` / `server_hello`。每次尝试使用全新随机 nonce 与 CPace 消息，禁止跨连接重放。
+
+| 顺序 | 方向 | `type` | 其余字段与约束 |
+|---|---|---|---|
+| 1 | C→S | `pair_start` | `{ client_nonce: bytes(16) }`；nonce 必须为密码学随机新值 |
+| 2 | S→C | `pair_challenge` | `{ server_nonce: bytes(16), server_msg: bytes(32), remaining_attempts: u8, expires_in_s: u32 }`；`server_msg` 是 Ristretto255 压缩群元素，`remaining_attempts` 为当前剩余次数（新窗口初始为 3），`expires_in_s` 为窗口剩余整秒（向上取整） |
+| 2（拒绝） | S→C | `pair_reject` | `{ code, message, remaining_attempts? }`；`code` 只取 `invalid_params` / `pin_rejected` / `pair_locked` / `pair_window_closed`。可代替 `pair_challenge`，也可在 `pair_response` 校验失败时发送；对本次尝试是终止帧，`message` 不得含配对码或密钥 |
+| 3 | C→S | `pair_response` | `{ client_msg: bytes(32), client_mac: bytes(32), client_label: string }`；`client_msg` 是 Ristretto255 压缩群元素，`client_label` 为 1..=128 字节、无控制字符的展示名 |
+| 4 | S→C | `pair_finish` | `{ server_mac: bytes(32), os: "macos"\|"linux", hostname: string, listen_addrs: [string] }`；`hostname` 为无控制字符且不超过 255 字节的展示名，`listen_addrs` 为 0..=32 个合法 socket 地址。仅在 `client_mac` 校验成功、`trust.toml` 原子写入成功且窗口停止接受新连接后发送 |
+
+- **CPace 派生**：`DSI = b"wsh-cpace-ristretto255-sha512-v1"`，群为 Ristretto255，哈希为 SHA-512，口令为规范化配对码 ASCII。令 `context = b"wsh-pair-context-v1" || client_spki_sha256 || server_spki_sha256 || client_nonce || server_nonce`，并取 `CI = b"wsh-pair-ci-v1" || context`、`AD = b"wsh-pair-ad-v1" || context`，使双方 SPKI 与双方 nonce 同时绑定进 CPace 上下文。`client_msg` / `server_msg` 为 CPace 公共消息，`ISK` 为 RFC 9807 输出的 32 字节中间共享密钥。
+- **双向确认**：确认用 transcript 精确定义为 `b"wsh-pair-transcript-v1" || context || server_msg || client_msg || u32be(client_label_len) || client_label`。`client_mac = BLAKE3-keyed(ISK, b"wsh-pair-client-confirm" || transcript)`，`server_mac = BLAKE3-keyed(ISK, b"wsh-pair-server-confirm" || transcript)`，输出均为 32 字节；校验必须常量时间。`client_label` 取 agent 本机主机名（净化后），不可用时使用 `Windows`。客户端须先验证 `server_mac`，再把完整 `server_spki_sha256` 锚定进 `hosts.toml`。
+- **失败与窗口状态机**：服务端校验 `client_mac` 失败时失败计数 +1；剩余 2 / 1 次时返回 `pair_reject { code: "pin_rejected", remaining_attempts: 2\|1, message }`，窗口在 TTL 内保持打开，客户端可用新连接重试；第 3 次失败立即关闭窗口与全部在途配对连接，并返回 `pair_reject { code: "pair_locked", remaining_attempts: 0, message }`。成功或 TTL 到期同样自动关闭窗口；已关闭窗口上的新尝试返回 `pair_window_closed`。`pair_locked` 只锁当前窗口，新的本机 `trust.pair_open` 会生成新配对码并将计数重置为 3。同一时间至多一个窗口，已有窗口时 `trust.pair_open` 返回 `pair_busy`。成功时先停止接受新配对连接、原子写入 `trust.toml`，再允许当前已认证连接发送 `pair_finish`，最后关闭该连接。
+- **本地边界**：配对窗口只能由服务端本机 UDS 的 `trust.pair_open` 打开，远端 QUIC 一律拒绝；`trust.pair_close` 可提前关闭。`pair_finish` 的 `os` / `hostname` / `listen_addrs` 是只读、非认证的展示与初始配置参考；最终身份、能力与端点仍以常规 `wsh/1` 控制连接为准。
+
 ### 1.3 RPC 与事件目录
 
 | 类别 | 方法 / 事件 | 方向 | 语义与约束 |
@@ -54,8 +77,8 @@
 | Sunshine | `sunshine.pair_cancel` | C→S | `{}`：取消同一主控端（同一已认证 `host_id`，不要求同一条连接：信道切换后取消可能走另一条连接）当前在途的 `pair_begin`，由该 `pair_begin` 负责 `DELETE /api/pin` 清理并以 `pair_cancelled` 结束；没有在途配对、或在途配对属于其他主控端时直接成功，不影响它 |
 | Sunshine | `sunshine.end_session` | C→S | **仅用户显式“结束串流会话”时调用**（`POST /api/apps/close`）；切流路径禁止使用。Sunshine 回 `status: false`（未结束）时返回 `internal`，不报成功 |
 | 会话 | `session.ping` | C→S | `{}` → `{}`；由 `ws-core` 框架直接应答，不进去重缓存、不交给业务处理器；用于升档探测与被提升 Standby 的 Active 保活 |
-| 剪贴板 | `clipboard.offer` | C→S（仅 Win→Mac） | 只含元数据：`{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name, size, mtime}], image?{w, h} }`；**不预先计算内容哈希**；R5 成功结果携带一次性 `ticket` 与 TTL，Mac→Win 方向改用 `event.clip_offer` + `clipboard.pull`，详见「R5 文本 / 图片剪贴板」 |
-| 剪贴板 | `clipboard.pull` | C→S（仅 Win→Mac） | 对 `event.clip_offer` 公告的 Mac→Win offer 申请一次性 `ticket`（TTL 60s，绑定 `offer_id`、已认证对端 SPKI 与当前控制会话）→ 在数据连接上传输，按分片用 BLAKE3 校验；R5 不发送反向 RPC，文件保持保留、不实现 |
+| 剪贴板 | `clipboard.offer` | C→S（仅 Win→Mac） | 只含元数据：`{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name, size, mtime}], image?{w, h} }`；**不预先计算内容哈希**；R5 文本 / 图片成功结果携带一次性 `ticket` 与 TTL，Mac→Win 方向改用 `event.clip_offer` + `clipboard.pull`；R6 增加 `kind = "file"` 与 `offset` 断点续传，详见「R5 文本 / 图片剪贴板」与「R6 文件剪贴板」 |
+| 剪贴板 | `clipboard.pull` | C→S（仅 Win→Mac） | 对 `event.clip_offer` 公告的 Mac→Win offer 申请一次性 `ticket`（TTL 60s，绑定 `offer_id`、已认证对端 SPKI、当前控制会话；R6 文件还绑定 `offset`）→ 在数据连接上传输，按分片用 BLAKE3 校验；不发送反向 RPC，R6 文件按需拉取与断点续传规则见「R6 文件剪贴板」 |
 | 事件 | `event.display_changed` / `event.owner_changed` / `event.health_changed` / `event.clip_offer` | S→C | 带会话序号 `seq`，可重放。`owner_changed`：服务端不推导 owner（由主控端汇总各端 `display.read_vcp` 统一推导），只在某 `edid_hash` 出现、消失、HPD 变化，或本机实际写了 `0x60` 时发 `{ edid_hash }`，省略 `owner` 表示请主控端重新推导。`health_changed` 表示服务端整体健康：任一主控端（按 `host_id`，以它最近续租的会话为准，旧会话的到期不计）的 `presence_lease` 过期即 `degraded`（`message = "presence lease expired"`），全部恢复即 `healthy`（`message = "presence lease renewed"`）；撤销某主控端的信任（`trust remove`）时移除它的租约与主控状态记录，此后它的续租与到期都不再计入，移除后整体恢复即 `healthy`（`message = "presence lease removed"`）；只在整体状态翻转时发 |
 | 本地 | `event.hosts_changed` | agent 内部 | 注册表变更后通知 Host Actor 做差量协调 |
 
@@ -88,9 +111,9 @@
 | `sunshine.pair_begin` | `{ pin, client_name, timeout_s }`（`timeout_s ≤ 30`） | `{}` |
 | `sunshine.pair_cancel` | `{}` | `{}` |
 | `sunshine.end_session` | `{}` | `{}` |
-| `clipboard.offer` | `{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name,size,mtime}], image?{w,h} }` | `{ ticket?, expires_in_s? }` |
+| `clipboard.offer` | `{ offer_id, origin, seq, kind, mimes, total_bytes, entries[{name,size,mtime}], image?{w,h} }` | `{ ticket?, expires_in_s?, offset? }` |
 | `session.ping` | `{}` | `{}`（框架直接应答，不进去重缓存，用于升档探测与被提升 Standby 的 Active 保活） |
-| `clipboard.pull` | `{ offer_id }` | `{ ticket, expires_in_s }` |
+| `clipboard.pull` | `{ offer_id, offset?: u64 }`（`offset` 缺省 0，仅 R6 文件允许） | `{ ticket, expires_in_s }` |
 
 结果字段的取值与语义：
 - `host.info`：`os` 取 `macos` / `linux`；`arch` 取 Rust `std::env::consts::ARCH`（如 `aarch64` / `x86_64`）；`hostname` 为本机主机名。
@@ -118,6 +141,20 @@
 - 平台转换资源上限：Windows 侧 DIB 解码内存预算 32 MiB（`MAX_DIB_BYTES`），CF_DIBV5 输出按 `124 + w*h*4` 精确分配、超限在分配前拒绝；macOS 侧 TIFF 输入编码不超过 4 MiB、解码像素不超过 2,097,152、位深 ≥16 按元数据在转换前拒绝，转换输出不超过 8 MiB。macOS 平台的 PNG 采样及入向正文上限均为 8 MiB（`MAX_MAC_PNG_BYTES`，线协议上限 15 MiB 不变）；入向按 offer 的 `total_bytes` 拒绝超限项，不出票、不接收正文。收到正文后将其原缓冲移交 `NSData`，避免 Rust 到 AppKit 再复制整份内容；序号偏离时先丢弃旧缓存正文再采样新内容。
 - 错误映射：同步关闭、平台不支持或超出 R5 范围（含文件）用 `not_supported`；类型、尺寸或元数据不合法用 `invalid_params`；offer 缺失 / 过期、票据已消费或过期用 `ticket_expired`；超时用 `timeout`，其余未分类失败用 `internal`。
 
+#### R6 文件剪贴板
+
+- **平台与 MIME**：R6 起文件不再保留；仅 Windows ↔ macOS（D4），Linux 既不宣告 `clipboard` 能力，也对文件 offer / pull 返回 `not_supported`。文件 offer 的 `kind` 精确为 `"file"`，`mimes` 必须精确等于 `["application/x-wsh-files"]`；`text/uri-list` 可作为落盘后 macOS OS 剪贴板的附加表示，但不是线协议 offer MIME。`image` 必须省略。文本 / 图片仍完整适用上一节 R5 规则。
+- **offer 元数据**：`clipboard.offer`（Win→Mac）与 `event.clip_offer`（Mac→Win）的 `entries` 为 1..=64 项，每项 `{ name: string, size: u64, mtime: i64 }`，`mtime` 为 Unix 毫秒；仅允许普通文件，目录、符号链接、硬链接、重解析点与特殊文件一律拒绝。`total_bytes` 必须精确等于所有 `entry.size` 之和且 `≤ 2147483648`（2 GiB，与缓存 LRU 上限一致）。公告只带元数据，不预先计算内容哈希，也不携带本地绝对路径。来源端在公告时与每次读取前都重新核验文件类型、身份和元数据；发生变化即终止，不发送混合版本的内容。
+- **按需拉取与票据**：文件默认按需拉取，控制连接 Stream 0 保持严格 C→S 请求/响应模型（**不发送反向 RPC**）。
+  - **Mac→Win**：Mac 发出 `event.clip_offer`；Windows 记入待拉取列表，由本地 `clipboard.pull`（或开启 `auto_fetch_files` 且满足 ≤ 8 MiB 条件时自动）发起 C→S `clipboard.pull { offer_id, offset? }`。`offset` 缺省 0、仅文件允许，且必须 `≤ total_bytes`；Mac 校验后把 `offer_id`、已认证对端 SPKI、当前会话、`offset`、60 s TTL 与一次性消费标记绑定进 32 字节 ticket 返回。文本 / 图片携带 `offset` 键即 `invalid_params`。
+  - **Win→Mac**：Windows 发出 C→S `clipboard.offer`。仅当 Mac 端 `daemon.toml` 已启用 `clipboard.auto_fetch_files = true` 且满足普通文件与 `≤ auto_fetch_max_bytes`（≤ 8 MiB）条件时，Mac 才在 `clipboard.offer` 响应中返回 `{ ticket, expires_in_s, offset? }`（若已有同一 `offer_id` 的已校验 `.part` 前缀则通过 `offset` 指示续传偏移，否则省略或为 0），Windows 随即在 `wsh-data/1` 推送；未开启自动落盘或超限时，Mac 省略 `ticket`（按需不拉取）。
+- **数据流与断点续传**：`wsh-data/1` 的 `TicketHeader` 保持 R5 的 48 字节固定格式 `offer_id[16] || ticket[32]`，不因 `offset` 改变。Windows 始终是数据连接发起方；来源端从 ticket 绑定的全局字节 `offset` 开始，按 `entries` 顺序确定的拼接流发送第 `i` 个文件区间 `[sum_before, sum_before + entry.size)` 的原始字节。每片仍为 `Chunk = len:u32be || blake3[32] || raw[len]`，`blake3` 是且仅是 `raw` 的 32 字节 BLAKE3 摘要，`1 ≤ len ≤ 262144`，不压缩、不额外封装；分片可跨文件边界，接收端按全局区间拆分。总偏移恰等于 `total_bytes` 后来源端 FIN，不允许额外字节。接收端逐片校验 BLAKE3，并把已校验前缀写入 `clip-cache/<offer_id>/<sanitized_name>.part`；断点续传只能从跨文件连续、已校验的 `.part` 前缀长度发起，不得跳过空洞或把未校验尾部计入 `offset`。
+- **原子落盘与发布**：全部文件接收并校验完成、逐文件写入来源标记后，分别将 `.part` 原子 rename 到净化后的最终文件名；全部落盘成功后才发布 OS 剪贴板：Windows 发布 `CF_HDROP` 并设置 `CanUploadToCloudClipboard = 0`，macOS 发布 `public.file-url` 并写入私有 origin 标记 `dev.workstationhub.clipboard.origin`。随后接收端写单字节 `0x00` 并 FIN；任一校验、写入、标记或 rename 失败都停止 / 复位连接，不发成功确认，不发布部分结果。缓存中已完成的最终文件可保留供剪贴板引用；`pending_files` 只包含净化展示元数据，不含本地绝对路径。
+- **自动落盘（D6）**：目标主机的 `auto_fetch_files` 默认 `false`。仅当它为 `true`、`entries` 全部为普通文件、每个 `entry.size ≤ auto_fetch_max_bytes` 且 `total_bytes ≤ auto_fetch_max_bytes` 时才自动发起拉取；`auto_fetch_max_bytes ≤ 8388608`（8 MiB）。任一条件不满足即保持按需待拉取状态；目录永不自动拉取。
+- **路径与文件名净化**：`name` 只能是单个文件名，拒绝空名、`.` / `..`、`/` / `\`、绝对路径、Windows 保留设备名（`CON` / `PRN` / `AUX` / `NUL` / `COM1..9` / `LPT1..9`，含带扩展名形式）、NTFS ADS `:`、非法字符 `<>:"|?*`、控制字符、尾点 / 尾空格与超长完整路径（含 `.part` 后缀；Windows 以 `MAX_PATH` 为上限）。同批次按大小写不敏感与 Unicode NFC 归一化后的键检查冲突，NFC/NFD 变体或仅大小写不同的名称整批拒绝，不静默改名。缓存根目录、offer 目录与目标文件均须拒绝符号链接、硬链接和重解析点；Unix 落地文件权限统一 `0600`，剥离对端权限位。
+- **来源标记与缓存卫生**：Windows 接收文件写 `Zone.Identifier`（`ZoneId=3`），缓存位于 `%LOCALAPPDATA%\workstation-hub\clip-cache\`，避开 OneDrive；macOS 写 `com.apple.quarantine`。`clip-cache/` 权限 `0700`，macOS 设 `.metadata_never_index` 并排除 Time Machine；Windows 以当前用户 ACL 限制访问。启动、写入后与低频维护按 LRU 淘汰，缓存总量不超过 2 GiB 且文件最长保留 6 小时；活跃 `.part` 不参与被动淘汰。Windows 收到 `master_session_locked` 时立即取消在途文件传输并清空整个 `clip-cache/`。敏感条目（Windows `ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory == 0`，macOS `org.nspasteboard.ConcealedType` / `TransientType`）一律在读取正文前拒绝，绝不部分同步。
+- **错误映射**：Linux / 同步关闭 / 平台不支持用 `not_supported`；文件名、entries、MIME、`total_bytes`、`offset` 或文件类型不合法用 `invalid_params`；offer 缺失 / 过期或 ticket 已消费 / 过期用 `ticket_expired`；传输超时用 `timeout`；分片校验、落盘或来源标记失败用 `internal` 并复位数据流。配对错误另见 § 1.6。
+
 ### 1.6 错误码目录
 
 | 错误码 | 语义 |
@@ -133,14 +170,16 @@
 | `cas_mismatch` | `set_vcp` 的 `expected_owner` 不等于本机 `host_id`（本机不是客户端认定的当前视频源） |
 | `cooldown_active` | 显示器切换冷却期尚未结束 |
 | `unknown_method` | 方法名不在目录中 |
-| `invalid_params` | 参数缺失、类型或取值不合法；含剪贴板类型、尺寸或元数据不合法 |
-| `not_supported` | 对端未声明所需能力，或服务端不支持 / 未启用该操作（如平台不支持、显示器不支持 DDC 或该 VCP 码、`display_sleep` 被 `allow_remote_display_sleep = false` 关闭）；含剪贴板同步关闭、平台不支持或文件等 R5 范围外操作 |
+| `invalid_params` | 参数缺失、类型或取值不合法；含剪贴板类型、尺寸、文件名 / entries / `offset` 等元数据不合法 |
+| `not_supported` | 对端未声明所需能力，或服务端不支持 / 未启用该操作（如平台不支持、显示器不支持 DDC 或该 VCP 码、`display_sleep` 被 `allow_remote_display_sleep = false` 关闭）；含剪贴板同步关闭、Linux 文件剪贴板等平台不支持操作。R5 范围外操作在 R5 返回此码；R6 文件仅在 Windows ↔ macOS 支持 |
 | `local_only` | 特权方法只能从本地 `ws-local` 调用 |
 | `pair_no_pending_session` | Sunshine 没有待配对会话 |
 | `pair_ambiguous` | Sunshine 存在多个候选待配对会话 |
-| `pin_rejected` | Sunshine 拒绝 PIN |
+| `pin_rejected` | Sunshine 拒绝 PIN，或 CPace 配对码 / `client_mac` 校验失败；CPace 失败时 `remaining_attempts` 透出剩余次数 |
 | `pair_cancelled` | `pair_begin` 被 `sunshine.pair_cancel` 取消 |
-| `pair_busy` | 服务端已有另一个在途的 `pair_begin` |
+| `pair_busy` | 服务端已有另一个在途的 `pair_begin`，或已打开 CPace 配对窗口 |
+| `pair_locked` | CPace 配对连续失败 3 次，窗口已立即关闭；`remaining_attempts = 0` |
+| `pair_window_closed` | CPace 配对窗口已成功、过期或被 `trust.pair_close` 关闭 |
 | `ticket_expired` | 数据传输 offer 缺失 / 过期，或 ticket 已消费 / 过期 |
 | `timeout` | 操作超时 |
 | `internal` | 未分类内部错误 |
@@ -212,6 +251,8 @@ ssh_bootstrap_target = "mac"        # ~/.ssh/config 别名
   enabled = false
   text = true
   image = true
+  auto_fetch_files = false           # 默认按需拉取；仅 macOS 主机可设为 true
+  auto_fetch_max_bytes = 8388608     # 1..=8388608（8 MiB）
 
   [[hosts.endpoints]]
   id = "tb"
@@ -249,7 +290,7 @@ ssh_bootstrap_target = "130"
   kind_hint = "wifi"
 ```
 
-**剪贴板主机选项**：`[hosts.clipboard]` 省略时取 `enabled = false`、`text = true`、`image = true`；省略其中任一字段也按同一缺省补齐。`enabled` 是该对端的同步总开关，只能在 `os = "macos"` 的主机上为 `true`；Linux 主机为 `true` 时校验失败。`ws-agent` 的 Host 注册表以单台主机为粒度原子更新并落盘这组设置；任一字段校验失败则整组不生效，不出现部分应用。
+**剪贴板主机选项**：`[hosts.clipboard]` 省略时取 `enabled = false`、`text = true`、`image = true`、`auto_fetch_files = false`、`auto_fetch_max_bytes = 8388608`；省略其中任一字段也按同一缺省补齐。`enabled` 是该对端的同步总开关，只能在 `os = "macos"` 的主机上为 `true`；Linux 主机为 `true` 时校验失败。`auto_fetch_files` 默认 `false`，仅 macOS 主机可为 `true`；Linux 主机为 `true` 时同样校验失败。`auto_fetch_max_bytes` 合法范围为 `1..=8388608`，即使 `auto_fetch_files = false` 也必须校验。CPace 创建的主机使用 `ssh_bootstrap_target = ""` 表示尚未配置 SSH 引导，该空值不参与 SSH 操作。`ws-agent` 的 Host 注册表以单台主机为粒度原子更新并落盘这组设置；任一字段校验失败则整组不生效，不出现部分应用。
 
 ### 3.2 `displays.toml`
 ```toml
@@ -325,6 +366,8 @@ actions = [{ host = "arch-130", type = "custom_hook", name = "pause-jobs", deliv
 
 规则字段 `enabled?` 省略时：普通既有规则默认 `true`；凡 `actions` 中含任一 `display_sleep` 的规则（包括混合动作规则）默认 `false`。`display_sleep` 的物理含义是“熄屏不锁屏”：只有远端物理环境中的用户明确接受该取舍，并在服务端 `[power].allow_remote_display_sleep` 显式 opt-in 后才可启用；本地 UI 不能修改该服务端设置。
 
+`trigger` 合法值精确为 `master_usb_arrived` / `master_display_off` / `master_session_unlocked` / `master_session_locked` / `master_lid_closed`。`master_lid_closed` 对应 Win32 `GUID_LIDSWITCH_STATE_CHANGE` 的合盖事件，忽略注册时的首次回调；可与 `coalesce_ms` 防抖使用。任何规则都不得声明或执行远程锁屏动作，`display_sleep` 只允许熄屏、不得解释为锁屏。
+
 ### 3.4 `daemon.toml`（服务端，mac `~/Library/Application Support/WorkstationHub/`，linux `$XDG_CONFIG_HOME/workstation-hub/`）
 路径与 01 § 五第 6 条的密钥目录相同；未设 `XDG_CONFIG_HOME` 或其值不是绝对路径时为 `~/.config/workstation-hub/`。`[network]` 是唯一必填节，所以文件不存在、解析失败或校验失败时 daemon 都拒绝启动，不回退为缺省配置。
 ```toml
@@ -348,12 +391,14 @@ allow_remote_display_sleep = false                    # 开启前须接受“熄
 [clipboard]                                           # 仅 macOS；Linux 版不提供剪贴板同步（D4）
 enabled = true
 peer_spki_sha256 = "…"                                # 可选；64 位小写十六进制，指定唯一 Windows 对端
-auto_fetch_files = false                              # 文件键仅为 R6 保留；R5 不能启用文件
-auto_fetch_max_bytes = 8388608                        # 保留；开启后单项上限 8MB，从不自动拉取文件夹
+auto_fetch_files = false                              # R6：默认按需拉取；仅 macOS 可启用
+auto_fetch_max_bytes = 8388608                        # R6：1..=8388608（8 MiB），单项与总量上限，从不自动拉取目录
 max_image_pixels = 100000000                          # 1..=100000000
 ```
 
-**剪贴板同步**：`[clipboard]` 省略时 `enabled = false`。`peer_spki_sha256` 可省略，存在时必须是 64 位小写十六进制；格式不合法按配置校验失败处理。发布或接受 offer 必须同时满足：显式 `enabled = true`，且 `peer_spki_sha256` 已配置并仍存在于 `trust.toml`；缺少该字段、或该对端不在信任库中，只禁用剪贴板同步，不阻止 daemon 启动。`auto_fetch_files` / `auto_fetch_max_bytes` 仅为 R6 文件能力保留；R5 不能启用文件，`auto_fetch_files = true` 校验失败。`max_image_pixels` 合法范围为 `1..=100000000`。
+**剪贴板同步**：`[clipboard]` 省略时 `enabled = false`。`peer_spki_sha256` 可省略，存在时必须是 64 位小写十六进制；格式不合法按配置校验失败处理。发布或接受 offer 必须同时满足：显式 `enabled = true`，且 `peer_spki_sha256` 已配置并仍存在于 `trust.toml`；缺少该字段、或该对端不在信任库中，只禁用剪贴板同步，不阻止 daemon 启动。R6 起 macOS 的 `auto_fetch_files = true` 合法，`auto_fetch_max_bytes` 合法范围为 `1..=8388608`；仅当全部条目为普通文件、单项与总量均不超过该上限时自动落盘，目录永不自动拉取。Linux 版仍不提供 `[clipboard]` 剪贴板同步（D4）。`max_image_pixels` 合法范围为 `1..=100000000`。
+
+**mDNS 接口白名单**：`[network].mdns_interfaces` 是接口名数组，缺省为空、不得重复；空列表表示不开启 mDNS 广播。daemon 只在列出的接口上应答 `_workstation-hub._udp.local.`，绝不包含未列出接口；仅通告 `listen` 中实际绑定的地址 / 端口，TXT 记录只允许 `v=1` 与 `spki=<16 位小写十六进制>`，不发布 OS、主机名或其他身份信息。列出的接口不存在或无法绑定时使配置校验失败，不得回退到全部接口。
 
 **Sunshine 托管**（`[sunshine] manage = true`）：daemon 启动时依次校验安装、强制 `enforce` 三项、确保管理凭据。`sunshine.conf` 因此有改动，或运行中的 Sunshine 本次启动日志里的三项取值与强制值不符时，重启 Sunshine；最后经管理 API（`GET /api/config`）与本次启动日志读回三项取值，全部等于强制值才算**托管生效**。任一步失败只告警、daemon 照常启动，但托管不生效：不提供采集目标控制（§ 1.3 `display.ensure_capture_target`）。`manage = false` 同样不提供。本项目写入 `sunshine.conf` 的值在本目录留有来源记录：
 - `output_name`：只有当前值等于本项目写入时记录的值、且对应的虚拟屏已不在线时，启动才把它清掉；其他值（如用户自己选的副屏）不动。
@@ -390,15 +435,18 @@ added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
   - Windows：命名管道 `\\.\pipe\workstation-hub.<用户SID>`。服务端设置仅当前用户 SID 的 DACL、`PIPE_REJECT_REMOTE_CLIENTS`，并以 `FILE_FLAG_FIRST_PIPE_INSTANCE` 创建首个实例，防止抢占。客户端用 `GetNamedPipeServerProcessId` 校验服务端进程映像路径是否为已安装的 agent。
   - mac/linux：`0600` UDS（`$XDG_RUNTIME_DIR/workstation-hub/ws.sock`、`~/Library/Application Support/WorkstationHub/ws.sock`）。daemon 启动时只删除该路径上属主为当前用户的陈旧 socket；路径上是其他类型的文件或属主不是当前用户时，拒绝启动，不删除。一条响应 10 s 内写不完（客户端不读）即关闭该连接。
 - **帧与版本**：与 `ws-proto` 相同（`[u32][CBOR]`，上限同为 1 MiB）。连接后先发 `LocalHello { api_revision, client_kind: ui|cli, pid }`。每个顶层消息同样由文本 key `type` 判别：`local_hello` / `request` / `response` / `state_snapshot` / `state_delta` / `resync_required` / `bootstrap_progress`。`request` / `response` 的信封形状与控制连接相同；外层帧把 `params` / `result` 承载为完整 CBOR map，各方法载荷形状由下表定义（由 `ws-proto::local` 统一编解码；`Option` 字段为 `None` 时省略 key，未知 key 忽略，未知枚举映射为 `Unknown`）。
-- **方法目录与载荷（R3 / R4 / R5 补全）**：
-  - 未到对应里程碑的方法返回 `not_supported`：`clipboard.pull`（R6 文件）、`trust.pair_open`（R6，CPace）；R4 已补全 `stream.pair|start|stop` 与 `ws-ui` 所需的快照/增量可选字段，R5 已补全 `clipboard.status|settings|cancel` 与可选 `clipboard` 主题（全部可选字段为 `None` 时省略 key，向后兼容 R3 / R4）。
-  - daemon 的 `ws-local` 只实现 `trust.*`：目录内的其他方法返回 `not_supported`；目录外的方法返回 `unknown_method`，response 的 `method` 写文本 `unknown`。agent 侧实现下表 R3 / R4 / R5 方法（`trust.add_client` 属服务端信任写入，agent 侧返回 `not_supported`）。
+- **方法目录与载荷（R3 / R4 / R5 / R6 补全）**：
+  - R6 新增 `discover.scan|list`、`hosts.pair_cpace`、`clipboard.pull`、`policy.validate|put|delete`，并扩展 `trust.pair_open` / `trust.pair_close`、`clipboard.settings`、`LocalClipboardState` / `LocalClipboardEntry` / `LocalPolicyRuleSummary` 的可选字段。旧 agent 对 R6 新方法返回 `not_supported`；旧读取方忽略新增可选 key，R1–R5 既有必填字段与语义不变。
+  - daemon 的 `ws-local` 只实现 `trust.*`（含 R6 的 `trust.pair_open` / `trust.pair_close`）：目录内的其他方法返回 `not_supported`；目录外的方法返回 `unknown_method`，response 的 `method` 写文本 `unknown`。agent 侧实现下表 R3–R6 方法；`trust.pair_open` / `trust.pair_close` 与 `trust.add_client` 在 agent 侧返回 `not_supported`。
 
 | 方法 | params | result | 语义说明 |
 |---|---|---|---|
 | `hosts.list` | `{}` | `{ hosts: [LocalHostSummary] }` | `LocalHostSummary = { id, label, os: macos\|linux\|windows, enabled, pinned_spki_sha256, ssh_bootstrap_target, state: connecting\|active\|disconnected\|disabled, endpoints: [LocalEndpointSummary], active_endpoint_id?, standby_endpoint_id?, rtt_ms?, os_version?, sunshine?, stream? }`；`LocalEndpointSummary = { id, priority, addr, kind_hint: usb4_tb\|wired\|wifi\|other, runtime_kind?, egress_interface?, via_host?, bind_local_ip?, role?: active\|standby\|idle, rtt_ms? }`；`LocalSunshineSummary = { running, paired, version?, encoder?, capture_backend?: avfoundation\|sck\|kms\|nvfbc\|wlr\|x11 }`；`LocalStreamSummary = { state: idle\|pairing\|starting\|streaming\|failover\|stopping\|error, display_mode?: windowed\|borderless, resolution?, fps?, endpoint_id?, addr?, moonlight_version?, error? }` |
+| `discover.scan` | `{ timeout_ms? }` | `{ items: [LocalDiscoveredDevice], allowed_kinds: [usb4_tb\|wired], scanned_at_ms: u64 }` | 仅在允许出口接口（雷电 / 有线，排除 Wi‑Fi 等）发送 RFC 6762 § 6.7 legacy 单播查询；使用临时端口、不绑定 5353。`timeout_ms` 缺省 1500，合法范围 250..=5000。仅聚合 TXT 含 `v=1` 与合法 `spki` 前缀的应答，按 SPKI 前缀合并地址；结果与类型见下文 |
+| `discover.list` | `{}` | `{ items: [LocalDiscoveredDevice], allowed_kinds: [usb4_tb\|wired], scanned_at_ms: u64 }` | 返回最近一次扫描缓存，不触发网络包；从未扫描时 `items = []`、`scanned_at_ms = 0`，`allowed_kinds` 仍为 `["usb4_tb", "wired"]` |
 | `hosts.put` | `{ id, endpoints: [LocalEndpointSpec], label?, enabled? }` | `{ host: LocalHostSummary, checks: [LocalEndpointCheck] }` | 仅限已建立信任的主机；`LocalEndpointSpec = { id, priority, addr, kind_hint, via_host?, bind_local_ip? }`；裸 IP 自动补 `:7443`，保存前先执行 `hosts.check` 并原子落盘 |
 | `hosts.put_endpoints` | `{ id, expected_spki_sha256, expected_endpoints: [LocalEndpointSpec], endpoints: [LocalEndpointSpec] }` | 同 `hosts.put` | 编辑已启用主机的端点表；`expected_*` 是打开表单时的基线，不是新的信任锚点。agent 在探测前与提交前分别比较当前主机的锚点和端点表；不符返回 `invalid_params`，不落盘或更新运行状态。旧 agent 不支持此方法，UI 不得回退到无条件 `hosts.put`。 |
+| `hosts.pair_cpace` | `{ spki_prefix, addrs: [string], code, label?, host_id? }` | `{ status: paired\|rejected, host?, remaining_attempts?, code?, message? }` | 对发现地址发起 `wsh-pair/1` CPace 配对；`spki_prefix` 必填且为 16 位小写十六进制，`addrs` 为 1..=32 个合法 socket 地址，`code` 按 § 1.2 规范化。任一握手得到的完整 SPKI 前缀不符即断开并回 `pinned_key_mismatch`；客户端验证 `server_mac` 后，agent 经 `HostRegistry` 原子写入 `hosts.toml` 并启动 Host Actor，返回 `status = "paired"` 与 `host`。服务端返回 `pair_reject`（如 `pin_rejected` / `pair_locked` / `pair_window_closed`）时返回 `status = "rejected"`，附 `code`、`remaining_attempts?` 与不含配对码的 `message`。`host_id?` 缺省生成 `host-<spki 前 16 位小写 hex>`，提供时须为 1..=64 字节安全 ASCII（`[a-zA-Z0-9_.-]`）；无论缺省还是提供，都不得与不同 SPKI 的主机冲突。`label?` 是远端主机展示名，缺省取 `pair_finish.hostname`，提供时须为 1..=128 字节无控制字符；CPace 创建的 host 以 `ssh_bootstrap_target = ""` 表示尚未配置 SSH 引导 |
 | `hosts.remove` | `{ id, confirm_streaming? }` | `{ removed }` | 移除主机配置与本地锚定、Host Actor 优雅退出；正在串流且 `confirm_streaming != true` 时拒绝 |
 | `hosts.check` | `{ host_id?, candidate_endpoints?: [LocalEndpointSpec] }` | `{ results: [{ host_id, endpoints: [LocalEndpointCheck] }], candidate_checked?: bool }` | 不带候选端点时，保持原有查询（省略 `host_id` 表示全部主机）；带候选端点时，按下文只读探测。`LocalEndpointCheck = { endpoint_id, addr, status: reachable\|pinned_key_mismatch\|not_reachable_from_here\|blocked_by_dependency\|down\|timeout\|version_incompatible, rtt_ms?, runtime_kind?, egress_interface?, peer_api_revision?, via_host?, message? }` |
 | `hosts.bootstrap` | `{ ssh_target, host_id?, label?, dry_run?, no_sunshine_pair?, artifact_path?, confirm_host_key?, progress? }` | `{ status: completed\|dry_run_ok\|host_key_confirmation_required\|cancelled, bootstrap_id?, host?, port?, key_type?, sha256_fingerprint?, known_hosts_line?, host_id?, pinned_spki_sha256?, os?, suggested_endpoints?, suggested_listen?, checks?, onsite_checklist?, steps? }` | **非阻塞两段式主机密钥确认**：后台 `ws-agent` 绝不阻塞读 stdin；首次遇到 `known_hosts` 中无记录的目标时，仅返回 `{ status: "host_key_confirmation_required", host, port, key_type, sha256_fingerprint, known_hosts_line, steps? }` 并立即中止、不落盘 `known_hosts`；人类核对指纹后，调用方携带 `confirm_host_key: { host, port, key_type, sha256_fingerprint, known_hosts_line }` 再次调用，agent 复核一致后写入 `known_hosts` 并继续流水线。`progress?` 缺省 `false`；为 `true` 时，最终 Response 前仅向发起连接按序发送 `bootstrap_progress { request_id, bootstrap_id, step:u8 }`，其中 `request_id` 与原请求 wire bytes 完全相同，`step` 严格为 0–7（0 解析目标、1 核对主机密钥、2 探测平台、3 准备与投递安装器、4 调用安装/注册服务、5 交换信任锚、6 生成端点建议、7 自检端点与隐私）。进度只表示进入真实阶段；组合安装器在上传完成后被调用时进入 step 4。主机密钥确认可在 step 1 后终止，dry-run 在 step 2 后终止。进度帧与最终 `steps` 只含固定安全阶段摘要，绝不包含原始 stdout/stderr、指纹、主机或路径；不新增事件 topic。在 opt-in 任务未完成时，同连接只允许 `hosts.cancel_bootstrap`；省略 id 只取消本连接自己的任务，显式 id 仍按管理器语义，断连或有序关停请求普通取消与尽力回滚（关停为连接清理预留至多 30 s；已提交不撤销）。无新增轮询定时器或额外网络任务 |
@@ -409,22 +457,36 @@ added_at = 2026-12-01T12:00:00Z          # TOML 带时区日期时间，UTC
 | `display.set_vcp` | `{ edid_hash, code, value, host_id?, switch_cooldown_s?, force_resync? }` | `{ confirmed, active_video_owner?, readback_value? }` | 省略 `host_id` 按推导出的当前视频源路由；`force_resync = true` 时先重探测再切；`confirmed` 表示 3 s 内 `active_only` 读回确认生效 |
 | `display.ensure_capture_target` | `{ host_id, target: physical\|virtual }` | `{ target, display_id }` | 转发至目标主机的 `display.ensure_capture_target` |
 | `host.privacy_status` | `{ host_id }` | `{ host_id, privacy?, onsite_checklist: [string] }` | 目标必须是现有注册主机；通过已认证 Active 信道查询 § 1.5 同形 `privacy`，不可达、未实现或实时启用状态无效时省略 `privacy`（未知，不视为已授权）；身份变化导致配置不一致时返回 `invalid_params` 供重试。`onsite_checklist` 仅列按服务端检测结果生成的待处理项，不提供清单总项数或已完成项；空清单不证明全部通过。重新检测不修改主机或 OS 配置。主机不支持/不可达时依然返回检测项，不伪造已授权 |
-| `policy.list` | `{}` | `{ rules: [LocalPolicyRuleSummary] }` | 列出已加载的 `policies.toml` 规则及最近触发时间（RFC 3339）；`LocalPolicyRuleSummary = { id, trigger, actions_count, match_vid_pid?, coalesce_ms?, last_triggered_at?, enabled?: bool, actions?: [ddc_switch\|display_sleep\|display_wake\|custom_hook] }`，R5 实现返回 `enabled` / `actions`，旧 agent 可省略 |
+| `policy.list` | `{}` | `{ rules: [LocalPolicyRuleSummary] }` | 列出已加载的 `policies.toml` 规则及最近触发时间（RFC 3339）；`LocalPolicyRuleSummary = { id, trigger, actions_count, match_vid_pid?, coalesce_ms?, last_triggered_at?, enabled?: bool, actions?: [ddc_switch\|display_sleep\|display_wake\|custom_hook], action_specs?: [LocalPolicyActionSpec] }`。R5 实现返回 `enabled` / `actions`，R6 另返回完整 `action_specs`；旧 agent 可省略新增字段 |
 | `policy.set_enabled` | `{ id, enabled }` | `LocalPolicyRuleSummary` | 不存在的规则返回 `invalid_params`；原子更新既有 `policies.toml` 并热生效；失败保留原状态；同值幂等。启用任何 `display_sleep` 规则前必须实时验证所有熄屏目标的 `allow_remote_display_sleep = true`，未知或未授权返回 `not_supported`，禁用不需要远端连接。此操作不执行动作，也不替远端授权。禁用会阻止尚未开始的防抖 / 已选择执行；已经开始的 RPC 不回滚 |
 | `policy.check_enable` | `{ id }` | `{ id, allowed }` | 本地只读授权预检。不存在的规则返回 `invalid_params`；不存在熄屏目标的规则直接返回 `allowed=true`。含熄屏动作时，使用与 `policy.set_enabled` 相同的认证信道核验所有不同目标；任何一个缺少明确的 `allow_remote_display_sleep=true` 或整批核验超过 5 s，即返回 `allowed=false`。不执行策略、不写盘、不返回目标、配置或远端错误。预检结果不是授权凭证，从禁用切换为启用时必须重新核验。 |
+| `policy.validate` | `{ rule: LocalPolicyRuleSpec, original_id? }` | `{ valid: bool, errors: [string], requires_remote_sleep_auth: bool, remote_sleep_allowed?: bool }` | 只读校验，不写盘、不执行动作：校验 ID 唯一性（允许等于 `original_id`）、5 种触发器与条件、动作与目标存在性、`custom_hook` 的 `at_most_once`，并严禁远程锁屏。`original_id?` 提供时必须存在；省略表示新建。`requires_remote_sleep_auth` 仅在规则有效启用且含 `display_sleep` 时为 true；此时用与 `policy.set_enabled` 相同的只读实时核验填充 `remote_sleep_allowed`，未知 / 超时 / 未授权为 false。无需授权或本地校验失败时省略该字段 |
+| `policy.put` | `{ rule: LocalPolicyRuleSpec, original_id? }` | `LocalPolicyRuleSummary` | 按 `policy.validate` 校验；`original_id` 省略时新建，提供时更新既有规则。若规则有效启用且含 `display_sleep`，保存前必须重新实时核验全部目标 `allow_remote_display_sleep = true`，任一未知或未授权返回 `not_supported`，不得自动改成禁用态。通过后原子更新 `policies.toml` 并热生效；失败保留原状态。不执行动作、不替远端授权 |
+| `policy.delete` | `{ id }` | `{ deleted: bool }` | 删除既有规则、取消该规则待执行防抖、原子写回 `policies.toml` 并热生效；不存在时幂等返回 `deleted=false`，不写盘。已经开始的 RPC 不回滚 |
 | `policy.reload` | `{}` | `{ rules_loaded }` | 重新加载并校验 `policies.toml`；校验失败保留旧规则并返回错误 |
 | `trust.list` | `{}` | `{ clients: [{ spki_sha256, label, added_at }] }` | **仅本地可用**（agent 侧与 daemon 侧同形）；`added_at` 为 RFC 3339 文本 |
 | `trust.add_client` | `{ spki_sha256, label }` | `{ created }` | **仅本地可用**（daemon 侧写入语义见 § 3.4「信任库」；agent 侧返回 `not_supported`）：`spki_sha256` 先去首尾空白、转小写，须为 64 位十六进制；`label` 去首尾空白后不得为空，不超过 128 字节，不含控制字符；不合法回 `invalid_params`。同一 SPKI 已存在时只更新 `label`，`created = false` |
 | `trust.remove` | `{ spki_sha256 }` | `{ removed }` | **仅本地可用**（agent 侧移除锚定到该 SPKI 的主机，daemon 侧移除受信客户端并断开连接） |
-| `trust.pair_open` | `{ ttl_s? }` | — | R6（CPace）前返回 `not_supported` |
+| `trust.pair_open` | `{ ttl_s? }` | `{ code, ttl_s, expires_at_ms: u64, max_attempts: 3 }` | **daemon 本地 UDS 专用**，agent 返回 `not_supported`。`ttl_s` 缺省 120、范围 10..=300；生成并返回 8 字符规范配对码（只供本机显示，严禁日志 / 诊断），`expires_at_ms` 为 Unix 毫秒。已有打开窗口返回 `pair_busy`；远端 QUIC 一律拒绝 |
+| `trust.pair_close` | `{}` | `{ closed: bool }` | **daemon 本地 UDS 专用**，agent 返回 `not_supported`。关闭当前窗口与全部在途配对连接；无窗口时幂等返回 `closed=false` |
 | `stream.pair` | `{ host_id, timeout_s? }` | `{ paired, host_id, endpoint_id, client_name }` | 一次性自动配对（E5）：`timeout_s` 省略为 30，须满足 `1 ≤ timeout_s ≤ 30`。agent 在隔离的托管便携工作目录（含 `portable.dat`、`mdns=false`，不改动用户自身 `Moonlight.ini` 或注册表）生成 4 位 PIN（不入日志、不经 IPC 返回），以当前最优可达端点启动 `Moonlight.exe pair <ip> --pin <PIN>` 并经控制连接调用 `sunshine.pair_begin`；失败、超时或取消时调用 `sunshine.pair_cancel` 并按精确 PID 终止子进程 |
 | `stream.start` | `{ host_id, display_mode?: windowed\|borderless, resolution?, fps?, bitrate_kbps?, absolute_mouse?, monitor_id? }` | `{ host_id, state: idle\|pairing\|starting\|streaming\|failover\|stopping\|error, endpoint_id, addr, display_mode: windowed\|borderless, pid? }` | 启动独立顶层窗口串流（E4 / E6）：`display_mode` 缺省 `windowed`，`absolute_mouse` 缺省 `false`。agent 每次启动及切流前在按主机隔离的便携 `Moonlight.ini` 中写入 `mdns=false`、将目标主机的 `localaddress` 与 `manualaddress` 均改写为当前 Active 端点 IP、清空 `remoteaddress` / `ipv6address`（保留已配对 `srvcert`/`uuid`），在不修改 OS 路由表（规则 7）的前提下确保 moonlight-qt 严格连向选定端点；指定 `monitor_id` 时在窗口首次出现后执行一次性 `SetWindowPos` 移至目标屏（不建立跨进程 owner/parent 关系）。活动端点切换时 agent 按精确 PID 结束本地 moonlight-qt 并在新端点重新 `stream`（内部走 `/resume`），**严禁调用 `sunshine.end_session`** |
 | `stream.stop` | `{ host_id, end_remote_session? }` | `{ host_id, stopped, remote_ended }` | 停止串流：`end_remote_session` 缺省 `false`，仅按精确 PID 停止本地 moonlight-qt 进程；仅当用户显式请求结束远端会话并传 `end_remote_session = true` 时，才额外调用远端 `sunshine.end_session`（切流与显示器切换路径**严禁**传 `true`） |
 | `clipboard.status` | `{ host_id? }` | `{ items: [LocalClipboardState] }` | 查询剪贴板本地状态；省略 `host_id` 时返回各主机状态 |
-| `clipboard.settings` | `{ host_id, enabled?, text?, image? }` | `LocalClipboardState` | 按单台主机原子修改并持久化设置；`enabled?` / `text?` / `image?` 至少出现一个，全部省略回 `invalid_params`；主机不支持或范围不允许回 `not_supported` |
+| `clipboard.settings` | `{ host_id, enabled?, text?, image?, auto_fetch_files? }` | `LocalClipboardState` | 按单台主机原子修改并持久化设置；`enabled?` / `text?` / `image?` / `auto_fetch_files?` 至少出现一个，全部省略回 `invalid_params`；主机不支持或范围不允许回 `not_supported`。`auto_fetch_files = true` 仅允许 macOS 主机，Linux 返回 `not_supported` |
 | `clipboard.cancel` | `{ host_id }` | `{ cancelled }` | 停止该主机当前在途的剪贴板正文传输 |
-| `clipboard.pull` | — | — | 仅保留给 R6 文件按需拉取；R5 返回 `not_supported`。文本 / 图片正文按票据自动传输，不经本地 `clipboard.pull` |
+| `clipboard.pull` | `{ host_id, offer_id }` | `{ offer_id, status: pulling\|completed }` | 触发指定 Mac 主机待拉取文件 offer 的按需拉取；agent 从已有 `.part` 的已校验前缀计算 `offset` 并调用线协议 `clipboard.pull`，支持断点续传。已完成 offer 幂等返回 `completed`；offer 不存在 / 过期返回 `ticket_expired`，非 macOS 主机返回 `not_supported`。文本 / 图片不经此本地方法 |
 | `state.subscribe` | `{ topics: [hosts\|channels\|displays\|transfers\|clipboard\|health\|policies\|events] }` | `{ subscribed: [Topic] }` | 成功后立即推送首份 `state_snapshot`，随后推送所订主题的 `state_delta` |
+
+**R6 发现类型**：`LocalDiscoveredDevice = { spki_prefix, addrs: [LocalDiscoveredAddr], bound_host_id?, bound_host_label?, new_addrs: [LocalDiscoveredAddr] }`；`LocalDiscoveredAddr = { addr, runtime_kind: usb4_tb\|wired, egress_interface? }`。`spki_prefix` 为 16 位小写十六进制，`addr` 为合法 `IP:port`，`addrs` 去重后最多 32 项。`bound_host_id?` / `bound_host_label?` 仅在前缀恰好匹配一台已绑定主机时出现；若多个已绑定主机共享前缀，按未绑定处理，不猜测。`new_addrs` 是 `addrs` 中尚未存在于该主机端点表的子集。发现结果只是提示，信任仍必须由 CPace 或既有锚定验证。
+
+**CPace 主机写入语义**：完整 `server_spki_sha256` 已绑定到既有主机时，`hosts.pair_cpace` 幂等更新展示名并合并去重后的端点，不创建重复主机；此时省略 `host_id` 沿用既有配置 id，提供不同 id 返回 `invalid_params`。新主机使用请求的 `host_id?` 或 `host-<spki 前 16 位小写 hex>`，`os` 取 `pair_finish.os`，`pinned_spki_sha256` 取完整 SPKI 哈希，`ssh_bootstrap_target` 写空字符串。服务端业务拒绝（`pin_rejected` / `pair_locked` / `pair_window_closed`）通过结构化结果 `status = "rejected"` 携带 `code`、`remaining_attempts?` 与不含配对码的 `message`，不改动通用 `ResponseError` 信封形状。
+
+**R6 策略编辑类型**：`LocalPolicyRuleSpec = { id, trigger, enabled?, match_vid_pid?, coalesce_ms?, actions: [LocalPolicyActionSpec] }`；`LocalPolicyActionSpec = { type: ddc_switch\|display_sleep\|display_wake\|custom_hook, monitor_id?, target_host?, host?, name?, delivery? }`。
+- `id` 为 1..=64 字节安全 ASCII（`[a-zA-Z0-9_.-]`）；`trigger` 必须为 § 3.3 的 5 个值之一；`enabled?` 沿用配置缺省规则；`coalesce_ms?` 缺省 0、范围 `0..=3600000`；`actions` 为 1..=32 项。
+- `master_usb_arrived` 必须提供 `match_vid_pid`，去首尾空白并转大写后须精确匹配 `VID_[0-9A-F]{4}&PID_[0-9A-F]{4}`；其他触发器提供该字段时也须满足同一格式。
+- `ddc_switch` 必须且只能提供 `monitor_id` / `target_host`，二者对应已配置显示器与主机（`target_host = "master-windows"` 时表示本机保留目标），且该显示器具有目标主机输入；`display_sleep` / `display_wake` 必须且只能提供 `host`；`custom_hook` 必须且只能提供 `host` / `name` / `delivery`，`name` 为 1..=128 字节无控制字符，`delivery` 必须精确为 `at_most_once`。电源 / hook 动作的目标必须是已配置远端主机。
+- 位置无关的字段、未知动作类型、任何远程锁屏动作或把 `display_sleep` 解释为锁屏的规则均使 `valid=false`；`custom_hook` 不得用于锁屏用途，执行时若 hook 未注册仍按 `unknown_hook` 处理。`policy.validate` 不写盘；`policy.put` 必须重新执行相同校验，并在有效启用含 `display_sleep` 时重新实时核验远端授权。
 
 D1 按显示器的 `edid_hash` 跟踪已知视频源变化；只在引起本地串流挂起的同一块屏切回 `master-windows` 时恢复。主机移除或禁用时只停止本地进程，不结束远端会话。
 
@@ -436,17 +498,18 @@ D1 按显示器的 `edid_hash` 跟踪已知视频源变化；只在引起本地�
 
 首份 Moonlight 客户端身份落盘前串行配对；已存在的共享身份不得被后续配对改写。便携 `Moonlight.ini` 仅供子进程运行临时使用，不生成明文备份；配对完成落盘、串流退出、停止或关闭 agent 时清理托管目录中的 INI 和旧版遗留的 INI 备份，不接触用户的 Moonlight 配置。
 
-- **剪贴板本地状态类型**：`LocalClipboardState = {host_id, enabled, text, image, supported, recent:[LocalClipboardEntry]}`；`LocalClipboardEntry = {kind:text|image, direction:incoming|outgoing, timestamp_ms:u64, total_bytes:u64, hash_prefix?}`。`timestamp_ms` 为 Unix 毫秒；`hash_prefix` 为 8 位小写十六进制；`recent` 按时间新到旧排序、每台主机最多 8 条，只记录成功完成的传输，绝不记录被敏感格式过滤而压制的条目。
+- **剪贴板本地状态类型**：`LocalClipboardState = {host_id, enabled, text, image, supported, recent:[LocalClipboardEntry], auto_fetch_files?: bool, pending_files?: [LocalClipboardFileOffer]}`；`LocalClipboardEntry = {kind:text|image|file, direction:incoming|outgoing, timestamp_ms:u64, total_bytes:u64, hash_prefix?}`；`LocalClipboardFileOffer = { offer_id, direction:incoming|outgoing, timestamp_ms:u64, total_bytes:u64, file_count:u32, display_name, entries:[{name,size}], state:pending|pulling|completed|failed|expired, bytes_done?:u64 }`。`offer_id` 为 16 字节，`entries[].size` 为 u64，`file_count` 必须等于 `entries.len()`。`timestamp_ms` 为 Unix 毫秒；`hash_prefix` 为 8 位小写十六进制，文件条目省略该字段；`recent` 按时间新到旧排序、每台主机最多 8 条，只记录成功完成的传输，绝不记录被敏感格式过滤而压制的条目。R6 返回有效 `auto_fetch_files` 与 `pending_files`（可为空数组）；`pending_files` 每台主机最多 64 项、按时间新到旧排序，`entries` 为 1..=64 项，`bytes_done` 存在时满足 `0 ≤ bytes_done ≤ total_bytes`。`display_name` / `entries[].name` 只含净化后的展示名与元数据，不含本地绝对路径、正文、票据或敏感内容。
+- **新增可选字段的订阅兼容性**：`clipboard` 与 `policies` 的 `state_snapshot` / `state_delta` 自然携带上述 R6 可选字段；旧读取方按未知 key 忽略，新读取方把缺失视为空 / false。`policy.validate|put|delete|reload|set_enabled` 引起的规则变化推送 `policies` delta；`policy.put` 修改 id 时先发送旧 key 的 `remove`，再发送新 key 的 upsert。文件 offer 状态、`bytes_done` 与设置变化推送 `clipboard` delta，进度仍受下文每秒 10 次合并限制。
 - **订阅语义（保证不静默丢状态）**：
   - 先推送 `state_snapshot { seq, hosts, channels, displays, transfers, clipboard?, health, policies?, events? }`，各节载荷结构如下（均由 `ws-proto::local` 定义）：
     - `hosts`：`{ items: [LocalHostSummary] }`（含 R4 可选字段 `os_version?` / `sunshine?` / `stream?`）；对应 `state_delta` 为 `topic = "hosts"`、`key = host.id`、`value = LocalHostSummary`（`remove` 时省略 `value`）；
     - `channels`：`{ items: [LocalChannelSnapshot] }`，其中 `LocalChannelSnapshot = { host_id, state, active_endpoint_id?, standby_endpoint_id?, forced_endpoint_id?, active_kind?, rtt_ms? }`；对应 `state_delta` 为 `topic = "channels"`、`key = host_id`、`value = LocalChannelSnapshot`；
     - `displays`：`{ items: [LocalDisplayState] }`（含 R4 可选字段 `label?` / `inputs?`）；对应 `state_delta` 为 `topic = "displays"`、`key = "<host_id>:<edid_hash_or_connector>"`、`value = LocalDisplayState`。主机枚举成功后，旧键若不在新列表中（包括成功返回空列表）则发送 `remove`；本地配置删除或禁用主机也移除其键。暂时无法枚举某主机不是拔屏证据，不据此发送 `remove`；
-    - `transfers`：`{ items: [LocalTransferSummary] }`，其中 `LocalTransferSummary = { transfer_id, host_id, direction, bytes_done, total_bytes, status }`（R3 / R4 恒为空列表 `[]`；R5 剪贴板可填充有界进度元数据，但正文绝不进入 `transfers`，也不包含票据或原始敏感格式）；对应 `state_delta` 为 `topic = "transfers"`、`key = transfer_id`、`value = LocalTransferSummary`；
-    - `clipboard`：`{ items: [LocalClipboardState] }`，为可选节；对应 `state_delta` 为 `topic = "clipboard"`、`key = host_id`、`value = LocalClipboardState`，主机移除时发送 `remove`。旧版快照可以没有这一节；旧版读取方遇到它时按未知 key 忽略，新版读取方把缺失视为空；
+    - `transfers`：`{ items: [LocalTransferSummary] }`，其中 `LocalTransferSummary = { transfer_id, host_id, direction, bytes_done, total_bytes, status }`（R3 / R4 恒为空列表 `[]`；R5 文本 / 图片与 R6 文件剪贴板可填充有界进度元数据，但正文、路径、票据与原始敏感格式绝不进入 `transfers`）；对应 `state_delta` 为 `topic = "transfers"`、`key = transfer_id`、`value = LocalTransferSummary`；
+    - `clipboard`：`{ items: [LocalClipboardState] }`，为可选节；对应 `state_delta` 为 `topic = "clipboard"`、`key = host_id`、`value = LocalClipboardState`，主机移除时发送 `remove`。R6 的 `auto_fetch_files` / `pending_files` 与 `kind = file` 的 recent 条目按同一结构载荷。旧版快照可以没有这一节；旧版读取方遇到它时按未知 key 忽略，新版读取方把缺失视为空；
     - `health`：`{ items: [LocalHealthEntry] }`，其中 `LocalHealthEntry = { id, status: healthy\|degraded\|down, message?, lease?: none\|active\|expired, hostname?, os_version?, outlets?: { tb, wired, wifi } }`（`id` 为 `"agent"` 或 `<host_id>`；`hostname` / `os_version` / `outlets` 仅在 `id = "agent"` 时填充，供 `ws-ui` 展示本机名、系统版本与实时出口网卡状态）；对应 `state_delta` 为 `topic = "health"`、`key = id`、`value = LocalHealthEntry`；
-    - `policies`：`{ items: [LocalPolicyRuleSummary] }`，为可选节；对应 `state_delta` 为 `topic = "policies"`、`key = rule id`、`value = LocalPolicyRuleSummary`，重载后删除的规则发送 `remove`。旧版快照可以没有这一节；旧版读取方遇到它时按未知 key 忽略，新版读取方把缺失视为空；
-    - `events`：`{ items: [LocalEventEntry] }`，为可选节；`LocalEventEntry = { id: u64, timestamp_ms: u64, kind, host_id?, rule_id?, clipboard_kind?: text\|image, total_bytes?: u64 }`，`kind` 取 `channel_online\|channel_offline\|channel_switched\|display_changed\|clipboard_received\|clipboard_sent\|policy_triggered\|host_added\|config_rejected`。事件 `id` 由 agent 分配、非零且递增；快照按新到旧排序，最多 64 条，仅存于 agent 内存并可在 UI 重连后重放。对应 `state_delta` 为 `topic = "events"`、`key = 十进制 id`、`value = LocalEventEntry`；容量淘汰时同一 delta 先携带新事件 upsert，再携带被淘汰 id 的 remove。旧版快照可以没有这一节；旧版读取方遇到它时按未知 key 忽略，新版读取方把缺失视为空。`host_id` / `rule_id` 只能来自已配置 id，且仅当为 1–64 字节的安全可打印 ASCII（`[a-zA-Z0-9_.-]`）时展示；事件不得包含远端 SSH/stdout、错误文本、不受控日志名称、剪贴板正文、哈希或票据。`clipboard_kind` 与 `total_bytes` 只能来自实际完成且已记录的传输；敏感或失败条目绝不出现；
+    - `policies`：`{ items: [LocalPolicyRuleSummary] }`，为可选节；对应 `state_delta` 为 `topic = "policies"`、`key = rule id`、`value = LocalPolicyRuleSummary`，重载或编辑后删除的规则发送 `remove`。R6 的 `action_specs` 与 `master_lid_closed` 规则按同一结构载荷。旧版快照可以没有这一节；旧版读取方遇到它时按未知 key 忽略，新版读取方把缺失视为空；
+    - `events`：`{ items: [LocalEventEntry] }`，为可选节；`LocalEventEntry = { id: u64, timestamp_ms: u64, kind, host_id?, rule_id?, clipboard_kind?: text\|image\|file, total_bytes?: u64 }`，`kind` 取 `channel_online\|channel_offline\|channel_switched\|display_changed\|clipboard_received\|clipboard_sent\|policy_triggered\|host_added\|config_rejected`。事件 `id` 由 agent 分配、非零且递增；快照按新到旧排序，最多 64 条，仅存于 agent 内存并可在 UI 重连后重放。对应 `state_delta` 为 `topic = "events"`、`key = 十进制 id`、`value = LocalEventEntry`；容量淘汰时同一 delta 先携带新事件 upsert，再携带被淘汰 id 的 remove。旧版快照可以没有这一节；旧版读取方遇到它时按未知 key 忽略，新版读取方把缺失视为空。`host_id` / `rule_id` 只能来自已配置 id，且仅当为 1–64 字节的安全可打印 ASCII（`[a-zA-Z0-9_.-]`）时展示；事件不得包含远端 SSH/stdout、错误文本、不受控日志名称、剪贴板正文、哈希或票据。`clipboard_kind` 与 `total_bytes` 只能来自实际完成且已记录的传输；敏感或失败条目绝不出现；
   - 之后推送 `state_delta { seq, ops }`，每条 op 为 `{ topic, op: upsert|remove, key, value? }`；
   - 每个订阅者有一个有界队列（256）。溢出时丢弃积压的增量，发送 `resync_required`，然后重发快照；
   - 传输进度按传输合并，最多每秒推送 10 次。
