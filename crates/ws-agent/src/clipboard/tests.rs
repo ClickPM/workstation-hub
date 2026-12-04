@@ -544,6 +544,47 @@ async fn offer_captures_os_sequence_before_waiting_for_inner() {
 }
 
 #[tokio::test]
+async fn offer_rejects_lock_and_unlock_between_sequence_sample_and_inner() {
+    let (root, reg, coord, peer, session, instance) =
+        setup_file_test_coord("offer-cross-lock-epoch").await;
+    let weak = Arc::downgrade(&coord);
+    *coord.offer_before_inner_hook.lock().unwrap() = Some(Arc::new(move || {
+        let coord = weak.upgrade().expect("coordinator");
+        coord.on_session_locked();
+        coord.on_session_unlocked();
+    }));
+
+    coord.offer(
+        "mac".into(),
+        peer,
+        session,
+        instance,
+        file_offer(94, 1, "cross-lock-epoch.txt", 1),
+    );
+    *coord.offer_before_inner_hook.lock().unwrap() = None;
+
+    {
+        let inner = coord.inner.lock().unwrap();
+        assert!(!inner.session_locked);
+        assert_eq!(inner.lock_epoch, 1);
+        assert!(!inner.high_water.contains_key("mac"));
+        assert!(!inner.files.contains_key("mac"));
+        assert_eq!(
+            coord.lock_state.load(Ordering::Acquire) >> 1,
+            inner.lock_epoch
+        );
+    }
+    let mut rx = coord.jobs_rx.lock().unwrap().take().unwrap();
+    assert!(
+        rx.try_recv().is_err(),
+        "an offer crossing a lock epoch must never enqueue"
+    );
+
+    reg.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn offer_and_session_lock_are_strictly_ordered_and_locked_entry_is_rejected() {
     let (root, reg, coord, peer, session, instance) =
         setup_file_test_coord("offer-lock-ordering").await;

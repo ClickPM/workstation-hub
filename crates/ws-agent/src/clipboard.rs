@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -420,6 +420,8 @@ pub struct ClipboardCoordinator {
     registry: Arc<HostRegistry>,
     port: Option<ClipboardPort>,
     inner: Arc<StdMutex<Inner>>,
+    /// bit 0 为锁屏状态，高 63 位为 `Inner::lock_epoch`；供 offer 无锁入口快速拒绝并识别跨锁采样。
+    lock_state: AtomicU64,
     /// 当前在途任务 `(host_id, job lease)`；与 registry 租约相互独立。
     active: StdMutex<Option<(String, ClipboardLease)>>,
     /// 文件缓存操作门禁；锁屏磁盘清理等待在途写入退出后再执行。
@@ -487,6 +489,7 @@ impl ClipboardCoordinator {
                 session_locked: false,
                 lock_epoch: 0,
             })),
+            lock_state: AtomicU64::new(0),
             active: StdMutex::new(None),
             cache_lock: Arc::new(TokioMutex::new(())),
             jobs_tx,
@@ -548,11 +551,13 @@ impl ClipboardCoordinator {
         {
             let mut inner = self.inner.lock().expect("clipboard inner");
             inner.session_locked = true;
-            inner.lock_epoch = inner.lock_epoch.wrapping_add(1);
+            inner.lock_epoch = inner.lock_epoch.wrapping_add(1) & (u64::MAX >> 1);
             inner.files.clear();
             inner.recent.clear();
             inner.high_water.clear();
             inner.outbound_files.clear();
+            self.lock_state
+                .store((inner.lock_epoch << 1) | 1, Ordering::Release);
         }
         let root = self.registry.paths().clipboard_cache_dir();
         if let Ok(_guard) = self.cache_lock.try_lock() {
@@ -574,7 +579,10 @@ impl ClipboardCoordinator {
 
     /// Windows 解锁：恢复自动拉取与手动拉取；缓存仍保持锁屏时的空状态。
     pub fn on_session_unlocked(&self) {
-        self.inner.lock().expect("clipboard inner").session_locked = false;
+        let mut inner = self.inner.lock().expect("clipboard inner");
+        inner.session_locked = false;
+        self.lock_state
+            .store(inner.lock_epoch << 1, Ordering::Release);
     }
 
     /// 进程关停：失效当前任务租约（registry 租约由 `HostRegistry::shutdown` 失效）。
@@ -593,6 +601,11 @@ impl ClipboardCoordinator {
         instance: InstanceId,
         offer: ClipOffer,
     ) {
+        let entry_lock = self.lock_state.load(Ordering::Acquire);
+        if (entry_lock & 1) != 0 {
+            return;
+        }
+        let entry_epoch = entry_lock >> 1;
         // OS 序号必须在等待 Inner 之前采样：等待期间用户的新复制会使序号推进，
         // 后续应用据此放弃旧任务，绝不能把旧 offer 覆盖到新复制之上。
         // `ClipboardPort::sequence()` 只读取 Win32 sequence / mock atomic，不接触 Inner 或 lease。
@@ -614,7 +627,7 @@ impl ClipboardCoordinator {
         }
         // 锁屏检查、元数据校验与写入仍共享同一 Inner 临界区，保持锁屏排序原子性。
         let mut inner = self.inner.lock().expect("clipboard inner");
-        if inner.session_locked {
+        if inner.session_locked || inner.lock_epoch != entry_epoch {
             return;
         }
         #[cfg(test)]
