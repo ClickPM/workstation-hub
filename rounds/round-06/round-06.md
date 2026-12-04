@@ -133,4 +133,32 @@
 
 ## 本轮实测
 
-（待各批次与批次 5 实测后回填）
+- **环境与隔离基线**：工作树 `C:\Users\Click\.t3\worktrees\workstation-hub\round-06-494010fa4fd1fee0`（分支 `round-06`，基线 `main = 8bb63298bdf93bc577ac0fe86a0b24c35478277e`）；ROG Rust 隔离 `CARGO_TARGET_DIR=D:\target-r6`；`client-odin/vendor/imgui` 按 `scripts/fetch-imgui.sh` 拉取 `odin-imgui @ 5402a803e04966bbaf1c3a4632ed44e1a59f9af8`。
+- **4A 画板收口基线与 4B UI 铁律核验**：
+  - 4A 固定样例收口提交 SHA：`173df514c7be103f302305ac3e2e3839ecff0859`。
+  - 4B 核验 `git diff 173df514c7be103f302305ac3e2e3839ecff0859..638e5ab -- client-odin/ui/theme.odin` 为 0 行；`client-odin/ui/` 仅改动数据绑定与交互回调，未改动布局尺寸与主题 token。
+  - 抓图产出（gitignored `client-odin/out/diagnostics/r6-4a-captures/`）：画板 01/02/03/06/07/08 浅/深色与画板 07/08 窄窗口共 12 张非空 PNG，目视确认无重复图标文案、无截断、可纵向滚动。
+- **ROG 全量门禁与 Odin 构建/测试**：
+  - `CARGO_TARGET_DIR=D:\target-r6` 下 `"C:\Program Files\Git\bin\bash.exe" scripts/validate.sh`：**7/7 全通过**（`fmt` / `clippy -D warnings` / `cargo test --workspace --locked` 共 **443+ passed, 0 failed** / `cargo deny check` ok / `unsafe` 位置门 / `forbid(unsafe_code)` 门 / 画板索引一致性）。
+  - `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./client-odin/build.ps1` 普通与 `-Diagnostics` 均 **0 warnings / 0 errors**；静态 CRT 校验 ImGui 库指令为 `LIBCMT`，两 exe 均无 `MSVCRT`/`VCRUNTIME`/`UCRT` DLL 导入。
+  - `odin test client-odin/ipc -collection:wsui_deps=client-odin/out/odin`：**50/50 通过，0 内存泄漏**。
+  - `odin test client-odin/ui -collection:wsui_deps=client-odin/out/odin`：**12/12 通过，0 内存泄漏**。
+  - `ws-ui.exe --mock --smoke-recovery`：**10/10 通过**（exit 0，句柄稳定 1062，private 约 83.4 → 87.2 MB）。
+- **Mac mini 隔离跨平台门禁（`/tmp/ws-r6-verify`，`CARGO_TARGET_DIR=/tmp/ws-r6-target`，测后清理源码目录）**：
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`：**0 warnings 通过**。
+  - `cargo test --workspace --locked`：**606+ passed / 0 failed**（含 `ws-daemon` 212 + dispatch 16、`ws-cli` 10、`ws-core`、`ws-proto`、`ws-agent`）。
+- **ROG ↔ Mac mini 双机隔离实测（ROG `--root D:\target-r6\e2e-r6-live --pipe-suffix r6live` ↔ Mac mini `/private/tmp/ws-r6-e2e-live` 端口 `17447`，`mdns_interfaces = ["bridge0"]`）**：
+  - 真机排雷记录：首次实测发现三处真实 OS 网络栈坑并当场修复回归——① Windows 客户端需设 `IP_MULTICAST_IF`；② macOS `bridge0` 设 `IP_BOUND_IF` 会吞入站组播，改为 `SO_REUSEADDR + SO_REUSEPORT + bind(0.0.0.0:5353)` + 基于接口子网掩码的源 IP 白名单过滤；③ macOS 同接口多 IPv4 重复 `join_multicast_v4` 报 `EADDRINUSE (48)`，改为单接口单次入组。
+  - 修复后真机 `ws.exe --pipe-suffix r6live discover --timeout 2500` 输出：
+    ```text
+    110dee33998190d8 bound=unbound
+      10.0.0.2:17447 Usb4Tb 以太网 4
+      192.168.100.169:17447 Usb4Tb 以太网 4
+    ```
+    与 Mac 隔离实例 `spki_sha256 110dee33998190d843b2875f...` 精确匹配；Windows 防火墙 `ws-agent` 规则数 `before=0 after=0`（无弹窗、无管理员步骤）。
+  - Mac UDS `ws pair open --ttl 120` 格式校验通过（8 字符 `XXXX-XXXX`，不打印原文）、重复打开返回 `pair_busy`、`ws pair close` 返回 `closed true`；ROG `ws policy list` / `reload` 正常。
+  - 空闲资源实测（规则 12）：ROG `ws-agent` `WorkingSet64` = `20.9–22.3 MB`（≤ 30 MB）；Mac `ws-daemon` `ps -o rss` = `68,528–68,736 KiB`（≈ `67.1 MB` ≤ 80 MB）。
+  - 隔离与清理核验：测试进程均按精确 PID 终止，临时目录清理完毕，测后 `lsof -nP -iUDP:17447` 无监听，生产 `7443` 全程保持 PID `1257` 未受影响。
+- **待现场批次（需真人在双机桌面前完成，不把未做当通过）**：
+  - Win ↔ Mac 桌面资源管理器 / Finder 原生 `CF_HDROP` / `public.file-url` 真实文件复制粘贴、大文件断点续传中断恢复、`Zone.Identifier` / `com.apple.quarantine` 实机右键/属性检查及真机锁屏清空验证；
+  - 真实桌面 `ws-ui.exe` 画板 07/08 交互点击与跨机 CPace 完整 UI 联调体验确认。
