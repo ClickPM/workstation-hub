@@ -161,6 +161,31 @@
   26. `[P2]` 目标机实测缺 Linux 平台与部分项 → **采纳/拆分** → 已补齐 Arch Linux 130（`clippy -D warnings` + 588 passed）与 Mac mini `IP_RECVIF` + `SIGTERM` 0 秒优雅停机真机实测；需真人桌面前操作的原生文件复制粘贴与 UI 点击继续诚实保留在「待现场批次」。
   27. `[P2]` `match_vid_pid` 未按契约去空白转大写归一化 → **采纳** → 先 `trim().to_ascii_uppercase()` 再校验并写入规则。
 
+### 第 2 轮（全量 `main...HEAD`，基线 `69bcac5`，2026-12-04）
+
+- **执行器与只读核验**：`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`），任务书 `.review/runs/20261204-162036-80-review.prompt.md`；审查前后核验 `HEAD = 69bcac511a7c7d83217b3399eb033597aba2544c`、`git status --porcelain` 均为空。
+- **结论**：`findings: 20（high 17 / P2 3 / P3 0）` — 经主控逐条校准，采纳整改 19 条（#1–#19），#20（需真人在双机桌面前操作的交互验收）按 R5 惯例诚实保留在「待现场批次」，整改提交 `b09e716`（R2-B Odin）与 `c784418`（R2-A Rust + `02` § 1.2 契约）：
+  1. `[high]` CPace 超时导致磁盘 `trust.toml` 与运行时 `TrustStore` 分裂 → **采纳** → 原子写盘与内存 `TrustStore` 刷新在独立不可取消任务中顺序执行，外层超时仅终止等待响应，补超时不取消提交回归测试。
+  2. `[high]` 配对连接挤占受信连接全局配额 → **采纳** → 同步更新 `02` § 1.2，入站 QUIC 设 `max_connections + pair_headroom`（默认 `64 + 4`）并对 `connecting.await` 施加 `hello_timeout`，ALPN 识别后由独立的受信 `trusted_slots`（64）与配对信号量（4）分别记账，补双向配额隔离回归测试。
+  3. `[high]` 第 3 次失败仅关当前连接，同窗其余在途连接未关闭 → **采纳** → 失败计数归零时复用按 `window_id` 关连接逻辑立即关闭同窗其余在途连接，仅保留当前连接发送 `pair_locked`，补并发回归测试。
+  4. `[high]` 普通连接失败被误映射为 `PinnedKeyMismatch` 截断多地址回退 → **采纳** → `PairServerCertVerifier` 仅在 SPKI 前缀实际不符时置位标志，其他传输/ALPN 故障允许继续回退下一候选地址，补正/负向回归测试。
+  5. `[high]` CPace 密钥派生与契约声明不一致（误引 RFC 9807 且 `AD` 未入 `ISK`）→ **采纳** → `02` § 1.2 与 `crates/ws-core/src/cpace.rs` 严格对齐 `draft-irtf-cfrg-cpace-18`（2026-02）`CPaceRistretto255` Initiator-Responder 模式（`G.DSI = b"CPaceRistretto255"`、`G.DSI_ISK = b"CPaceRistretto255_ISK"`、`ADa`/`ADb` 参与 `transcript_ir`、64 字节 `ISK` 再经 BLAKE3 派生 32 字节确认密钥），并嵌入官方 Appendix B.3 完整端到端标准测试向量与 `ADa`/`ADb`/`CI`/`sid` 篡改负向测试。
+  6. `[high]` Mac 按序号放行续传未核对同一 `offer_id` 与元数据 → **采纳** → 记录完整 offer 身份（`seq`/`offer_id`/`total_bytes`/净化 `entries`），不匹配时在建目录与发票前直接拒绝。
+  7. `[high]` Windows 缓存路径仅按 `offer_id` 隔离，跨主机可混用 `.part` 前缀 → **采纳** → 目录按 `clip-cache/<host_spki_sha256>/<offer_id>/` 隔离并核对元数据标记，无法证明同源同元数据时重置从 0 续传。
+  8. `[high]` Mac 未发布到剪贴板的文件被 `is_complete` 误判为已完成 → **采纳** → 显式记录已发布 `offer_id`，`publish_files` 失败或被 `changeCount` 拒绝时不标完成并清理未发布产物以允许重试。
+  9. `[high]` Windows 缓存初始化失败把文件条目永久留在 `Pulling` → **采纳** → 进入 `Pulling` 后的所有早期错误出口统一落终态并推送 `clipboard` delta。
+  10. `[high]` Windows 对已过期 offer 仍返回 `pulling` 且吞掉远端 `ticket_expired` → **采纳** → 跟踪本地过期截止直接返回 `ticket_expired`；显式识别远端 `ErrorCode::TicketExpired` 并置非可重试 `Expired`。
+  11. `[high]` Mac 文件剪贴板缺近期写入元数据指纹防回环 → **采纳** → 在 Mac 文件发布与采样两侧接入净化文件元数据 BLAKE3 指纹（不读正文）至 `recent` 抑制窗口。
+  12. `[high]` 文件流在 Tokio 工作线程同步执行磁盘 I/O 阻塞超时取消 → **采纳** → 发送读片与接收写盘/刷盘/重命名下沉 `spawn_blocking` 并在每步复核截止与取消。
+  13. `[high]` mDNS 扫描外层截止丢弃已收到的合法响应 → **采纳** → 外层与内层共享单一绝对 `Instant` 截止，到期交回已聚合响应。
+  14. `[high]` 仅按单主机 64 KiB 限制文件元数据，多主机总快照仍可超 1 MiB → **采纳** → `state_snapshot` 对全主机 `pending_files` 施加全局编码预算（≤ 256 KiB）并按确定性顺序裁剪。
+  15. `[high]` 概览页“新建规则”被同帧页面进入回调覆盖为第一条既有规则 → **采纳** → `live_policy_editor_open` 保留 `dirty` 新草稿，不再从规则列表回填覆盖。
+  16. `[high]` 策略编辑期间 `resync_required` 丢弃未保存草稿并留下分裂表单 → **采纳** → 区分订阅缓存与未提交草稿；新快照到达后无草稿则重初始化，有草稿则核对目标（远端删除则安全保留草稿降级为新建并提示）。
+  17. `[high]` 多个待拉取文件行共用 ImGui `PushIDInt(750)` 与 `##clip-file-pull` → **采纳** → 按 `行号 + offer_id` 唯一化控件 ID，无 `offer_id` 历史行不生成可操作按钮。
+  18. `[P2]` mDNS 跨报文与跨接口聚合无总前缀数上限 → **采纳** → 在收包聚合与跨接口合并两处均设 `64` 前缀上限（单前缀地址上限 `32`）。
+  19. `[P2]` `CF_HDROP` 要求双 NUL 恰好在 `GlobalSize` 结尾 → **采纳** → 遇首个双 NUL 即结束列表，兼容 Windows `GlobalAlloc` 尾部填充并继续拒绝缺终止符/截断。
+  20. `[P2]` 原生文件剪贴板与画板 07/08 真实桌面交互仍缺目标机验收 → **保留待现场** → 涉及人类桌面资源管理器/Finder 复制粘贴、系统锁屏与真机界面点击（且严禁无人值守修改用户剪贴板/生产状态），按 R5 惯例保留在下方「待现场批次」，不把未做当通过。
+
 ## 失败处理
 
 同一验收项针对性整改后连续 2 次验证仍不过 → 写 `rounds/round-06/BLOCKED.md` 停下呼人，禁止放宽验收标准。
@@ -197,6 +222,10 @@
   - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**460 passed / 0 failed**）；`odin test client-odin/ipc` **55/55 通过（0 泄漏）**；`odin test client-odin/ui` **15/15 通过（0 泄漏）**；`client-odin/build.ps1` 普通与 `-Diagnostics` 均 **0 warnings / 0 errors**；`--mock --smoke-recovery` **10/10 通过**；`client-odin/ui/theme.odin` 相对 4A 收口 SHA `173df51` 为 **0 行 diff**。
   - **Mac mini (macOS)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**624 passed / 0 failed**（`ws-daemon` 218 + dispatch 16）；真机隔离复测（端口 `17447`，`mdns_interfaces = ["bridge0"]`）：`mDNS responder bound by kernel if_index interface=17 bound=true`，ROG `ws.exe discover` 精准发现 `b659f44068fda816` 双端点（`10.0.0.2:17447` / `192.168.100.169:17447`），`SIGTERM` 优雅停机 `GRACEFUL_EXIT_RC=0 ELAPSED_S=0`，生产 `7443` 全程保持 PID `1257`。
   - **Arch Linux 130 (Linux x86_64)**：`ssh 130` 隔离目录 `/tmp/ws-r6-linux-verify`（`CARGO_TARGET_DIR=/tmp/ws-r6-linux-target`，测后清理源码目录，未触碰生产 `7443`）：`rustc 1.98.1`，`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**588 passed / 0 failed**（`ws-daemon` 183 + dispatch 15，含 Linux `IP_PKTINFO` mDNS、CPace、UDS 配对窗口与 `AsyncFd` 停机测试）。
+- **第 2 轮审查整改后三平台全量复测（2026-12-04，提交 `b09e716` / `c784418`）**：
+  - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**476 passed / 0 failed**）；`odin test client-odin/ipc` **59/59 通过（0 泄漏）**；`odin test client-odin/ui` **16/16 通过（0 泄漏）**；`client-odin/build.ps1` 普通与 `-Diagnostics` 均 **0 warnings / 0 errors**；Diagnostics smoke **10/10 通过**；`client-odin/ui/theme.odin` 相对 4A 收口 SHA `173df51` 为 **0 行 diff**。
+  - **Mac mini (macOS)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**640 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
+  - **Arch Linux 130 (Linux x86_64)**：隔离目录 `cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告，**601 passed / 0 failed**（测后清理临时源码目录，未触碰生产 `7443`）。
 - **待现场批次（需真人在双机桌面前完成，不把未做当通过）**：
   - Win ↔ Mac 桌面资源管理器 / Finder 原生 `CF_HDROP` / `public.file-url` 真实文件复制粘贴、大文件断点续传中断恢复、`Zone.Identifier` / `com.apple.quarantine` 实机右键/属性检查及真机锁屏清空验证；
   - 真实桌面 `ws-ui.exe` 画板 07/08 交互点击与跨机 CPace 完整 UI 联调体验确认。
