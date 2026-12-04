@@ -768,20 +768,10 @@ pub fn spawn_mdns_responder(
         socket
             .set_multicast_if_v4(&interface.local_ip)
             .map_err(|err| MdnsError::Io(err.to_string()))?;
-        let join_addrs = if interface.allowed_subnets.is_empty() {
-            BTreeSet::from([interface.local_ip])
-        } else {
-            interface
-                .allowed_subnets
-                .iter()
-                .map(|(ip, _)| *ip)
-                .collect()
-        };
-        for ip in join_addrs {
-            socket
-                .join_multicast_v4(&MDNS_GROUP, &ip)
-                .map_err(|err| MdnsError::Io(err.to_string()))?;
-        }
+        // 同一接口的所有 IPv4 共享一次组播成员关系；子网白名单与发布地址仍保留全部配置。
+        socket
+            .join_multicast_v4(&MDNS_GROUP, &interface.local_ip)
+            .map_err(|err| MdnsError::Io(err.to_string()))?;
         let std: StdUdpSocket = socket.into();
         let socket = UdpSocket::from_std(std).map_err(|err| MdnsError::Io(err.to_string()))?;
         sockets.push((
