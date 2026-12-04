@@ -1,6 +1,6 @@
 # Round 06 — M3：mDNS 发现与 CPace 配对、Win ↔ Mac 文件剪贴板、环境策略编辑器与完整画板收尾
 
-> 状态：已完成开发、跨平台无人验证与 14 轮独立只读审查收口（末轮 `findings: 0`，2026-12-05，待所有者裁定合并 `main` 与完成待现场验收）　里程碑：M3　分支：`round-06`　基线：`main` = `8bb63298bdf93bc577ac0fe86a0b24c35478277e`　工作树：`C:\Users\Click\.t3\worktrees\workstation-hub\round-06-494010fa4fd1fee0`
+> 状态：已完成开发、跨平台无人验证、14 轮独立只读审查收口并合并 `main`（末轮 `findings: 0`，`--no-ff` 合并提交 `336668e`，2026-12-05；待现场验收与推送）　里程碑：M3　分支：`round-06` → `main` (`336668e`)　基线：`main` = `8bb63298bdf93bc577ac0fe86a0b24c35478277e`
 
 ## 角色（所有者 2026-12-04 指定）
 
