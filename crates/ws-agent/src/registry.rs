@@ -3058,6 +3058,8 @@ mod tests {
             enabled: true,
             text: false,
             image: true,
+            auto_fetch_files: false,
+            auto_fetch_max_bytes: 8_388_608,
         };
         let file = HostsFile {
             hosts: vec![initial],
@@ -3088,6 +3090,8 @@ mod tests {
                 enabled: true,
                 text: false,
                 image: true,
+                auto_fetch_files: false,
+                auto_fetch_max_bytes: 8_388_608,
             }
         );
 
@@ -3109,6 +3113,8 @@ mod tests {
             enabled: true,
             text: true,
             image: true,
+            auto_fetch_files: false,
+            auto_fetch_max_bytes: 8_388_608,
         };
         host
     }
@@ -3236,6 +3242,7 @@ mod tests {
             enabled: None,
             text: None,
             image: Some(false),
+            auto_fetch_files: None,
         })
         .await
         .unwrap();
@@ -3304,6 +3311,7 @@ mod tests {
             enabled: None,
             text: Some(false),
             image: None,
+            auto_fetch_files: None,
         })
         .await
         .unwrap();
@@ -3384,6 +3392,7 @@ mod tests {
             enabled: Some(false),
             text: None,
             image: None,
+            auto_fetch_files: None,
         })
         .await
         .unwrap();

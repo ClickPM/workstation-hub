@@ -142,14 +142,14 @@ mod daemon {
         encode_raw,
     };
     use ws_proto::local::{
-        LocalClipboardCancelParams, LocalClipboardCancelResult, LocalClipboardSettingsParams,
-        LocalClipboardStatusParams, LocalClipboardStatusResult,
+        LocalClipboardCancelParams, LocalClipboardCancelResult, LocalClipboardEntryKind,
+        LocalClipboardSettingsParams, LocalClipboardStatusParams, LocalClipboardStatusResult,
     };
     use ws_proto::wire::Capability;
     use ws_proto::wire::event::{EventBody, HealthStatus};
     use ws_proto::wire::rpc::{
-        ClipboardKind, Delivery, EnsureCaptureTargetResult, HostInfoParams, RpcCall, RpcResult,
-        SunshineStatus, SunshineStatusParams, VcpValue, WireError,
+        Delivery, EnsureCaptureTargetResult, HostInfoParams, RpcCall, RpcResult, SunshineStatus,
+        SunshineStatusParams, VcpValue, WireError,
     };
 
     fn wire_err(code: ErrorCode, msg: impl Into<String>) -> WireError {
@@ -381,7 +381,7 @@ mod daemon {
             kind: LocalEventKind,
             host_id: Option<&str>,
             rule_id: Option<&str>,
-            clip: Option<(ClipboardKind, u64)>,
+            clip: Option<(LocalClipboardEntryKind, u64)>,
         ) {
             let mut state = self.inner.lock().expect("local state feed");
             let id = state.seq + 1;
@@ -4173,6 +4173,7 @@ actions = [{ host = "mac", type = "display_wake" }]
                     enabled: Some(false),
                     text: None,
                     image: None,
+                    auto_fetch_files: None,
                 })
                 .await
                 .unwrap();

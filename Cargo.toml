@@ -33,6 +33,11 @@ toml = { version = "=1.2.2" }
 thiserror = { version = "=2.0.21" }
 blake3 = "1.8"
 png = "0.18"
+socket2 = "=0.6.5"
+curve25519-dalek = { version = "=5.1.0", default-features = true }
+unicode-normalization = "=0.1.26"
+subtle = "=2.6.1"
+zeroize = { version = "=1.9.2", features = ["alloc"] }
 
 [workspace.lints.clippy]
 # 规则 6：每处 unsafe 带 // SAFETY:

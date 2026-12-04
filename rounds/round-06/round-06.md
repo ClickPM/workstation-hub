@@ -39,7 +39,8 @@
 |---|---|---|---|
 | `socket2` | `MIT OR Apache-2.0` | 已在 `Cargo.lock` 中；RFC 6762 § 6.7 legacy 单播 mDNS 查询与服务端按接口组播绑定 | `ws-core` |
 | `curve25519-dalek` | `BSD-3-Clause` | RFC 9807 CPace-Ristretto255-SHA512 群运算与哈希到曲线，支持纯安全 API | `ws-core` |
-| `unicode-normalization` | `MIT OR Apache-2.0` | 文件剪贴板跨 NTFS/APFS 的 Unicode NFC/NFD 冲突检测与文件名净化 | `ws-core` |
+| `unicode-normalization` | `(MIT OR Apache-2.0) AND Unicode-3.0` | 文件剪贴板跨 NTFS/APFS 的 Unicode NFC/NFD 冲突检测与文件名净化 | `ws-core` |
+| `winapi-util` | `Unlicense OR MIT` | Windows 安全封装 `GetFileInformationByHandle`，在 `ws-core` 保持 `forbid(unsafe_code)` 的同时拒绝硬链接 | `ws-core`（仅 Windows） |
 
 全部直接与传递依赖均受 `cargo deny check` 门禁验证。`ws-ui` 不引入任何 Dear ImGui 之外的第三方 UI 库。
 

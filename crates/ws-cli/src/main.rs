@@ -234,6 +234,7 @@ fn parse_clipboard(args: &[String]) -> Result<Command, String> {
                     enabled,
                     text,
                     image,
+                    auto_fetch_files: None,
                 },
             ))
         }
@@ -928,7 +929,7 @@ fn format_clipboard_status(
     res: &ws_proto::local::LocalClipboardStatusResult,
     recent_only: bool,
 ) -> String {
-    use ws_proto::wire::rpc::ClipboardKind;
+    use ws_proto::local::LocalClipboardEntryKind;
     let mut out = String::new();
     for item in &res.items {
         if !recent_only {
@@ -939,9 +940,10 @@ fn format_clipboard_status(
         }
         for entry in &item.recent {
             let kind = match entry.kind {
-                ClipboardKind::Text => "text",
-                ClipboardKind::Image => "image",
-                _ => "other",
+                LocalClipboardEntryKind::Text => "text",
+                LocalClipboardEntryKind::Image => "image",
+                LocalClipboardEntryKind::File => "file",
+                LocalClipboardEntryKind::Unknown => "other",
             };
             let direction = match entry.direction {
                 ws_proto::local::ClipboardDirection::Incoming => "incoming",
@@ -1907,6 +1909,7 @@ mod tests {
                 enabled: Some(true),
                 text: Some(false),
                 image: None,
+                auto_fetch_files: None,
             })
         );
     }
@@ -1951,12 +1954,14 @@ mod tests {
                 image: false,
                 supported: true,
                 recent: vec![ws_proto::local::LocalClipboardEntry {
-                    kind: ws_proto::wire::rpc::ClipboardKind::Text,
+                    kind: ws_proto::local::LocalClipboardEntryKind::Text,
                     direction: ws_proto::local::ClipboardDirection::Outgoing,
                     timestamp_ms: 1_700_000_000_000,
                     total_bytes: 42,
                     hash_prefix: Some("deadbeef".into()),
                 }],
+                auto_fetch_files: None,
+                pending_files: None,
             }],
         };
         let status_out = format_clipboard_status(&res, false);

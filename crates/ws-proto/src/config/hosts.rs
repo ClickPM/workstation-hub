@@ -137,6 +137,10 @@ pub struct HostClipboardConfig {
     pub text: bool,
     /// 是否同步图片；默认开启。
     pub image: bool,
+    /// 是否自动拉取小文件；默认关闭，仅 macOS 主机可启用。
+    pub auto_fetch_files: bool,
+    /// 自动拉取单项与总量上限（1..=8 MiB）。
+    pub auto_fetch_max_bytes: u64,
 }
 
 impl Default for HostClipboardConfig {
@@ -145,6 +149,8 @@ impl Default for HostClipboardConfig {
             enabled: false,
             text: true,
             image: true,
+            auto_fetch_files: false,
+            auto_fetch_max_bytes: 8_388_608,
         }
     }
 }
@@ -211,6 +217,18 @@ impl HostsFile {
                 errors.push(invalid(
                     format!("{hp}.clipboard.enabled"),
                     "clipboard is macOS-only",
+                ));
+            }
+            if host.clipboard.auto_fetch_files && host.os != Os::Macos {
+                errors.push(invalid(
+                    format!("{hp}.clipboard.auto_fetch_files"),
+                    "automatic file fetch is macOS-only",
+                ));
+            }
+            if !(1..=8_388_608).contains(&host.clipboard.auto_fetch_max_bytes) {
+                errors.push(invalid(
+                    format!("{hp}.clipboard.auto_fetch_max_bytes"),
+                    "must be in 1..=8388608",
                 ));
             }
             if host.ssh_bootstrap_target.starts_with('-') {

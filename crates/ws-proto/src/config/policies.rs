@@ -16,6 +16,8 @@ pub enum Trigger {
     MasterSessionUnlocked,
     /// 主控会话锁定。
     MasterSessionLocked,
+    /// 主控合盖（Win32 GUID_LIDSWITCH_STATE_CHANGE）。
+    MasterLidClosed,
 }
 
 /// 策略中的投递语义。

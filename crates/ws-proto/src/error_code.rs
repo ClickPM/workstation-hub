@@ -39,8 +39,12 @@ wire_enum! {
         PinRejected = "pin_rejected",
         /// `pair_begin` 被 `sunshine.pair_cancel` 取消。
         PairCancelled = "pair_cancelled",
-        /// 已有另一个在途的 `pair_begin`。
+        /// 已有另一个在途的 `pair_begin` 或已打开 CPace 配对窗口。
         PairBusy = "pair_busy",
+        /// CPace 配对连续失败 3 次，当前窗口已锁定关闭。
+        PairLocked = "pair_locked",
+        /// CPace 配对窗口已成功、过期或被手动关闭。
+        PairWindowClosed = "pair_window_closed",
         /// 一次性传输 ticket 已过期或无效。
         TicketExpired = "ticket_expired",
         /// 操作超时。

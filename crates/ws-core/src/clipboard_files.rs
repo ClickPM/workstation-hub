@@ -1,0 +1,856 @@
+//! R6 文件剪贴板路径净化、连续 `.part` 前缀与跨文件分片原语。
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
+use ws_proto::clipboard::{MAX_CHUNK_BYTES, MAX_FILE_ENTRIES, MAX_FILE_TOTAL_BYTES};
+use ws_proto::wire::rpc::ClipEntry;
+
+/// 文件剪贴板错误；诊断文本不包含路径或内容。
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ClipboardFileError {
+    /// 文件名非法。
+    #[error("invalid clipboard file name")]
+    InvalidName,
+    /// 同批名称冲突或 entries 非法。
+    #[error("invalid clipboard file batch")]
+    InvalidBatch,
+    /// 完整路径超过平台上限。
+    #[error("clipboard file path is too long")]
+    PathTooLong,
+    /// 缓存路径不是安全普通目录。
+    #[error("unsafe clipboard cache path")]
+    UnsafePath,
+    /// 请求偏移不是连续已校验前缀。
+    #[error("invalid clipboard resume offset")]
+    InvalidOffset,
+    /// 分片或总长度不符。
+    #[error("clipboard file stream integrity check failed")]
+    Integrity,
+    /// 本地文件 I/O 失败。
+    #[error("clipboard file I/O failed: {0}")]
+    Io(String),
+}
+
+fn io_error(error: io::Error) -> ClipboardFileError {
+    ClipboardFileError::Io(error.to_string())
+}
+
+/// 净化单个文件名；不静默重命名，NFC 仅用于同批冲突检测。
+pub fn sanitize_file_name(name: &str) -> Result<(), ClipboardFileError> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(ClipboardFileError::InvalidName);
+    }
+    if name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+        || name.ends_with('.')
+        || name.ends_with(' ')
+    {
+        return Err(ClipboardFileError::InvalidName);
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.starts_with("COM") && matches!(&stem.as_bytes()[3..], [b'1'..=b'9']))
+        || (stem.starts_with("LPT") && matches!(&stem.as_bytes()[3..], [b'1'..=b'9']))
+        || matches!(
+            stem.as_str(),
+            "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³"
+        );
+    if reserved {
+        return Err(ClipboardFileError::InvalidName);
+    }
+    Ok(())
+}
+
+fn conflict_key(name: &str) -> String {
+    name.nfc().collect::<String>().to_lowercase()
+}
+
+/// 校验同批名称冲突；大小写或 NFC/NFD 变体整批拒绝。
+pub fn validate_batch_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), ClipboardFileError> {
+    let mut seen = std::collections::HashSet::new();
+    for name in names {
+        sanitize_file_name(name)?;
+        if !seen.insert(conflict_key(name)) {
+            return Err(ClipboardFileError::InvalidBatch);
+        }
+    }
+    Ok(())
+}
+
+/// 校验 entries 数量、名称冲突与完整 `.part` 路径长度。
+pub fn validate_file_batch(
+    entries: &[ClipEntry],
+    offer_dir: &Path,
+    max_path: usize,
+) -> Result<(), ClipboardFileError> {
+    if entries.is_empty() || entries.len() > MAX_FILE_ENTRIES {
+        return Err(ClipboardFileError::InvalidBatch);
+    }
+    validate_batch_names(entries.iter().map(|entry| entry.name.as_str()))?;
+    let total = entries
+        .iter()
+        .try_fold(0u64, |sum, entry| sum.checked_add(entry.size))
+        .filter(|value| *value <= MAX_FILE_TOTAL_BYTES)
+        .ok_or(ClipboardFileError::InvalidBatch)?;
+    if total > MAX_FILE_TOTAL_BYTES {
+        return Err(ClipboardFileError::InvalidBatch);
+    }
+    for entry in entries {
+        let part = offer_dir.join(format!("{}.part", entry.name));
+        let len = path_units(&part);
+        if len > max_path {
+            return Err(ClipboardFileError::PathTooLong);
+        }
+    }
+    Ok(())
+}
+
+fn path_units(path: &Path) -> usize {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().count()
+    }
+    #[cfg(not(windows))]
+    {
+        path.as_os_str().to_string_lossy().len()
+    }
+}
+
+/// Windows `MAX_PATH`；其他平台使用保守的 4096 字节上限。
+pub fn platform_max_path() -> usize {
+    if cfg!(windows) { 260 } else { 4096 }
+}
+
+#[cfg(unix)]
+fn reject_hard_link(metadata: &std::fs::Metadata) -> Result<(), ClipboardFileError> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.nlink() != 1 {
+        return Err(ClipboardFileError::UnsafePath);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn reject_hard_link(_metadata: &std::fs::Metadata) -> Result<(), ClipboardFileError> {
+    Ok(())
+}
+
+/// 校验已有路径为普通、非符号链接、非硬链接、非重解析点文件。
+pub fn validate_regular_file(path: &Path) -> Result<std::fs::Metadata, ClipboardFileError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(io_error)?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err(ClipboardFileError::UnsafePath);
+    }
+    #[cfg(unix)]
+    reject_hard_link(&metadata)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(ClipboardFileError::UnsafePath);
+        }
+        let file = File::open(path).map_err(io_error)?;
+        let information = winapi_util::file::information(&file).map_err(io_error)?;
+        if information.number_of_links() != 1 {
+            return Err(ClipboardFileError::UnsafePath);
+        }
+    }
+    Ok(metadata)
+}
+
+/// 校验已有缓存目录链；不存在组件允许由调用方创建。
+pub fn validate_directory_path(path: &Path) -> Result<(), ClipboardFileError> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+                    return Err(ClipboardFileError::UnsafePath);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if metadata.file_attributes() & 0x400 != 0 {
+                        return Err(ClipboardFileError::UnsafePath);
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    Ok(())
+}
+
+/// 创建缓存目录并在 Unix 上设置为 `0700`。
+pub fn ensure_cache_directory(path: &Path) -> Result<(), ClipboardFileError> {
+    validate_directory_path(path)?;
+    std::fs::create_dir_all(path).map_err(io_error)?;
+    validate_directory_path(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+fn part_path(offer_dir: &Path, name: &str) -> PathBuf {
+    offer_dir.join(format!("{name}.part"))
+}
+
+/// 计算跨文件连续、已校验 `.part` 前缀长度；发现空洞即拒绝。
+pub fn validated_resume_offset(
+    entries: &[ClipEntry],
+    offer_dir: &Path,
+) -> Result<u64, ClipboardFileError> {
+    validate_file_batch(entries, offer_dir, platform_max_path())?;
+    let mut before = 0u64;
+    let mut stopped = false;
+    for entry in entries {
+        if entry.size == 0 {
+            continue;
+        }
+        let path = part_path(offer_dir, &entry.name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                if stopped {
+                    return Err(ClipboardFileError::InvalidOffset);
+                }
+                let metadata = validate_regular_file(&path)?;
+                if metadata.len() > entry.size {
+                    return Err(ClipboardFileError::InvalidOffset);
+                }
+                before = before
+                    .checked_add(metadata.len())
+                    .ok_or(ClipboardFileError::InvalidOffset)?;
+                if metadata.len() < entry.size {
+                    stopped = true;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                stopped = true;
+            }
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    Ok(before)
+}
+
+/// 可由文件流原语读取的普通文件字节源。
+pub trait FileByteSource: Send + Sync {
+    /// 文件长度。
+    fn len(&self) -> u64;
+    /// 是否为空文件。
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// 从文件内偏移读取，读取 0 表示意外 EOF。
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+/// 内存文件字节源，供测试与安全调用方使用。
+#[derive(Clone)]
+pub struct MemoryFile {
+    bytes: Vec<u8>,
+}
+
+impl MemoryFile {
+    /// 构造内存文件。
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+}
+
+impl FileByteSource for MemoryFile {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let offset = usize::try_from(offset).map_err(|_| io::Error::other("offset too large"))?;
+        if offset > self.bytes.len() {
+            return Err(io::Error::other("offset past EOF"));
+        }
+        let len = buf.len().min(self.bytes.len() - offset);
+        buf[..len].copy_from_slice(&self.bytes[offset..offset + len]);
+        Ok(len)
+    }
+}
+
+impl FileByteSource for File {
+    fn len(&self) -> u64 {
+        self.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+    }
+
+    #[cfg(unix)]
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        self.read_at(buf, offset)
+    }
+
+    #[cfg(windows)]
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        use std::os::windows::fs::FileExt;
+        self.seek_read(buf, offset)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let _ = offset;
+        Err(io::Error::unsupported())
+    }
+}
+
+fn source_total(sources: &[&dyn FileByteSource]) -> Result<u64, ClipboardFileError> {
+    if sources.is_empty() || sources.len() > MAX_FILE_ENTRIES {
+        return Err(ClipboardFileError::InvalidBatch);
+    }
+    let mut total = 0u64;
+    for source in sources {
+        total = total
+            .checked_add(source.len())
+            .filter(|value| *value <= MAX_FILE_TOTAL_BYTES)
+            .ok_or(ClipboardFileError::InvalidBatch)?;
+    }
+    Ok(total)
+}
+
+fn fill_chunk(
+    sources: &[&dyn FileByteSource],
+    mut global: u64,
+    target: usize,
+) -> Result<Vec<u8>, ClipboardFileError> {
+    let total = source_total(sources)?;
+    let mut out = Vec::with_capacity(target);
+    let mut source_index = 0usize;
+    let mut source_start = 0u64;
+    while source_index < sources.len() && source_start + sources[source_index].len() <= global {
+        source_start += sources[source_index].len();
+        source_index += 1;
+    }
+    while out.len() < target {
+        if source_index >= sources.len() || global >= total {
+            return Err(ClipboardFileError::Integrity);
+        }
+        let source = sources[source_index];
+        let source_offset = global - source_start;
+        let wanted = (target - out.len()).min((source.len() - source_offset) as usize);
+        if wanted == 0 {
+            source_start += source.len();
+            source_index += 1;
+            continue;
+        }
+        let start = out.len();
+        out.resize(start + wanted, 0);
+        let read = source
+            .read_at(source_offset, &mut out[start..])
+            .map_err(|_| ClipboardFileError::Io("file read failed".into()))?;
+        if read == 0 {
+            return Err(ClipboardFileError::Integrity);
+        }
+        out.truncate(start + read);
+        global += read as u64;
+        if source_offset + read as u64 == source.len() {
+            source_start += source.len();
+            source_index += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// 计算全局偏移 `[offset, total)` 的分片；分片可跨文件边界。
+pub fn plan_file_chunks(
+    sources: &[&dyn FileByteSource],
+    offset: u64,
+) -> Result<Vec<Vec<u8>>, ClipboardFileError> {
+    let total = source_total(sources)?;
+    if offset > total {
+        return Err(ClipboardFileError::InvalidOffset);
+    }
+    let mut chunks = Vec::new();
+    let mut global = offset;
+    while global < total {
+        let len = (total - global).min(MAX_CHUNK_BYTES as u64) as usize;
+        chunks.push(fill_chunk(sources, global, len)?);
+        global += len as u64;
+    }
+    Ok(chunks)
+}
+
+fn write_chunk_frame<W: Write>(writer: &mut W, raw: &[u8]) -> Result<(), ClipboardFileError> {
+    if raw.is_empty() || raw.len() > MAX_CHUNK_BYTES {
+        return Err(ClipboardFileError::Integrity);
+    }
+    writer
+        .write_all(&(raw.len() as u32).to_be_bytes())
+        .map_err(io_error)?;
+    writer
+        .write_all(blake3::hash(raw).as_bytes())
+        .map_err(io_error)?;
+    writer.write_all(raw).map_err(io_error)
+}
+
+/// 将文件按全局 offset 写成 `Chunk` 帧到同步 writer。
+pub fn write_file_chunks<W: Write>(
+    writer: &mut W,
+    sources: &[&dyn FileByteSource],
+    offset: u64,
+) -> Result<(), ClipboardFileError> {
+    let total = source_total(sources)?;
+    if offset > total {
+        return Err(ClipboardFileError::InvalidOffset);
+    }
+    let mut global = offset;
+    while global < total {
+        let len = (total - global).min(MAX_CHUNK_BYTES as u64) as usize;
+        write_chunk_frame(writer, &fill_chunk(sources, global, len)?)?;
+        global += len as u64;
+    }
+    Ok(())
+}
+
+fn open_part(path: &Path, expected_len: u64) -> Result<File, ClipboardFileError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            validate_regular_file(path)?;
+            if metadata.len() != expected_len {
+                return Err(ClipboardFileError::InvalidOffset);
+            }
+            Ok(OpenOptions::new()
+                .write(true)
+                .open(path)
+                .map_err(io_error)?)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            Ok(options.open(path).map_err(io_error)?)
+        }
+        Err(error) => Err(io_error(error)),
+    }
+}
+
+fn locate_segment(entries: &[ClipEntry], global: u64) -> Result<(usize, u64), ClipboardFileError> {
+    let mut before = 0u64;
+    for (index, entry) in entries.iter().enumerate() {
+        let end = before
+            .checked_add(entry.size)
+            .ok_or(ClipboardFileError::InvalidBatch)?;
+        if global < end || (global == end && index + 1 == entries.len() && entry.size == 0) {
+            return Ok((index, global - before));
+        }
+        before = end;
+    }
+    Err(ClipboardFileError::InvalidOffset)
+}
+
+fn commit_raw_chunk(
+    entries: &[ClipEntry],
+    offer_dir: &Path,
+    global: u64,
+    raw: &[u8],
+) -> Result<(), ClipboardFileError> {
+    let mut consumed = 0usize;
+    let mut opened: Vec<(usize, File, u64)> = Vec::new();
+    while consumed < raw.len() {
+        let position = global + consumed as u64;
+        let (index, file_offset) = locate_segment(entries, position)?;
+        let entry = &entries[index];
+        let amount = (raw.len() - consumed).min((entry.size - file_offset) as usize);
+        if amount == 0 {
+            consumed += 1;
+            continue;
+        }
+        let path = part_path(offer_dir, &entry.name);
+        let file = open_part(&path, file_offset)?;
+        let before = file.metadata().map_err(io_error)?.len();
+        opened.push((index, file, before));
+        consumed += amount;
+    }
+    for (index, mut file, before) in opened {
+        let entry = &entries[index];
+        let segment_start = entries[..index]
+            .iter()
+            .try_fold(0u64, |sum, item| sum.checked_add(item.size))
+            .ok_or(ClipboardFileError::InvalidBatch)?;
+        let start = global.max(segment_start) - segment_start;
+        let end = (global + raw.len() as u64).min(segment_start + entry.size) - segment_start;
+        let raw_start = (start + segment_start - global) as usize;
+        let raw_end = (end + segment_start - global) as usize;
+        if let Err(error) = file
+            .seek(std::io::SeekFrom::Start(start))
+            .and_then(|_| file.write_all(&raw[raw_start..raw_end]))
+        {
+            let _ = file.set_len(before);
+            return Err(io_error(error));
+        }
+        file.flush().map_err(io_error)?;
+    }
+    Ok(())
+}
+
+/// 接收跨文件 `Chunk` 流并写入连续 `.part` 前缀；校验完整 EOF 与总长度。
+pub fn receive_file_chunks<R: Read>(
+    reader: &mut R,
+    entries: &[ClipEntry],
+    offer_dir: &Path,
+    offset: u64,
+) -> Result<u64, ClipboardFileError> {
+    validate_file_batch(entries, offer_dir, platform_max_path())?;
+    validate_directory_path(offer_dir)?;
+    let total = entries
+        .iter()
+        .try_fold(0u64, |sum, entry| sum.checked_add(entry.size))
+        .filter(|value| *value <= MAX_FILE_TOTAL_BYTES)
+        .ok_or(ClipboardFileError::InvalidBatch)?;
+    let existing = validated_resume_offset(entries, offer_dir)?;
+    if offset != existing || offset > total {
+        return Err(ClipboardFileError::InvalidOffset);
+    }
+    std::fs::create_dir_all(offer_dir).map_err(io_error)?;
+    validate_directory_path(offer_dir)?;
+    let mut global = offset;
+    while global < total {
+        let mut head = [0u8; 36];
+        reader.read_exact(&mut head).map_err(io_error)?;
+        let len = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
+        if len == 0 || len > MAX_CHUNK_BYTES || len as u64 > total - global {
+            return Err(ClipboardFileError::Integrity);
+        }
+        let mut raw = vec![0u8; len];
+        reader.read_exact(&mut raw).map_err(io_error)?;
+        if blake3::hash(&raw).as_bytes() != &head[4..] {
+            return Err(ClipboardFileError::Integrity);
+        }
+        commit_raw_chunk(entries, offer_dir, global, &raw)?;
+        global += raw.len() as u64;
+    }
+    let mut extra = [0u8; 1];
+    if reader.read(&mut extra).map_err(io_error)? != 0 {
+        return Err(ClipboardFileError::Integrity);
+    }
+    for entry in entries {
+        let path = part_path(offer_dir, &entry.name);
+        if entry.size == 0 && !path.exists() {
+            continue;
+        }
+        let metadata = validate_regular_file(&path)?;
+        if metadata.len() != entry.size {
+            return Err(ClipboardFileError::Integrity);
+        }
+    }
+    Ok(total)
+}
+
+/// 在 QUIC 发送流上写入跨文件 `Chunk` 帧并 FIN；调用方负责整体截止时间。
+pub async fn send_file_stream(
+    send: &mut quinn::SendStream,
+    sources: &[&dyn FileByteSource],
+    offset: u64,
+) -> Result<(), ClipboardFileError> {
+    let total = source_total(sources)?;
+    if offset > total {
+        return Err(ClipboardFileError::InvalidOffset);
+    }
+    let mut global = offset;
+    while global < total {
+        let len = (total - global).min(MAX_CHUNK_BYTES as u64) as usize;
+        let raw = fill_chunk(sources, global, len)?;
+        let mut head = [0u8; 36];
+        head[..4].copy_from_slice(&(raw.len() as u32).to_be_bytes());
+        head[4..].copy_from_slice(blake3::hash(&raw).as_bytes());
+        send.write_all(&head)
+            .await
+            .map_err(|_| ClipboardFileError::Io("stream write failed".into()))?;
+        send.write_all(&raw)
+            .await
+            .map_err(|_| ClipboardFileError::Io("stream write failed".into()))?;
+        global += raw.len() as u64;
+    }
+    send.finish()
+        .map_err(|_| ClipboardFileError::Io("stream finish failed".into()))?;
+    Ok(())
+}
+
+/// 从 QUIC 接收流读取跨文件 `Chunk`，验证后写入连续 `.part` 前缀。
+pub async fn receive_file_stream(
+    recv: &mut quinn::RecvStream,
+    entries: &[ClipEntry],
+    offer_dir: &Path,
+    offset: u64,
+) -> Result<u64, ClipboardFileError> {
+    validate_file_batch(entries, offer_dir, platform_max_path())?;
+    validate_directory_path(offer_dir)?;
+    let total = entries
+        .iter()
+        .try_fold(0u64, |sum, entry| sum.checked_add(entry.size))
+        .filter(|value| *value <= MAX_FILE_TOTAL_BYTES)
+        .ok_or(ClipboardFileError::InvalidBatch)?;
+    if offset != validated_resume_offset(entries, offer_dir)? || offset > total {
+        return Err(ClipboardFileError::InvalidOffset);
+    }
+    std::fs::create_dir_all(offer_dir).map_err(io_error)?;
+    validate_directory_path(offer_dir)?;
+    let mut global = offset;
+    while global < total {
+        let mut head = [0u8; 36];
+        recv.read_exact(&mut head)
+            .await
+            .map_err(|_| ClipboardFileError::Io("stream read failed".into()))?;
+        let len = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
+        if len == 0 || len > MAX_CHUNK_BYTES || len as u64 > total - global {
+            return Err(ClipboardFileError::Integrity);
+        }
+        let mut raw = vec![0u8; len];
+        recv.read_exact(&mut raw)
+            .await
+            .map_err(|_| ClipboardFileError::Io("stream read failed".into()))?;
+        if blake3::hash(&raw).as_bytes() != &head[4..] {
+            return Err(ClipboardFileError::Integrity);
+        }
+        commit_raw_chunk(entries, offer_dir, global, &raw)?;
+        global += raw.len() as u64;
+    }
+    let mut extra = [0u8; 1];
+    if recv
+        .read(&mut extra)
+        .await
+        .map_err(|_| ClipboardFileError::Io("stream read failed".into()))?
+        .is_some()
+    {
+        return Err(ClipboardFileError::Integrity);
+    }
+    for entry in entries {
+        let path = part_path(offer_dir, &entry.name);
+        if entry.size == 0 && !path.exists() {
+            continue;
+        }
+        if validate_regular_file(&path)?.len() != entry.size {
+            return Err(ClipboardFileError::Integrity);
+        }
+    }
+    Ok(total)
+}
+
+/// 所有 `.part` 完整后原子 rename 到最终文件名；不覆盖已有最终文件。
+pub fn finalize_files(entries: &[ClipEntry], offer_dir: &Path) -> Result<(), ClipboardFileError> {
+    validate_file_batch(entries, offer_dir, platform_max_path())?;
+    for entry in entries {
+        let source = part_path(offer_dir, &entry.name);
+        let target = offer_dir.join(&entry.name);
+        if entry.size == 0 && !source.exists() {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(&target).map_err(io_error)?;
+            continue;
+        }
+        let metadata = validate_regular_file(&source)?;
+        if metadata.len() != entry.size {
+            return Err(ClipboardFileError::Integrity);
+        }
+        if target.exists() || std::fs::symlink_metadata(&target).is_ok() {
+            return Err(ClipboardFileError::UnsafePath);
+        }
+        std::fs::rename(&source, &target).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, size: u64) -> ClipEntry {
+        ClipEntry {
+            name: name.to_owned(),
+            size,
+            mtime: 0,
+        }
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nonce = rand::random::<u64>();
+        let path = std::env::temp_dir().join(format!(
+            "ws-r6-files-{label}-{}-{nonce:016x}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn sanitizes_windows_names_ads_paths_and_controls() {
+        for valid in ["report.txt", "文件.txt", "COM10.txt", "LPT0.txt"] {
+            assert!(sanitize_file_name(valid).is_ok(), "rejected {valid}");
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "/absolute",
+            "C:file",
+            "CON",
+            "con.txt",
+            "PRN.log",
+            "AUX",
+            "NUL",
+            "COM1.txt",
+            "LPT9",
+            "a:b",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "a\0b",
+            "a\nb",
+            "trailing.",
+            "trailing ",
+        ] {
+            assert!(sanitize_file_name(invalid).is_err(), "accepted {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_case_and_nfc_nfd_batch_conflicts() {
+        assert!(validate_batch_names(["Report.txt", "other.txt"]).is_ok());
+        assert!(validate_batch_names(["Report.txt", "report.txt"]).is_err());
+        let composed = "caf\u{e9}.txt";
+        let decomposed = "cafe\u{301}.txt";
+        assert!(validate_batch_names([composed, decomposed]).is_err());
+    }
+
+    #[test]
+    fn validates_part_path_max_path() {
+        let dir = temp_dir("max-path");
+        let long = format!("{}.txt", "x".repeat(300));
+        assert_eq!(
+            validate_file_batch(&[entry(&long, 1)], &dir, 260),
+            Err(ClipboardFileError::PathTooLong)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resume_offset_requires_contiguous_prefix_and_rejects_holes() {
+        let dir = temp_dir("resume");
+        let entries = [entry("a.bin", 4), entry("b.bin", 3)];
+        std::fs::write(part_path(&dir, "a.bin"), b"abcd").unwrap();
+        assert_eq!(validated_resume_offset(&entries, &dir).unwrap(), 4);
+        std::fs::write(part_path(&dir, "b.bin"), b"ef").unwrap();
+        assert_eq!(validated_resume_offset(&entries, &dir).unwrap(), 6);
+        std::fs::remove_file(part_path(&dir, "a.bin")).unwrap();
+        assert_eq!(
+            validated_resume_offset(&entries, &dir),
+            Err(ClipboardFileError::InvalidOffset)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn chunks_cross_file_boundaries_and_resume_at_global_offset() {
+        let a = MemoryFile::new(b"abc".to_vec());
+        let b = MemoryFile::new(b"defgh".to_vec());
+        let sources: [&dyn FileByteSource; 2] = [&a, &b];
+        let chunks = plan_file_chunks(&sources, 2).unwrap();
+        assert_eq!(chunks, vec![b"cdefgh".to_vec()]);
+        let mut encoded = Vec::new();
+        write_file_chunks(&mut encoded, &sources, 0).unwrap();
+        let mut decoded = Vec::new();
+        let mut cursor = std::io::Cursor::new(encoded);
+        loop {
+            let mut head = [0u8; 36];
+            if cursor.read_exact(&mut head).is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
+            let mut raw = vec![0u8; len];
+            cursor.read_exact(&mut raw).unwrap();
+            assert_eq!(blake3::hash(&raw).as_bytes(), &head[4..]);
+            decoded.extend_from_slice(&raw);
+        }
+        assert_eq!(decoded, b"abcdefgh");
+    }
+
+    #[test]
+    fn receive_rejects_bad_hash_extra_bytes_and_finalizes_atomically() {
+        let dir = temp_dir("receive");
+        let entries = [entry("a.bin", 2), entry("b.bin", 2)];
+        let raw = b"abcd";
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        stream.extend_from_slice(blake3::hash(raw).as_bytes());
+        stream.extend_from_slice(raw);
+        assert_eq!(
+            receive_file_chunks(&mut std::io::Cursor::new(&stream), &entries, &dir, 0).unwrap(),
+            4
+        );
+        finalize_files(&entries, &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"ab");
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"cd");
+        assert!(!part_path(&dir, "a.bin").exists());
+
+        let dir2 = temp_dir("bad-hash");
+        stream[36] ^= 1;
+        assert_eq!(
+            receive_file_chunks(&mut std::io::Cursor::new(&stream), &entries, &dir2, 0),
+            Err(ClipboardFileError::Integrity)
+        );
+        let dir3 = temp_dir("extra");
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        extra.extend_from_slice(blake3::hash(raw).as_bytes());
+        extra.extend_from_slice(raw);
+        extra.push(0);
+        assert_eq!(
+            receive_file_chunks(&mut std::io::Cursor::new(extra), &entries, &dir3, 0),
+            Err(ClipboardFileError::Integrity)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir2).unwrap();
+        std::fs::remove_dir_all(dir3).unwrap();
+    }
+
+    #[test]
+    fn completed_parts_resume_from_verified_prefix() {
+        let dir = temp_dir("receive-resume");
+        let entries = [entry("a.bin", 2), entry("b.bin", 2)];
+        std::fs::write(part_path(&dir, "a.bin"), b"ab").unwrap();
+        let raw = b"cd";
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        stream.extend_from_slice(blake3::hash(raw).as_bytes());
+        stream.extend_from_slice(raw);
+        assert_eq!(
+            receive_file_chunks(&mut std::io::Cursor::new(stream), &entries, &dir, 2).unwrap(),
+            4
+        );
+        finalize_files(&entries, &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"cd");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

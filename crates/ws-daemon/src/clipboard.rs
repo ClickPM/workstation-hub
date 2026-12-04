@@ -167,7 +167,7 @@ impl ClipboardService {
         if !peer.clipboard_capable || !self.authorized(&peer.host_id, peer.session_id) {
             return Err(unsupported());
         }
-        if offer.kind == ClipboardKind::Files {
+        if offer.kind == ClipboardKind::File {
             return Err(wire_err(
                 ErrorCode::NotSupported,
                 "clipboard files are reserved",

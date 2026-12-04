@@ -1001,6 +1001,7 @@ fn rule_summary(st: &PolicyState, r: &Rule) -> LocalPolicyRuleSummary {
         last_triggered_at: st.last_triggered_at.get(&r.id).cloned(),
         enabled: Some(r.effective_enabled()),
         actions: Some(r.actions.iter().map(action_kind).collect()),
+        action_specs: None,
     }
 }
 
@@ -1010,6 +1011,7 @@ fn trigger_name(t: Trigger) -> &'static str {
         Trigger::MasterDisplayOff => "master_display_off",
         Trigger::MasterSessionUnlocked => "master_session_unlocked",
         Trigger::MasterSessionLocked => "master_session_locked",
+        Trigger::MasterLidClosed => "master_lid_closed",
     }
 }
 

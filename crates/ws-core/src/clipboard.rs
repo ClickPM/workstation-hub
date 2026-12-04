@@ -10,6 +10,8 @@ use ws_proto::clipboard::{
 use ws_proto::wire::ids::OfferId;
 use ws_proto::wire::rpc::{ClipImageInfo, ClipOffer, ClipboardKind, ClipboardOrigin};
 
+pub use crate::clipboard_files::*;
+
 /// R5 剪贴板按需数据连接类型。
 pub type DataConnection = quinn::Connection;
 

@@ -249,6 +249,8 @@ impl ClipboardCoordinator {
                 image: host.clipboard.image,
                 supported,
                 recent,
+                auto_fetch_files: Some(host.clipboard.auto_fetch_files),
+                pending_files: Some(Vec::new()),
             }),
             Some(lease),
         )
@@ -293,6 +295,8 @@ impl ClipboardCoordinator {
                 image: host.clipboard.image,
                 supported,
                 recent,
+                auto_fetch_files: Some(host.clipboard.auto_fetch_files),
+                pending_files: Some(Vec::new()),
             });
         }
         SnapshotClipboard { items }
@@ -338,7 +342,7 @@ impl ClipboardCoordinator {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         LocalClipboardEntry {
-            kind: payload_kind,
+            kind: payload_kind.into(),
             direction,
             timestamp_ms,
             total_bytes,
@@ -511,6 +515,7 @@ impl ClipboardCoordinator {
                 .call(
                     RpcCall::ClipboardPull(ClipboardPullParams {
                         offer_id: job.offer.offer_id,
+                        offset: None,
                     }),
                     Delivery::AtMostOnce,
                 )

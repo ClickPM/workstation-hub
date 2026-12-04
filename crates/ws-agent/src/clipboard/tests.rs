@@ -4,7 +4,7 @@ use super::*;
 
 fn test_entry(ts: u64) -> LocalClipboardEntry {
     LocalClipboardEntry {
-        kind: ClipboardKind::Text,
+        kind: ClipboardKind::Text.into(),
         direction: ClipboardDirection::Incoming,
         timestamp_ms: ts,
         total_bytes: 3,
@@ -134,6 +134,8 @@ async fn clipboard_peer_tagged_recent_hidden_on_spki_change() {
             enabled: true,
             text: true,
             image: true,
+            auto_fetch_files: false,
+            auto_fetch_max_bytes: 8_388_608,
         },
     };
     std::fs::write(
@@ -299,6 +301,8 @@ mod coord_dispatch_tests {
                         enabled: true,
                         text: true,
                         image: true,
+                        auto_fetch_files: false,
+                        auto_fetch_max_bytes: 8_388_608,
                     },
                 }],
             }

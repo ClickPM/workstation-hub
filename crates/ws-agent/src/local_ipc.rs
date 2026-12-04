@@ -492,12 +492,19 @@ pub async fn dispatch_request<S: LocalService + ?Sized>(
             Err(e) => Err(e),
         },
         // 02 § 4.1 明确约定：R6 方法及 daemon 专属方法在 R5 agent 侧返回 not_supported。
-        LocalMethod::ClipboardPull | LocalMethod::TrustPairOpen | LocalMethod::TrustAddClient => {
-            Err(wire_err(
-                ErrorCode::NotSupported,
-                "method is not supported by ws-agent in this milestone",
-            ))
-        }
+        LocalMethod::DiscoverScan
+        | LocalMethod::DiscoverList
+        | LocalMethod::HostsPairCpace
+        | LocalMethod::PolicyValidate
+        | LocalMethod::PolicyPut
+        | LocalMethod::PolicyDelete
+        | LocalMethod::ClipboardPull
+        | LocalMethod::TrustPairOpen
+        | LocalMethod::TrustPairClose
+        | LocalMethod::TrustAddClient => Err(wire_err(
+            ErrorCode::NotSupported,
+            "method is not supported by ws-agent in this milestone",
+        )),
         LocalMethod::StateSubscribe => Err(wire_err(
             ErrorCode::Internal,
             "state.subscribe must be handled by connection loop",
