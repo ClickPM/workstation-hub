@@ -1125,7 +1125,9 @@ mod tests {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let mut started_tx = Some(started_tx);
+        let runtime_tid = std::thread::current().id();
         let validate = move || {
+            assert_ne!(std::thread::current().id(), runtime_tid);
             let blocking_thread = std::thread::current().id();
             if let Some(tx) = started_tx.take() {
                 tx.send(blocking_thread).unwrap();

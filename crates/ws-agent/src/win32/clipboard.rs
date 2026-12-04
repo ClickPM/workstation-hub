@@ -10,7 +10,9 @@
 //! 5. 同表示回环抑制统一走 [`is_recent`] 助手；测试必须走同一调用缝。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
@@ -18,6 +20,61 @@ use tokio::sync::watch;
 use ws_core::clipboard::{ClipFingerprint, ClipPayload, RecentWrites};
 use ws_proto::clipboard::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, ORIGIN_MARKER};
 use ws_proto::wire::rpc::{ClipEntry, ClipboardKind};
+
+/// 文件剪贴板本地提交相位；`Preparing -> Committing -> Applied` 为唯一成功路径。
+/// 外层取消只能把 `Preparing` 原子地改为 `Aborted`，从而证明 OS 写入尚未开始。
+pub(crate) mod file_apply_phase {
+    pub const PREPARING: u8 = 0;
+    pub const COMMITTING: u8 = 1;
+    pub const APPLIED: u8 = 2;
+    pub const ABORTED: u8 = 3;
+}
+
+/// 平台阻塞提交与异步外层共享的取消 / 截止 / 相位控制。
+pub(crate) struct FileApplyControl<'a> {
+    pub(crate) phase: &'a AtomicU8,
+    pub(crate) cancel: &'a AtomicBool,
+    pub(crate) deadline: Instant,
+}
+
+impl FileApplyControl<'_> {
+    pub(crate) fn preparing(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == file_apply_phase::PREPARING
+            && !self.cancel.load(Ordering::Acquire)
+            && Instant::now() < self.deadline
+    }
+
+    pub(crate) fn abort(&self) {
+        self.phase
+            .store(file_apply_phase::ABORTED, Ordering::Release);
+    }
+
+    /// 与异步外层的取消竞争同一 CAS：成功者决定是否进入不可逆 OS 提交。
+    pub(crate) fn begin_commit(&self) -> bool {
+        if self.cancel.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+            let _ = self.phase.compare_exchange(
+                file_apply_phase::PREPARING,
+                file_apply_phase::ABORTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return false;
+        }
+        self.phase
+            .compare_exchange(
+                file_apply_phase::PREPARING,
+                file_apply_phase::COMMITTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn applied(&self) {
+        self.phase
+            .store(file_apply_phase::APPLIED, Ordering::Release);
+    }
+}
 
 /// 解码后 DIB 像素内存预算（32 MiB）。
 pub const MAX_DIB_BYTES: usize = 32 * 1024 * 1024;
@@ -72,11 +129,22 @@ pub struct ClipboardPort {
     test_seq: Option<Arc<std::sync::atomic::AtomicU32>>,
     #[cfg(test)]
     test_apply_gate: Option<Arc<TestApplyGate>>,
+    #[cfg(test)]
+    test_prepare_gate: Option<Arc<TestPrepareGate>>,
+    #[cfg(test)]
+    pub(crate) test_apply_count: Arc<AtomicUsize>,
 }
 
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestApplyGate {
+    pub(crate) started: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
+    pub(crate) release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestPrepareGate {
     pub(crate) started: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
     pub(crate) release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
@@ -95,6 +163,10 @@ impl ClipboardPort {
             test_seq: None,
             #[cfg(test)]
             test_apply_gate: None,
+            #[cfg(test)]
+            test_prepare_gate: None,
+            #[cfg(test)]
+            test_apply_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -107,6 +179,8 @@ impl ClipboardPort {
             state: Default::default(),
             test_seq: Some(seq),
             test_apply_gate: None,
+            test_prepare_gate: None,
+            test_apply_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -122,6 +196,25 @@ impl ClipboardPort {
             state: Default::default(),
             test_seq: Some(seq),
             test_apply_gate: Some(gate),
+            test_prepare_gate: None,
+            test_apply_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_mock_with_prepare_gate(
+        seq: Arc<std::sync::atomic::AtomicU32>,
+        gate: Arc<TestPrepareGate>,
+    ) -> Self {
+        let (_tx, changes) = watch::channel(seq.load(std::sync::atomic::Ordering::Relaxed));
+        Self {
+            hwnd_raw: 0,
+            changes,
+            state: Default::default(),
+            test_seq: Some(seq),
+            test_apply_gate: None,
+            test_prepare_gate: Some(gate),
+            test_apply_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -164,15 +257,19 @@ impl ClipboardPort {
     }
 
     /// 阻塞式发布已完成落盘的 `CF_HDROP` 文件列表。
-    pub fn apply_files<G>(
+    ///
+    /// `control` 把可取消的元数据准备与不可逆 OS 提交严格分开；外层在准备阶段
+    /// 超时 / 取消时可原子赢得 CAS 并立即返回，无需等待卡住的阻塞任务。
+    pub(crate) fn apply_files<G>(
         &self,
         expected: u32,
         paths: &[PathBuf],
+        control: FileApplyControl<'_>,
         applied: &AtomicBool,
         on_applied: impl FnOnce(),
         allowed: impl FnOnce() -> Option<G>,
     ) -> bool {
-        imp::apply_files(self, expected, paths, applied, on_applied, allowed)
+        imp::apply_files(self, expected, paths, control, applied, on_applied, allowed)
     }
 
     /// 阻塞式原子应用远端载荷；调用方必须在 `spawn_blocking` 中使用。
@@ -1146,16 +1243,39 @@ pub(crate) mod imp {
         port: &ClipboardPort,
         expected: u32,
         paths: &[PathBuf],
+        control: FileApplyControl<'_>,
         applied: &AtomicBool,
         on_applied: impl FnOnce(),
         allowed: impl FnOnce() -> Option<G>,
     ) -> bool {
         #[cfg(test)]
         if port.test_seq.is_some() {
-            if allowed().is_none() {
+            if !control.preparing() {
+                control.abort();
                 return false;
             }
+            if let Some(gate) = &port.test_prepare_gate {
+                if let Some(tx) = gate.started.lock().ok().and_then(|mut tx| tx.take()) {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = gate.release.lock().ok().and_then(|mut rx| rx.take()) {
+                    let _ = rx.recv();
+                }
+            }
+            if !control.preparing() {
+                control.abort();
+                return false;
+            }
+            let Some(_permit) = allowed() else {
+                control.abort();
+                return false;
+            };
+            if !control.begin_commit() {
+                return false;
+            }
+            port.test_apply_count.fetch_add(1, Ordering::Relaxed);
             applied.store(true, Ordering::Release);
+            control.applied();
             on_applied();
             if let Some(gate) = &port.test_apply_gate {
                 if let Some(tx) = gate.started.lock().ok().and_then(|mut tx| tx.take()) {
@@ -1167,46 +1287,70 @@ pub(crate) mod imp {
             }
             return true;
         }
+
+        if !control.preparing() {
+            control.abort();
+            return false;
+        }
         let Some(body) = encode_hdrop(paths) else {
+            control.abort();
             return false;
         };
+        if !control.preparing() {
+            control.abort();
+            return false;
+        }
         let Some(marker_format) = register_format(ORIGIN_MARKER) else {
+            control.abort();
             return false;
         };
         let Some(cloud_format) = register_format(FMT_CAN_CLOUD) else {
+            control.abort();
             return false;
         };
         let Some(marker) = OwnedGlobal::alloc_copy(b"wsh") else {
+            control.abort();
             return false;
         };
         let Some(cloud_zero) = OwnedGlobal::alloc_copy(&0u32.to_le_bytes()) else {
+            control.abort();
             return false;
         };
         let Some(drop_data) = OwnedGlobal::alloc_copy(&body) else {
+            control.abort();
             return false;
         };
         let hwnd = HWND(port.hwnd_raw as *mut std::ffi::c_void);
         let Some(_guard) = open_clipboard_bounded(hwnd) else {
+            control.abort();
             return false;
         };
         let Some(_permit) = allowed() else {
+            control.abort();
             return false;
         };
         if sequence_number() != expected {
+            control.abort();
             return false;
         }
-        // SAFETY: 剪贴板已打开且为本进程排他持有。
+        if !control.begin_commit() {
+            return false;
+        }
+        // SAFETY: 剪贴板已打开且为本进程排他持有；提交相位已原子进入 Committing。
         if unsafe { EmptyClipboard() }.is_err() {
+            control.abort();
             return false;
         }
         if set_data(marker_format, marker).is_err()
             || set_data(cloud_format, cloud_zero).is_err()
             || set_data(CF_HDROP, drop_data).is_err()
         {
+            control.abort();
             return false;
         }
         // OS 已实际接收 CF_HDROP；后续元数据 / 防回环收尾不得撤销这一提交事实。
         applied.store(true, Ordering::Release);
+        control.applied();
         on_applied();
         let seq = sequence_number();
         drop(_guard);

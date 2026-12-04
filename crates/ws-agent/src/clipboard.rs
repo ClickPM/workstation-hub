@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,7 +37,7 @@ use ws_proto::wire::rpc::{
 
 use crate::clipboard_cache;
 use crate::registry::{ClipboardLease, HostRegistry};
-use crate::win32::clipboard::{CapturedFiles, ClipboardPort};
+use crate::win32::clipboard::{CapturedFiles, ClipboardPort, FileApplyControl, file_apply_phase};
 use crate::win32::crash;
 
 const JOB_QUEUE_LEN: usize = 16;
@@ -241,6 +241,8 @@ struct Inner {
     outbound_seq: u64,
     /// 每主机新到旧文件 offer；completed 保留用于幂等，总量最多 64。
     files: HashMap<String, VecDeque<FileRecord>>,
+    /// 本地 OS 提交与后处理期间显式保护的 offer；独立于对外 `Completed` 状态。
+    active_file_commits: HashSet<(HostId, OfferId)>,
     /// 失败后待重试的 Windows 出站文件；来源 / 会话未变时复用原 offer_id。
     outbound_files: HashMap<String, OutboundFileRecord>,
     /// 锁屏期间拒绝所有新缓存写入与拉取。
@@ -330,9 +332,15 @@ pub struct ClipboardPullError {
 type TransferObserver = Arc<dyn Fn(&str, &LocalClipboardEntry) + Send + Sync>;
 
 #[cfg(test)]
+type CompletionNotifyHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
 struct FileConfirmGate {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
+    connection: StdMutex<Option<ws_core::clipboard::DataConnection>>,
+    applied_ok: StdMutex<Option<bool>>,
+    confirm_ok: StdMutex<Option<bool>>,
 }
 
 /// 当前任务租约的 RAII 清理：无论完成 / 超时 / 取消 / abort 路径退出，
@@ -356,6 +364,34 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
+/// 文件 offer 的活跃目录保护；从本地提交前一直持有到缓存后处理结束。
+/// 保护键独立于对外状态，避免 `on_applied` 提前置 `Completed` 时 LRU 失去保护。
+struct ActiveFileGuard<'a> {
+    inner: &'a StdMutex<Inner>,
+    key: (HostId, OfferId),
+}
+
+impl<'a> ActiveFileGuard<'a> {
+    fn new(inner: &'a StdMutex<Inner>, key: (HostId, OfferId)) -> Self {
+        inner
+            .lock()
+            .expect("clipboard inner")
+            .active_file_commits
+            .insert(key);
+        Self { inner, key }
+    }
+}
+
+impl Drop for ActiveFileGuard<'_> {
+    fn drop(&mut self) {
+        self.inner
+            .lock()
+            .expect("clipboard inner")
+            .active_file_commits
+            .remove(&self.key);
+    }
+}
+
 /// Windows 剪贴板协调器；拥有可选平台端口、注册表引用、有界状态与单 worker。
 pub struct ClipboardCoordinator {
     registry: Arc<HostRegistry>,
@@ -373,7 +409,11 @@ pub struct ClipboardCoordinator {
     #[cfg(test)]
     file_transfer_timeout: Duration,
     #[cfg(test)]
+    cache_max_bytes: u64,
+    #[cfg(test)]
     file_confirm_gate: StdMutex<Option<Arc<FileConfirmGate>>>,
+    #[cfg(test)]
+    completion_notify_hook: StdMutex<Option<CompletionNotifyHook>>,
 }
 
 impl ClipboardCoordinator {
@@ -405,6 +445,7 @@ impl ClipboardCoordinator {
                 high_water: HashMap::new(),
                 outbound_seq: 0,
                 files: HashMap::new(),
+                active_file_commits: HashSet::new(),
                 outbound_files: HashMap::new(),
                 session_locked: false,
             })),
@@ -417,7 +458,11 @@ impl ClipboardCoordinator {
             #[cfg(test)]
             file_transfer_timeout: FILE_TRANSFER_TIMEOUT,
             #[cfg(test)]
+            cache_max_bytes: clipboard_cache::MAX_CACHE_BYTES,
+            #[cfg(test)]
             file_confirm_gate: StdMutex::new(None),
+            #[cfg(test)]
+            completion_notify_hook: StdMutex::new(None),
         })
     }
 
@@ -470,6 +515,7 @@ impl ClipboardCoordinator {
         }
         let mut inner = inner.lock().expect("clipboard inner");
         inner.files.clear();
+        inner.active_file_commits.clear();
         inner.recent.clear();
         inner.high_water.clear();
         inner.outbound_files.clear();
@@ -926,8 +972,18 @@ impl ClipboardCoordinator {
     async fn maintain_cache(&self) {
         let root = self.registry.paths().clipboard_cache_dir();
         let active = self.active_file_ids();
+        #[cfg(test)]
+        let max_bytes = self.cache_max_bytes;
+        #[cfg(not(test))]
+        let max_bytes = clipboard_cache::MAX_CACHE_BYTES;
         let _ = tokio::task::spawn_blocking(move || {
-            clipboard_cache::cleanup(&root, &active, std::time::SystemTime::now())
+            clipboard_cache::cleanup_with_limits(
+                &root,
+                &active,
+                std::time::SystemTime::now(),
+                max_bytes,
+                clipboard_cache::MAX_CACHE_AGE,
+            )
         })
         .await;
     }
@@ -1343,14 +1399,14 @@ impl ClipboardCoordinator {
     }
 
     fn active_file_ids(&self) -> HashSet<(HostId, OfferId)> {
-        self.inner
-            .lock()
-            .expect("clipboard inner")
+        let inner = self.inner.lock().expect("clipboard inner");
+        inner
             .files
             .values()
             .flatten()
             .filter(|record| record.state == LocalClipboardFileState::Pulling)
             .map(|record| (record.peer, record.offer.offer_id))
+            .chain(inner.active_file_commits.iter().copied())
             .collect()
     }
 
@@ -1620,6 +1676,8 @@ impl ClipboardCoordinator {
                     bytes_done,
                     cache_guard,
                 } = *prepared;
+                let active_file_guard =
+                    ActiveFileGuard::new(&self.inner, (*peer, record.offer.offer_id));
                 let apply_conn = conn.clone();
                 let apply_port = port.clone();
                 let apply_registry = registry2.clone();
@@ -1627,6 +1685,8 @@ impl ClipboardCoordinator {
                 let apply_paths = paths.clone();
                 let apply_cancel = cancel.clone();
                 let apply_completed = applied.clone();
+                let apply_phase = Arc::new(AtomicU8::new(file_apply_phase::PREPARING));
+                let phase = apply_phase.clone();
                 let commit_inner = self.inner.clone();
                 let commit_host = host_id.to_owned();
                 let commit_offer = record.offer.offer_id;
@@ -1641,12 +1701,14 @@ impl ClipboardCoordinator {
                         record.bytes_done = bytes_done;
                     }
                 };
-                // 平台提交一旦开始就必须等待其退出：外层超时 / 取消只能停止等待，
+                // 准备阶段可被原子取消；一旦 CAS 进入 Committing，就必须等待 OS 提交收尾，
                 // 绝不能把仍在提交或已经写入 OS 的传输误判为 Failed。
-                let (apply_returned, _cache_guard) = match tokio::task::spawn_blocking(move || {
-                    if apply_cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-                        return (false, cache_guard);
-                    }
+                let mut apply_handle = tokio::task::spawn_blocking(move || {
+                    let control = FileApplyControl {
+                        phase: &apply_phase,
+                        cancel: &apply_cancel,
+                        deadline,
+                    };
                     let apply_check = || {
                         if Instant::now() >= deadline
                             || apply_conn.close_reason().is_some()
@@ -1662,16 +1724,44 @@ impl ClipboardCoordinator {
                     let applied = apply_port.apply_files(
                         expected_seq,
                         &apply_paths,
+                        control,
                         &apply_completed,
                         on_applied,
                         apply_check,
                     );
                     (applied, cache_guard)
-                })
-                .await
-                {
-                    Ok((applied, guard)) => (applied, Some(guard)),
-                    Err(_) => (false, None),
+                });
+                let wait_result = tokio::select! {
+                    biased;
+                    result = &mut apply_handle => Some(result),
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
+                    _ = registry_lease.invalidated() => None,
+                    _ = job_lease.invalidated() => None,
+                };
+                let (apply_returned, cache_guard) = match wait_result {
+                    Some(Ok((applied, guard))) => (applied, Some(guard)),
+                    Some(Err(_)) => (false, None),
+                    None => {
+                        cancel.store(true, Ordering::Release);
+                        if phase
+                            .compare_exchange(
+                                file_apply_phase::PREPARING,
+                                file_apply_phase::ABORTED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            // 已证明尚未且永不会进入 OS 写入；不等待卡住的准备任务。
+                            (false, None)
+                        } else {
+                            // 已进入 Committing / Applied：只等待短小不可逆提交落定。
+                            match apply_handle.await {
+                                Ok((applied, guard)) => (applied, Some(guard)),
+                                Err(_) => (false, None),
+                            }
+                        }
+                    }
                 };
                 let completed = apply_returned || applied.load(Ordering::Acquire);
                 if !completed {
@@ -1679,20 +1769,15 @@ impl ClipboardCoordinator {
                     for path in paths {
                         let _ = std::fs::remove_file(path);
                     }
+                    drop(active_file_guard);
+                    drop(cache_guard);
                     self.ensure_file_failure(host_id, record.offer.offer_id, notify)
                         .await;
                     self.maintain_cache().await;
                     return false;
                 }
 
-                // 本地终态与通知先于任何 QUIC 确认；确认失败 / 超时不得改写 Completed。
-                self.set_file_state(
-                    host_id,
-                    record.offer.offer_id,
-                    LocalClipboardFileState::Completed,
-                    bytes_done,
-                );
-                let _ = notify.send(host_id.to_owned()).await;
+                // 先落 recent，再置 Completed 并通知：UI 收到完成通知时快照必含本次条目。
                 let entry = LocalClipboardEntry {
                     kind: ws_proto::local::LocalClipboardEntryKind::File,
                     direction: ClipboardDirection::Incoming,
@@ -1701,9 +1786,28 @@ impl ClipboardCoordinator {
                     hash_prefix: None,
                 };
                 self.record_entry(host_id, peer, registry_lease, entry);
-                let mut active = self.active_file_ids();
-                active.insert((*peer, record.offer.offer_id));
+                self.set_file_state(
+                    host_id,
+                    record.offer.offer_id,
+                    LocalClipboardFileState::Completed,
+                    bytes_done,
+                );
+                let active = self.active_file_ids();
                 let _ = clipboard_cache::cleanup(&root, &active, std::time::SystemTime::now());
+                // 本地提交与缓存后处理结束后立即释放门禁；QUIC 确认不得拖住锁屏清缓存。
+                drop(cache_guard);
+                drop(active_file_guard);
+                #[cfg(test)]
+                if let Some(hook) = self
+                    .completion_notify_hook
+                    .lock()
+                    .expect("clipboard completion notify hook")
+                    .clone()
+                {
+                    hook(host_id);
+                }
+                let _ = notify.send(host_id.to_owned()).await;
+
                 if Instant::now() < deadline {
                     #[cfg(test)]
                     let confirm_gate = self
@@ -1711,17 +1815,40 @@ impl ClipboardCoordinator {
                         .lock()
                         .expect("clipboard confirm gate")
                         .clone();
-                    #[cfg(test)]
-                    if let Some(gate) = confirm_gate {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
+                    let confirmation = async {
+                        #[cfg(test)]
+                        if let Some(gate) = &confirm_gate {
+                            *gate.connection.lock().expect("confirm connection") =
+                                Some(conn.clone());
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        #[cfg(test)]
+                        let applied_result = send_applied(&mut send).await;
+                        #[cfg(not(test))]
+                        let _ = send_applied(&mut send).await;
+                        #[cfg(test)]
+                        if let Some(gate) = &confirm_gate {
+                            *gate.applied_ok.lock().expect("confirm applied result") =
+                                Some(applied_result.is_ok());
+                        }
+                        #[cfg(test)]
+                        let confirm_result = confirm_sent(&mut send).await;
+                        #[cfg(not(test))]
+                        let _ = confirm_sent(&mut send).await;
+                        #[cfg(test)]
+                        if let Some(gate) = &confirm_gate {
+                            *gate.confirm_ok.lock().expect("confirm sent result") =
+                                Some(confirm_result.is_ok());
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = registry_lease.invalidated() => {}
+                        _ = job_lease.invalidated() => {}
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                        _ = confirmation => {}
                     }
-                    let _ =
-                        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
-                            let _ = send_applied(&mut send).await;
-                            let _ = confirm_sent(&mut send).await;
-                        })
-                        .await;
                 }
                 true
             }

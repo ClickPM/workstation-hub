@@ -1594,6 +1594,188 @@ mod coord_dispatch_tests {
     }
 
     #[tokio::test]
+    async fn file_prepare_timeout_returns_failed_without_waiting_or_committing() {
+        let (root, reg, _coord, _port, seq, peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("prepare-timeout").await;
+        *handler.file_data.lock().unwrap() = Some(b"abcd".to_vec());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(crate::win32::clipboard::TestPrepareGate {
+            started: StdMutex::new(Some(started_tx)),
+            release: StdMutex::new(Some(release_rx)),
+        });
+        let port = ClipboardPort::new_mock_with_prepare_gate(seq, gate);
+        let mut coord = ClipboardCoordinator::new(reg.clone(), Some(port.clone()));
+        Arc::get_mut(&mut coord).unwrap().file_transfer_timeout = Duration::from_millis(500);
+        let offer = file_offer(35, 1, "a.bin", 4);
+        let offer_id = offer.offer_id;
+        coord.offer(
+            "mac".into(),
+            peer_id,
+            route.session_id,
+            route.instance_id,
+            offer,
+        );
+        let (notify_tx, _notify_rx) = mpsc::channel(8);
+        let task_coord = coord.clone();
+        let task = tokio::spawn(async move {
+            task_coord
+                .process_file_pull("mac", offer_id, 100, &notify_tx)
+                .await;
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || started_rx.recv()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+        // 准备阶段仍被阻塞：外层必须在截止时立即落 Failed，而不能等待阻塞任务。
+        let finished = tokio::time::timeout(Duration::from_secs(2), task).await;
+        release_tx.send(()).unwrap();
+        finished
+            .expect("preparing apply must not pin the clipboard worker past deadline")
+            .unwrap();
+        assert_eq!(port.test_apply_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+            LocalClipboardFileState::Failed
+        );
+
+        // 放行后阻塞任务自然退出，但原子相位已 Aborted，绝不会补做 OS 提交。
+        let _cache_guard = tokio::time::timeout(
+            Duration::from_secs(2),
+            coord.cache_lock.clone().lock_owned(),
+        )
+        .await
+        .expect("cancelled prepare task must release its cache guard");
+        assert_eq!(port.test_apply_count.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+            LocalClipboardFileState::Failed
+        );
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn completed_commit_guard_protects_offer_from_lru_until_finish() {
+        let (root, reg, coord, peer, session, instance) =
+            setup_file_test_coord("completed-commit-guard").await;
+        let mut coord = coord;
+        let active_offer = file_offer(41, 1, "active.txt", 1);
+        let idle_offer = file_offer(42, 2, "idle.txt", 1);
+        let active_id = active_offer.offer_id;
+        let idle_id = idle_offer.offer_id;
+        coord.offer("mac".into(), peer, session, instance, active_offer);
+        coord.offer("mac".into(), peer, session, instance, idle_offer);
+        {
+            let mut inner = coord.inner.lock().unwrap();
+            let record = inner
+                .files
+                .get_mut("mac")
+                .unwrap()
+                .iter_mut()
+                .find(|record| record.offer.offer_id == active_id)
+                .unwrap();
+            record.state = LocalClipboardFileState::Completed;
+        }
+        let cache = reg.paths().clipboard_cache_dir();
+        let active_dir = clipboard_cache::offer_dir(&cache, &peer, active_id);
+        let idle_dir = clipboard_cache::offer_dir(&cache, &peer, idle_id);
+        for dir in [&active_dir, &idle_dir] {
+            std::fs::create_dir_all(clipboard_cache::files_dir(dir)).unwrap();
+            std::fs::write(clipboard_cache::files_dir(dir).join("file.txt"), b"x").unwrap();
+        }
+        Arc::get_mut(&mut coord).unwrap().cache_max_bytes = 0;
+        let guard = ActiveFileGuard::new(&coord.inner, (peer, active_id));
+        assert!(coord.active_file_ids().contains(&(peer, active_id)));
+
+        coord.maintain_cache().await;
+        assert!(
+            active_dir.exists(),
+            "completed offer remains protected during finish"
+        );
+        assert!(
+            !idle_dir.exists(),
+            "unprotected offer is evicted over budget"
+        );
+
+        drop(guard);
+        coord.maintain_cache().await;
+        assert!(
+            !active_dir.exists(),
+            "finished offer returns to normal LRU governance"
+        );
+        reg.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn session_lock_clears_cache_without_waiting_for_quic_confirmation() {
+        let (root, reg, coord, port, _seq, peer_id, route, handler, srv) =
+            setup_live_clipboard_coord("lock-confirm").await;
+        *handler.file_data.lock().unwrap() = Some(b"abc".to_vec());
+        let confirm_gate = Arc::new(FileConfirmGate {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            connection: StdMutex::new(None),
+            applied_ok: StdMutex::new(None),
+            confirm_ok: StdMutex::new(None),
+        });
+        *coord.file_confirm_gate.lock().unwrap() = Some(confirm_gate.clone());
+        let offer = file_offer(43, 1, "a.txt", 3);
+        let offer_id = offer.offer_id;
+        coord.offer(
+            "mac".into(),
+            peer_id,
+            route.session_id,
+            route.instance_id,
+            offer,
+        );
+        let (notify_tx, mut notify_rx) = mpsc::channel(8);
+        let task_coord = coord.clone();
+        let task = tokio::spawn(async move {
+            task_coord
+                .process_file_pull("mac", offer_id, port.sequence(), &notify_tx)
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), confirm_gate.entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
+            LocalClipboardFileState::Completed
+        );
+        let cache = reg.paths().clipboard_cache_dir();
+        let offer_dir = clipboard_cache::offer_dir(&cache, &peer_id, offer_id);
+        assert!(offer_dir.exists());
+
+        let locked_at = Instant::now();
+        coord.on_session_locked();
+        assert!(locked_at.elapsed() < Duration::from_secs(1));
+        assert!(
+            !offer_dir.exists(),
+            "lock must clear cache before QUIC confirmation"
+        );
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("lease invalidation must abort blocked confirmation")
+            .unwrap();
+        assert!(confirm_gate.applied_ok.lock().unwrap().is_none());
+        assert!(confirm_gate.confirm_ok.lock().unwrap().is_none());
+        while let Ok(message) = notify_rx.try_recv() {
+            assert_eq!(message, "mac");
+        }
+        reg.shutdown().await;
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn file_local_completion_survives_quic_confirmation_failure() {
         let (root, reg, coord, port, _seq, peer_id, route, handler, srv) =
             setup_live_clipboard_coord("confirm-failure").await;
@@ -1607,8 +1789,22 @@ mod coord_dispatch_tests {
         let confirm_gate = Arc::new(FileConfirmGate {
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
+            connection: StdMutex::new(None),
+            applied_ok: StdMutex::new(None),
+            confirm_ok: StdMutex::new(None),
         });
         *coord.file_confirm_gate.lock().unwrap() = Some(confirm_gate.clone());
+        let recent_at_notify = Arc::new(StdMutex::new(None));
+        let hook_inner = coord.inner.clone();
+        let hook_observed = recent_at_notify.clone();
+        *coord.completion_notify_hook.lock().unwrap() = Some(Arc::new(move |_| {
+            let inner = hook_inner.lock().unwrap();
+            let recent_len = inner
+                .recent
+                .get("mac")
+                .map_or(0, |(_, entries)| entries.len());
+            *hook_observed.lock().unwrap() = Some(recent_len);
+        }));
         let offer = file_offer(34, 1, "a.txt", 3);
         let offer_id = offer.offer_id;
         coord.offer(
@@ -1636,9 +1832,30 @@ mod coord_dispatch_tests {
         assert_eq!(record.bytes_done, 3);
         assert_eq!(notify_rx.try_recv().ok().as_deref(), Some("mac"));
         assert_eq!(notify_rx.try_recv().ok().as_deref(), Some("mac"));
+        let snapshot = coord.snapshot(Some("mac")).await;
+        assert_eq!(snapshot.items[0].recent.len(), 1);
+        assert_eq!(
+            *recent_at_notify.lock().unwrap(),
+            Some(1),
+            "completion notification must observe recent metadata already recorded"
+        );
+        assert_eq!(
+            snapshot.items[0].recent[0].kind,
+            ws_proto::local::LocalClipboardEntryKind::File
+        );
 
-        // 确认尚未完成时先断开数据连接，再放行客户端确认；失败不得回写本地终态。
+        // 确认尚未完成时先断开数据连接，并等客户端实际观察关闭后再放行确认；
+        // 两条确认写入都必须真实返回 Err，失败不得回写本地终态。
+        let conn = confirm_gate
+            .connection
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("client data connection");
         applied_gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .expect("client must observe the data connection close");
         confirm_gate.release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
@@ -1647,6 +1864,16 @@ mod coord_dispatch_tests {
         assert_eq!(
             coord.inner.lock().unwrap().files.get("mac").unwrap()[0].state,
             LocalClipboardFileState::Completed
+        );
+        assert_eq!(
+            *confirm_gate.applied_ok.lock().unwrap(),
+            Some(false),
+            "send_applied must observe the closed connection"
+        );
+        assert_eq!(
+            *confirm_gate.confirm_ok.lock().unwrap(),
+            Some(false),
+            "confirm_sent must observe the closed connection"
         );
         reg.shutdown().await;
         srv.shutdown().await;

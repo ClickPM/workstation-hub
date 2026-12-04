@@ -376,6 +376,65 @@ mod tests {
         }
     }
 
+    struct PerInterfacePrefixBackend;
+
+    impl DiscoveryBackend for PerInterfacePrefixBackend {
+        fn interfaces(&self) -> Vec<crate::win32::egress::LocalIpv4Interface> {
+            vec![
+                crate::win32::egress::LocalIpv4Interface {
+                    ip: Ipv4Addr::new(192, 168, 2, 2),
+                    name: "Ethernet".into(),
+                    kind: LinkKind::Wired,
+                },
+                crate::win32::egress::LocalIpv4Interface {
+                    ip: Ipv4Addr::new(10, 0, 0, 2),
+                    name: "USB4".into(),
+                    kind: LinkKind::Usb4Tb,
+                },
+            ]
+        }
+
+        fn classify(&self, _addr: SocketAddr) -> crate::win32::egress::EgressProbe {
+            crate::win32::egress::EgressProbe {
+                egress: Egress::Interface {
+                    name: "Ethernet".into(),
+                    kind: LinkKind::Wired,
+                },
+                luid: None,
+            }
+        }
+
+        fn query(
+            &self,
+            bind_ip: Ipv4Addr,
+            _deadline: Instant,
+        ) -> Pin<Box<dyn Future<Output = Result<DiscoveryQueryResult, MdnsError>> + Send + '_>>
+        {
+            Box::pin(async move {
+                if bind_ip == Ipv4Addr::new(192, 168, 2, 2) {
+                    let mut invalid = BTreeMap::new();
+                    for index in 0..MAX_MDNS_DISCOVERED_PREFIXES {
+                        let ip = if index % 2 == 0 {
+                            Ipv4Addr::UNSPECIFIED
+                        } else {
+                            Ipv4Addr::new(224, 0, 0, 251)
+                        };
+                        invalid.insert(
+                            format!("{index:016x}"),
+                            BTreeSet::from([SocketAddr::from((ip, 7443))]),
+                        );
+                    }
+                    return Ok(invalid);
+                }
+                tokio::task::yield_now().await;
+                Ok(BTreeMap::from([(
+                    "ffffffffffffffff".to_owned(),
+                    BTreeSet::from([SocketAddr::from((Ipv4Addr::new(192, 168, 2, 9), 7443))]),
+                )]))
+            })
+        }
+    }
+
     fn host(id: &str, prefix: &str, addrs: &[&str]) -> LocalHostSummary {
         LocalHostSummary {
             id: id.into(),
@@ -732,33 +791,8 @@ mod tests {
             .await
             .unwrap(),
         );
-        let mut raw = BTreeMap::new();
-        for index in 0..(MAX_MDNS_DISCOVERED_PREFIXES + 6) {
-            let ip = if index % 2 == 0 {
-                Ipv4Addr::UNSPECIFIED
-            } else {
-                Ipv4Addr::new(224, 0, 0, 251)
-            };
-            raw.insert(
-                format!("{index:016x}"),
-                BTreeSet::from([SocketAddr::from((ip, 7443))]),
-            );
-        }
-        raw.insert(
-            "ffffffffffffffff".into(),
-            BTreeSet::from([SocketAddr::from((Ipv4Addr::new(192, 168, 2, 9), 7443))]),
-        );
-        let service = DiscoveryService::with_backend(
-            registry.clone(),
-            Arc::new(FakeBackend {
-                interfaces: vec![crate::win32::egress::LocalIpv4Interface {
-                    ip: Ipv4Addr::new(192, 168, 2, 2),
-                    name: "Ethernet".into(),
-                    kind: LinkKind::Wired,
-                }],
-                results: raw,
-            }),
-        );
+        let service =
+            DiscoveryService::with_backend(registry.clone(), Arc::new(PerInterfacePrefixBackend));
         let result = service
             .scan(&LocalDiscoverScanParams {
                 timeout_ms: Some(250),

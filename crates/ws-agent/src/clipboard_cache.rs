@@ -214,7 +214,7 @@ pub fn cleanup(
     cleanup_with_limits(root, active, now, MAX_CACHE_BYTES, MAX_CACHE_AGE)
 }
 
-fn cleanup_with_limits(
+pub(crate) fn cleanup_with_limits(
     root: &Path,
     active: &HashSet<(HostId, OfferId)>,
     now: SystemTime,
