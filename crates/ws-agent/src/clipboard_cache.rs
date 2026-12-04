@@ -172,6 +172,13 @@ mod tests {
             rand::random::<u64>()
         ));
         std::fs::create_dir_all(&path).unwrap();
+        let path = std::fs::canonicalize(&path).unwrap();
+        #[cfg(windows)]
+        let path = path
+            .to_string_lossy()
+            .strip_prefix("\\\\?\\")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| path.clone());
         path
     }
 
