@@ -276,6 +276,13 @@
   2. `[high]` 全量快照跨越锁屏时仍会返回先收集主机的旧元数据 → **采纳** → `snapshot()` 遍历完全部主机路由后、预算裁剪前复查 `session_locked`，已锁屏则清空每行 `recent` 与 `pending_files`，补双主机回归测试。
   3. `[P2]` LRU 回归测试轮询的是 `JoinHandle` 而非直接推进 `maintain_cache()` future → **采纳** → 直接 `pin!(coord.maintain_cache())` 并显式轮询确认 `Poll::Pending` 后再创建 guard 与有界等待。
 
+### 第 10 轮（整改 diff `e9d12bc..HEAD`，基线 `4b7f2c7`，2026-12-05）
+
+- **执行器与只读核验**：`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`），任务书 `.review/runs/20261205-010456-420-review.prompt.md`；审查前后核验 `HEAD = 4b7f2c7ef2e43fb7f5874f3c676a06b2da68624f`、`git status --porcelain` 均为空。
+- **结论**：`findings: 2（high 2 / P2 0 / P3 0）` — 全部 2 条均采纳整改（提交 `fbad1ac`，仅涉及 `crates/ws-agent/src/clipboard.rs` 与 `clipboard/tests.rs`）：
+  1. `[high]` 延迟清盘期间，锁屏前开始处理的 `offer()` 仍能在二次加锁后把已清空的 `high_water` 和 `files` 写回 → **采纳** → 将 `session_locked` 检查、`high_water` 更新与 `files` 插入合并至唯一一次 `Inner` 加锁内，与 `on_session_locked()` 严格互斥，补确定性回归测试。
+  2. `[high]` `snapshot()` 跨越锁屏和解锁时仍会返回先收集主机的旧元数据 → **采纳** → 先完成全部主机的 `clipboard_route().await`，再在唯一一次 `Inner` 加锁内统一读取 `session_locked` 与所有主机的 `recent`/`pending_files`（`lease.live()` 严守锁序在 `Inner` 锁外检查），补双主机跨越锁屏+解锁回归测试。
+
 ## 失败处理
 
 同一验收项针对性整改后连续 2 次验证仍不过 → 写 `rounds/round-06/BLOCKED.md` 停下呼人，禁止放宽验收标准。
@@ -341,6 +348,8 @@
   - **Mac mini / Arch Linux 130**：本轮仅改动 Windows `ws-agent` 剪贴板两文件（`ws-daemon` / `ws-core` / `ws-proto` 0 改动），且执行时 ROG 已离开办公室网段（处于家庭 WLAN `192.168.3.186`、Tailscale 停止），`192.168.100.169` 与 `192.168.100.130` SSH 不可达；两台非 Windows 目标机延续第 7 轮提交 `254949d` 的全绿实测记录（Mac 665 passed / Linux 613 passed），后续回到办公室网段或连回 Tailscale 后可顺手补跑一轮最终确认。
 - **第 9 轮审查整改后复测（2026-12-05，提交 `4b96ee9`，仅改 `crates/ws-agent/src/clipboard.rs` 与 `clipboard/tests.rs`）**：
   - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**506 passed / 0 failed**，剪贴板协调器 39/39、宽泛 `clipboard::` 60/60）；Odin 未变动（延续 `003be19` 验证）；Mac mini / Arch Linux 130 代码零改动且家庭网段不可达，延续第 7 轮全绿记录。
+- **第 10 轮审查整改后复测（2026-12-05，提交 `fbad1ac`，仅改 `crates/ws-agent/src/clipboard.rs` 与 `clipboard/tests.rs`）**：
+  - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**507 passed / 0 failed**，剪贴板定向测试 **61/61**）；Odin 未变动（延续 `003be19` 验证）；Mac mini / Arch Linux 130 代码零改动且家庭网段不可达，延续第 7 轮全绿记录。
 - **待现场批次（需真人在双机桌面前完成，不把未做当通过）**：
   - Win ↔ Mac 桌面资源管理器 / Finder 原生 `CF_HDROP` / `public.file-url` 真实文件复制粘贴、大文件断点续传中断恢复、`Zone.Identifier` / `com.apple.quarantine` 实机右键/属性检查及真机锁屏清空验证；
   - 真实桌面 `ws-ui.exe` 画板 07/08 交互点击与跨机 CPace 完整 UI 联调体验确认。
