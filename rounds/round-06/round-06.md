@@ -298,6 +298,12 @@
   2. `[high]` `snapshot()` 在 `trim_snapshot_file_budget()` 期间跨越锁屏仍会返回旧元数据 → **采纳** → 将 `session_locked / lock_epoch` 复核移到 `trim_snapshot_file_budget()` 之后紧邻返回前，测试覆盖租约核验后及裁剪后锁屏（含锁屏+解锁）。
   3. `[P2]` `offer()` 回归测试用 25 ms 超时推断等锁存在假通过 → **采纳** → 在钩子暂停、尚未启动锁屏线程前确定性断言 `inner.try_lock()` 返回 `WouldBlock`。
 
+### 第 13 轮（整改 diff `e47c28e..HEAD`，基线 `1d81174`，2026-12-05）
+
+- **执行器与只读核验**：`pi` + `openai-codex/gpt-6.2-sol`（`thinking: xhigh`），任务书 `.review/runs/20261205-013410-750-review.prompt.md`；审查前后核验 `HEAD = 1d8117412a656cddf9673f7c965da1779c666b8d`、`git status --porcelain` 均为空。
+- **结论**：`findings: 1（high 1 / P2 0 / P3 0）` — 采纳整改（提交 `aba180b`，仅 `+58/-4`）：
+  1. `[high]` `offer()` 锁外采样 OS 序号后、获取 `Inner` 前若完成「锁屏 + 解锁」仍会写入旧元数据 → **采纳** → 新增无锁 `lock_state: AtomicU64`（bit 0 = 锁屏，高 63 位 = `lock_epoch`），在 `offer()` 入口无锁读取 `entry_lock`/`entry_epoch` 并保留锁外采样 OS 序号，拿到 `Inner` 后校验 `session_locked || lock_epoch != entry_epoch` 拒绝跨锁屏窗口的旧 offer，补 `offer_before_inner_hook` 回归测试。
+
 ## 失败处理
 
 同一验收项针对性整改后连续 2 次验证仍不过 → 写 `rounds/round-06/BLOCKED.md` 停下呼人，禁止放宽验收标准。
@@ -369,6 +375,8 @@
   - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**508 passed / 0 failed**，剪贴板定向测试 **62/62**）；Odin 未变动（延续 `003be19` 验证）；Mac mini / Arch Linux 130 代码零改动且家庭网段不可达，延续第 7 轮全绿记录。
 - **第 12 轮审查整改后复测（2026-12-05，提交 `6801c82`，仅改 `crates/ws-agent/src/clipboard.rs` 与 `clipboard/tests.rs`）**：
   - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**509 passed / 0 failed**，剪贴板定向测试 **63/63**）；Odin 未变动（延续 `003be19` 验证）；Mac mini / Arch Linux 130 代码零改动且家庭网段不可达，延续第 7 轮全绿记录。
+- **第 13 轮审查整改后复测（2026-12-05，提交 `aba180b`，仅改 `crates/ws-agent/src/clipboard.rs` 与 `clipboard/tests.rs`）**：
+  - **ROG (Windows)**：`CARGO_TARGET_DIR=D:\target-r6` 下 `scripts/validate.sh` **7/7 全通过**（**510 passed / 0 failed**，剪贴板定向测试 **64/64**）；Odin 未变动（延续 `003be19` 验证）；Mac mini / Arch Linux 130 代码零改动且家庭网段不可达，延续第 7 轮全绿记录。
 - **待现场批次（需真人在双机桌面前完成，不把未做当通过）**：
   - Win ↔ Mac 桌面资源管理器 / Finder 原生 `CF_HDROP` / `public.file-url` 真实文件复制粘贴、大文件断点续传中断恢复、`Zone.Identifier` / `com.apple.quarantine` 实机右键/属性检查及真机锁屏清空验证；
   - 真实桌面 `ws-ui.exe` 画板 07/08 交互点击与跨机 CPace 完整 UI 联调体验确认。
