@@ -1,0 +1,49 @@
+[[hosts]]
+id = "mac-mini-m4"
+label = "Mac mini M4"
+os = "macos"
+enabled = true
+pinned_spki_sha256 = "abababababababababababababababababababababababababababababababab"
+ssh_bootstrap_target = "mac"
+
+  [hosts.clipboard]
+  enabled = false
+  text = true
+  image = true
+  auto_fetch_files = false
+  auto_fetch_max_bytes = 8388608
+
+  [[hosts.endpoints]]
+  id = "tb"
+  priority = 1
+  addr = "10.0.0.2:7443"
+  kind_hint = "usb4_tb"
+  bind_local_ip = "10.0.0.1"
+
+  [[hosts.endpoints]]
+  id = "lan"
+  priority = 2
+  addr = "192.168.100.169:7443"
+  kind_hint = "wired"
+
+[[hosts]]
+id = "arch-130"
+label = "Arch Linux 130"
+os = "linux"
+enabled = true
+pinned_spki_sha256 = "abababababababababababababababababababababababababababababababab"
+ssh_bootstrap_target = "130"
+
+  [[hosts.endpoints]]
+  id = "tb"
+  priority = 1
+  addr = "10.0.0.3:7443"
+  kind_hint = "usb4_tb"
+  via_host = "mac-mini-m4"
+  bind_local_ip = "10.0.0.1"
+
+  [[hosts.endpoints]]
+  id = "lan"
+  priority = 2
+  addr = "192.168.100.130:7443"
+  kind_hint = "wifi"

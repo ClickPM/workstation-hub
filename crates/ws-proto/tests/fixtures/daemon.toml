@@ -1,0 +1,23 @@
+[network]
+listen = ["10.0.0.2:7443", "192.168.100.169:7443"]
+mdns_interfaces = ["bridge0"]
+
+[sunshine]
+manage = true
+release_channel = "prerelease"
+admin_url = "https://127.0.0.1:47990"
+expected_team_id = "F8XQ7XCN2R"
+enforce = { origin_web_ui_allowed = "pc", lan_encryption_mode = 2, wan_encryption_mode = 2 }
+
+[display]
+virtual = { width = 2880, height = 1800, hz = 120, hidpi = true }
+
+[power]
+allow_remote_display_sleep = false
+
+[clipboard]
+enabled = true
+peer_spki_sha256 = "abababababababababababababababababababababababababababababababab"
+auto_fetch_files = false
+auto_fetch_max_bytes = 8388608
+max_image_pixels = 100000000

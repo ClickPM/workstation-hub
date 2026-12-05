@@ -1,0 +1,24 @@
+[[rules]]
+id = "usb-hub-switch-to-master"
+trigger = "master_usb_arrived"
+match_vid_pid = "VID_1A86&PID_8091"
+actions = [{ type = "ddc_switch", monitor_id = "main-4k", target_host = "master-windows" }]
+
+[[rules]]
+id = "master-sleep-save-display"
+trigger = "master_display_off"
+enabled = false
+coalesce_ms = 1200
+actions = [
+  { host = "mac-mini-m4", type = "display_sleep" },
+]
+
+[[rules]]
+id = "master-unlock-wake"
+trigger = "master_session_unlocked"
+actions = [{ host = "mac-mini-m4", type = "display_wake" }]
+
+[[rules]]
+id = "custom-example"
+trigger = "master_session_locked"
+actions = [{ host = "arch-130", type = "custom_hook", name = "pause-jobs", delivery = "at_most_once" }]

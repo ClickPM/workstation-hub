@@ -1,4 +1,5 @@
 //! macOS / Linux 协作服务端入口。
+#![forbid(unsafe_code)]
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() {

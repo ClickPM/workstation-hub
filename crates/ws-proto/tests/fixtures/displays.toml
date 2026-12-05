@@ -1,0 +1,24 @@
+[[monitors]]
+id = "main-4k"
+label = "工位主屏 4K"
+mode = "shared_multi_input"
+edid_hash = "xmi27a1-5877500079568"
+usb_hub_vid_pid = "VID_1A86&PID_8091"
+auto_input_scan = true
+switch_cooldown_s = 4
+
+  [[monitors.inputs]]
+  host_id = "master-windows"
+  port_label = "USB-C"
+  vcp_code = 0x60
+  vcp_value = 16
+  vcp_readback = "active_only"
+  hpd_on_switch_away = "kept"
+
+  [[monitors.inputs]]
+  host_id = "mac-mini-m4"
+  port_label = "HDMI-1"
+  vcp_code = 0x60
+  vcp_value = 17
+  vcp_readback = "active_only"
+  hpd_on_switch_away = "kept"

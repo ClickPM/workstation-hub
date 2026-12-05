@@ -65,6 +65,9 @@ jobs:
       - name: Test
         shell: bash
         run: cargo test --workspace --locked
+      - name: Repo invariants
+        shell: bash
+        run: python -I scripts/check-invariants.py
       - name: Build x86_64-pc-windows-msvc
         shell: bash
         run: cargo build --workspace --locked --target x86_64-pc-windows-msvc

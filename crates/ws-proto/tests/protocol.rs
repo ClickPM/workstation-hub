@@ -702,39 +702,19 @@ fn local_response_unknown_method_roundtrips() {
     assert_eq!(decoded, LocalMessage::Response(response));
 }
 
-fn spec_toml_blocks() -> Vec<String> {
-    let spec = include_str!("../../../docs/architecture/02-protocol-and-ffi-spec.md");
-    let mut blocks = Vec::new();
-    let mut rest = spec;
-    while let Some(start) = rest.find("```toml") {
-        rest = &rest[start + 7..];
-        let end = rest.find("```").expect("toml block end");
-        blocks.push(rest[..end].trim().to_owned());
-        rest = &rest[end + 3..];
-    }
-    blocks
-}
-
-fn spec_block(index: usize) -> String {
-    // 02 用 “…” 作为 SPKI 占位符；测试中替换为固定合法 hex。
-    spec_toml_blocks()[index]
-        .replace("\"…\"", &format!("\"{}\"", "ab".repeat(32)))
-        .replace("\"3f1c…\"", &format!("\"{}\"", "cd".repeat(32)))
-}
-
 #[test]
 fn spec_example_hosts_parses() {
-    HostsFile::from_toml_str(&spec_block(0)).unwrap();
+    HostsFile::from_toml_str(include_str!("fixtures/hosts.toml")).unwrap();
 }
 
 #[test]
 fn spec_example_displays_parses() {
-    DisplaysFile::from_toml_str(&spec_block(1)).unwrap();
+    DisplaysFile::from_toml_str(include_str!("fixtures/displays.toml")).unwrap();
 }
 
 #[test]
 fn spec_example_policies_parses() {
-    let policies = PoliciesFile::from_toml_str(&spec_block(2)).unwrap();
+    let policies = PoliciesFile::from_toml_str(include_str!("fixtures/policies.toml")).unwrap();
     assert!(
         policies
             .rules
@@ -752,7 +732,7 @@ fn spec_example_policies_parses() {
 
 #[test]
 fn spec_example_daemon_parses() {
-    let daemon = DaemonConfig::from_toml_str(&spec_block(3)).unwrap();
+    let daemon = DaemonConfig::from_toml_str(include_str!("fixtures/daemon.toml")).unwrap();
     assert_eq!(
         daemon.display.virtual_display.as_ref().map(|v| v.hidpi),
         Some(true)
@@ -761,7 +741,7 @@ fn spec_example_daemon_parses() {
 
 #[test]
 fn spec_example_trust_parses() {
-    ws_proto::config::trust::TrustFile::from_toml_str(&spec_block(4)).unwrap();
+    ws_proto::config::trust::TrustFile::from_toml_str(include_str!("fixtures/trust.toml")).unwrap();
 }
 
 #[test]
