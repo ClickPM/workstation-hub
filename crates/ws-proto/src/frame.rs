@@ -139,6 +139,33 @@ fn validate_cbor_wellformed(input: &[u8]) -> Result<(), FrameError> {
     Ok(())
 }
 
+/// 零分配计算值的 CBOR 编码字节数（不含 4 字节帧头），溢出时返回编码错误。
+/// 下游缓存按线字节计费时应复用本函数，避免手工累加字段导致 schema 漂移或重复引入 `minicbor`。
+pub fn encoded_cbor_len<T: minicbor::Encode<()>>(value: &T) -> Result<usize, FrameError> {
+    struct CountingWrite {
+        len: usize,
+    }
+
+    impl minicbor::encode::Write for CountingWrite {
+        type Error = &'static str;
+
+        fn write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
+            self.len = self
+                .len
+                .checked_add(buf.len())
+                .ok_or("encoded CBOR length overflow")?;
+            Ok(())
+        }
+    }
+
+    let mut sink = CountingWrite { len: 0 };
+    let mut encoder = Encoder::new(&mut sink);
+    value
+        .encode(&mut encoder, &mut ())
+        .map_err(|err| FrameError::Encode(err.to_string()))?;
+    Ok(sink.len)
+}
+
 /// 把值编码为带 4 字节大端长度头的完整帧。
 pub fn encode_frame<T: minicbor::Encode<()>>(value: &T) -> Result<Vec<u8>, FrameError> {
     let mut payload = Vec::new();

@@ -2543,3 +2543,55 @@ fn local_r4_snapshot_extensions_and_r3_compat() {
     let decoded: LocalMessage = decode_payload(&frame[4..]).unwrap();
     assert_eq!(decoded, LocalMessage::StateSnapshot(snap));
 }
+
+#[test]
+fn encoded_cbor_len_matches_encode_frame_payload_len() {
+    use ws_proto::frame::encoded_cbor_len;
+
+    let offer = Event {
+        seq: 7,
+        body: EventBody::ClipOffer(ClipOffer {
+            offer_id: OfferId::from([0x11; 16]),
+            origin: ClipboardOrigin::Macos,
+            seq: 7,
+            kind: ClipboardKind::File,
+            mimes: vec!["application/octet-stream".into()],
+            total_bytes: 4096,
+            entries: vec![ClipEntry {
+                name: "report.bin".into(),
+                size: 4096,
+                mtime: 42,
+            }],
+            image: None,
+        }),
+    };
+    let offer_msg = ControlMessage::Event(offer.clone());
+    assert_eq!(
+        encoded_cbor_len(&offer_msg).unwrap(),
+        encode_frame(&offer_msg).unwrap().len() - 4
+    );
+    assert_eq!(encoded_cbor_len(&offer).unwrap(), cbor(&offer).len());
+
+    let owner = Event {
+        seq: 8,
+        body: EventBody::OwnerChanged(OwnerChanged {
+            edid_hash: EdidHash::from("dell-u3223qe-deadbeef"),
+            owner: Some("mac-mini-m4".into()),
+        }),
+    };
+    assert_eq!(encoded_cbor_len(&owner).unwrap(), cbor(&owner).len());
+
+    let resp = Response {
+        request_id: RequestId::from([0x33; 16]),
+        method: RpcMethod::DisplayList,
+        outcome: Ok(RpcResult::DisplayList(DisplayListResult {
+            displays: vec![sample_display()],
+        })),
+    };
+    let resp_msg = ControlMessage::Response(resp.clone());
+    assert_eq!(
+        encoded_cbor_len(&resp_msg).unwrap(),
+        encode_frame(&resp_msg).unwrap().len() - 4
+    );
+    assert_eq!(encoded_cbor_len(&resp).unwrap(), cbor(&resp).len());
+}

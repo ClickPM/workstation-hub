@@ -216,7 +216,15 @@ def check_runtime_boundaries(errors: list[str]) -> None:
             "objc2",
             "zbus",
         },
-        "ws-core": {"ws-agent", "ws-daemon", "ws-cli", "windows", "objc2", "zbus"},
+        "ws-core": {
+            "ws-agent",
+            "ws-daemon",
+            "ws-cli",
+            "windows",
+            "objc2",
+            "zbus",
+            "minicbor",
+        },
         "ws-cli": {"ws-core", "ws-daemon"},
         "ws-agent": {"ws-daemon"},
         "ws-daemon": {"ws-agent"},
@@ -276,6 +284,25 @@ def check_runtime_boundaries(errors: list[str]) -> None:
             ):
                 errors.append(
                     f"{rel}:{line_no}: /api/apps/close is restricted to sunshine/session.rs (explicit end_session only)"
+                )
+            if re.search(r"F_SETFL\s*,\s*(?:libc::)?O_NONBLOCK\s*\)", no_str):
+                errors.append(
+                    f"{rel}:{line_no}: fcntl(F_SETFL, O_NONBLOCK) clobbers existing FD flags; read via F_GETFL and OR O_NONBLOCK"
+                )
+            if (
+                rel.startswith("crates/ws-daemon/src/")
+                and rel != "crates/ws-daemon/src/platform/macos/mainloop.rs"
+                and re.search(r"\bthread::(?:spawn|Builder::new)\b", no_str)
+                and "THREAD-BOUNDED:" not in raw
+            ):
+                errors.append(
+                    f"{rel}:{line_no}: unbounded production thread spawn in ws-daemon; use a bounded guard annotated with '// THREAD-BOUNDED:'"
+                )
+            if rel == "crates/ws-core/src/logic.rs" and re.search(
+                r"\.(?:unwrap|expect)\s*\(", no_str
+            ):
+                errors.append(
+                    f"{rel}:{line_no}: pure state-machine logic in ws-core/src/logic.rs must not call .unwrap()/.expect()"
                 )
 
     for folder in ("extras", "scripts"):
