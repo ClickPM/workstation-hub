@@ -325,6 +325,12 @@ Ui_Action :: Intent
 
 Emit_Intent :: #type proc(intent: Intent)
 
+Ui_Assets :: struct {
+    icons_tex: im.TextureRef,
+    logo_tex: im.TextureRef,
+    stream_preview_tex: im.TextureRef,
+}
+
 Board_View :: struct {
     appearance: Appearance,
     scale: f32,
@@ -332,4 +338,5 @@ Board_View :: struct {
     strong_font: ^im.Font,
     mono_font: ^im.Font,
     overlay: ^Overlay_View,
+    assets: Ui_Assets,
 }

@@ -651,7 +651,8 @@ policy_trigger_icon :: proc(trigger: Policy_Trigger) -> ui.Icon {
 	switch trigger {
 	case .Usb_Arrived: return .Usb
 	case .Display_Off: return .Moon
-	case .Session_Unlocked, .Session_Locked: return .Lock
+	case .Session_Unlocked: return .Unlock
+	case .Session_Locked: return .Lock
 	case .Lid_Closed: return .Laptop
 	case .Unknown: return .Warning
 	}

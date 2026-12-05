@@ -200,7 +200,7 @@ mock_policy_defaults :: proc(m: ^Mock) {
     m.policy_rules = {}
     m.policy_row_count = 4
     m.policy_rows[0] = {id = "usb-to-local", trigger = "USB Hub 到达", action = "切到本机", last_triggered = "09:12", trigger_icon = .Usb, action_icon = .Monitor, can_enable = true}
-    m.policy_rows[1] = {id = "unlock-wake", trigger = "本机解锁", action = "唤醒 Mac", last_triggered = "10:30", trigger_icon = .Lock, action_icon = .Sun, can_enable = true}
+    m.policy_rows[1] = {id = "unlock-wake", trigger = "本机解锁", action = "唤醒 Mac", last_triggered = "10:30", trigger_icon = .Unlock, action_icon = .Sun, can_enable = true}
     m.policy_rows[2] = {id = "display-off-sleep", trigger = "本机熄屏", action = "Mac 熄屏", trigger_icon = .Moon, action_icon = .Moon, can_enable = false, display_sleep = true}
     m.policy_rows[3] = {id = "lock-hook", trigger = "本机锁屏", action = "Arch · pause-jobs", trigger_icon = .Lock, action_icon = .Host_Stack, can_enable = true, custom_hook = true}
 

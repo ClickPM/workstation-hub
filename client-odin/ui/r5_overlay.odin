@@ -91,45 +91,47 @@ switcher_matches :: proc(l: Board_Layout, query: string, out: []int) -> int {
 
 keycap :: proc(l: Board_Layout, r: Rect, text: cstring) {
     d := im.GetWindowDrawList()
-    w := measure(nil, Small_Font_Size, text).x + sc(l, Switcher_Keycap_Pad_X)
-    kr := rect(r.max.x-sc(l, Switcher_Keycap_Right)-w, center_y(r)-sc(l, Switcher_Keycap_H*0.5), w, sc(l, Switcher_Keycap_H))
+    w := measure(nil, Small_Font_Size, text).x + px(l, Switcher_Keycap_Pad_X)
+    kr := rect(r.max.x - px(l, Switcher_Keycap_Right) - w, center_y(r) - px(l, 11), w, px(l, 22))
     fill(d, kr, l.colors.card, sc(l, Switcher_Keycap_Radius))
     stroke(d, kr, l.colors.line, sc(l, Switcher_Keycap_Radius), sc(l, Hairline))
-    text_clip(l, kr, {center_x(kr)-measure(nil, Small_Font_Size, text).x*0.5, center_y(kr)-sc(l, Switcher_Keycap_Text_Y)}, l.colors.muted, text, Small_Font_Size)
+    text_center(l, kr, l.colors.muted, text, Small_Font_Size)
 }
 
 enter_keycap :: proc(l: Board_Layout, r: Rect) {
     d := im.GetWindowDrawList()
-    w := sc(l, Switcher_Enter_Keycap_W)
-    kr := rect(r.max.x-sc(l, Switcher_Keycap_Right)-w, center_y(r)-sc(l, Switcher_Keycap_H*0.5), w, sc(l, Switcher_Keycap_H))
+    w := px(l, Switcher_Enter_Keycap_W)
+    kr := rect(r.max.x - px(l, Switcher_Keycap_Right) - w, center_y(r) - px(l, 11), w, px(l, 22))
     fill(d, kr, l.colors.card, sc(l, Switcher_Keycap_Radius))
     stroke(d, kr, l.colors.line, sc(l, Switcher_Keycap_Radius), sc(l, Hairline))
-    draw_icon(l, d, {center_x(kr), center_y(kr)}, sc(l, Icon_Small_Size), l.colors.muted, .Enter_Key)
+    draw_icon(l, d, {center_x(kr), center_y(kr)}, px(l, 13), l.colors.muted, .Enter_Key)
 }
 
 draw_switcher :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
-    x := r.min.x+sc(l, Switcher_Pad); y := r.min.y+sc(l, Switcher_Pad)
-    width := r.max.x-r.min.x-sc(l, Switcher_Pad*2)
-    sr := rect(x, y, width, sc(l, Switcher_Search_H))
     d := im.GetWindowDrawList()
-    stroke(d, sr, l.colors.line, sc(l, Overlay_Field_Radius), sc(l, Overlay_Input_Stroke))
-    im.SetCursorScreenPos({sr.min.x+sc(l, Overlay_Field_Pad), sr.min.y+sc(l, Switcher_Input_Text_Y)})
-    im.SetNextItemWidth(sr.max.x-sr.min.x-sc(l, Overlay_Field_Pad*2))
-    if o.focus_switch { im.SetKeyboardFocusHere(); o.focus_switch = false }
-    im.PushStyleColor(.FrameBg, l.colors.card)
-    submit := im.InputTextWithHint("##switch-filter", "筛选或添加…", cstring(&o.switch_filter[0]), len(o.switch_filter), {.EnterReturnsTrue})
-    im.PopStyleColor()
+    pad := px(l, Switcher_Pad)
+    // Seamless full-bleed top search bar matching Switcher.png (no blue outline or double box)
+    sr := rect(r.min.x + pad, r.min.y + pad, r.max.x - r.min.x - pad * 2, px(l, Switcher_Search_H))
+    fill(d, sr, l.colors.card, sc(l, 6))
+    stroke(d, sr, l.colors.line, sc(l, 6), sc(l, Hairline))
+    submit, _ := styled_input(
+        l, "##switch-filter", sr, &o.switch_filter[0], len(o.switch_filter),
+        "筛选或添加…", l.colors.line, px(l, 12), px(l, 12),
+        &o.focus_switch, {.EnterReturnsTrue}, nil, Body_Font_Size, 0, false,
+    )
     query := buf_string(&o.switch_filter)
     found := make([]int, len(l.state.quick_actions), context.temp_allocator)
     count := switcher_matches(l, query, found)
-    total := count+1
+    total := count + 1
     if o.switch_selected < 0 do o.switch_selected = 0
-    if im.IsKeyPressed(.DownArrow, true) do o.switch_selected = (o.switch_selected+1)%total
-    if im.IsKeyPressed(.UpArrow, true) do o.switch_selected = (o.switch_selected+total-1)%total
+    if im.IsKeyPressed(.DownArrow, true) do o.switch_selected = (o.switch_selected + 1) % total
+    if im.IsKeyPressed(.UpArrow, true) do o.switch_selected = (o.switch_selected + total - 1) % total
     if o.switch_selected >= total do o.switch_selected = 0
 
-    list_top := sr.max.y+sc(l, Switcher_Group_Gap)
-    list_h := r.max.y-sc(l, Switcher_Pad)-list_top
+    x := r.min.x + pad
+    width := r.max.x - r.min.x - pad * 2
+    list_top := sr.max.y + px(l, Switcher_Group_Gap)
+    list_h := r.max.y - pad - list_top
     groups := 0
     present := make([]bool, len(l.state.hosts), context.temp_allocator)
     for mi in 0..<count {
@@ -137,9 +139,9 @@ draw_switcher :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
         present[a.host_index] = true
     }
     for v in present do if v do groups += 1
-    virtual_h := f32(count)*sc(l, Switcher_Action_H)+f32(groups)*sc(l, Switcher_Group_H+Switcher_Group_Gap)+sc(l, Switcher_Group_Gap+Switcher_Footer_H)
-    need_scroll := virtual_h > list_h+sc(l, Hairline)
-    child_flags := im.WindowFlags{.NoBackground} if need_scroll else im.WindowFlags{.NoBackground,.NoScrollbar,.NoScrollWithMouse}
+    virtual_h := f32(count) * px(l, Switcher_Action_H) + f32(groups) * px(l, Switcher_Group_H + Switcher_Group_Gap) + px(l, Switcher_Group_Gap + Switcher_Footer_H)
+    need_scroll := virtual_h > list_h + px(l, Hairline)
+    child_flags := im.WindowFlags{.NoBackground} if need_scroll else im.WindowFlags{.NoBackground, .NoScrollbar, .NoScrollWithMouse}
     im.SetCursorScreenPos({x, list_top})
     activate := -1
     ordered := make([]int, len(l.state.quick_actions), context.temp_allocator)
@@ -154,57 +156,58 @@ draw_switcher :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
             for mi in 0..<count do if l.state.quick_actions[found[mi]].host_index == host_index do group_count += 1
             if group_count == 0 do continue
             host := l.state.hosts[host_index]
-            gr := rect(x, yy, width, sc(l, Switcher_Group_H))
-            paint_host_glyph(cd, {gr.min.x+sc(l, Switcher_Group_Icon_X), center_y(gr)}, sc(l, Switcher_Group_Icon_Size), l.scale, l.colors.muted, host.id)
-            text_clip(l, gr, {gr.min.x+sc(l, Switcher_Group_Text_X), center_y(gr)-sc(l, Switcher_Group_Text_Y)}, l.colors.muted, host.name, Small_Font_Size)
-            yy += sc(l, Switcher_Group_H)
+            gr := rect(x, yy, width, px(l, Switcher_Group_H))
+            draw_host_glyph(l, cd, {gr.min.x + px(l, Switcher_Group_Icon_X), center_y(gr)}, px(l, 13), l.colors.muted, host.id)
+            text_mid(l, gr, gr.min.x + px(l, Switcher_Group_Text_X), l.colors.muted, host.name, Small_Font_Size)
+            yy += px(l, Switcher_Group_H)
             for mi in 0..<count {
                 a := l.state.quick_actions[found[mi]]
                 if a.host_index != host_index do continue
-                rr := rect(x, yy, width, sc(l, Switcher_Action_H))
+                rr := rect(x, yy, width, px(l, Switcher_Action_H))
                 enabled := true
                 im.PushIDInt(i32(found[mi]))
                 st := overlay_press(l, "##sw-action", rr, nil, enabled)
                 im.PopID()
                 if st.hovered && (im.GetIO().MouseDelta.x != 0 || im.GetIO().MouseDelta.y != 0) do o.switch_selected = ordinal
                 if ordinal == o.switch_selected do fill(cd, rr, l.colors.hover, sc(l, Overlay_Field_Radius))
-                ic := Icon.Monitor if a.kind == .Input else (Icon.Play if a.kind == .Stream else (Icon.File if a.kind == .Pull_File else Icon.Checklist))
+                ic := Icon.Monitor if a.kind == .Input else (Icon.Play if a.kind == .Stream else (Icon.Download if a.kind == .Pull_File else Icon.Checklist))
                 col := l.colors.text if enabled else l.colors.faint
-                draw_icon(l, cd, {rr.min.x+sc(l, Switcher_Row_Icon_X), center_y(rr)}, sc(l, Icon_Normal_Size), l.colors.muted, ic)
-                text_clip(l, rr, {rr.min.x+sc(l, Switcher_Row_Text_X), center_y(rr)-sc(l, Switcher_Row_Text_Y)}, col, a.title, Small_Font_Size)
+                draw_icon(l, cd, {rr.min.x + px(l, Switcher_Row_Icon_X), center_y(rr)}, px(l, Icon_Normal_Size), l.colors.text, ic)
+                text_mid(l, rr, rr.min.x + px(l, Switcher_Row_Text_X), col, a.title, Body_Font_Size)
                 if a.meta != nil {
-                    meta_r := Rect{{rr.max.x-sc(l,Switcher_File_Meta_W),rr.min.y},{rr.max.x-sc(l,Switcher_Keycap_Right),rr.max.y}}
-                    text_right(l,meta_r,l.colors.faint,a.meta,Small_Font_Size)
+                    meta_r := Rect{{rr.max.x - px(l, Switcher_File_Meta_W), rr.min.y}, {rr.max.x - px(l, Switcher_Keycap_Right), rr.max.y}}
+                    text_right(l, meta_r, l.colors.faint, a.meta, Small_Font_Size)
                 }
-                if a.current do draw_icon(l, cd, {rr.max.x-sc(l, Switcher_Check_Right), center_y(rr)}, sc(l, Icon_Normal_Size), l.colors.text, .Check)
+                if a.current do draw_icon(l, cd, {rr.max.x - px(l, Switcher_Check_Right), center_y(rr)}, px(l, 15), l.colors.text, .Check)
                 if a.shortcut != nil do keycap(l, rr, a.shortcut)
                 if a.kind == .Stream && ordinal == o.switch_selected do enter_keycap(l, rr)
                 if a.kind == .Checklist && host.pending != nil {
-                    pr := rect(rr.max.x-sc(l, Switcher_Pending_Right), center_y(rr)-sc(l, Switcher_Keycap_H*0.5), sc(l, Switcher_Pending_W), sc(l, Switcher_Keycap_H))
-                    fill(cd, pr, l.colors.warn_soft, sc(l, Switcher_Keycap_H*0.5))
-                    text_clip(l, pr, {center_x(pr)-measure(nil, Small_Font_Size, host.pending).x*0.5, center_y(pr)-sc(l, Switcher_Pending_Text_Y)}, l.colors.warn, host.pending, Small_Font_Size)
+                    pw := max(px(l, 18), measure(l.view.strong_font, Small_Font_Size, host.pending).x + px(l, 10))
+                    pr := rect(rr.max.x - px(l, Switcher_Keycap_Right) - pw, center_y(rr) - px(l, 9), pw, px(l, 18))
+                    fill(cd, pr, l.colors.warn_soft, sc(l, 9))
+                    text_center(l, pr, l.colors.warn, host.pending, Small_Font_Size, l.view.strong_font)
                 }
                 if st.pressed do activate = found[mi]
                 ordered[written] = found[mi]
                 written += 1
                 ordinal += 1
-                yy += sc(l, Switcher_Action_H)
+                yy += px(l, Switcher_Action_H)
             }
-            yy += sc(l, Switcher_Group_Gap)
+            yy += px(l, Switcher_Group_Gap)
         }
-        hline(cd, x, x+width, yy, l.colors.line, sc(l, Hairline))
-        yy += sc(l, Switcher_Group_Gap)
-        fr := rect(x, yy, width, sc(l, Switcher_Footer_H))
+        hline(cd, r.min.x, r.max.x, yy, l.colors.line, sc(l, Hairline))
+        yy += px(l, Switcher_Group_Gap)
+        fr := rect(x, yy, width, px(l, Switcher_Footer_H))
         fsts := overlay_press(l, "##sw-add", fr, nil if l.state.onboarding_available else "暂未开放", l.state.onboarding_available)
         if fsts.hovered && (im.GetIO().MouseDelta.x != 0 || im.GetIO().MouseDelta.y != 0) do o.switch_selected = count
         if fsts.pressed && l.state.onboarding_available { switcher_open_ssh(o); l.emit({kind = .Bootstrap_Open}) }
         if count == o.switch_selected do fill(cd, fr, l.colors.hover, sc(l, Overlay_Field_Radius))
-        draw_icon(l, cd, {fr.min.x+sc(l, Switcher_Row_Icon_X), center_y(fr)}, sc(l, Icon_Normal_Size), l.colors.muted, .Plus)
-        text_clip(l, fr, {fr.min.x+sc(l, Switcher_Row_Text_X), center_y(fr)-sc(l, Switcher_Row_Text_Y)}, l.colors.faint, "添加主机", Small_Font_Size)
+        draw_icon(l, cd, {fr.min.x + px(l, Switcher_Row_Icon_X), center_y(fr)}, px(l, Icon_Normal_Size), l.colors.text, .Plus)
+        text_mid(l, fr, fr.min.x + px(l, Switcher_Row_Text_X), l.colors.text if l.state.onboarding_available else l.colors.faint, "添加主机", Body_Font_Size)
         keycap(l, fr, "Ctrl+Shift+N")
-        yy += sc(l, Switcher_Footer_H)
+        yy += px(l, Switcher_Footer_H)
         im.SetCursorScreenPos(origin)
-        im.Dummy({width, yy-origin.y})
+        im.Dummy({width, yy - origin.y})
     }
     im.EndChild()
     if activate < 0 && (submit || (!im.IsAnyItemActive() && im.IsKeyPressed(.Enter, false))) {
@@ -224,13 +227,13 @@ draw_switcher :: proc(l: Board_Layout, o: ^Overlay_View, r: Rect) {
         a := l.state.quick_actions[activate]
         if a.kind == .Checklist {
             open_overlay(o, .Endpoints)
-            l.emit({kind=.Quick_Action, quick_action=a})
+            l.emit({kind = .Quick_Action, quick_action = a})
         } else if a.kind == .Pull_File {
-            l.emit({kind=.Clipboard_Pull_File,file_id=a.file_id,file_index=2,host_index=a.host_index})
+            l.emit({kind = .Clipboard_Pull_File, file_id = a.file_id, file_index = 2, host_index = a.host_index})
             o.page = .None
             im.CloseCurrentPopup()
         } else {
-            l.emit({kind=.Quick_Action, quick_action=a})
+            l.emit({kind = .Quick_Action, quick_action = a})
             o.page = .None
             im.CloseCurrentPopup()
         }
@@ -245,7 +248,7 @@ switcher_height :: proc(l: Board_Layout, o: ^Overlay_View) -> f32 {
     present := make([]bool, len(l.state.hosts), context.temp_allocator)
     for mi in 0..<rows do present[l.state.quick_actions[found[mi]].host_index] = true
     for v in present do if v do groups += 1
-    return sc(l, Switcher_Pad*2+Switcher_Search_H+Switcher_Footer_H+Switcher_Group_Gap*f32(groups+2)) + f32(rows)*sc(l, Switcher_Action_H) + f32(groups)*sc(l, Switcher_Group_H)
+    return px(l, Switcher_Pad * 2 + Switcher_Search_H + Switcher_Footer_H + Switcher_Group_Gap * f32(groups + 2)) + f32(rows) * px(l, Switcher_Action_H) + f32(groups) * px(l, Switcher_Group_H)
 }
 
 draw_overlay :: proc(l: Board_Layout, screen: Rect) {
@@ -263,24 +266,38 @@ draw_overlay :: proc(l: Board_Layout, screen: Rect) {
         o.open_requested = false
         im.OpenPopup("##r5-overlay")
     }
-    ww := min(sc(l, Switcher_W if o.page == .Switcher else Overlay_W), screen.max.x-screen.min.x-sc(l, Overlay_Margin*2))
-    hh := switcher_height(l, o) if o.page == .Switcher else min(sc(l, Overlay_H), screen.max.y-screen.min.y-sc(l, Overlay_Margin*2))
-    hh = min(hh, screen.max.y-screen.min.y-sc(l, Overlay_Margin*2))
-    pos := im.Vec2{center_x(screen)-ww*0.5, center_y(screen)-hh*0.5}
-    if o.page == .Switcher do pos.y = min(screen.min.y+sc(l, Switcher_Top), screen.max.y-hh-sc(l, Overlay_Margin))
+    is_switcher := o.page == .Switcher
+    ww := min(px(l, Switcher_W if is_switcher else Overlay_W), screen.max.x - screen.min.x - px(l, Overlay_Margin * 2))
+    hh := switcher_height(l, o) if is_switcher else min(px(l, Overlay_H), screen.max.y - screen.min.y - px(l, Overlay_Margin * 2))
+    hh = min(hh, screen.max.y - screen.min.y - px(l, Overlay_Margin * 2))
+    pos := im.Vec2{snap(center_x(screen) - ww * 0.5), snap(center_y(screen) - hh * 0.5)}
+    if is_switcher do pos.y = snap(min(screen.min.y + px(l, Switcher_Top), screen.max.y - hh - px(l, Overlay_Margin)))
     im.SetNextWindowPos(pos, .Always)
     im.SetNextWindowSize({ww, hh}, .Always)
-    im.PushStyleColor(.ModalWindowDimBg, l.colors.quick_scrim if o.page == .Switcher else l.colors.scrim)
-    im.PushStyleColor(.PopupBg, l.colors.dialog)
+    im.PushStyleColor(.ModalWindowDimBg, l.colors.quick_scrim if is_switcher else l.colors.scrim)
+    im.PushStyleColor(.PopupBg, l.colors.clear)
+    im.PushStyleColor(.Border, l.colors.clear)
     im.PushStyleVarVec2(.WindowPadding, {})
     im.PushStyleVar(.PopupRounding, sc(l, Card_Radius))
-    open := im.BeginPopupModal("##r5-overlay", nil, {.NoTitleBar,.NoMove,.NoResize,.NoSavedSettings,.NoScrollbar,.NoScrollWithMouse})
+    im.PushStyleVar(.PopupBorderSize, 0)
+    open := im.BeginPopupModal("##r5-overlay", nil, {.NoTitleBar, .NoMove, .NoResize, .NoSavedSettings, .NoScrollbar, .NoScrollWithMouse})
     if open {
         defer im.EndPopup()
         wp := im.GetWindowPos(); ws := im.GetWindowSize()
-        r := Rect{wp, {wp.x+ws.x, wp.y+ws.y}}
-        stroke(im.GetWindowDrawList(), r, l.colors.line, sc(l, Card_Radius), sc(l, Hairline))
-        if im.IsKeyPressed(.Escape, false) && (o.page == .Switcher || (!im.IsAnyItemActive() && !o.endpoint_combo_open && !o.settings_file_combo_open && !o.policy_combo_open)) && im.IsWindowFocused(im.FOCUSED_FLAGS_ROOT_AND_CHILD_WINDOWS) {
+        r := Rect{wp, {wp.x + ws.x, wp.y + ws.y}}
+        d := im.GetWindowDrawList()
+        rad := sc(l, 12 if is_switcher else Card_Radius)
+        // Wide feathered drop shadow bleeding cleanly outside modal bounds above scrim
+        im.DrawList_PushClipRectFullScreen(d)
+        if is_switcher {
+            draw_soft_shadow(d, r.min, r.max, rad, sc(l, 16), sc(l, 32), 0.22, 10)
+        } else {
+            draw_soft_shadow(d, r.min, r.max, rad, sc(l, 22), sc(l, 44), 0.24, 12)
+        }
+        im.DrawList_PopClipRect(d)
+        fill(d, r, l.colors.switcher_bg if is_switcher else l.colors.dialog, rad)
+        stroke(d, r, l.colors.line, rad, sc(l, Hairline))
+        if im.IsKeyPressed(.Escape, false) && (is_switcher || (!im.IsAnyItemActive() && !o.endpoint_combo_open && !o.settings_file_combo_open && !o.policy_combo_open)) && im.IsWindowFocused(im.FOCUSED_FLAGS_ROOT_AND_CHILD_WINDOWS) {
             if o.page == .Ssh || o.page == .Endpoints || o.page == .Discover { onboarding_close(l, o) } else { o.page = .None; im.CloseCurrentPopup() }
         }
         #partial switch o.page {
@@ -295,6 +312,6 @@ draw_overlay :: proc(l: Board_Layout, screen: Rect) {
         if o.page == .Discover do discover_close_pair(o)
         o.page = .None
     }
-    im.PopStyleVar(2)
-    im.PopStyleColor(2)
+    im.PopStyleVar(3)
+    im.PopStyleColor(3)
 }

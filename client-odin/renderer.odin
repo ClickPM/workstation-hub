@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package ws_ui
 
+import "core:image/png"
 import win32 "core:sys/windows"
 import "vendor:directx/d3d11"
 import "vendor:directx/dxgi"
 import im "wsui_deps:imgui"
 import imdx11 "wsui_deps:imgui/backends/dx11"
+import ui "./ui"
+
+ICONS_2X_PNG :: #load("assets/icons_2x.png")
+LOGO_2X_PNG :: #load("assets/logo_2x.png")
+STREAM_PREVIEW_2X_PNG :: #load("assets/stream_preview_2x.png")
+
+Gpu_Texture :: struct {
+    tex: ^d3d11.ITexture2D,
+    srv: ^d3d11.IShaderResourceView,
+}
 
 Renderer :: struct {
     device: ^d3d11.IDevice,
@@ -13,6 +24,75 @@ Renderer :: struct {
     swap: ^dxgi.ISwapChain2,
     target: ^d3d11.IRenderTargetView,
     latency: win32.HANDLE,
+    icons_tex: Gpu_Texture,
+    logo_tex: Gpu_Texture,
+    stream_preview_tex: Gpu_Texture,
+}
+
+gpu_texture_release :: proc(t: ^Gpu_Texture) {
+    if t.srv != nil {
+        t.srv->Release()
+        t.srv = nil
+    }
+    if t.tex != nil {
+        t.tex->Release()
+        t.tex = nil
+    }
+}
+
+gpu_texture_upload_png :: proc(r: ^Renderer, png_bytes: []u8) -> (out: Gpu_Texture, ok: bool) {
+    if r == nil || r.device == nil || r.device_context == nil || len(png_bytes) == 0 {
+        return {}, false
+    }
+    img, err := png.load_from_bytes(png_bytes, {.alpha_add_if_missing})
+    if err != nil || img == nil {
+        return {}, false
+    }
+    defer png.destroy(img)
+    if img.width <= 0 || img.height <= 0 || img.channels != 4 || len(img.pixels) < img.width * img.height * 4 {
+        return {}, false
+    }
+
+    desc := d3d11.TEXTURE2D_DESC{
+        Width = u32(img.width),
+        Height = u32(img.height),
+        MipLevels = 0,
+        ArraySize = 1,
+        Format = .R8G8B8A8_UNORM,
+        SampleDesc = {Count = 1, Quality = 0},
+        Usage = .DEFAULT,
+        BindFlags = {.SHADER_RESOURCE, .RENDER_TARGET},
+        CPUAccessFlags = {},
+        MiscFlags = {.GENERATE_MIPS},
+    }
+    if r.device->CreateTexture2D(&desc, nil, &out.tex) < 0 || out.tex == nil {
+        return {}, false
+    }
+    r.device_context->UpdateSubresource(cast(^d3d11.IResource)out.tex, 0, nil, &img.pixels[0], u32(img.width * 4), 0)
+
+    srv_desc := d3d11.SHADER_RESOURCE_VIEW_DESC{
+        Format = .R8G8B8A8_UNORM,
+        ViewDimension = .TEXTURE2D,
+    }
+    srv_desc.Texture2D = {
+        MostDetailedMip = 0,
+        MipLevels = max(u32),
+    }
+    if r.device->CreateShaderResourceView(cast(^d3d11.IResource)out.tex, &srv_desc, &out.srv) < 0 || out.srv == nil {
+        gpu_texture_release(&out)
+        return {}, false
+    }
+    r.device_context->GenerateMips(out.srv)
+    return out, true
+}
+
+renderer_ui_assets :: proc(r: ^Renderer) -> ui.Ui_Assets {
+    if r == nil do return {}
+    return ui.Ui_Assets{
+        icons_tex = {_TexID = im.TextureID(uintptr(r.icons_tex.srv))},
+        logo_tex = {_TexID = im.TextureID(uintptr(r.logo_tex.srv))},
+        stream_preview_tex = {_TexID = im.TextureID(uintptr(r.stream_preview_tex.srv))},
+    }
 }
 
 renderer_release_target :: proc(r: ^Renderer) {
@@ -121,11 +201,17 @@ renderer_open :: proc(r: ^Renderer, hwnd: win32.HWND) -> win32.HRESULT {
     if hr < 0 {
         return hr
     }
+    r.icons_tex, _ = gpu_texture_upload_png(r, ICONS_2X_PNG)
+    r.logo_tex, _ = gpu_texture_upload_png(r, LOGO_2X_PNG)
+    r.stream_preview_tex, _ = gpu_texture_upload_png(r, STREAM_PREVIEW_2X_PNG)
     ok = true
     return 0
 }
 
 renderer_close :: proc(r: ^Renderer) {
+    gpu_texture_release(&r.stream_preview_tex)
+    gpu_texture_release(&r.logo_tex)
+    gpu_texture_release(&r.icons_tex)
     renderer_release_target(r)
     if r.device_context != nil {
         r.device_context->ClearState()

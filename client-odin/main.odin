@@ -106,6 +106,7 @@ draw_board :: proc() {
         strong_font = app.strong_font,
         mono_font = app.mono_font,
         overlay = &app.overlay,
+        assets = renderer_ui_assets(&app.renderer),
     }
     ui.draw(state, view, handle_ui_intent)
     sync_discover_timer()
@@ -426,26 +427,65 @@ ensure_per_monitor_v2 :: proc() -> bool {
     return true
 }
 
+// Exclude Basic Latin + Latin-1 Supplement (0x0020..0x00FF) from merged CJK fallback
+// so ASCII, numbers, middle dot (·), and multiplication sign (×) stay in Segoe UI / Cascadia Mono.
+cjk_exclude_latin := [3]im.Wchar{0x0020, 0x00FF, 0}
+
+make_font_config :: proc(merge := false, font_no: u32 = 0, y_offset: f32 = 0, exclude_latin := false) -> im.FontConfig {
+    cfg := im.FontConfig{
+        FontDataOwnedByAtlas = true,
+        MergeMode = merge,
+        OversampleH = 2,
+        OversampleV = 2,
+        ExtraSizeScale = 1.0,
+        GlyphMaxAdvanceX = max(f32),
+        RasterizerMultiply = 1.04,
+        RasterizerDensity = 1.0,
+        FontNo = font_no,
+        GlyphOffset = {0, y_offset},
+    }
+    if exclude_latin {
+        cfg.GlyphExcludeRanges = &cjk_exclude_latin[0]
+    }
+    return cfg
+}
+
+add_font_file :: proc(io: ^im.IO, path: string, size: f32, cfg: ^im.FontConfig) -> ^im.Font {
+    if !os.exists(path) do return nil
+    cpath, err := strings.clone_to_cstring(path, context.temp_allocator)
+    if err != nil do return nil
+    return im.FontAtlas_AddFontFromFileTTF(io.Fonts, cpath, size, cfg, nil)
+}
+
 load_fonts :: proc() -> bool {
     io := im.GetIO()
     windir := os.get_env("WINDIR", context.temp_allocator)
     if len(windir) == 0 {
         windir = "C:\\Windows"
     }
-    path := fmt.tprintf("%s\\Fonts\\msyh.ttc", windir)
-    path_c, err := strings.clone_to_cstring(path, context.temp_allocator)
-    if err == nil {
-        font := im.FontAtlas_AddFontFromFileTTF(io.Fonts, path_c, ui.Body_Font_Size, nil, nil)
-        if font != nil {
-            probe.font = "msyh"
-            return true
+    segoe := fmt.tprintf("%s\\Fonts\\segoeui.ttf", windir)
+    msyh := fmt.tprintf("%s\\Fonts\\msyh.ttc", windir)
+
+    base_cfg := make_font_config(false, 0, 0, false)
+    if add_font_file(io, segoe, ui.Body_Font_Size, &base_cfg) != nil {
+        merge_cfg := make_font_config(true, 1, 0, true)
+        if add_font_file(io, msyh, ui.Body_Font_Size, &merge_cfg) == nil {
+            merge_cfg.FontNo = 0
+            _ = add_font_file(io, msyh, ui.Body_Font_Size, &merge_cfg)
         }
+        probe.font = "segoeui+msyh"
+        return true
+    }
+    fallback_cfg := make_font_config(false, 1, 0, false)
+    if add_font_file(io, msyh, ui.Body_Font_Size, &fallback_cfg) != nil {
+        probe.font = "msyh"
+        return true
     }
     if im.FontAtlas_AddFontDefault(io.Fonts, nil) == nil {
         return false
     }
     probe.font = "fallback"
-    debug_log("font", "msyh unavailable; using default font")
+    debug_log("font", "segoeui/msyh unavailable; using default font")
     return true
 }
 
@@ -453,10 +493,42 @@ load_optional_fonts :: proc() {
     io := im.GetIO()
     windir := os.get_env("WINDIR", context.temp_allocator)
     if len(windir) == 0 do windir = "C:\\Windows"
-    bold := fmt.tprintf("%s\\Fonts\\msyhbd.ttc", windir)
-    if bc, e := strings.clone_to_cstring(bold, context.temp_allocator); e == nil do app.strong_font = im.FontAtlas_AddFontFromFileTTF(io.Fonts, bc, ui.Body_Font_Size, nil, nil)
-    mono := fmt.tprintf("%s\\Fonts\\consola.ttf", windir)
-    if mc, e := strings.clone_to_cstring(mono, context.temp_allocator); e == nil do app.mono_font = im.FontAtlas_AddFontFromFileTTF(io.Fonts, mc, ui.Small_Font_Size, nil, nil)
+
+    seguisb := fmt.tprintf("%s\\Fonts\\seguisb.ttf", windir)
+    segoeuib := fmt.tprintf("%s\\Fonts\\segoeuib.ttf", windir)
+    msyhbd := fmt.tprintf("%s\\Fonts\\msyhbd.ttc", windir)
+    msyh := fmt.tprintf("%s\\Fonts\\msyh.ttc", windir)
+
+    strong_cfg := make_font_config(false, 0, 0, false)
+    app.strong_font = add_font_file(io, seguisb, ui.Body_Font_Size, &strong_cfg)
+    if app.strong_font == nil {
+        app.strong_font = add_font_file(io, segoeuib, ui.Body_Font_Size, &strong_cfg)
+    }
+    if app.strong_font != nil {
+        merge_bd := make_font_config(true, 1, 0, true)
+        if add_font_file(io, msyhbd, ui.Body_Font_Size, &merge_bd) == nil {
+            merge_bd.FontNo = 0
+            _ = add_font_file(io, msyhbd, ui.Body_Font_Size, &merge_bd)
+        }
+    } else {
+        fb_bd := make_font_config(false, 1, 0, false)
+        app.strong_font = add_font_file(io, msyhbd, ui.Body_Font_Size, &fb_bd)
+    }
+
+    cascadia := fmt.tprintf("%s\\Fonts\\CascadiaMono.ttf", windir)
+    consola := fmt.tprintf("%s\\Fonts\\consola.ttf", windir)
+    mono_cfg := make_font_config(false, 0, 0, false)
+    app.mono_font = add_font_file(io, cascadia, ui.Small_Font_Size, &mono_cfg)
+    if app.mono_font == nil {
+        app.mono_font = add_font_file(io, consola, ui.Small_Font_Size, &mono_cfg)
+    }
+    if app.mono_font != nil {
+        merge_cjk := make_font_config(true, 1, 0, true)
+        if add_font_file(io, msyh, ui.Small_Font_Size, &merge_cjk) == nil {
+            merge_cjk.FontNo = 0
+            _ = add_font_file(io, msyh, ui.Small_Font_Size, &merge_cjk)
+        }
+    }
 }
 
 main :: proc() {
@@ -541,7 +613,7 @@ run_app :: proc() -> int {
                 }
             }
             if probe.mock_overlay == .Discover {
-                app.overlay.discover_pair_open = true
+                ui.discover_select_pair_device(&app.overlay, 0, "7b4e2c91a1b2c3d4")
                 code := "K7M9-Q4P2"
                 for i in 0..<len(code) do app.overlay.discover_pair_code[i] = code[i]
                 alias := "工作站-2"

@@ -92,9 +92,9 @@ Header_Title_X :: 15
 Header_Title_Y :: 14
 Header_OS_Gap :: 12
 Header_OS_Y :: 7
-Header_Action_W :: 30
-Header_Action_Right :: 38
-Header_Action_Gap :: 38
+Header_Action_W :: 32
+Header_Action_Right :: 56
+Header_Action_Gap :: 40
 
 // Cards and shared title row.
 Card_Gap :: 14
@@ -122,16 +122,17 @@ Clipboard_Icon_Pitch :: 34
 Clipboard_Action_W :: 30
 Clipboard_Action_Gap :: 4
 R5_Row_Gap :: 8
-Policy_Row_H :: 42
+Policy_Row_H :: 38
 Policy_Chip_H :: 26
+Policy_Chip_Radius :: 6
 Policy_Chip_Pad :: 9
 Toggle_W :: 36
 Toggle_H :: 20
 Toggle_Knob_W :: 16
 Toggle_Pad :: 2
 Event_Row_H :: 21
-Event_Time_W :: 67
-Event_Category_W :: 54
+Event_Time_W :: 64
+Event_Category_W :: 48
 Clipboard_Max_Rows :: 3
 Clipboard_Row_Icon_X :: 8
 Clipboard_Row_Text_X :: 24
@@ -160,7 +161,7 @@ Channel_Dash_Gap :: 6
 Channel_Topology_Y :: 58
 Channel_End_Inset :: 18
 Channel_End_Glyph_Size :: 18
-Channel_End_Radius :: 8
+Channel_End_Radius :: 10
 Channel_Pill_Pad_X :: 42
 Channel_Pill_Icon_X :: 10
 Channel_Pill_Text_X :: 28
@@ -174,23 +175,23 @@ Display_Narrow_W :: 430
 Monitor_W :: 148
 Monitor_H :: 84
 Monitor_Narrow_W :: 104
-Monitor_Screen_Inset :: 4
-Monitor_Screen_Radius :: 4
+Monitor_Screen_Inset :: 2
+Monitor_Screen_Radius :: 6
 Monitor_Neck_H :: 8
-Monitor_Neck_W :: 5
+Monitor_Neck_W :: 16
 Monitor_Base_W :: 52
 Monitor_Base_H :: 3
 Radio_Row_H :: 40
 Monitor_Row_Gap :: 18
-Display_Row_Gap :: 5
+Display_Row_Gap :: 8
 Display_Min_Row_W :: 120
 Input_Label_X :: 20
 Input_Radio_X :: 5
 Input_Radio_Radius :: 7
-Input_Radio_Ring_Radius :: 6
-Input_Radio_Center_X :: 15
-Input_Row_Radius :: 6
-Input_Radio_Inner :: 3
+Input_Radio_Ring_Radius :: 6.5
+Input_Radio_Center_X :: 19
+Input_Row_Radius :: 8
+Input_Radio_Inner :: 3.2
 
 // Stream card.
 Stream_Body_Y :: 43
@@ -199,8 +200,8 @@ Stream_Info_Y :: 12
 Stream_Info_Row_H :: 27
 Stream_Info_Label_X :: 20
 Stream_Segmented_W :: 64
-Stream_Segmented_H :: 26
-Segmented_Control_Radius :: 5
+Stream_Segmented_H :: 28
+Segmented_Control_Radius :: 7
 Preview_W :: 168
 Preview_H :: 105
 Preview_Radius :: 8
@@ -239,17 +240,17 @@ Channel_Pill_Icon_Size :: 12
 Channel_Standby_Radius :: 12
 Channel_Standby_Stroke :: 1.5
 Input_Row_Text_Y :: 8
-Input_Right_Pad :: 10
-Input_Right_Gap :: 12
-Input_Row_Icon_X :: 34
-Input_Row_Label_X :: 50
-Input_Row_Port_W :: 66
-Monitor_Inner_Icon_Y :: 8
-Monitor_Name_Offset_Y :: 4
+Input_Right_Pad :: 12
+Input_Right_Gap :: 14
+Input_Row_Icon_X :: 41
+Input_Row_Label_X :: 58
+Input_Row_Port_W :: 74
+Monitor_Inner_Icon_Y :: 10
+Monitor_Name_Offset_Y :: 12
 Stream_Segment_Inset :: 2
-Stream_Segment_W :: 29
-Stream_Segment_H :: 22
-Stream_Segment_Second_X :: 33
+Stream_Segment_W :: 30
+Stream_Segment_H :: 24
+Stream_Segment_Second_X :: 32
 Stream_Info_Icon_X :: 7
 Stream_Info_Icon_Y :: 7
 Stream_Info_Text_H :: 18
@@ -364,8 +365,8 @@ Settings_Bottom_Pad :: 24
 
 Onboard_Tab_Top :: 16
 Onboard_Tab_H :: 36
-Onboard_Right_Pad :: 36
-Onboard_Top :: 28
+Onboard_Right_Pad :: 46
+Onboard_Top :: 32
 Onboard_Bottom :: 20
 Onboard_Gap :: 20
 Onboard_Footer_H :: 32
@@ -596,10 +597,11 @@ Palette :: struct {
     accent, on_accent, accent_soft: u32,
     bg, card, line, selected, mono: u32,
     ok, ok_soft, warn, warn_soft, err, err_soft: u32,
-    track, shadow, logo_accent: u32,
+    track, shadow, shadow_black, logo_accent: u32,
     preview_base, preview_bar: u32,
     preview_window_back, preview_window_front, preview_shadow: u32,
-    dialog, dialog_side, scrim, quick_scrim, terminal_text: u32,
+    dialog, dialog_side, switcher_bg, scrim, quick_scrim: u32,
+    terminal_bg, terminal_text, terminal_btn, white, clear: u32,
 }
 
 Light_Palette :: Palette{
@@ -607,7 +609,7 @@ Light_Palette :: Palette{
     hover = 0xffdcd7d7,
     divider = 0x33000000,
     text = 0xff181311,
-    muted = 0xff524a52,
+    muted = 0xff524a46,
     faint = 0xff70665f,
     accent = 0xffda6909,
     on_accent = 0xffffffff,
@@ -625,17 +627,23 @@ Light_Palette :: Palette{
     err_soft = 0x1a2c20d1,
     track = 0xffc2b9b9,
     shadow = 0x14000000,
+    shadow_black = 0x00000000,
     logo_accent = 0xff857b1c,
     preview_base = 0xff28231f,
     preview_bar = 0x1affffff,
     preview_window_back = 0x1fffffff,
     preview_window_front = 0x2effffff,
     preview_shadow = 0x59000000,
-    dialog = 0xfff6f4f4,
+    dialog = 0xfff9f7f7,
     dialog_side = 0xffeeebeb,
-    scrim = 0x8ce9e6e6,
-    quick_scrim = 0x1a181311,
+    switcher_bg = 0xfff2f0f0,
+    scrim = 0x9ee5e2e0,
+    quick_scrim = 0x1c181311,
+    terminal_bg = 0xff28231f,
     terminal_text = 0xfffafafa,
+    terminal_btn = 0x1fffffff,
+    white = 0xffffffff,
+    clear = 0x00000000,
 }
 
 Dark_Palette :: Palette{
@@ -661,6 +669,7 @@ Dark_Palette :: Palette{
     err_soft = 0x246467ca,
     track = 0xff5e5555,
     shadow = 0x00000000,
+    shadow_black = 0x00000000,
     logo_accent = 0xff857b1c,
     preview_base = 0xff28231f,
     preview_bar = 0x1affffff,
@@ -669,9 +678,14 @@ Dark_Palette :: Palette{
     preview_shadow = 0x59000000,
     dialog = 0xff281f1b,
     dialog_side = 0xff262626,
-    scrim = 0x8c1e1714,
+    switcher_bg = 0xff281f1b,
+    scrim = 0x9e1e1714,
     quick_scrim = 0x73201814,
+    terminal_bg = 0xff181412,
     terminal_text = 0xfffafafa,
+    terminal_btn = 0x1fffffff,
+    white = 0xffffffff,
+    clear = 0x00000000,
 }
 
 palette :: proc(a: Appearance) -> Palette {
@@ -683,23 +697,36 @@ vec :: proc(c: u32) -> im.Vec4 {
 }
 
 clear_color :: proc(a: Appearance) -> [4]f32 {
-    v := vec(palette(a).bg)
+    v := vec(palette(a).surface)
     return {v.x, v.y, v.z, v.w}
 }
 
 apply_imgui_colors :: proc(style: ^im.Style, a: Appearance) {
     p := palette(a)
     style.Colors[im.Col.Text] = vec(p.text)
-    style.Colors[im.Col.TextDisabled] = vec(p.muted)
+    style.Colors[im.Col.TextDisabled] = vec(p.faint)
     style.Colors[im.Col.WindowBg] = vec(p.bg)
-    style.Colors[im.Col.ChildBg] = vec(p.surface)
-    style.Colors[im.Col.PopupBg] = vec(p.surface)
-    style.Colors[im.Col.Border] = vec(p.divider)
-    style.Colors[im.Col.FrameBg] = vec(p.surface)
+    style.Colors[im.Col.ChildBg] = vec(p.clear)
+    style.Colors[im.Col.PopupBg] = vec(p.card)
+    style.Colors[im.Col.Border] = vec(p.line)
+    style.Colors[im.Col.BorderShadow] = vec(p.clear)
+    style.Colors[im.Col.FrameBg] = vec(p.card)
     style.Colors[im.Col.FrameBgHovered] = vec(p.hover)
-    style.Colors[im.Col.Header] = vec(p.selected)
+    style.Colors[im.Col.FrameBgActive] = vec(p.card)
+    style.Colors[im.Col.Button] = vec(p.card)
+    style.Colors[im.Col.ButtonHovered] = vec(p.hover)
+    style.Colors[im.Col.ButtonActive] = vec(p.hover)
+    style.Colors[im.Col.CheckMark] = vec(p.accent)
+    style.Colors[im.Col.Header] = vec(p.accent_soft)
     style.Colors[im.Col.HeaderHovered] = vec(p.hover)
-    style.Colors[im.Col.NavCursor] = vec(p.accent)
+    style.Colors[im.Col.HeaderActive] = vec(p.accent_soft)
+    style.Colors[im.Col.Separator] = vec(p.line)
+    style.Colors[im.Col.ScrollbarBg] = vec(p.clear)
+    style.Colors[im.Col.ScrollbarGrab] = vec(p.track)
+    style.Colors[im.Col.ScrollbarGrabHovered] = vec(p.faint)
+    style.Colors[im.Col.ScrollbarGrabActive] = vec(p.muted)
+    style.Colors[im.Col.TextSelectedBg] = vec(p.accent_soft)
+    style.Colors[im.Col.NavCursor] = vec(p.clear)
     style.Colors[im.Col.NavWindowingHighlight] = vec(p.accent_soft)
 }
 
@@ -714,286 +741,164 @@ Icon :: enum {
     Text_Kind, Picture, File, Arrow_Left, Arrow_Right, Lock, Terminal,
     External, Download, Moon, Sun, Usb,
     Check, Chevron_Right, Chevron_Down, Shield, Eye_Off, Flag, Warning, Keyboard, Laptop, Adjustments, Sync_Arrows, Enter_Key, Host_Stack, Copy, Grip, Key, Trash,
+    Host_Mac, Monitor_Dashed, Play_Filled, Filter, Bolt_Filled, Wifi_Off, Split_H, Split_V, Unlock, Shield_Check, Shield_Alert, Alert_Circle, Chevron_Up, Merge_Arrow,
 }
 
-icon_rect_filled :: proc(d: ^im.DrawList, x0, y0, x1, y1: f32, c: u32, r: f32) {
-    im.DrawList_AddRectFilled(d, {x0, y0}, {x1, y1}, c, r)
-}
+Icon_Atlas_Cols :: 8
+Icon_Atlas_Rows :: 9
+Icon_Atlas_Cell :: 64.0
+Icon_Atlas_Pad :: 8.0
+Icon_Atlas_Inner :: 48.0
+Icon_Atlas_W :: f32(Icon_Atlas_Cols) * Icon_Atlas_Cell
+Icon_Atlas_H :: f32(Icon_Atlas_Rows) * Icon_Atlas_Cell
 
-icon_rect :: proc(d: ^im.DrawList, x0, y0, x1, y1: f32, c: u32, r, thickness: f32) {
-    im.DrawList_AddRect(d, {x0, y0}, {x1, y1}, c, r, thickness)
-}
-
-icon_hline :: proc(d: ^im.DrawList, x0, x1, y: f32, c: u32, thickness: f32) {
-    im.DrawList_AddLineH(d, x0, x1, y, c, thickness)
+icon_atlas_index :: proc(kind: Icon) -> int {
+    switch kind {
+    case .Logo: return -1
+    case .Menu: return 0
+    case .Search: return 1
+    case .Command: return 2
+    case .Plus: return 3
+    case .Laptop: return 4
+    case .Host_Mac: return 5
+    case .Host_Stack: return 6
+    case .Grid: return 7
+    case .Host, .Monitor: return 8
+    case .Monitor_Dashed: return 9
+    case .Play: return 10
+    case .Play_Filled: return 11
+    case .Clipboard: return 12
+    case .Checklist: return 13
+    case .Filter: return 14
+    case .Sliders, .Adjustments: return 15
+    case .Bolt: return 16
+    case .Bolt_Filled: return 17
+    case .Network: return 18
+    case .Wifi: return 19
+    case .Wifi_Off: return 20
+    case .Sync: return 21
+    case .Pencil: return 22
+    case .More: return 23
+    case .Split_H: return 24
+    case .Split_V: return 25
+    case .Windowed: return 26
+    case .Borderless: return 27
+    case .Minimize: return 28
+    case .Maximize: return 29
+    case .Restore: return 30
+    case .Close: return 31
+    case .Theme: return 32
+    case .Text_Kind: return 33
+    case .Picture: return 34
+    case .File: return 35
+    case .Arrow_Left: return 36
+    case .Arrow_Right: return 37
+    case .Download: return 38
+    case .External: return 39
+    case .Terminal: return 40
+    case .Usb: return 41
+    case .Lock: return 42
+    case .Unlock: return 43
+    case .Sun: return 44
+    case .Moon: return 45
+    case .Shield: return 46
+    case .Shield_Check: return 47
+    case .Shield_Alert: return 48
+    case .Check: return 49
+    case .Warning: return 50
+    case .Alert_Circle: return 51
+    case .Eye_Off: return 52
+    case .Flag: return 53
+    case .Keyboard: return 54
+    case .Sync_Arrows: return 55
+    case .Chevron_Right: return 56
+    case .Chevron_Down: return 57
+    case .Chevron_Up: return 58
+    case .Enter_Key: return 59
+    case .Copy: return 60
+    case .Grip: return 61
+    case .Key: return 62
+    case .Trash: return 63
+    case .Merge_Arrow: return 64
+    }
+    return 8
 }
 
 icon_alpha :: proc(c: u32, a: u32) -> u32 {
     return (c & 0x00ffffff) | (a << 24)
 }
 
-paint_icon :: proc(d: ^im.DrawList, center: im.Vec2, size, scale: f32, c: u32, kind: Icon) {
-    s := size / Icon_Viewbox
-    x := center.x - size * 0.5
-    y := center.y - size * 0.5
-    th := max(1, scale * Stroke)
-    switch kind {
-    case .Logo:
-        icon_rect_filled(d, x, y+4*s, x+9*s, y+13*s, c, 2*s)
-        icon_rect_filled(d, x+7*s, y+10*s, x+16*s, y+19*s, icon_alpha(c, 180), 2*s)
-    case .Menu:
-        for i in 0..<3 do icon_hline(d, x+4*s, x+20*s, y+(7+f32(i)*5)*s, c, th)
-    case .Search:
-        im.DrawList_AddCircle(d, ip(x,y,10,10,s), 5*s, c, 0, th)
-        im.DrawList_AddLine(d, ip(x,y,14,14,s), ip(x,y,19,19,s), c, th)
-    case .Command:
-        icon_rect(d, x+5*s, y+5*s, x+19*s, y+19*s, c, 4*s, th)
-        im.DrawList_AddCircle(d, center, 2*s, c, 0, th)
-    case .Plus:
-        icon_hline(d, x+5*s, x+19*s, center.y, c, th)
-        im.DrawList_AddLineV(d, center.x, y+5*s, y+19*s, c, th)
-    case .Host, .Monitor:
-        icon_rect(d, x+4*s, y+5*s, x+20*s, y+16*s, c, 1.5*s, th)
-        icon_hline(d, x+9*s, x+15*s, y+19*s, c, th)
-        im.DrawList_AddLineV(d, x+12*s, y+16*s, y+19*s, c, th)
-    case .Host_Stack:
-        icon_rect(d, x+4*s, y+4*s, x+20*s, y+11*s, c, 1.5*s, th)
-        icon_rect(d, x+4*s, y+13*s, x+20*s, y+20*s, c, 1.5*s, th)
-        im.DrawList_AddCircleFilled(d, ip(x,y,8,7.5,s), 0.8*s, c, 0)
-        im.DrawList_AddCircleFilled(d, ip(x,y,8,16.5,s), 0.8*s, c, 0)
-    case .Laptop:
-        icon_rect(d, x+4*s, y+5*s, x+20*s, y+16*s, c, 1.5*s, th)
-        icon_hline(d, x+2*s, x+22*s, y+19*s, c, th)
-    case .Adjustments:
-        icon_hline(d, x+4*s, x+13*s, y+7*s, c, th)
-        icon_hline(d, x+17*s, x+20*s, y+7*s, c, th)
-        icon_hline(d, x+4*s, x+7*s, y+17*s, c, th)
-        icon_hline(d, x+11*s, x+20*s, y+17*s, c, th)
-        im.DrawList_AddCircle(d, ip(x,y,15,7,s), 2*s, c, 0, th)
-        im.DrawList_AddCircle(d, ip(x,y,9,17,s), 2*s, c, 0, th)
-    case .Grid:
-        for yy in 0..<2 do for xx in 0..<2 do icon_rect(d, x+f32(4+xx*9)*s, y+f32(4+yy*9)*s, x+f32(11+xx*9)*s, y+f32(11+yy*9)*s, c, 1.5*s, th)
-    case .Play:
-        im.DrawList_AddTriangleFilled(d, ip(x,y,8,5,s), ip(x,y,8,19,s), ip(x,y,18,12,s), c)
-    case .Clipboard:
-        icon_rect(d, x+6*s, y+5*s, x+18*s, y+20*s, c, 2*s, th)
-        icon_rect_filled(d, x+9*s, y+3*s, x+15*s, y+7*s, c, s)
-    case .Checklist:
-        for i in 0..<3 {
-            im.DrawList_AddLine(d, ip(x,y,4,f32(6+i*6),s), ip(x,y,6,f32(8+i*6),s), c, th)
-            im.DrawList_AddLine(d, ip(x,y,6,f32(8+i*6),s), ip(x,y,9,f32(4+i*6),s), c, th)
-            icon_hline(d, x+11*s, x+20*s, y+f32(6+i*6)*s, c, th)
-        }
-    case .Bolt:
-        im.DrawList_AddTriangleFilled(d, ip(x,y,13,3,s), ip(x,y,7,13,s), ip(x,y,12,13,s), c)
-        im.DrawList_AddTriangleFilled(d, ip(x,y,11,11,s), ip(x,y,17,11,s), ip(x,y,10,21,s), c)
-    case .Pencil:
-        im.DrawList_AddLine(d, ip(x,y,5,19,s), ip(x,y,15,9,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,15,9,s), ip(x,y,19,5,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,5,19,s), ip(x,y,8,20,s), c, th)
-    case .Sync:
-        im.DrawList_AddCircle(d, center, 7*s, c, 0, th)
-        im.DrawList_AddTriangleFilled(d, ip(x,y,17,5,s), ip(x,y,20,10,s), ip(x,y,14,10,s), c)
-    case .More:
-        for i in 0..<3 do im.DrawList_AddCircleFilled(d, {x+f32(6+i*6)*s, center.y}, 1.4*s, c, 0)
-    case .Windowed:
-        icon_rect(d, x+5*s, y+6*s, x+19*s, y+18*s, c, 1.5*s, th)
-        icon_hline(d, x+5*s, x+19*s, y+9*s, c, th)
-    case .Borderless:
-        icon_hline(d, x+5*s, x+9*s, y+5*s, c, th)
-        icon_hline(d, x+15*s, x+19*s, y+5*s, c, th)
-        im.DrawList_AddLineV(d, x+5*s, y+5*s, y+9*s, c, th)
-        im.DrawList_AddLineV(d, x+19*s, y+5*s, y+9*s, c, th)
-        icon_hline(d, x+5*s, x+9*s, y+19*s, c, th)
-        icon_hline(d, x+15*s, x+19*s, y+19*s, c, th)
-        im.DrawList_AddLineV(d, x+5*s, y+15*s, y+19*s, c, th)
-        im.DrawList_AddLineV(d, x+19*s, y+15*s, y+19*s, c, th)
-    case .Minimize:
-        icon_hline(d, x+6*s, x+18*s, y+17*s, c, th)
-    case .Maximize:
-        icon_rect(d, x+6*s, y+6*s, x+18*s, y+18*s, c, Square_Radius, th)
-    case .Restore:
-        icon_rect(d, x+8*s, y+5*s, x+18*s, y+15*s, c, Square_Radius, th)
-        icon_rect(d, x+5*s, y+9*s, x+15*s, y+19*s, c, Square_Radius, th)
-    case .Close:
-        im.DrawList_AddLine(d, ip(x,y,7,7,s), ip(x,y,17,17,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,17,7,s), ip(x,y,7,17,s), c, th)
-    case .Network:
-        im.DrawList_AddCircle(d, center, 3*s, c, 0, th)
-        im.DrawList_AddCircle(d, ip(x,y,6,17,s), 2.5*s, c, 0, th)
-        im.DrawList_AddCircle(d, ip(x,y,18,17,s), 2.5*s, c, 0, th)
-        im.DrawList_AddLine(d, ip(x,y,10,14,s), ip(x,y,7,15,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,14,14,s), ip(x,y,17,15,s), c, th)
-    case .Wifi:
-        for i in 0..<3 {
-            yy := y + f32(8+i*4)*s
-            im.DrawList_AddLine(d, ip(x,y,f32(5+i*2),f32(14-i*4),s), {center.x, yy}, c, th)
-            im.DrawList_AddLine(d, {center.x, yy}, ip(x,y,f32(19-i*2),f32(14-i*4),s), c, th)
-        }
-        im.DrawList_AddCircleFilled(d, ip(x,y,12,19,s), 1.5*s, c, 0)
-    case .Theme:
-        im.DrawList_AddCircle(d, center, 8*s, c, 0, th)
-        im.DrawList_AddTriangleFilled(d, {center.x,center.y-8*s}, {center.x,center.y+8*s}, {center.x+8*s,center.y}, c)
-    case .Sliders:
-        for i in 0..<3 {
-            yy := y + f32(7+i*5)*s
-            icon_hline(d, x+4*s, x+20*s, yy, c, th)
-            im.DrawList_AddCircleFilled(d, {x+f32(8+i*5)*s, yy}, 2*s, c, 0)
-        }
-    case .Text_Kind:
-        icon_hline(d, x+5*s, x+19*s, y+6*s, c, th)
-        im.DrawList_AddLineV(d, x+12*s, y+6*s, y+19*s, c, th)
-    case .Picture:
-        icon_rect(d, x+3*s, y+5*s, x+21*s, y+19*s, c, 2*s, th)
-        im.DrawList_AddCircle(d, ip(x,y,9,10,s), 1.5*s, c, 0, th)
-        im.DrawList_AddLine(d, ip(x,y,21,16,s), ip(x,y,16,11,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,16,11,s), ip(x,y,8,19,s), c, th)
-    case .File:
-        im.DrawList_AddLine(d, ip(x,y,14,3,s), ip(x,y,7,3,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,7,3,s), ip(x,y,6,4,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,6,4,s), ip(x,y,6,20,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,6,20,s), ip(x,y,7,21,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,7,21,s), ip(x,y,17,21,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,17,21,s), ip(x,y,18,20,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,18,20,s), ip(x,y,18,7,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,18,7,s), ip(x,y,14,3,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,14,3,s), ip(x,y,14,7,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,14,7,s), ip(x,y,18,7,s), c, th)
-    case .Arrow_Left:
-        icon_hline(d, x+5*s, x+19*s, y+12*s, c, th)
-        im.DrawList_AddLine(d, ip(x,y,10,7,s), ip(x,y,5,12,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,5,12,s), ip(x,y,10,17,s), c, th)
-    case .Arrow_Right:
-        icon_hline(d, x+5*s, x+19*s, y+12*s, c, th)
-        im.DrawList_AddLine(d, ip(x,y,14,7,s), ip(x,y,19,12,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,19,12,s), ip(x,y,14,17,s), c, th)
-    case .Lock:
-        icon_rect(d, x+5*s, y+11*s, x+19*s, y+21*s, c, 2*s, th)
-        im.DrawList_AddBezierCubic(d, ip(x,y,8,11,s), ip(x,y,8,5,s), ip(x,y,16,5,s), ip(x,y,16,11,s), c, th, 0)
-    case .Terminal:
-        im.DrawList_AddLine(d, ip(x,y,5,7,s), ip(x,y,10,12,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,10,12,s), ip(x,y,5,17,s), c, th)
-        icon_hline(d, x+12*s, x+19*s, y+17*s, c, th)
-    case .External:
-        icon_hline(d, x+14*s, x+20*s, y+4*s, c, th)
-        im.DrawList_AddLineV(d, x+20*s, y+4*s, y+10*s, c, th)
-        im.DrawList_AddLine(d, ip(x,y,20,4,s), ip(x,y,11,13,s), c, th)
-        im.DrawList_AddLineV(d, x+18*s, y+14*s, y+19*s, c, th)
-        icon_hline(d, x+5*s, x+18*s, y+19*s, c, th)
-        im.DrawList_AddLineV(d, x+5*s, y+7*s, y+19*s, c, th)
-        icon_hline(d, x+5*s, x+10*s, y+7*s, c, th)
-    case .Download:
-        im.DrawList_AddLineV(d, x+12*s, y+4*s, y+14*s, c, th)
-        im.DrawList_AddLine(d, ip(x,y,7,10,s), ip(x,y,12,15,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,17,10,s), ip(x,y,12,15,s), c, th)
-        icon_hline(d, x+5*s, x+19*s, y+19*s, c, th)
-    case .Moon:
-        im.DrawList_AddBezierCubic(d, ip(x,y,20,14.5,s), ip(x,y,15,20,s), ip(x,y,8,18,s), ip(x,y,6,12,s), c, th, 0)
-        im.DrawList_AddBezierCubic(d, ip(x,y,6,12,s), ip(x,y,5,7,s), ip(x,y,7,4,s), ip(x,y,9.5,4,s), c, th, 0)
-        im.DrawList_AddBezierCubic(d, ip(x,y,9.5,4,s), ip(x,y,9,9,s), ip(x,y,13,14,s), ip(x,y,20,14.5,s), c, th, 0)
-    case .Sun:
-        im.DrawList_AddCircle(d, center, 4*s, c, 0, th)
-        im.DrawList_AddLineV(d, x+12*s, y+3*s, y+5*s, c, th)
-        im.DrawList_AddLineV(d, x+12*s, y+19*s, y+21*s, c, th)
-        icon_hline(d, x+3*s, x+5*s, y+12*s, c, th)
-        icon_hline(d, x+19*s, x+21*s, y+12*s, c, th)
-        im.DrawList_AddLine(d, ip(x,y,5.6,5.6,s), ip(x,y,7,7,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,17,17,s), ip(x,y,18.4,18.4,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,5.6,18.4,s), ip(x,y,7,17,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,17,7,s), ip(x,y,18.4,5.6,s), c, th)
-    case .Usb:
-        im.DrawList_AddLineV(d, x+12*s, y+4*s, y+20*s, c, th)
-        im.DrawList_AddLine(d, ip(x,y,9.5,6.5,s), ip(x,y,12,4,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,12,4,s), ip(x,y,14.5,6.5,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,12,16,s), ip(x,y,7,13.5,s), c, th)
-        im.DrawList_AddLineV(d, x+7*s, y+10*s, y+13.5*s, c, th)
-        im.DrawList_AddLine(d, ip(x,y,12,13,s), ip(x,y,17,10.5,s), c, th)
-        im.DrawList_AddLineV(d, x+17*s, y+8*s, y+10.5*s, c, th)
-        im.DrawList_AddCircleFilled(d, ip(x,y,12,20,s), 1.2*s, c, 0)
-    case .Check:
-        im.DrawList_AddLine(d, ip(x,y,5,12.5,s), ip(x,y,9.5,17,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,9.5,17,s), ip(x,y,19,7,s), c, th)
-    case .Chevron_Right:
-        im.DrawList_AddLine(d, ip(x,y,9,6,s), ip(x,y,15,12,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,15,12,s), ip(x,y,9,18,s), c, th)
-    case .Chevron_Down:
-        im.DrawList_AddLine(d, ip(x,y,6,9,s), ip(x,y,12,15,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,12,15,s), ip(x,y,18,9,s), c, th)
-    case .Shield:
-        im.DrawList_AddLine(d, ip(x,y,12,3,s), ip(x,y,5,6,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,5,6,s), ip(x,y,6,15,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,6,15,s), ip(x,y,12,21,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,12,21,s), ip(x,y,18,15,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,18,15,s), ip(x,y,19,6,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,19,6,s), ip(x,y,12,3,s), c, th)
-    case .Eye_Off:
-        im.DrawList_AddBezierCubic(d, ip(x,y,3,12,s), ip(x,y,6,6,s), ip(x,y,18,6,s), ip(x,y,21,12,s), c, th, 0)
-        im.DrawList_AddBezierCubic(d, ip(x,y,3,12,s), ip(x,y,6,18,s), ip(x,y,18,18,s), ip(x,y,21,12,s), c, th, 0)
-        im.DrawList_AddLine(d, ip(x,y,4,4,s), ip(x,y,20,20,s), c, th)
-    case .Flag:
-        im.DrawList_AddLineV(d, x+5*s, y+4*s, y+21*s, c, th)
-        icon_hline(d, x+5*s, x+16*s, y+4*s, c, th)
-        im.DrawList_AddLine(d, ip(x,y,16,4,s), ip(x,y,14,8,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,14,8,s), ip(x,y,16,12,s), c, th)
-        icon_hline(d, x+5*s, x+16*s, y+12*s, c, th)
-    case .Warning:
-        im.DrawList_AddLine(d, ip(x,y,12,4,s), ip(x,y,21,20,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,21,20,s), ip(x,y,3,20,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,3,20,s), ip(x,y,12,4,s), c, th)
-        im.DrawList_AddLineV(d, x+12*s, y+10*s, y+14*s, c, th)
-        im.DrawList_AddCircleFilled(d, ip(x,y,12,17,s), 0.8*s, c, 0)
-    case .Sync_Arrows:
-        icon_hline(d, x+3*s, x+20*s, y+8*s, c, th)
-        im.DrawList_AddLine(d, ip(x,y,17,4,s), ip(x,y,21,8,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,17,12,s), ip(x,y,21,8,s), c, th)
-        icon_hline(d, x+4*s, x+21*s, y+16*s, c, th)
-        im.DrawList_AddLine(d, ip(x,y,7,12,s), ip(x,y,3,16,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,7,20,s), ip(x,y,3,16,s), c, th)
-    case .Enter_Key:
-        im.DrawList_AddLineV(d, x+17*s, y+5*s, y+12*s, c, th)
-        icon_hline(d, x+8*s, x+17*s, y+12*s, c, th)
-        im.DrawList_AddLine(d, ip(x,y,11,8,s), ip(x,y,8,12,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,11,16,s), ip(x,y,8,12,s), c, th)
-    case .Keyboard:
-        icon_rect(d, x+3*s, y+6*s, x+21*s, y+18*s, c, 2*s, th)
-        for xx in 0..<3 do im.DrawList_AddCircleFilled(d, ip(x,y,f32(7+xx*4),10,s), 0.7*s, c, 0)
-        icon_hline(d, x+8*s, x+16*s, y+14*s, c, th)
-    case .Copy:
-        icon_rect(d, x+8*s, y+4*s, x+20*s, y+16*s, c, 2*s, th)
-        icon_rect(d, x+4*s, y+8*s, x+16*s, y+20*s, c, 2*s, th)
-    case .Grip:
-        for yy in 0..<3 do for xx in 0..<2 do im.DrawList_AddCircleFilled(d, ip(x,y,f32(9+xx*6),f32(6+yy*6),s), 1.1*s, c, 0)
-    case .Key:
-        im.DrawList_AddCircle(d, ip(x,y,8,15,s), 4*s, c, 0, th)
-        im.DrawList_AddLine(d, ip(x,y,11,12,s), ip(x,y,20,3,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,17,6,s), ip(x,y,20,9,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,14,9,s), ip(x,y,17,12,s), c, th)
-    case .Trash:
-        icon_hline(d, x+4*s, x+20*s, y+7*s, c, th)
-        im.DrawList_AddLine(d, ip(x,y,9,7,s), ip(x,y,10,20,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,15,7,s), ip(x,y,14,20,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,10,20,s), ip(x,y,14,20,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,9,4,s), ip(x,y,15,4,s), c, th)
-        im.DrawList_AddLine(d, ip(x,y,12,4,s), ip(x,y,12,7,s), c, th)
+draw_soft_shadow :: proc(d: ^im.DrawList, min_pt, max_pt: im.Vec2, radius, offset_y, spread, max_alpha: f32, layers: int) {
+    if layers <= 0 || max_alpha <= 0 do return
+    for i := layers; i >= 1; i -= 1 {
+        t := f32(i) / f32(layers)
+        falloff := (1.0 - t) * (1.0 - t)
+        a := u32(max_alpha * (0.15 + 0.85 * falloff) / f32(layers) * 2.4 * 255.0)
+        if a == 0 do continue
+        if a > 255 do a = 255
+        ex := spread * t
+        oy := offset_y * t
+        col := a << 24
+        im.DrawList_AddRectFilled(
+            d,
+            {min_pt.x - ex, min_pt.y - ex * 0.45 + oy},
+            {max_pt.x + ex, max_pt.y + ex + oy},
+            col,
+            radius + ex * 0.75,
+        )
     }
 }
 
-paint_host_glyph :: proc(d: ^im.DrawList, center: im.Vec2, size, scale: f32, c: u32, host: Host_Id) {
-    if host == .Local {
-        paint_icon(d, center, size, scale, c, .Laptop)
+draw_circle_shadow :: proc(d: ^im.DrawList, center: im.Vec2, radius, offset_y, spread, max_alpha: f32, layers: int) {
+    if layers <= 0 || max_alpha <= 0 do return
+    for i := layers; i >= 1; i -= 1 {
+        t := f32(i) / f32(layers)
+        falloff := (1.0 - t) * (1.0 - t)
+        a := u32(max_alpha * (0.15 + 0.85 * falloff) / f32(layers) * 2.4 * 255.0)
+        if a == 0 do continue
+        if a > 255 do a = 255
+        im.DrawList_AddCircleFilled(d, {center.x, center.y + offset_y * t}, radius + spread * t, a << 24, 0)
+    }
+}
+
+paint_icon_tex :: proc(d: ^im.DrawList, assets: Ui_Assets, center: im.Vec2, size, scale: f32, c: u32, kind: Icon) {
+    half := size * 0.5
+    p0 := im.Vec2{center.x - half, center.y - half}
+    p1 := im.Vec2{center.x + half, center.y + half}
+    if kind == .Logo {
+        if assets.logo_tex._TexID != 0 {
+            im.ImDrawList_AddImage(d, assets.logo_tex, p0, p1, {0, 0}, {1, 1}, 0xffffffff)
+            return
+        }
+        s := size / Icon_Viewbox
+        im.DrawList_AddRectFilled(d, {p0.x + 2 * s, p0.y + 4 * s}, {p0.x + 15 * s, p0.y + 14 * s}, c, 2.5 * s)
+        im.DrawList_AddRectFilled(d, {p0.x + 9 * s, p0.y + 10 * s}, {p0.x + 22 * s, p0.y + 20 * s}, icon_alpha(c, 220), 2.5 * s)
         return
     }
-    s := size / Icon_Viewbox
-    x := center.x - size * 0.5
-    y := center.y - size * 0.5
-    th := max(1, scale * Stroke)
-    if host == .Mac {
-        icon_rect(d, x+4*s, y+8*s, x+20*s, y+16*s, c, 3*s, th)
-        im.DrawList_AddCircleFilled(d, ip(x,y,17,12,s), 1.2*s, c, 0)
-    } else {
-        icon_rect(d, x+4*s, y+5*s, x+20*s, y+11*s, c, 1.5*s, th)
-        icon_rect(d, x+4*s, y+13*s, x+20*s, y+19*s, c, 1.5*s, th)
-        icon_hline(d, x+7*s, x+11*s, y+8*s, c, th)
-        icon_hline(d, x+7*s, x+11*s, y+16*s, c, th)
+    if assets.icons_tex._TexID != 0 {
+        idx := icon_atlas_index(kind)
+        col_i := idx % Icon_Atlas_Cols
+        row_i := idx / Icon_Atlas_Cols
+        u0 := (f32(col_i) * Icon_Atlas_Cell + Icon_Atlas_Pad) / Icon_Atlas_W
+        v0 := (f32(row_i) * Icon_Atlas_Cell + Icon_Atlas_Pad) / Icon_Atlas_H
+        u1 := (f32(col_i) * Icon_Atlas_Cell + Icon_Atlas_Pad + Icon_Atlas_Inner) / Icon_Atlas_W
+        v1 := (f32(row_i) * Icon_Atlas_Cell + Icon_Atlas_Pad + Icon_Atlas_Inner) / Icon_Atlas_H
+        im.ImDrawList_AddImage(d, assets.icons_tex, p0, p1, {u0, v0}, {u1, v1}, c)
+        return
     }
+    // Headless / test fallback when GPU textures are not loaded
+    im.DrawList_AddCircle(d, center, half * 0.65, c, 0, max(1, scale * Stroke))
+}
+
+host_icon :: proc(host: Host_Id) -> Icon {
+    switch host {
+    case .Local: return .Laptop
+    case .Mac: return .Host_Mac
+    case .Arch: return .Host_Stack
+    }
+    return .Host_Stack
+}
+
+paint_host_glyph_tex :: proc(d: ^im.DrawList, assets: Ui_Assets, center: im.Vec2, size, scale: f32, c: u32, host: Host_Id) {
+    paint_icon_tex(d, assets, center, size, scale, c, host_icon(host))
 }

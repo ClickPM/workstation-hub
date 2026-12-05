@@ -11,6 +11,14 @@ import ui "./ui"
 TRAY_CALLBACK :: win32.WM_APP + 0x37
 TRAY_ID :: 1
 WINDOW_CLASS_NAME :: "WorkstationHubWsUi"
+DWMWA_WINDOW_CORNER_PREFERENCE :: win32.DWORD(33)
+DWMWCP_ROUND :: u32(2)
+
+foreign import dwmapi "system:dwmapi.lib"
+@(default_calling_convention = "system")
+foreign dwmapi {
+    DwmSetWindowAttribute :: proc(hwnd: win32.HWND, dwAttribute: win32.DWORD, pvAttribute: rawptr, cbAttribute: win32.DWORD) -> win32.HRESULT ---
+}
 
 window_client_size :: proc(hwnd: win32.HWND) -> (width, height: u32) {
     rc: win32.RECT
@@ -359,6 +367,8 @@ window_create :: proc(test_mode: bool) -> bool {
             win32.SWP_NOMOVE | win32.SWP_NOZORDER | win32.SWP_NOACTIVATE)
     }
     win32.SetWindowPos(app.hwnd, nil, 0, 0, 0, 0, win32.SWP_FRAMECHANGED | win32.SWP_NOMOVE | win32.SWP_NOZORDER | win32.SWP_NOACTIVATE | win32.SWP_NOSIZE)
+    corner := DWMWCP_ROUND
+    _ = DwmSetWindowAttribute(app.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, size_of(corner))
     window_apply_dpi(actual_dpi)
     if test_mode {
         win32.ShowWindow(app.hwnd, win32.SW_SHOWNOACTIVATE)
