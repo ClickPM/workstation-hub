@@ -252,6 +252,41 @@ impl fmt::Debug for ParsedIniHost {
     }
 }
 
+/// 判断 Qt `QSettings::IniFormat` 写出的证书/密钥字段是否为空或空 PEM 占位符。
+///
+/// 实测（moonlight-qt 6.2.0）：未配对主机在配对完成前即会被写入
+/// `1\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n)`（空 `QSslCertificate::toPem()`）；
+/// 必须将其视为未配对，避免提前终止 `Moonlight.exe pair` 或持久化无效占位符。
+fn is_empty_moonlight_pem_value(raw: &str) -> bool {
+    let mut inner = raw.trim();
+    if inner.len() >= 2 && inner.starts_with('"') && inner.ends_with('"') {
+        inner = &inner[1..inner.len() - 1];
+    }
+    if let Some(rest) = inner
+        .strip_prefix("@ByteArray(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        inner = rest;
+    }
+    let normalized = inner.replace("\\r", "").replace("\\n", "");
+    let compact: String = normalized.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return true;
+    }
+    if let Some(after_begin_prefix) = compact.strip_prefix("-----BEGIN") {
+        let Some(begin_end_idx) = after_begin_prefix.find("-----") else {
+            return true;
+        };
+        let after_header = &after_begin_prefix[begin_end_idx + 5..];
+        let Some(end_idx) = after_header.find("-----END") else {
+            return true;
+        };
+        let body = &after_header[..end_idx];
+        return body.is_empty();
+    }
+    false
+}
+
 /// 解析 Qt `QSettings::IniFormat` 写出的 `Moonlight.ini`，提取客户端身份与 `[hosts]` 已配对条目。
 pub fn parse_moonlight_ini(content: &str) -> (Option<MoonlightClientIdentity>, Vec<ParsedIniHost>) {
     let mut section = String::new();
@@ -295,7 +330,9 @@ pub fn parse_moonlight_ini(content: &str) -> (Option<MoonlightClientIdentity>, V
 
     let client = match (cert, key, uniqueid) {
         (Some(certificate), Some(key), Some(uniqueid))
-            if !certificate.is_empty() && !key.is_empty() && !uniqueid.is_empty() =>
+            if !is_empty_moonlight_pem_value(&certificate)
+                && !is_empty_moonlight_pem_value(&key)
+                && !uniqueid.is_empty() =>
         {
             Some(MoonlightClientIdentity {
                 certificate,
@@ -313,7 +350,7 @@ pub fn parse_moonlight_ini(content: &str) -> (Option<MoonlightClientIdentity>, V
         if let Some(fields) = hosts_map.get(&idx) {
             let srvcert = fields.get("srvcert").cloned().unwrap_or_default();
             let uuid = fields.get("uuid").cloned().unwrap_or_default();
-            if srvcert.is_empty() || uuid.is_empty() {
+            if is_empty_moonlight_pem_value(&srvcert) || uuid.is_empty() {
                 continue;
             }
             hosts.push(ParsedIniHost {
@@ -1202,7 +1239,18 @@ fn load_persisted_state(moonlight_dir: &Path) -> PersistedMoonlightState {
     #[cfg(not(windows))]
     let slice = raw.as_slice();
 
-    serde_json::from_slice(slice).unwrap_or_default()
+    let mut state: PersistedMoonlightState = serde_json::from_slice(slice).unwrap_or_default();
+    if let Some(ref client) = state.client
+        && (is_empty_moonlight_pem_value(&client.certificate)
+            || is_empty_moonlight_pem_value(&client.key)
+            || client.uniqueid.trim().is_empty())
+    {
+        state.client = None;
+    }
+    state.hosts.retain(|_, rec| {
+        !is_empty_moonlight_pem_value(&rec.srvcert) && !rec.uuid.trim().is_empty()
+    });
+    state
 }
 
 fn save_persisted_state(
@@ -3349,6 +3397,91 @@ mod tests {
         assert!(written.contains("1\\localaddress=192.168.100.169"));
         assert!(written.contains("1\\manualaddress=192.168.100.169"));
         assert!(!written.contains("10.0.0.2"));
+    }
+
+    #[test]
+    fn parse_moonlight_ini_rejects_empty_pem_placeholder_and_accepts_real_cert() {
+        let unpaired_ini = "\
+[General]
+certificate=\"@ByteArray(-----BEGIN CERTIFICATE-----\\nMIIDTESTCERTBODY==\\n-----END CERTIFICATE-----\\n)\"
+key=\"@ByteArray(-----BEGIN PRIVATE KEY-----\\nMIIETESTKEYBODY==\\n-----END PRIVATE KEY-----\\n)\"
+uniqueid=0123456789abcdef
+
+[hosts]
+size=3
+1\\hostname=unpaired-empty-pem
+1\\uuid=11111111-1111-1111-1111-111111111111
+1\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----\\n-----END CERTIFICATE-----\\n)
+2\\hostname=unpaired-empty-bytes
+2\\uuid=22222222-2222-2222-2222-222222222222
+2\\srvcert=@ByteArray()
+3\\hostname=paired-real
+3\\uuid=33333333-3333-3333-3333-333333333333
+3\\srvcert=@ByteArray(-----BEGIN CERTIFICATE-----\\nMIIDREALSRVCERT==\\n-----END CERTIFICATE-----\\n)
+";
+        let (client, hosts) = parse_moonlight_ini(unpaired_ini);
+        assert!(client.is_some());
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].hostname, "paired-real");
+        assert_eq!(hosts[0].uuid, "33333333-3333-3333-3333-333333333333");
+
+        assert!(is_empty_moonlight_pem_value(""));
+        assert!(is_empty_moonlight_pem_value("@ByteArray()"));
+        assert!(is_empty_moonlight_pem_value(
+            "\"@ByteArray(-----BEGIN CERTIFICATE-----\\n-----END CERTIFICATE-----\\n)\""
+        ));
+        assert!(is_empty_moonlight_pem_value(
+            "@ByteArray(-----BEGIN CERTIFICATE-----\\n)"
+        ));
+        assert!(!is_empty_moonlight_pem_value(
+            "@ByteArray(-----BEGIN CERTIFICATE-----\\nMIIDREAL==\\n-----END CERTIFICATE-----\\n)"
+        ));
+    }
+
+    #[test]
+    fn load_persisted_state_drops_empty_pem_placeholder_host_records() {
+        let dir = TempDir::new("persisted-empty-pem");
+        let mut persisted = PersistedMoonlightState {
+            client: Some(MoonlightClientIdentity {
+                certificate: "\"@ByteArray(-----BEGIN CERTIFICATE-----\\nMIIDCLI==\\n-----END CERTIFICATE-----\\n)\"".into(),
+                key: "\"@ByteArray(-----BEGIN PRIVATE KEY-----\\nMIIEKEY==\\n-----END PRIVATE KEY-----\\n)\"".into(),
+                uniqueid: "0123456789abcdef".into(),
+            }),
+            hosts: HashMap::new(),
+        };
+        persisted.hosts.insert(
+            "stale-mac".into(),
+            PairedHostRecord {
+                host_id: "stale-mac".into(),
+                hostname: "mac-mini-m4".into(),
+                uuid: "BBE9347E-769F-4E2C-1A05-443251F05E7A".into(),
+                mac: "@ByteArray()".into(),
+                srvcert: "@ByteArray(-----BEGIN CERTIFICATE-----\\n-----END CERTIFICATE-----\\n)"
+                    .into(),
+                nvidiasw: false,
+                client_name: "CKROG14AIR".into(),
+            },
+        );
+        persisted.hosts.insert(
+            "valid-arch".into(),
+            PairedHostRecord {
+                host_id: "valid-arch".into(),
+                hostname: "arch-130".into(),
+                uuid: "377B3499-11F5-172B-5E80-80CED53729E7".into(),
+                mac: "@ByteArray()".into(),
+                srvcert:
+                    "@ByteArray(-----BEGIN CERTIFICATE-----\\nMIIDVALID==\\n-----END CERTIFICATE-----\\n)"
+                        .into(),
+                nvidiasw: false,
+                client_name: "CKROG14AIR".into(),
+            },
+        );
+        save_persisted_state(&dir.0, &persisted).unwrap();
+
+        let loaded = load_persisted_state(&dir.0);
+        assert!(loaded.client.is_some());
+        assert!(!loaded.hosts.contains_key("stale-mac"));
+        assert!(loaded.hosts.contains_key("valid-arch"));
     }
 
     #[test]
