@@ -361,7 +361,7 @@ press :: proc(l: Board_Layout, id: cstring, r: Rect, tip: cstring = nil, enabled
     im.SetCursorScreenPos(r.min)
     pressed := im.InvisibleButton(id, {r.max.x - r.min.x, r.max.y - r.min.y}, {.EnableNav})
     out := Button_State{pressed, im.IsItemHovered(), im.IsItemFocused()}
-    if (out.hovered || out.focused) && tip != nil do im.SetTooltip("%s", tip)
+    if (out.hovered || show_focus_ring(out)) && tip != nil do im.SetTooltip("%s", tip)
     return out
 }
 

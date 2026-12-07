@@ -907,14 +907,15 @@ live_client_handle_intent :: proc(c: ^Live_Client, intent: ui.Intent) {
 		if disp == nil || len(disp.edid_hash) == 0 do return
 		if intent.input_index < 0 || intent.input_index >= len(disp.inputs) do return
 		inp := disp.inputs[intent.input_index]
-		// Omit host_id so ws-agent routes DDC write to the derived current active video owner.
+		// Omit host_id and force_resync=true so ws-agent always probes active_only owner
+		// before writing DDC, avoiding stale-cache short-circuits or wrong-host writes.
 		frame, ok := encode_display_set_vcp_frame(
 			gen_request_id(),
 			disp.edid_hash,
 			inp.vcp_code,
 			inp.vcp_value,
 			"",
-			false,
+			true,
 			context.temp_allocator,
 		)
 		live_send_frame(c, frame, ok)
