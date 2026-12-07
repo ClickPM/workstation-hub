@@ -3161,6 +3161,7 @@ mod daemon {
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -4167,6 +4168,7 @@ actions = [{ host = "mac", type = "display_wake" }]
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -4782,6 +4784,7 @@ actions = [{ host = "mac", type = "display_wake" }]
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -4939,6 +4942,7 @@ actions = [{ host = "mac", type = "display_wake" }]
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -4960,6 +4964,7 @@ actions = [{ host = "mac", type = "display_wake" }]
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -4990,6 +4995,7 @@ actions = [{ host = "mac", type = "display_wake" }]
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -5135,6 +5141,7 @@ actions = [{ host = "mac", type = "display_wake" }]
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -5451,6 +5458,7 @@ actions = [{ host = "mac", type = "display_wake" }]
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -5472,6 +5480,7 @@ actions = [{ host = "mac", type = "display_wake" }]
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -5574,6 +5583,7 @@ actions = [{ host = "mac", type = "display_wake" }]
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -6050,6 +6060,7 @@ actions = [{ host = "mac", type = "display_wake" }]
                         bind_local_ip: None,
                     }],
                     clipboard: ws_proto::config::hosts::HostClipboardConfig::default(),
+                    stream: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -6238,6 +6249,7 @@ hpd_on_switch_away = "kept"
                     bind_local_ip: None,
                 }],
                 clipboard: Default::default(),
+                stream: Default::default(),
             };
             let write_hosts_file = |hosts: Vec<HostConfig>| {
                 std::fs::write(
@@ -6653,6 +6665,7 @@ hpd_on_switch_away = "kept"
                         bind_local_ip: None,
                     }],
                     clipboard: ws_proto::config::hosts::HostClipboardConfig::default(),
+                    stream: Default::default(),
                 })
                 .await
                 .unwrap();

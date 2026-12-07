@@ -33,6 +33,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex as TokioMutex;
 use ws_core::client::CallError;
+use ws_proto::config::hosts::HostStreamConfig;
 use ws_proto::error_code::ErrorCode;
 use ws_proto::local::{
     LocalOs, LocalStreamDisplayMode, LocalStreamPairParams, LocalStreamPairResult,
@@ -1381,10 +1382,27 @@ pub struct StreamLaunchOpts {
     pub fps: Option<u32>,
     /// 可选码率（Kbps）。
     pub bitrate_kbps: Option<u32>,
-    /// 是否传 `--absolute-mouse`（缺省 `false`，遵循 E4 2.6 s 恢复目标）。
+    /// 是否传 `--absolute-mouse`（远程桌面绝对鼠标模式，鼠标可自由进出窗口边界，缺省 `true`）。
     pub absolute_mouse: bool,
     /// 可选目标显示器 id（用于 E6 一次性 `SetWindowPos`）。
     pub monitor_id: Option<String>,
+}
+
+impl StreamLaunchOpts {
+    /// 用 `hosts.toml` 的 `[hosts.stream]` 填充未显式指定的画质参数。
+    /// 显式 `stream.start` 参数始终优先。
+    fn with_host_defaults(mut self, defaults: HostStreamConfig) -> Self {
+        if self.resolution.is_none() {
+            self.resolution = defaults.resolution;
+        }
+        if self.fps.is_none() {
+            self.fps = defaults.fps;
+        }
+        if self.bitrate_kbps.is_none() {
+            self.bitrate_kbps = defaults.bitrate_kbps;
+        }
+        self
+    }
 }
 
 /// 构造 `Moonlight.exe stream` 命令行参数（纯函数，便于单测校验）。
@@ -1442,6 +1460,10 @@ pub trait StreamRemoteBackend: Send + Sync {
     fn host_exists(&self, host_id: &str) -> BoxFuture<'_, bool>;
     /// 目标主机操作系统。
     fn host_os(&self, host_id: &str) -> BoxFuture<'_, Option<LocalOs>>;
+    /// 目标主机在 `hosts.toml` 中配置的默认串流画质。
+    fn stream_defaults(&self, _host_id: &str) -> BoxFuture<'_, HostStreamConfig> {
+        Box::pin(async { HostStreamConfig::default() })
+    }
     /// 目标主机当前 Active 端点的 `(endpoint_id, addr)`。
     fn active_endpoint(&self, host_id: &str) -> BoxFuture<'_, Option<(String, SocketAddr)>>;
     /// 调用远端 `sunshine.pair_begin`。
@@ -1634,6 +1656,17 @@ impl StreamRemoteBackend for RegistryStreamRemote {
                 .get_host_config(&id)
                 .await
                 .map(|h| LocalOs::from(h.os))
+        })
+    }
+
+    fn stream_defaults(&self, host_id: &str) -> BoxFuture<'_, HostStreamConfig> {
+        let id = host_id.to_owned();
+        Box::pin(async move {
+            self.registry
+                .get_host_config(&id)
+                .await
+                .map(|h| h.stream)
+                .unwrap_or_default()
         })
     }
 
@@ -2542,15 +2575,20 @@ impl StreamManager {
             }
         };
 
+        let defaults = self.remote.stream_defaults(&host_id).await;
+        let absolute_mouse = params
+            .absolute_mouse
+            .or(defaults.absolute_mouse)
+            .unwrap_or(true);
         let opts = StreamLaunchOpts {
             display_mode,
             resolution: params.resolution,
             fps: params.fps,
             bitrate_kbps: params.bitrate_kbps,
-            // E4 实测：--absolute-mouse 会增加 3-4s 启动警告延迟，默认关闭。
-            absolute_mouse: params.absolute_mouse.unwrap_or(false),
+            absolute_mouse,
             monitor_id: params.monitor_id,
-        };
+        }
+        .with_host_defaults(defaults);
 
         {
             let guard = self.inner.lock().await;
@@ -4464,6 +4502,39 @@ size=3
             Err(StreamError::NotReachable(host_id)) if host_id == "mac-mini-m4"
         ));
         assert_eq!(inner_runner.spawned_pair_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn host_stream_defaults_fill_only_missing_quality_params() {
+        let defaults = HostStreamConfig {
+            resolution: Some("3840x2160".into()),
+            fps: Some(60),
+            bitrate_kbps: Some(80_000),
+            absolute_mouse: Some(false),
+        };
+        let base = StreamLaunchOpts {
+            display_mode: LocalStreamDisplayMode::Windowed,
+            resolution: None,
+            fps: None,
+            bitrate_kbps: None,
+            absolute_mouse: true,
+            monitor_id: None,
+        };
+        let effective = base.clone().with_host_defaults(defaults.clone());
+        assert_eq!(effective.resolution.as_deref(), Some("3840x2160"));
+        assert_eq!(effective.fps, Some(60));
+        assert_eq!(effective.bitrate_kbps, Some(80_000));
+
+        let explicit = StreamLaunchOpts {
+            resolution: Some("2560x1440".into()),
+            fps: Some(120),
+            bitrate_kbps: Some(40_000),
+            ..base
+        }
+        .with_host_defaults(defaults);
+        assert_eq!(explicit.resolution.as_deref(), Some("2560x1440"));
+        assert_eq!(explicit.fps, Some(120));
+        assert_eq!(explicit.bitrate_kbps, Some(40_000));
     }
 
     #[test]

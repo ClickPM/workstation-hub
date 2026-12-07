@@ -1816,6 +1816,7 @@ fn same_host_structure(left: &HostConfig, right: &HostConfig) -> bool {
         && left.pinned_spki_sha256 == right.pinned_spki_sha256
         && left.ssh_bootstrap_target == right.ssh_bootstrap_target
         && left.endpoints == right.endpoints
+        && left.stream == right.stream
 }
 
 fn bump_host_revision(st: &mut RegistryState, host_id: &str) {
@@ -2452,6 +2453,7 @@ mod tests {
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 },
                 HostConfig {
                     id: "host-b".into(),
@@ -2469,6 +2471,7 @@ mod tests {
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 },
             ],
         };
@@ -2867,6 +2870,7 @@ mod tests {
                     bind_local_ip: None,
                 }],
                 clipboard: Default::default(),
+                stream: Default::default(),
             }],
         };
         let valid_toml = valid.to_toml_string().unwrap();
@@ -2954,6 +2958,7 @@ mod tests {
                         bind_local_ip: None,
                     }],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 },
                 HostConfig {
                     id: "arch".into(),
@@ -2981,6 +2986,7 @@ mod tests {
                         },
                     ],
                     clipboard: Default::default(),
+                    stream: Default::default(),
                 },
             ],
         };
@@ -3132,6 +3138,7 @@ mod tests {
                 bind_local_ip: None,
             }],
             clipboard: Default::default(),
+            stream: Default::default(),
         })
         .await
         .unwrap();
@@ -3196,6 +3203,7 @@ mod tests {
                 bind_local_ip: None,
             }],
             clipboard: Default::default(),
+            stream: Default::default(),
         }
     }
 
@@ -3350,6 +3358,7 @@ mod tests {
                 bind_local_ip: None,
             }],
             clipboard: Default::default(),
+            stream: Default::default(),
         };
         let (host, added) = reg
             .upsert_paired_host(Some("mac-mini".into()), candidate.clone())

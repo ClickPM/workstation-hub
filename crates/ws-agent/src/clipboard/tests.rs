@@ -195,6 +195,7 @@ fn file_auto_fetch_requires_each_file_and_total_within_host_limit() {
             auto_fetch_max_bytes: 8_388_608,
             ..Default::default()
         },
+        stream: Default::default(),
     };
     let mut offer = ClipOffer {
         offer_id: OfferId::from([7u8; 16]),
@@ -283,6 +284,7 @@ async fn setup_file_test_coord_with_seq(
             auto_fetch_max_bytes: 8_388_608,
             ..Default::default()
         },
+        stream: Default::default(),
     };
     std::fs::write(
         paths.hosts_toml(),
@@ -1297,6 +1299,7 @@ async fn clipboard_peer_tagged_recent_hidden_on_spki_change() {
             auto_fetch_files: false,
             auto_fetch_max_bytes: 8_388_608,
         },
+        stream: Default::default(),
     };
     std::fs::write(
         paths.hosts_toml(),
@@ -1536,6 +1539,7 @@ mod coord_dispatch_tests {
                         auto_fetch_files: false,
                         auto_fetch_max_bytes: 8_388_608,
                     },
+                    stream: Default::default(),
                 }],
             }
             .to_toml_string()

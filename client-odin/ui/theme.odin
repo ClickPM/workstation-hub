@@ -131,8 +131,8 @@ Toggle_H :: 20
 Toggle_Knob_W :: 16
 Toggle_Pad :: 2
 Event_Row_H :: 21
-Event_Time_W :: 64
-Event_Category_W :: 48
+Event_Time_W :: 70
+Event_Category_W :: 52
 Clipboard_Max_Rows :: 3
 Clipboard_Row_Icon_X :: 8
 Clipboard_Row_Text_X :: 24
@@ -162,10 +162,10 @@ Channel_Topology_Y :: 58
 Channel_End_Inset :: 18
 Channel_End_Glyph_Size :: 18
 Channel_End_Radius :: 10
-Channel_Pill_Pad_X :: 42
+Channel_Pill_Pad_X :: 38
 Channel_Pill_Icon_X :: 10
 Channel_Pill_Text_X :: 28
-Channel_Standby_Pad_X :: 44
+Channel_Standby_Pad_X :: 38
 Channel_Standby_Gap_Y :: 42
 Channel_Standby_H :: 24
 

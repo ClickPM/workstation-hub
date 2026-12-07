@@ -41,14 +41,37 @@ window_apply_dpi :: proc(dpi: win32.UINT) {
     mark_dirty()
 }
 
+APP_ICON_RESOURCE_ID :: uintptr(1)
+
+window_load_app_icon :: proc(instance: win32.HINSTANCE, small: bool) -> win32.HICON {
+    res := transmute(win32.LPCWSTR)APP_ICON_RESOURCE_ID
+    cx := win32.GetSystemMetrics(win32.SM_CXSMICON if small else win32.SM_CXICON)
+    cy := win32.GetSystemMetrics(win32.SM_CYSMICON if small else win32.SM_CYICON)
+    if h := win32.LoadImageW(
+        instance,
+        res,
+        win32.IMAGE_ICON,
+        cx,
+        cy,
+        win32.LR_DEFAULTCOLOR | win32.LR_SHARED,
+    ); h != nil {
+        return win32.HICON(h)
+    }
+    if h := win32.LoadIconW(instance, res); h != nil {
+        return h
+    }
+    return win32.LoadIconW(nil, cast(win32.LPCWSTR)win32._IDI_APPLICATION)
+}
+
 window_make_notify_icon :: proc() -> win32.NOTIFYICONDATAW {
+    instance := win32.HINSTANCE(win32.GetModuleHandleW(nil))
     nid := win32.NOTIFYICONDATAW{
         cbSize = size_of(win32.NOTIFYICONDATAW),
         hWnd = app.hwnd,
         uID = TRAY_ID,
         uFlags = win32.NIF_MESSAGE | win32.NIF_ICON | win32.NIF_TIP,
         uCallbackMessage = TRAY_CALLBACK,
-        hIcon = win32.LoadIconW(nil, cast(win32.LPCWSTR)win32._IDI_APPLICATION),
+        hIcon = window_load_app_icon(instance, true),
     }
     tip := win32.utf8_to_utf16(nid.szTip[:], "Workstation Hub")
     _ = tip
@@ -315,7 +338,8 @@ window_create :: proc(test_mode: bool) -> bool {
         style = 0,
         lpfnWndProc = window_wndproc,
         hInstance = instance,
-        hIcon = win32.LoadIconW(nil, cast(win32.LPCWSTR)win32._IDI_APPLICATION),
+        hIcon = window_load_app_icon(instance, false),
+        hIconSm = window_load_app_icon(instance, true),
         hCursor = cursor,
         hbrBackground = nil,
         lpszClassName = class_name,

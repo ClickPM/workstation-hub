@@ -34,4 +34,5 @@ project "odin-imgui"
         path.join(imgui, "backends/imgui_impl_win32.cpp"),
         path.join(bindings, "dcimgui.cpp"),
         "imgui_backends.cpp",
+        "dwrite_font_loader.cpp",
     }

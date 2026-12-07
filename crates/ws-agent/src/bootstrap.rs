@@ -1531,6 +1531,7 @@ impl BootstrapManager {
             ssh_bootstrap_target: target.raw.clone(),
             endpoints: endpoint_configs.clone(),
             clipboard: Default::default(),
+            stream: Default::default(),
         };
         // 本地配置尚未提交前，收尾网络探测可随时取消；提交后不再声称能回滚已安装主机。
         enter_step(bootstrap_id, observer, steps, 7);
@@ -2462,6 +2463,7 @@ mod tests {
                 bind_local_ip: Some("10.0.0.1".parse().unwrap()),
             }],
             clipboard: Default::default(),
+            stream: Default::default(),
         };
 
         let arch_ifaces = vec![

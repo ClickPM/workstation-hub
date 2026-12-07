@@ -154,7 +154,8 @@ try {
         $exe = Join-Path $out 'ws-ui.exe'
         $pdb = Join-Path $out 'ws-ui.pdb'
     }
-    $odinFlags = @('build', $root, '-debug', '-o:speed', '-linker:msvc', '-subsystem:windows', "-collection:wsui_deps=$odinDeps", "-out:$exe", "-pdb-name:$pdb", '-extra-linker-flags:/DEBUG:FULL user32.lib imm32.lib shell32.lib')
+    $appRc = Join-Path $root 'assets/app.rc'
+    $odinFlags = @('build', $root, '-debug', '-o:speed', '-linker:msvc', '-subsystem:windows', "-resource:$appRc", "-collection:wsui_deps=$odinDeps", "-out:$exe", "-pdb-name:$pdb", '-extra-linker-flags:/DEBUG:FULL user32.lib imm32.lib shell32.lib')
     if ($Diagnostics) {
         $odinFlags += '-define:WS_UI_DIAGNOSTICS=true'
     }

@@ -161,6 +161,62 @@ impl HostClipboardConfig {
     }
 }
 
+/// 单台主机的默认串流画质。
+///
+/// 对应 `hosts.toml` 中的 `[hosts.stream]`。仅填充 `stream.start` 未显式提供的参数；
+/// CLI / UI 的显式参数始终优先。
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HostStreamConfig {
+    /// 默认分辨率，格式为 `<宽>x<高>`，例如 `"3840x2160"`。
+    pub resolution: Option<String>,
+    /// 默认帧率（Hz）。
+    pub fps: Option<u32>,
+    /// 默认码率（Kbps）。
+    pub bitrate_kbps: Option<u32>,
+    /// 是否默认启用远程桌面绝对鼠标模式（未配置时默认开启，鼠标可自由进出串流窗口边界）。
+    pub absolute_mouse: Option<bool>,
+}
+
+impl HostStreamConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn validate(&self, path: &str) -> Vec<ConfigError> {
+        let mut errors = Vec::new();
+        if let Some(resolution) = &self.resolution {
+            let valid = resolution
+                .split_once('x')
+                .and_then(|(w, h)| {
+                    if w.is_empty() || h.is_empty() || h.contains('x') {
+                        return None;
+                    }
+                    let width = w.parse::<u32>().ok()?;
+                    let height = h.parse::<u32>().ok()?;
+                    (width > 0 && height > 0).then_some(())
+                })
+                .is_some();
+            if !valid {
+                errors.push(invalid(
+                    format!("{path}.resolution"),
+                    "must be a positive <width>x<height> string",
+                ));
+            }
+        }
+        if self.fps == Some(0) {
+            errors.push(invalid(format!("{path}.fps"), "must be greater than zero"));
+        }
+        if self.bitrate_kbps == Some(0) {
+            errors.push(invalid(
+                format!("{path}.bitrate_kbps"),
+                "must be greater than zero",
+            ));
+        }
+        errors
+    }
+}
+
 /// 一台远端主机。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -183,6 +239,9 @@ pub struct HostConfig {
     /// 剪贴板同步选项。
     #[serde(default, skip_serializing_if = "HostClipboardConfig::is_default")]
     pub clipboard: HostClipboardConfig,
+    /// 默认串流画质；未配置时保留 Moonlight 自身默认值。
+    #[serde(default, skip_serializing_if = "HostStreamConfig::is_default")]
+    pub stream: HostStreamConfig,
 }
 
 /// `hosts.toml` 顶层结构。
@@ -231,6 +290,7 @@ impl HostsFile {
                     "must be in 1..=8388608",
                 ));
             }
+            errors.extend(host.stream.validate(&format!("{hp}.stream")));
             if host.ssh_bootstrap_target.starts_with('-') {
                 errors.push(invalid(
                     format!("{hp}.ssh_bootstrap_target"),

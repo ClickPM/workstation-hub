@@ -16,6 +16,12 @@ foreign import user32 "system:User32.lib"
 foreign user32 {
     MsgWaitForMultipleObjectsEx :: proc(nCount: win32.DWORD, pHandles: ^win32.HANDLE, milliseconds, wakeMask, flags: win32.DWORD) -> win32.DWORD ---
 }
+
+foreign import wsui_imgui "wsui_deps:imgui/imgui_windows_x86_64.lib"
+@(default_calling_convention = "c")
+foreign wsui_imgui {
+    WsUi_EnableDirectWriteFonts :: proc(atlas: ^im.FontAtlas) -> bool ---
+}
 MWMO_INPUTAVAILABLE :: 0x0004
 
 App :: struct {
@@ -431,15 +437,18 @@ ensure_per_monitor_v2 :: proc() -> bool {
 // so ASCII, numbers, middle dot (·), and multiplication sign (×) stay in Segoe UI / Cascadia Mono.
 cjk_exclude_latin := [3]im.Wchar{0x0020, 0x00FF, 0}
 
+dwrite_fonts_enabled: bool
+
 make_font_config :: proc(merge := false, font_no: u32 = 0, y_offset: f32 = 0, exclude_latin := false) -> im.FontConfig {
     cfg := im.FontConfig{
         FontDataOwnedByAtlas = true,
         MergeMode = merge,
-        OversampleH = 2,
-        OversampleV = 2,
+        PixelSnapH = true,
+        OversampleH = 1 if dwrite_fonts_enabled else 2,
+        OversampleV = 1,
         ExtraSizeScale = 1.0,
         GlyphMaxAdvanceX = max(f32),
-        RasterizerMultiply = 1.04,
+        RasterizerMultiply = 1.0,
         RasterizerDensity = 1.0,
         FontNo = font_no,
         GlyphOffset = {0, y_offset},
@@ -459,6 +468,10 @@ add_font_file :: proc(io: ^im.IO, path: string, size: f32, cfg: ^im.FontConfig) 
 
 load_fonts :: proc() -> bool {
     io := im.GetIO()
+    dwrite_fonts_enabled = WsUi_EnableDirectWriteFonts(io.Fonts)
+    if !dwrite_fonts_enabled {
+        debug_log("font", "DirectWrite loader unavailable; falling back to stb_truetype")
+    }
     windir := os.get_env("WINDIR", context.temp_allocator)
     if len(windir) == 0 {
         windir = "C:\\Windows"
@@ -560,6 +573,8 @@ run_app :: proc() -> int {
     load_optional_fonts()
     app.base_style = im.GetStyle()^
     app.base_style.FontSizeBase = ui.Body_Font_Size
+    app.base_style.PopupRounding = 6
+    app.base_style.PopupBorderSize = 1
 
     app.taskbar_created = win32.RegisterWindowMessageW(win32.utf8_to_wstring("TaskbarCreated"))
     offline := false

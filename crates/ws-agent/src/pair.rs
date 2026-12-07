@@ -278,6 +278,7 @@ async fn finish_pair(
             })
             .collect(),
         clipboard: Default::default(),
+        stream: Default::default(),
     };
     registry
         .upsert_paired_host(params.host_id, candidate)

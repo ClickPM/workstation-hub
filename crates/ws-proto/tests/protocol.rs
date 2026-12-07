@@ -597,6 +597,36 @@ fn hosts_toml_roundtrip() {
 }
 
 #[test]
+fn hosts_stream_defaults_parse_roundtrip_and_validate() {
+    let configured = valid_hosts_toml().replace(
+        "[[hosts]]\nid = \"arch\"",
+        "[hosts.stream]\nresolution = \"3840x2160\"\nfps = 60\nbitrate_kbps = 80000\nabsolute_mouse = false\n\n[[hosts]]\nid = \"arch\"",
+    );
+    let hosts = HostsFile::from_toml_str(&configured).unwrap();
+    assert_eq!(
+        hosts.hosts[0].stream.resolution.as_deref(),
+        Some("3840x2160")
+    );
+    assert_eq!(hosts.hosts[0].stream.fps, Some(60));
+    assert_eq!(hosts.hosts[0].stream.bitrate_kbps, Some(80_000));
+    assert_eq!(hosts.hosts[0].stream.absolute_mouse, Some(false));
+    assert_eq!(hosts.hosts[1].stream, Default::default());
+
+    let serialized = hosts.to_toml_string().unwrap();
+    assert!(serialized.contains("[hosts.stream]"));
+    assert_eq!(HostsFile::from_toml_str(&serialized).unwrap(), hosts);
+
+    for bad in [
+        configured.replace("resolution = \"3840x2160\"", "resolution = \"4k\""),
+        configured.replace("resolution = \"3840x2160\"", "resolution = \"0x2160\""),
+        configured.replace("fps = 60", "fps = 0"),
+        configured.replace("bitrate_kbps = 80000", "bitrate_kbps = 0"),
+    ] {
+        assert!(HostsFile::from_toml_str(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn config_rejects_unknown_fields() {
     let bad = valid_hosts_toml() + "\nunexpected = true\n";
     assert!(HostsFile::from_toml_str(&bad).is_err());
