@@ -2730,7 +2730,7 @@ mod daemon {
             }
         });
 
-        // 只在 Moonlight 的 SDL 串流窗口前台时反转横向侧滚轮；其他应用与纵向滚轮不受影响。
+        // 只在 Moonlight 的 SDL 串流窗口目标上反转横向侧滚轮；其他应用与纵向滚轮不受影响。
         let mut horizontal_scroll = match HorizontalScrollInverter::start() {
             Ok(inverter) => Some(inverter),
             Err(err) => {

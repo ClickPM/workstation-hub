@@ -1,278 +1,638 @@
-//! MX Master 横向侧滚轮在 Moonlight 串流窗口内的方向反转。
+//! MX Master 横向侧滚轮在 Moonlight 串流窗口内的方向反转（Win32 原生实现）。
 //!
 //! Moonlight 6.2.0 只提供纵滚轮/横滚轮一起反转的开关，无法只反转横向侧滚轮。
-//! 这里用一个随 `ws-agent` 启动的 Windows PowerShell 辅助进程安装 `WH_MOUSE_LL`
-//! 鼠标钩子：仅当 `Moonlight.exe` 的 `SDL_app` 串流窗口位于前台时反转
-//! `WM_MOUSEHWHEEL`，其余应用与纵向滚轮始终保持原样。
+//! 本模块使用原生 Win32 `WH_MOUSE_LL` 低级鼠标钩子 + 独立异步注入线程：
 //!
-//! 辅助进程使用 Windows 自带的 PowerShell/.NET，不依赖 Logi Options+ 或第三方软件；
-//! Rust 侧不直接调用 Win32 FFI，也不使用 `unsafe`。
+//! 1. **零卡顿**：非 `WM_MOUSEHWHEEL` 事件（`WM_MOUSEMOVE`、按键、纵滚轮）仅做两次整数比较即透传；
+//!    `WM_MOUSEHWHEEL` 回调内不做磁盘 I/O、不枚举进程、不调用 `SendInput`，微秒级返回。
+//! 2. **零死锁**：绝不在 `WH_MOUSE_LL` 回调内同步调用 `SendInput`（否则会与 `Logi Options+`
+//!    等后台服务的鼠标钩子互相死锁，触发 `LowLevelHooksTimeout` 导致鼠标卡顿且原事件未被吞掉）。
+//!    回调通过 `PostThreadMessageW` 非阻塞发给独立注入线程后立即返回 `1` 吞掉原事件，
+//!    再由注入线程异步 `SendInput(MOUSEEVENTF_HWHEEL)` 重注入带自研标记的反向事件。
+//! 3. **兼容注入与原生设备**：仅按 `dwExtraInfo == SELF_MARKER` 识别自身重注入事件，
+//!    不跳过 `LLMHF_INJECTED`，因此同时兼容 `Logi Options+` 后台注入与原生 HID 横滚轮。
+//! 4. **精确作用范围**：按 Windows 滚轮路由规则（捕获窗口 / 悬停窗口 / 前台窗口）解析目标顶层窗口，
+//!    仅当类名为 `SDL_app` 且进程映像为 `Moonlight.exe` 时反转，其余应用与纵向滚轮不受影响。
 
-#![deny(unsafe_code)]
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::JoinHandle;
 
-use std::process::Stdio;
-use tokio::process::{Child, Command};
+/// 本模块异步重注入横向滚轮事件的 `dwExtraInfo` 标记（ASCII `"WSHS"`），
+/// 与 Windows Touch/Pen 签名 `0xFF51_5700` 无交集。
+const SELF_MARKER: usize = 0x5753_4853;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// `"SDL_app"` 的 UTF-16 常量，避免在钩子热路径上做堆分配。
+const SDL_APP_CLASS_UTF16: [u16; 7] = [
+    b'S' as u16,
+    b'D' as u16,
+    b'L' as u16,
+    b'_' as u16,
+    b'a' as u16,
+    b'p' as u16,
+    b'p' as u16,
+];
 
-/// 由 `ws-agent` 持有生命周期的横向滚动反转辅助进程。
+/// `"moonlight.exe"` 的小写 ASCII 字节，供 UTF-16 文件名零分配比对。
+const MOONLIGHT_EXE_LOWER: &[u8] = b"moonlight.exe";
+
+/// 确保同一进程内最多只安装一个全局低级鼠标钩子实例。
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 当前独立注入线程的 Win32 线程 ID；未就绪或停止时为 `0`。
+static INJECTOR_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+/// 从 `MSLLHOOKSTRUCT.mouseData` 高 16 位提取有符号滚轮增量。
+pub(crate) fn extract_wheel_delta(mouse_data: u32) -> i16 {
+    ((mouse_data >> 16) as u16) as i16
+}
+
+/// 反转非零滚轮增量（`i16::MIN` 饱和到 `i16::MAX` 防止溢出；`0` 返回 `None` 透传）。
+pub(crate) fn invert_wheel_delta(delta: i16) -> Option<i16> {
+    if delta == 0 {
+        None
+    } else {
+        Some(delta.saturating_neg())
+    }
+}
+
+/// 将有符号 `i16` 增量无损编码进 `WPARAM` 低 16 位。
+pub(crate) fn encode_delta_wparam(delta: i16) -> usize {
+    (delta as u16) as usize
+}
+
+/// 从 `WPARAM` 低 16 位无损解码有符号 `i16` 增量。
+pub(crate) fn decode_delta_wparam(wparam: usize) -> i16 {
+    (wparam as u16) as i16
+}
+
+/// 判断 UTF-16 窗口类名是否为 Moonlight 流窗口类名 `"SDL_app"`。
+pub(crate) fn is_sdl_app_class_utf16(class_name: &[u16]) -> bool {
+    class_name == SDL_APP_CLASS_UTF16
+}
+
+/// 判断 UTF-16 进程完整路径的基名是否为 `Moonlight.exe`（ASCII 大小写不敏感，零分配）。
+pub(crate) fn is_moonlight_image_path_utf16(path: &[u16]) -> bool {
+    let start = path
+        .iter()
+        .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+        .map_or(0, |idx| idx + 1);
+    let file_name = &path[start..];
+    if file_name.len() != MOONLIGHT_EXE_LOWER.len() {
+        return false;
+    }
+    file_name
+        .iter()
+        .zip(MOONLIGHT_EXE_LOWER.iter())
+        .all(|(&utf16_ch, &expected)| {
+            utf16_ch <= 0x7F && (utf16_ch as u8).to_ascii_lowercase() == expected
+        })
+}
+
+/// 由 `ws-agent` 持有生命周期的横向滚动反转器。
 pub struct HorizontalScrollInverter {
-    child: Child,
+    inner: Option<InverterInner>,
+}
+
+struct InverterInner {
+    hook_tid: u32,
+    injector_tid: u32,
+    hook_thread: Option<JoinHandle<()>>,
+    injector_thread: Option<JoinHandle<()>>,
 }
 
 impl HorizontalScrollInverter {
-    /// 启动辅助进程。失败只记录警告，不阻止 `ws-agent` 正常启动。
+    /// 启动原生 `WH_MOUSE_LL` 钩子线程与异步 `SendInput` 注入线程。
+    ///
+    /// 失败仅返回错误文本，不阻止 `ws-agent` 正常启动。
     pub fn start() -> Result<Self, String> {
-        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-        let powershell = std::path::Path::new(&system_root)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-        let script = helper_script().replace("PARENT_PID", &std::process::id().to_string());
-
-        let mut command = Command::new(powershell);
-        command
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-            ])
-            .arg(script)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .kill_on_drop(true);
-        let child = command
-            .spawn()
-            .map_err(|err| format!("spawn horizontal scroll inverter failed: {err}"))?;
-        Ok(Self { child })
+        #[cfg(windows)]
+        {
+            imp::start()
+        }
+        #[cfg(not(windows))]
+        {
+            Err("horizontal scroll inverter is only available on Windows".to_owned())
+        }
     }
 
-    /// 精确结束本进程持有的辅助进程并回收句柄。
+    /// 精确停止钩子线程与注入线程并回收全部句柄（不阻塞 Tokio worker）。
     pub async fn shutdown(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill().await;
+        if let Some(inner) = self.inner.take() {
+            let _ = tokio::task::spawn_blocking(move || stop_inner(inner)).await;
         }
-        let _ = self.child.wait().await;
     }
 }
 
-fn helper_script() -> &'static str {
-    r#"
-Add-Type -Language CSharp -TypeDefinition @'
-using System;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
+impl Drop for HorizontalScrollInverter {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            stop_inner(inner);
+        }
+    }
+}
 
-public static class WsMoonlightHorizontalScroll {
-    private const int WH_MOUSE_LL = 14;
-    private const int WM_MOUSEHWHEEL = 0x020E;
-    private const uint LLMHF_INJECTED = 0x00000001;
-    private const uint LLMHF_LOWER_IL_INJECTED = 0x00000002;
-    private const uint MOUSEEVENTF_HWHEEL = 0x00001000;
-    private static bool _sending;
-    private static IntPtr _hook = IntPtr.Zero;
-    private static readonly LowLevelMouseProc Proc = HookCallback;
-    private static int _parentPid;
+fn stop_inner(inner: InverterInner) {
+    #[cfg(windows)]
+    {
+        imp::stop_inner(inner);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = inner;
+    }
+}
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct POINT {
-        public int X;
-        public int Y;
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::sync::mpsc;
+    use std::thread;
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::{
+        GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEINPUT, SendInput,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, GetAncestor,
+        GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongW,
+        GetWindowRect, GetWindowThreadProcessId, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+        PostThreadMessageW, SPI_GETMOUSEWHEELROUTING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SetWindowsHookExW, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
+        WH_MOUSE_LL, WM_APP, WM_MOUSEHWHEEL, WM_QUIT, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        WindowFromPoint,
+    };
+    use windows::core::PWSTR;
+
+    /// 钩子线程投递给独立注入线程的自定义消息（`wParam` 携带已反转的 `i16` delta）。
+    const WM_INJECT_HWHEEL: u32 = WM_APP + 1;
+
+    /// `SPI_GETMOUSEWHEELROUTING` 返回 `0` 表示仅焦点窗口滚动，非零表示悬停滚动。
+    const MOUSEWHEEL_ROUTING_FOCUS: u32 = 0;
+
+    thread_local! {
+        /// 钩子线程本地单槽缓存：`(hwnd, pid, is_moonlight)`，避免连续滚轮刻度重复打开进程句柄。
+        static TARGET_CACHE: Cell<(isize, u32, bool)> = const { Cell::new((0, 0, false)) };
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MSLLHOOKSTRUCT {
-        public POINT pt;
-        public uint mouseData;
-        public uint flags;
-        public uint time;
-        public UIntPtr dwExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MSG {
-        public IntPtr hwnd;
-        public uint message;
-        public UIntPtr wParam;
-        public IntPtr lParam;
-        public uint time;
-        public POINT pt;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MOUSEINPUT {
-        public int dx;
-        public int dy;
-        public uint mouseData;
-        public uint dwFlags;
-        public uint time;
-        public UIntPtr dwExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Explicit)]
-    private struct INPUT_UNION {
-        [FieldOffset(0)]
-        public MOUSEINPUT mi;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct INPUT {
-        public uint type;
-        public INPUT_UNION U;
-    }
-
-    private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr GetModuleHandle(string lpModuleName);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-
-    [DllImport("user32.dll")]
-    private static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
-
-    [DllImport("user32.dll")]
-    private static extern bool TranslateMessage(ref MSG lpMsg);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr DispatchMessage(ref MSG lpMsg);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern uint SendInput(uint nInputs, ref INPUT pInputs, int cbSize);
-
-    public static int Run(int parentPid) {
-        _parentPid = parentPid;
-        _hook = SetWindowsHookEx(WH_MOUSE_LL, Proc, GetModuleHandle(null), 0);
-        if (_hook == IntPtr.Zero) {
-            return 2;
+    pub(super) fn start() -> Result<HorizontalScrollInverter, String> {
+        if ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("horizontal scroll inverter already active".to_owned());
         }
 
-        var parentTimer = new Timer(delegate(object state) {
-            try {
-                using (Process.GetProcessById(_parentPid)) { }
+        match start_threads() {
+            Ok(inner) => Ok(HorizontalScrollInverter { inner: Some(inner) }),
+            Err(err) => {
+                INJECTOR_THREAD_ID.store(0, Ordering::Release);
+                ACTIVE.store(false, Ordering::Release);
+                Err(err)
             }
-            catch {
-                Environment.Exit(0);
-            }
-        }, null, 1000, 1000);
-
-        MSG msg;
-        while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) {
-            TranslateMessage(ref msg);
-            DispatchMessage(ref msg);
         }
-
-        parentTimer.Dispose();
-        UnhookWindowsHookEx(_hook);
-        return 0;
     }
 
-    private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam) {
-        if (nCode >= 0 && wParam.ToInt64() == WM_MOUSEHWHEEL && !_sending) {
-            MSLLHOOKSTRUCT info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-            bool injected = (info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
-            if (!injected && IsMoonlightStreamForeground()) {
-                short delta = (short)(info.mouseData >> 16);
-                if (delta != 0 && delta != short.MinValue && SendInvertedHorizontalWheel(delta)) {
-                    return new IntPtr(1);
+    fn start_threads() -> Result<InverterInner, String> {
+        // 1. 先启动独立异步注入线程并确保其 Win32 消息队列已建立。
+        let (inj_tx, inj_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
+        let injector_thread = thread::Builder::new()
+            .name("ws-hscroll-inject".to_owned())
+            .spawn(move || run_injector_loop(inj_tx))
+            .map_err(|err| format!("spawn horizontal scroll injector thread failed: {err}"))?;
+
+        let injector_tid = match inj_rx.recv() {
+            Ok(Ok(tid)) => tid,
+            Ok(Err(err)) => {
+                let _ = injector_thread.join();
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = injector_thread.join();
+                return Err("horizontal scroll injector thread exited before ready".to_owned());
+            }
+        };
+
+        INJECTOR_THREAD_ID.store(injector_tid, Ordering::Release);
+
+        // 2. 再启动低级鼠标钩子线程并确认 `SetWindowsHookExW` 安装成功。
+        let (hook_tx, hook_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
+        let hook_thread = match thread::Builder::new()
+            .name("ws-hscroll-hook".to_owned())
+            .spawn(move || run_hook_loop(hook_tx))
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                INJECTOR_THREAD_ID.store(0, Ordering::Release);
+                post_quit(injector_tid);
+                let _ = injector_thread.join();
+                return Err(format!("spawn horizontal scroll hook thread failed: {err}"));
+            }
+        };
+
+        let hook_tid = match hook_rx.recv() {
+            Ok(Ok(tid)) => tid,
+            Ok(Err(err)) => {
+                INJECTOR_THREAD_ID.store(0, Ordering::Release);
+                let _ = hook_thread.join();
+                post_quit(injector_tid);
+                let _ = injector_thread.join();
+                return Err(err);
+            }
+            Err(_) => {
+                INJECTOR_THREAD_ID.store(0, Ordering::Release);
+                let _ = hook_thread.join();
+                post_quit(injector_tid);
+                let _ = injector_thread.join();
+                return Err("horizontal scroll hook thread exited before ready".to_owned());
+            }
+        };
+
+        Ok(InverterInner {
+            hook_tid,
+            injector_tid,
+            hook_thread: Some(hook_thread),
+            injector_thread: Some(injector_thread),
+        })
+    }
+
+    pub(super) fn stop_inner(mut inner: InverterInner) {
+        // 先停钩子线程（卸载 WH_MOUSE_LL，保证不再产生新投递），再停注入线程。
+        INJECTOR_THREAD_ID.store(0, Ordering::Release);
+        post_quit(inner.hook_tid);
+        if let Some(handle) = inner.hook_thread.take() {
+            let _ = handle.join();
+        }
+        post_quit(inner.injector_tid);
+        if let Some(handle) = inner.injector_thread.take() {
+            let _ = handle.join();
+        }
+        ACTIVE.store(false, Ordering::Release);
+    }
+
+    fn post_quit(tid: u32) {
+        if tid != 0 {
+            // SAFETY: 向已创建消息队列的本进程工作线程投递 `WM_QUIT`，线程若已退出仅返回错误，无副作用。
+            let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
+    fn ensure_thread_message_queue() {
+        let mut msg = MSG::default();
+        // SAFETY: `PeekMessageW(..., PM_NOREMOVE)` 在当前线程无消息时强制建立 Win32 线程消息队列，无副作用。
+        let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+    }
+
+    fn run_injector_loop(ready_tx: mpsc::SyncSender<Result<u32, String>>) {
+        ensure_thread_message_queue();
+        // SAFETY: `GetCurrentThreadId` 返回当前线程的 Win32 线程 ID，无前置条件。
+        let tid = unsafe { GetCurrentThreadId() };
+        let _ = ready_tx.send(Ok(tid));
+
+        let mut msg = MSG::default();
+        // SAFETY: `GetMessageW` 仅读写本线程栈上的 `msg`，空闲时在内核态阻塞等待，零轮询。
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            if msg.message == WM_INJECT_HWHEEL {
+                let inverted = decode_delta_wparam(msg.wParam.0);
+                if inverted != 0 {
+                    send_horizontal_wheel(inverted);
                 }
             }
         }
-        return CallNextHookEx(_hook, nCode, wParam, lParam);
     }
 
-    private static bool SendInvertedHorizontalWheel(short delta) {
-        INPUT input = new INPUT();
-        input.type = 0; // INPUT_MOUSE
-        input.U.mi.dx = 0;
-        input.U.mi.dy = 0;
-        input.U.mi.mouseData = unchecked((uint)(int)(-delta));
-        input.U.mi.dwFlags = MOUSEEVENTF_HWHEEL;
-        input.U.mi.time = 0;
-        input.U.mi.dwExtraInfo = UIntPtr.Zero;
-
-        _sending = true;
-        try {
-            return SendInput(1, ref input, Marshal.SizeOf(typeof(INPUT))) == 1;
-        }
-        finally {
-            _sending = false;
-        }
+    fn send_horizontal_wheel(delta: i16) {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: i32::from(delta) as u32,
+                    dwFlags: MOUSEEVENTF_HWHEEL,
+                    time: 0,
+                    dwExtraInfo: SELF_MARKER,
+                },
+            },
+        };
+        // SAFETY: `input` 为有效栈上 `INPUT` 结构体，长度与 `size_of::<INPUT>()` 精确匹配；
+        // 本函数只在独立注入线程运行，绝不在 `WH_MOUSE_LL` 回调线程上调用。
+        let _ = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
     }
 
-    private static bool IsMoonlightStreamForeground() {
-        IntPtr foreground = GetForegroundWindow();
-        if (foreground == IntPtr.Zero) {
-            return false;
+    fn run_hook_loop(ready_tx: mpsc::SyncSender<Result<u32, String>>) {
+        // `MSLLHOOKSTRUCT.pt` 始终采用 Per-Monitor 物理屏幕坐标；
+        // 将钩子线程设为 Per-Monitor V2，确保多屏高分屏下 `WindowFromPoint`/`GetWindowRect`
+        // 与 `info.pt` 坐标系完全一致，且不影响进程内其他线程。
+        // SAFETY: 仅修改当前专用钩子线程的 DPI 感知上下文，无内存安全前提条件。
+        let _ = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+
+        ensure_thread_message_queue();
+        // SAFETY: `GetModuleHandleW(None)` 返回当前可执行文件模块句柄，无所有权转移。
+        let hmod = unsafe { GetModuleHandleW(None) }.ok().map(Into::into);
+        // SAFETY: `low_level_mouse_proc` 具有 `'static` 生命周期且在本线程消息循环运行期间持续有效，
+        // 退出前必调用 `UnhookWindowsHookEx` 卸载。
+        let hook = match unsafe {
+            SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0)
+        } {
+            Ok(hhook) => hhook,
+            Err(err) => {
+                let _ = ready_tx.send(Err(format!("SetWindowsHookExW(WH_MOUSE_LL) failed: {err}")));
+                return;
+            }
+        };
+
+        // SAFETY: `GetCurrentThreadId` 无前置条件。
+        let tid = unsafe { GetCurrentThreadId() };
+        let _ = ready_tx.send(Ok(tid));
+
+        let mut msg = MSG::default();
+        // SAFETY: `GetMessageW` 驱动 `WH_MOUSE_LL` 回调派发，空闲时在内核态阻塞，零轮询。
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            // SAFETY: `msg` 为 `GetMessageW` 刚填充的有效消息。
+            let _ = unsafe { TranslateMessage(&msg) };
+            // SAFETY: `msg` 为 `GetMessageW` 刚填充的有效消息。
+            let _ = unsafe { DispatchMessageW(&msg) };
         }
 
-        uint pid;
-        if (GetWindowThreadProcessId(foreground, out pid) == 0) {
-            return false;
+        // SAFETY: `hook` 由本线程刚安装的 `SetWindowsHookExW` 返回且仅卸载一次。
+        let _ = unsafe { UnhookWindowsHookEx(hook) };
+        TARGET_CACHE.with(|cache| cache.set((0, 0, false)));
+    }
+
+    unsafe extern "system" fn low_level_mouse_proc(
+        ncode: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // 绝大多数事件是 WM_MOUSEMOVE / 按键 / 纵滚轮，两条整数比较直接透传，零开销不卡鼠标。
+        if ncode < 0 || wparam.0 as u32 != WM_MOUSEHWHEEL {
+            // SAFETY: `CallNextHookEx` 对 `None` 句柄与原样参数透传安全。
+            return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
         }
 
-        var className = new StringBuilder(256);
-        if (GetClassName(foreground, className, className.Capacity) == 0) {
-            return false;
-        }
-        if (!string.Equals(className.ToString(), "SDL_app", StringComparison.Ordinal)) {
-            return false;
+        if lparam.0 == 0 {
+            // SAFETY: 原样透传。
+            return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
         }
 
-        try {
-            using (Process process = Process.GetProcessById((int)pid)) {
-                return string.Equals(process.ProcessName, "Moonlight", StringComparison.OrdinalIgnoreCase);
+        // SAFETY: `ncode >= 0` 的 `WH_MOUSE_LL` 回调中，Windows 保证 `lparam` 指向有效 `MSLLHOOKSTRUCT`。
+        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+
+        // 本模块异步重注入的事件带 `SELF_MARKER`，直接透传避免循环反转。
+        if info.dwExtraInfo == SELF_MARKER {
+            // SAFETY: 原样透传。
+            return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+        }
+
+        let delta = extract_wheel_delta(info.mouseData);
+        let Some(inverted) = invert_wheel_delta(delta) else {
+            // SAFETY: 零增量事件原样透传。
+            return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+        };
+
+        if is_moonlight_wheel_target(info.pt) {
+            let injector_tid = INJECTOR_THREAD_ID.load(Ordering::Acquire);
+            if injector_tid != 0 {
+                // SAFETY: `PostThreadMessageW` 非阻塞投递整数 `WPARAM` 到独立注入线程，绝不死锁。
+                if unsafe {
+                    PostThreadMessageW(
+                        injector_tid,
+                        WM_INJECT_HWHEEL,
+                        WPARAM(encode_delta_wparam(inverted)),
+                        LPARAM(0),
+                    )
+                }
+                .is_ok()
+                {
+                    return LRESULT(1);
+                }
             }
         }
-        catch {
+
+        // SAFETY: 非 Moonlight 目标或投递失败时原样放行，绝不吞掉正常滚轮事件。
+        unsafe { CallNextHookEx(None, ncode, wparam, lparam) }
+    }
+
+    fn hover_wheel_routing_enabled() -> bool {
+        let mut routing: u32 = 1;
+        // SAFETY: `routing` 为有效可写 `u32`，符合 `SPI_GETMOUSEWHEELROUTING` 文档要求。
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETMOUSEWHEELROUTING,
+                0,
+                Some((&mut routing as *mut u32).cast::<c_void>()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        }
+        .is_ok();
+        !ok || routing != MOUSEWHEEL_ROUTING_FOCUS
+    }
+
+    fn resolve_wheel_target_hwnd(pt: POINT) -> Option<HWND> {
+        // SAFETY: `GetForegroundWindow` 无副作用，无前台窗口时返回空句柄。
+        let fg = unsafe { GetForegroundWindow() };
+
+        // 若前台线程持有鼠标捕获（如相对鼠标锁定模式），滚轮路由到捕获窗口所属顶层窗口。
+        if !fg.is_invalid() {
+            let mut fg_pid = 0u32;
+            // SAFETY: `fg` 非空，`fg_pid` 为有效可写本地变量。
+            let fg_tid = unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) };
+            if fg_tid != 0 {
+                let mut gui = GUITHREADINFO {
+                    cbSize: size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: `gui.cbSize` 已正确填写，查询 GUI 线程信息无副作用。
+                if unsafe { GetGUIThreadInfo(fg_tid, &mut gui) }.is_ok()
+                    && !gui.hwndCapture.is_invalid()
+                {
+                    // SAFETY: `gui.hwndCapture` 非空，`GetAncestor` 仅查询其顶层根窗口。
+                    let root = unsafe { GetAncestor(gui.hwndCapture, GA_ROOT) };
+                    return Some(if root.is_invalid() { fg } else { root });
+                }
+            }
+        }
+
+        // Windows 10/11 默认开启悬停滚动非活动窗口：优先按光标所在顶层窗口判定，
+        // 双屏下悬停在 Moonlight 上也能生效，悬停在其他应用上时绝不误伤。
+        if hover_wheel_routing_enabled() {
+            // SAFETY: `WindowFromPoint` 接受虚拟屏幕坐标 `pt`，无命中时返回空句柄。
+            let under = unsafe { WindowFromPoint(pt) };
+            if !under.is_invalid() {
+                // SAFETY: `under` 非空，`GetAncestor` 仅查询其顶层根窗口。
+                let root = unsafe { GetAncestor(under, GA_ROOT) };
+                let target = if root.is_invalid() { under } else { root };
+                if !target.is_invalid() {
+                    // 跨进程 `WindowFromPoint` 可能命中鼠标穿透的透明覆盖层（如 OSD/输入法浮层）；
+                    // 若前台窗口包含该坐标则回退到前台窗口，避免穿透层屏蔽 Moonlight 识别。
+                    if is_click_through_overlay(target)
+                        && !fg.is_invalid()
+                        && hwnd_contains_point(fg, pt)
+                    {
+                        return Some(fg);
+                    }
+                    return Some(target);
+                }
+            }
+        }
+
+        if fg.is_invalid() { None } else { Some(fg) }
+    }
+
+    fn is_click_through_overlay(hwnd: HWND) -> bool {
+        // SAFETY: `GetWindowLongW` 仅读取窗口扩展样式，无副作用。
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        let click_through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        (ex_style & click_through) == click_through
+    }
+
+    fn hwnd_contains_point(hwnd: HWND, pt: POINT) -> bool {
+        let mut rect = RECT::default();
+        // SAFETY: `rect` 为有效可写栈变量。
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
             return false;
         }
+        pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
     }
-}
-'@
-[WsMoonlightHorizontalScroll]::Run(PARENT_PID)
-"#
+
+    fn is_moonlight_wheel_target(pt: POINT) -> bool {
+        let Some(hwnd) = resolve_wheel_target_hwnd(pt) else {
+            return false;
+        };
+        is_moonlight_stream_window(hwnd)
+    }
+
+    fn is_moonlight_stream_window(hwnd: HWND) -> bool {
+        let mut class_buf = [0u16; 32];
+        // SAFETY: `class_buf` 为有效可写栈缓冲区，长度为 `class_buf.len()`。
+        let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+        if class_len <= 0 || !is_sdl_app_class_utf16(&class_buf[..class_len as usize]) {
+            return false;
+        }
+
+        let mut pid = 0u32;
+        // SAFETY: `hwnd` 有效，`pid` 为有效可写本地变量。
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 {
+            return false;
+        }
+
+        let hwnd_key = hwnd.0 as isize;
+        TARGET_CACHE.with(|cache| {
+            let (cached_hwnd, cached_pid, cached_match) = cache.get();
+            if cached_hwnd == hwnd_key && cached_pid == pid {
+                return cached_match;
+            }
+            let matched = is_moonlight_process(pid);
+            cache.set((hwnd_key, pid, matched));
+            matched
+        })
+    }
+
+    fn is_moonlight_process(pid: u32) -> bool {
+        // SAFETY: 仅申请 `PROCESS_QUERY_LIMITED_INFORMATION` 只读权限，函数返回前必关闭句柄。
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return false;
+        };
+        let mut path_buf = [0u16; 512];
+        let mut len = path_buf.len() as u32;
+        // SAFETY: `handle` 为刚打开的有效进程句柄，`path_buf` 容量与 `len` 一致。
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(path_buf.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .is_ok();
+        // SAFETY: `handle` 由 `OpenProcess` 返回且此后不再使用。
+        let _ = unsafe { CloseHandle(handle) };
+        if !ok {
+            return false;
+        }
+        let slice_len = (len as usize).min(path_buf.len());
+        is_moonlight_image_path_utf16(&path_buf[..slice_len])
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::helper_script;
+    use super::*;
+
+    fn to_utf16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
 
     #[test]
-    fn helper_targets_only_moonlight_horizontal_wheel() {
-        let script = helper_script();
-        assert!(script.contains("WM_MOUSEHWHEEL"));
-        assert!(script.contains("\"SDL_app\""));
-        assert!(script.contains("\"Moonlight\""));
-        assert!(script.contains("CallNextHookEx"));
-        assert!(script.contains("SendInput"));
-        assert!(script.contains("LLMHF_INJECTED"));
-        assert!(!script.contains("Logi Options"));
+    fn wheel_delta_extraction_inversion_and_wparam_roundtrip() {
+        assert_eq!(extract_wheel_delta(120u32 << 16), 120);
+        assert_eq!(extract_wheel_delta(((-120i16) as u16 as u32) << 16), -120);
+        assert_eq!(extract_wheel_delta(0), 0);
+
+        assert_eq!(invert_wheel_delta(120), Some(-120));
+        assert_eq!(invert_wheel_delta(-120), Some(120));
+        assert_eq!(invert_wheel_delta(15), Some(-15));
+        assert_eq!(invert_wheel_delta(-30), Some(30));
+        assert_eq!(invert_wheel_delta(0), None);
+        assert_eq!(invert_wheel_delta(i16::MIN), Some(i16::MAX));
+
+        for sample in [i16::MIN, -240, -120, -1, 0, 1, 120, 240, i16::MAX] {
+            assert_eq!(decode_delta_wparam(encode_delta_wparam(sample)), sample);
+        }
+    }
+
+    #[test]
+    fn sdl_class_and_moonlight_image_path_matching() {
+        assert!(is_sdl_app_class_utf16(&to_utf16("SDL_app")));
+        assert!(!is_sdl_app_class_utf16(&to_utf16("sdl_app")));
+        assert!(!is_sdl_app_class_utf16(&to_utf16("Qt672QWindowIcon")));
+        assert!(!is_sdl_app_class_utf16(&[]));
+
+        assert!(is_moonlight_image_path_utf16(&to_utf16(
+            r"C:\Users\Click\AppData\Local\Programs\Moonlight\6.2.0\Moonlight.exe"
+        )));
+        assert!(is_moonlight_image_path_utf16(&to_utf16(
+            r"D:\工具\moonlight.EXE"
+        )));
+        assert!(is_moonlight_image_path_utf16(&to_utf16("Moonlight.exe")));
+        assert!(!is_moonlight_image_path_utf16(&to_utf16(
+            r"C:\Program Files\Other\MoonlightHelper.exe"
+        )));
+        assert!(!is_moonlight_image_path_utf16(&to_utf16(
+            r"C:\Windows\explorer.exe"
+        )));
+    }
+
+    #[test]
+    fn self_marker_does_not_collide_with_touch_pen_signature() {
+        const MI_WP_SIGNATURE: usize = 0xFF51_5700;
+        const SIGNATURE_MASK: usize = 0xFFFF_FF00;
+        assert_ne!(SELF_MARKER & SIGNATURE_MASK, MI_WP_SIGNATURE);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_inverter_starts_rejects_duplicate_and_shuts_down_cleanly() {
+        let mut first = HorizontalScrollInverter::start().expect("start inverter");
+        assert!(
+            HorizontalScrollInverter::start().is_err(),
+            "duplicate inverter must be rejected"
+        );
+        first.shutdown().await;
+
+        let mut second = HorizontalScrollInverter::start().expect("restart inverter");
+        second.shutdown().await;
     }
 }
