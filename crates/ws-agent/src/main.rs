@@ -113,6 +113,7 @@ mod daemon {
     use ws_agent::win32::egress::{
         Win32NetEnvironment, local_hostname, local_os_version, probe_local_outlets,
     };
+    use ws_agent::win32::horizontal_scroll::HorizontalScrollInverter;
     use ws_agent::win32::ipc::{
         current_user_sid_string, default_pipe_name, test_pipe_name_for_sid,
     };
@@ -2729,6 +2730,15 @@ mod daemon {
             }
         });
 
+        // 只在 Moonlight 的 SDL 串流窗口前台时反转横向侧滚轮；其他应用与纵向滚轮不受影响。
+        let mut horizontal_scroll = match HorizontalScrollInverter::start() {
+            Ok(inverter) => Some(inverter),
+            Err(err) => {
+                tracing::warn!(error = %err, "horizontal scroll inverter unavailable");
+                None
+            }
+        };
+
         tracing::info!(pipe = %pipe_name, "ws-agent listening");
 
         // 等待 Ctrl+C 信号并逆序优雅关停全部组件（含尽力 LeaseDisarm 与按精确 PID 停串流）。
@@ -2739,6 +2749,9 @@ mod daemon {
 
         // 先停止串流并清理托管 INI：此时命名管道与目录独占锁仍未释放。
         stream.shutdown().await;
+        if let Some(inverter) = horizontal_scroll.as_mut() {
+            inverter.shutdown().await;
+        }
         ipc_server.shutdown().await;
         sensor_task.abort();
         watch_task.abort();
