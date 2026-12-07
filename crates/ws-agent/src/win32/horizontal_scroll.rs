@@ -76,6 +76,10 @@ using System.Threading;
 public static class WsMoonlightHorizontalScroll {
     private const int WH_MOUSE_LL = 14;
     private const int WM_MOUSEHWHEEL = 0x020E;
+    private const uint LLMHF_INJECTED = 0x00000001;
+    private const uint LLMHF_LOWER_IL_INJECTED = 0x00000002;
+    private const uint MOUSEEVENTF_HWHEEL = 0x00001000;
+    private static bool _sending;
     private static IntPtr _hook = IntPtr.Zero;
     private static readonly LowLevelMouseProc Proc = HookCallback;
     private static int _parentPid;
@@ -103,6 +107,28 @@ public static class WsMoonlightHorizontalScroll {
         public IntPtr lParam;
         public uint time;
         public POINT pt;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public UIntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct INPUT_UNION {
+        [FieldOffset(0)]
+        public MOUSEINPUT mi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT {
+        public uint type;
+        public INPUT_UNION U;
     }
 
     private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -134,8 +160,11 @@ public static class WsMoonlightHorizontalScroll {
     [DllImport("user32.dll")]
     private static extern bool TranslateMessage(ref MSG lpMsg);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint nInputs, ref INPUT pInputs, int cbSize);
 
     public static int Run(int parentPid) {
         _parentPid = parentPid;
@@ -165,16 +194,36 @@ public static class WsMoonlightHorizontalScroll {
     }
 
     private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam) {
-        if (nCode >= 0 && wParam.ToInt64() == WM_MOUSEHWHEEL && IsMoonlightStreamForeground()) {
+        if (nCode >= 0 && wParam.ToInt64() == WM_MOUSEHWHEEL && !_sending) {
             MSLLHOOKSTRUCT info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-            short delta = (short)(info.mouseData >> 16);
-            if (delta != 0 && delta != short.MinValue) {
-                ushort inverted = unchecked((ushort)(short)(-delta));
-                info.mouseData = (info.mouseData & 0x0000FFFFu) | ((uint)inverted << 16);
-                Marshal.StructureToPtr(info, lParam, false);
+            bool injected = (info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0;
+            if (!injected && IsMoonlightStreamForeground()) {
+                short delta = (short)(info.mouseData >> 16);
+                if (delta != 0 && delta != short.MinValue && SendInvertedHorizontalWheel(delta)) {
+                    return new IntPtr(1);
+                }
             }
         }
         return CallNextHookEx(_hook, nCode, wParam, lParam);
+    }
+
+    private static bool SendInvertedHorizontalWheel(short delta) {
+        INPUT input = new INPUT();
+        input.type = 0; // INPUT_MOUSE
+        input.U.mi.dx = 0;
+        input.U.mi.dy = 0;
+        input.U.mi.mouseData = unchecked((uint)(int)(-delta));
+        input.U.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+        input.U.mi.time = 0;
+        input.U.mi.dwExtraInfo = UIntPtr.Zero;
+
+        _sending = true;
+        try {
+            return SendInput(1, ref input, Marshal.SizeOf(typeof(INPUT))) == 1;
+        }
+        finally {
+            _sending = false;
+        }
     }
 
     private static bool IsMoonlightStreamForeground() {
@@ -222,6 +271,8 @@ mod tests {
         assert!(script.contains("\"SDL_app\""));
         assert!(script.contains("\"Moonlight\""));
         assert!(script.contains("CallNextHookEx"));
+        assert!(script.contains("SendInput"));
+        assert!(script.contains("LLMHF_INJECTED"));
         assert!(!script.contains("Logi Options"));
     }
 }
