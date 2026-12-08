@@ -2730,7 +2730,7 @@ mod daemon {
             }
         });
 
-        // 只在 Moonlight 的 SDL 串流窗口目标上反转横向侧滚轮；其他应用与纵向滚轮不受影响。
+        // 在 Moonlight 的 SDL 串流窗口目标上优化滚轮体验（横向侧滚轮反转 + 修饰键缩放前沿量化）。
         let mut horizontal_scroll = match HorizontalScrollInverter::start() {
             Ok(inverter) => Some(inverter),
             Err(err) => {

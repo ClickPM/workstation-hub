@@ -306,6 +306,9 @@ async fn run_inner() -> i32 {
     let clipboard_task = service
         .clipboard()
         .map(|clipboard| tokio::spawn(clipboard.poll(stop_rx.clone())));
+    #[cfg(target_os = "macos")]
+    let input_fixer_task =
+        tokio::spawn(crate::platform::macos::input::run_managed(stop_rx.clone()));
     let uds_task = tokio::spawn(uds_server.run(trust_manager.clone(), stop_rx));
 
     // 10. macOS 热插拔监听（事件驱动，无轮询）。不丢当前值：初扫期间的变化也要补刷新。
@@ -360,6 +363,17 @@ async fn run_inner() -> i32 {
     {
         warn!("clipboard polling task did not stop within 1s; aborting");
         task.abort();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut task = input_fixer_task;
+        if tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .is_err()
+        {
+            warn!("macOS input fixer task did not stop within 2s; aborting");
+            task.abort();
+        }
     }
     if let Some(server) = handle_slot.take() {
         server.shutdown().await;

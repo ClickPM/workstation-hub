@@ -1,25 +1,45 @@
-//! MX Master 横向侧滚轮在 Moonlight 串流窗口内的方向反转（Win32 原生实现）。
+//! Moonlight 串流窗口内的鼠标滚轮体验优化（Win32 原生实现）：
 //!
-//! Moonlight 6.2.0 只提供纵滚轮/横滚轮一起反转的开关，无法只反转横向侧滚轮。
-//! 本模块使用原生 Win32 `WH_MOUSE_LL` 低级鼠标钩子 + 独立异步注入线程：
+//! 1. **MX Master 横向侧滚轮反转**：Moonlight 6.2.0 只提供纵/横滚轮一起反转的开关，
+//!    无法单独反转横向侧滚轮；本模块仅在目标窗口为 `Moonlight.exe` (`SDL_app`) 时反转 `WM_MOUSEHWHEEL`。
+//! 2. **修饰键缩放滚轮前沿量化（Ctrl / Win / Alt + 纵滚轮）**：Logi Options+ 平滑滚动与高精度滚轮
+//!    在缩放时会把一格物理滚轮拆成多段微增量及惯性尾波，经 Moonlight/Sunshine 传到远端后容易丢小包、
+//!    产生延迟与过度缩放；本模块仅在 `Moonlight.exe` 窗口内按住 `Ctrl`/`Win`/`Alt` 滚动时，
+//!    对非整格碎片执行前沿触发的 `±120` 整格量化，标准有级滚轮（`±120` 整倍数）直接零开销透传。
 //!
-//! 1. **零卡顿**：非 `WM_MOUSEHWHEEL` 事件（`WM_MOUSEMOVE`、按键、纵滚轮）仅做两次整数比较即透传；
-//!    `WM_MOUSEHWHEEL` 回调内不做磁盘 I/O、不枚举进程、不调用 `SendInput`，微秒级返回。
-//! 2. **零死锁**：绝不在 `WH_MOUSE_LL` 回调内同步调用 `SendInput`（否则会与 `Logi Options+`
-//!    等后台服务的鼠标钩子互相死锁，触发 `LowLevelHooksTimeout` 导致鼠标卡顿且原事件未被吞掉）。
-//!    回调通过 `PostThreadMessageW` 非阻塞发给独立注入线程后立即返回 `1` 吞掉原事件，
-//!    再由注入线程异步 `SendInput(MOUSEEVENTF_HWHEEL)` 重注入带自研标记的反向事件。
-//! 3. **兼容注入与原生设备**：仅按 `dwExtraInfo == SELF_MARKER` 识别自身重注入事件，
-//!    不跳过 `LLMHF_INJECTED`，因此同时兼容 `Logi Options+` 后台注入与原生 HID 横滚轮。
-//! 4. **精确作用范围**：按 Windows 滚轮路由规则（捕获窗口 / 悬停窗口 / 前台窗口）解析目标顶层窗口，
-//!    仅当类名为 `SDL_app` 且进程映像为 `Moonlight.exe` 时反转，其余应用与纵向滚轮不受影响。
+//! 架构保证：
+//! - **零卡顿**：非滚轮事件（`WM_MOUSEMOVE`、按键）仅做整数比较即透传；
+//!   钩子回调内不做磁盘 I/O、不枚举进程、不调用 `SendInput`，微秒级返回。
+//! - **零死锁**：绝不在 `WH_MOUSE_LL` 回调内同步调用 `SendInput`（避免与 `Logi Options+` 死锁），
+//!   回调通过 `PostThreadMessageW` 非阻塞发给独立注入线程后再异步重注入带 `SELF_MARKER` 的事件。
+//! - **兼容注入与原生设备**：仅按 `dwExtraInfo == SELF_MARKER` 识别自身重注入事件，
+//!   同时兼容 `Logi Options+` 后台注入与原生 HID 设备。
+//! - **精确作用范围**：按 Windows 滚轮路由规则（捕获窗口 / 悬停窗口 / 前台窗口）解析目标顶层窗口，
+//!   仅当类名为 `SDL_app` 且进程映像为 `Moonlight.exe` 时生效，其余应用不受影响。
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(windows)]
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-/// 本模块异步重注入横向滚轮事件的 `dwExtraInfo` 标记（ASCII `"WSHS"`），
+/// 本模块异步重注入滚轮事件的 `dwExtraInfo` 标记（ASCII `"WSHS"`），
 /// 与 Windows Touch/Pen 签名 `0xFF51_5700` 无交集。
 const SELF_MARKER: usize = 0x5753_4853;
+
+/// Windows 标准单格滚轮增量。
+pub(crate) const WHEEL_DELTA: i32 = 120;
+
+/// 平滑滚轮缩放的前沿触发阈值（1/4 格，首段微动即响应，避免等满 120 带来明显迟滞）。
+pub(crate) const ZOOM_LEADING_THRESHOLD: i32 = 30;
+
+/// 缩放滚轮静止超过该时长后重置残余累加器。
+pub(crate) const ZOOM_IDLE_RESET: Duration = Duration::from_millis(250);
+
+/// 单次事件最多输出的标准滚轮格数（O(1) 截断，防止异常大值溢出）。
+const MAX_ZOOM_DETENTS_PER_EVENT: i32 = 12;
 
 /// `"SDL_app"` 的 UTF-16 常量，避免在钩子热路径上做堆分配。
 const SDL_APP_CLASS_UTF16: [u16; 7] = [
@@ -36,10 +56,102 @@ const SDL_APP_CLASS_UTF16: [u16; 7] = [
 const MOONLIGHT_EXE_LOWER: &[u8] = b"moonlight.exe";
 
 /// 确保同一进程内最多只安装一个全局低级鼠标钩子实例。
+#[cfg(windows)]
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// 当前独立注入线程的 Win32 线程 ID；未就绪或停止时为 `0`。
+#[cfg(windows)]
 static INJECTOR_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+/// `Ctrl`/`Win`/`Alt` + 纵滚轮的量化决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZoomWheelDecision {
+    /// 无需改写（如标准有级滚轮整格 `±120`），零开销原样透传。
+    PassThrough,
+    /// 吞掉尚未成格的平滑滚轮碎片或同格惯性尾波。
+    Swallow,
+    /// 吞掉原碎片并异步注入整格 `±120 * k` 纵滚轮事件。
+    Inject(i16),
+}
+
+/// 修饰键缩放场景下的平滑纵滚轮前沿离散量化器。
+#[derive(Debug, Clone)]
+pub(crate) struct ZoomWheelQuantizer {
+    accum: i32,
+    last_dir: i8,
+    last_at: Option<Instant>,
+}
+
+impl Default for ZoomWheelQuantizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZoomWheelQuantizer {
+    pub(crate) const fn new() -> Self {
+        Self {
+            accum: 0,
+            last_dir: 0,
+            last_at: None,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.accum = 0;
+        self.last_dir = 0;
+        self.last_at = None;
+    }
+
+    pub(crate) fn feed(&mut self, delta: i16, now: Instant) -> ZoomWheelDecision {
+        if delta == 0 {
+            return ZoomWheelDecision::PassThrough;
+        }
+        if self
+            .last_at
+            .is_some_and(|last| now.saturating_duration_since(last) >= ZOOM_IDLE_RESET)
+        {
+            self.accum = 0;
+            self.last_dir = 0;
+        }
+        let d = i32::from(delta);
+        let dir = if d > 0 { 1 } else { -1 };
+
+        // 标准有级滚轮（累加器空闲且恰好是 120 整倍数）直接零开销透传。
+        if self.accum == 0 && d % WHEEL_DELTA == 0 {
+            self.last_dir = dir;
+            self.last_at = Some(now);
+            return ZoomWheelDecision::PassThrough;
+        }
+
+        if self.last_dir != 0 && self.last_dir != dir {
+            self.accum = 0;
+        }
+        self.last_dir = dir;
+        self.last_at = Some(now);
+
+        let cap = WHEEL_DELTA * MAX_ZOOM_DETENTS_PER_EVENT;
+        self.accum = self.accum.saturating_add(d).clamp(-cap, cap);
+
+        if dir > 0 && self.accum >= ZOOM_LEADING_THRESHOLD {
+            let detents = ((self.accum - ZOOM_LEADING_THRESHOLD) / WHEEL_DELTA + 1)
+                .min(MAX_ZOOM_DETENTS_PER_EVENT);
+            self.accum -= detents * WHEEL_DELTA;
+            let out =
+                (detents * WHEEL_DELTA).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            ZoomWheelDecision::Inject(out)
+        } else if dir < 0 && self.accum <= -ZOOM_LEADING_THRESHOLD {
+            let detents = (((-self.accum) - ZOOM_LEADING_THRESHOLD) / WHEEL_DELTA + 1)
+                .min(MAX_ZOOM_DETENTS_PER_EVENT);
+            self.accum += detents * WHEEL_DELTA;
+            let out =
+                (-(detents * WHEEL_DELTA)).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            ZoomWheelDecision::Inject(out)
+        } else {
+            ZoomWheelDecision::Swallow
+        }
+    }
+}
 
 /// 从 `MSLLHOOKSTRUCT.mouseData` 高 16 位提取有符号滚轮增量。
 pub(crate) fn extract_wheel_delta(mouse_data: u32) -> i16 {
@@ -93,12 +205,16 @@ pub struct HorizontalScrollInverter {
     inner: Option<InverterInner>,
 }
 
+#[cfg(windows)]
 struct InverterInner {
     hook_tid: u32,
     injector_tid: u32,
     hook_thread: Option<JoinHandle<()>>,
     injector_thread: Option<JoinHandle<()>>,
 }
+
+#[cfg(not(windows))]
+struct InverterInner;
 
 impl HorizontalScrollInverter {
     /// 启动原生 `WH_MOUSE_LL` 钩子线程与异步 `SendInput` 注入线程。
@@ -145,7 +261,7 @@ fn stop_inner(inner: InverterInner) {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::sync::mpsc;
@@ -160,7 +276,8 @@ mod imp {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEINPUT, SendInput,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL,
+        MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, GetAncestor,
@@ -168,13 +285,15 @@ mod imp {
         GetWindowRect, GetWindowThreadProcessId, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
         PostThreadMessageW, SPI_GETMOUSEWHEELROUTING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
         SetWindowsHookExW, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
-        WH_MOUSE_LL, WM_APP, WM_MOUSEHWHEEL, WM_QUIT, WS_EX_LAYERED, WS_EX_TRANSPARENT,
-        WindowFromPoint,
+        WH_MOUSE_LL, WM_APP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WS_EX_LAYERED,
+        WS_EX_TRANSPARENT, WindowFromPoint,
     };
     use windows::core::PWSTR;
 
-    /// 钩子线程投递给独立注入线程的自定义消息（`wParam` 携带已反转的 `i16` delta）。
+    /// 钩子线程投递给独立注入线程的自定义消息（`wParam` 携带已反转的横滚 `i16` delta）。
     const WM_INJECT_HWHEEL: u32 = WM_APP + 1;
+    /// 钩子线程投递给独立注入线程的自定义消息（`wParam` 携带已量化的缩放纵滚 `i16` delta）。
+    const WM_INJECT_VWHEEL: u32 = WM_APP + 2;
 
     /// `SPI_GETMOUSEWHEELROUTING` 返回 `0` 表示仅焦点窗口滚动，非零表示悬停滚动。
     const MOUSEWHEEL_ROUTING_FOCUS: u32 = 0;
@@ -182,6 +301,8 @@ mod imp {
     thread_local! {
         /// 钩子线程本地单槽缓存：`(hwnd, pid, is_moonlight)`，避免连续滚轮刻度重复打开进程句柄。
         static TARGET_CACHE: Cell<(isize, u32, bool)> = const { Cell::new((0, 0, false)) };
+        /// 钩子线程本地修饰键缩放纵滚轮前沿量化器。
+        static ZOOM_QUANTIZER: RefCell<ZoomWheelQuantizer> = const { RefCell::new(ZoomWheelQuantizer::new()) };
     }
 
     pub(super) fn start() -> Result<HorizontalScrollInverter, String> {
@@ -304,13 +425,18 @@ mod imp {
             if msg.message == WM_INJECT_HWHEEL {
                 let inverted = decode_delta_wparam(msg.wParam.0);
                 if inverted != 0 {
-                    send_horizontal_wheel(inverted);
+                    send_wheel(MOUSEEVENTF_HWHEEL, inverted);
+                }
+            } else if msg.message == WM_INJECT_VWHEEL {
+                let quantized = decode_delta_wparam(msg.wParam.0);
+                if quantized != 0 {
+                    send_wheel(MOUSEEVENTF_WHEEL, quantized);
                 }
             }
         }
     }
 
-    fn send_horizontal_wheel(delta: i16) {
+    fn send_wheel(flags: MOUSE_EVENT_FLAGS, delta: i16) {
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -318,7 +444,7 @@ mod imp {
                     dx: 0,
                     dy: 0,
                     mouseData: i32::from(delta) as u32,
-                    dwFlags: MOUSEEVENTF_HWHEEL,
+                    dwFlags: flags,
                     time: 0,
                     dwExtraInfo: SELF_MARKER,
                 },
@@ -367,6 +493,17 @@ mod imp {
         // SAFETY: `hook` 由本线程刚安装的 `SetWindowsHookExW` 返回且仅卸载一次。
         let _ = unsafe { UnhookWindowsHookEx(hook) };
         TARGET_CACHE.with(|cache| cache.set((0, 0, false)));
+        ZOOM_QUANTIZER.with(|q| q.borrow_mut().reset());
+    }
+
+    fn zoom_modifier_active() -> bool {
+        // SAFETY: `GetAsyncKeyState` 只读查询内核共享按键状态表，无锁无分配，微秒级返回。
+        unsafe {
+            GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_MENU.0)) < 0
+        }
     }
 
     unsafe extern "system" fn low_level_mouse_proc(
@@ -374,8 +511,9 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        // 绝大多数事件是 WM_MOUSEMOVE / 按键 / 纵滚轮，两条整数比较直接透传，零开销不卡鼠标。
-        if ncode < 0 || wparam.0 as u32 != WM_MOUSEHWHEEL {
+        let msg = wparam.0 as u32;
+        // 绝大多数事件是 WM_MOUSEMOVE / 按键，整数比较直接透传，零开销不卡鼠标。
+        if ncode < 0 || (msg != WM_MOUSEHWHEEL && msg != WM_MOUSEWHEEL) {
             // SAFETY: `CallNextHookEx` 对 `None` 句柄与原样参数透传安全。
             return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
         }
@@ -388,38 +526,73 @@ mod imp {
         // SAFETY: `ncode >= 0` 的 `WH_MOUSE_LL` 回调中，Windows 保证 `lparam` 指向有效 `MSLLHOOKSTRUCT`。
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
 
-        // 本模块异步重注入的事件带 `SELF_MARKER`，直接透传避免循环反转。
+        // 本模块异步重注入的事件带 `SELF_MARKER`，直接透传避免循环处理。
         if info.dwExtraInfo == SELF_MARKER {
             // SAFETY: 原样透传。
             return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
         }
 
         let delta = extract_wheel_delta(info.mouseData);
-        let Some(inverted) = invert_wheel_delta(delta) else {
-            // SAFETY: 零增量事件原样透传。
-            return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
-        };
 
-        if is_moonlight_wheel_target(info.pt) {
-            let injector_tid = INJECTOR_THREAD_ID.load(Ordering::Acquire);
-            if injector_tid != 0 {
-                // SAFETY: `PostThreadMessageW` 非阻塞投递整数 `WPARAM` 到独立注入线程，绝不死锁。
-                if unsafe {
-                    PostThreadMessageW(
-                        injector_tid,
-                        WM_INJECT_HWHEEL,
-                        WPARAM(encode_delta_wparam(inverted)),
-                        LPARAM(0),
-                    )
+        if msg == WM_MOUSEHWHEEL {
+            let Some(inverted) = invert_wheel_delta(delta) else {
+                // SAFETY: 零增量事件原样透传。
+                return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+            };
+
+            if is_moonlight_wheel_target(info.pt) {
+                let injector_tid = INJECTOR_THREAD_ID.load(Ordering::Acquire);
+                if injector_tid != 0 {
+                    // SAFETY: `PostThreadMessageW` 非阻塞投递整数 `WPARAM` 到独立注入线程，绝不死锁。
+                    if unsafe {
+                        PostThreadMessageW(
+                            injector_tid,
+                            WM_INJECT_HWHEEL,
+                            WPARAM(encode_delta_wparam(inverted)),
+                            LPARAM(0),
+                        )
+                    }
+                    .is_ok()
+                    {
+                        return LRESULT(1);
+                    }
                 }
-                .is_ok()
-                {
-                    return LRESULT(1);
+            }
+        } else {
+            // WM_MOUSEWHEEL：仅在按住 Ctrl/Win/Alt 且目标为 Moonlight 串流窗口时量化平滑缩放碎片；
+            // 普通纵滚轮与标准有级滚轮整格（±120）零开销直接透传。
+            if !zoom_modifier_active() || !is_moonlight_wheel_target(info.pt) {
+                ZOOM_QUANTIZER.with(|q| q.borrow_mut().reset());
+                // SAFETY: 非缩放或非 Moonlight 目标原样透传。
+                return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+            }
+
+            let decision = ZOOM_QUANTIZER.with(|q| q.borrow_mut().feed(delta, Instant::now()));
+            match decision {
+                ZoomWheelDecision::PassThrough => {}
+                ZoomWheelDecision::Swallow => return LRESULT(1),
+                ZoomWheelDecision::Inject(quantized) => {
+                    let injector_tid = INJECTOR_THREAD_ID.load(Ordering::Acquire);
+                    if injector_tid != 0 {
+                        // SAFETY: `PostThreadMessageW` 非阻塞投递量化后的整格增量到独立注入线程。
+                        if unsafe {
+                            PostThreadMessageW(
+                                injector_tid,
+                                WM_INJECT_VWHEEL,
+                                WPARAM(encode_delta_wparam(quantized)),
+                                LPARAM(0),
+                            )
+                        }
+                        .is_ok()
+                        {
+                            return LRESULT(1);
+                        }
+                    }
                 }
             }
         }
 
-        // SAFETY: 非 Moonlight 目标或投递失败时原样放行，绝不吞掉正常滚轮事件。
+        // SAFETY: 非 Moonlight 目标、透传或投递失败时原样放行，绝不吞掉正常滚轮事件。
         unsafe { CallNextHookEx(None, ncode, wparam, lparam) }
     }
 
@@ -613,6 +786,82 @@ mod tests {
         assert!(!is_moonlight_image_path_utf16(&to_utf16(
             r"C:\Windows\explorer.exe"
         )));
+    }
+
+    #[test]
+    fn zoom_wheel_quantizer_passes_discrete_and_quantizes_smooth_scroll() {
+        let mut q = ZoomWheelQuantizer::new();
+        let t0 = Instant::now();
+
+        // 标准有级滚轮整格 ±120 直接零开销透传。
+        assert_eq!(q.feed(120, t0), ZoomWheelDecision::PassThrough);
+        assert_eq!(
+            q.feed(-120, t0 + Duration::from_millis(20)),
+            ZoomWheelDecision::PassThrough
+        );
+        assert_eq!(
+            q.feed(240, t0 + Duration::from_millis(40)),
+            ZoomWheelDecision::PassThrough
+        );
+        assert_eq!(
+            q.feed(0, t0 + Duration::from_millis(50)),
+            ZoomWheelDecision::PassThrough
+        );
+
+        // MX Master + Logi Options+ 平滑滚轮（1 物理格拆成 8 × 15 + 尾波 6, 4, 2, 1）：
+        let t1 = t0 + Duration::from_millis(400); // 超过 250ms 空闲自动重置
+        assert_eq!(q.feed(15, t1), ZoomWheelDecision::Swallow);
+        // 第 2 段即达前沿阈值 30 -> 立即注入 +120，无明显迟滞！
+        assert_eq!(
+            q.feed(15, t1 + Duration::from_millis(10)),
+            ZoomWheelDecision::Inject(120)
+        );
+        // 剩余 6 × 15 + 尾波 6, 4, 2, 1 全部吸收，绝不抖动过冲。
+        for i in 2..8 {
+            assert_eq!(
+                q.feed(15, t1 + Duration::from_millis(i * 10)),
+                ZoomWheelDecision::Swallow
+            );
+        }
+        for (idx, tail) in [6, 4, 2, 1].into_iter().enumerate() {
+            assert_eq!(
+                q.feed(tail, t1 + Duration::from_millis(90 + (idx as u64) * 10)),
+                ZoomWheelDecision::Swallow
+            );
+        }
+
+        // 反向微动立即重置并响应：
+        assert_eq!(
+            q.feed(-15, t1 + Duration::from_millis(140)),
+            ZoomWheelDecision::Swallow
+        );
+        assert_eq!(
+            q.feed(-15, t1 + Duration::from_millis(150)),
+            ZoomWheelDecision::Inject(-120)
+        );
+
+        // 连续两格快速滚动（30, 60, 60, 30）：
+        let t2 = t1 + Duration::from_millis(500);
+        assert_eq!(q.feed(30, t2), ZoomWheelDecision::Inject(120));
+        assert_eq!(
+            q.feed(60, t2 + Duration::from_millis(10)),
+            ZoomWheelDecision::Swallow
+        );
+        assert_eq!(
+            q.feed(60, t2 + Duration::from_millis(20)),
+            ZoomWheelDecision::Inject(120)
+        );
+        // 显式 reset 清空残余累加器，极端值 O(1) 截断不溢出。
+        q.reset();
+        assert_eq!(
+            q.feed(i16::MAX, t2 + Duration::from_millis(50)),
+            ZoomWheelDecision::Inject((WHEEL_DELTA * MAX_ZOOM_DETENTS_PER_EVENT) as i16)
+        );
+        q.reset();
+        assert_eq!(
+            q.feed(i16::MIN, t2 + Duration::from_millis(60)),
+            ZoomWheelDecision::Inject((-(WHEEL_DELTA * MAX_ZOOM_DETENTS_PER_EVENT)) as i16)
+        );
     }
 
     #[test]

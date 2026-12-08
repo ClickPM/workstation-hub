@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod ddc;
+pub mod input;
 pub mod sunshine;
 
 pub mod mainloop;
